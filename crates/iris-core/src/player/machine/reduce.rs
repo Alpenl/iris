@@ -166,7 +166,7 @@ impl PlayerMachine {
                 }
             }
             SessionEvent::Position(v) => {
-                self.state.time_pos = *v;
+                self.state.time_pos = if v.is_finite() { v.max(0.) } else { 0. };
             }
             SessionEvent::Duration(v) => {
                 self.state.duration = if v.is_finite() { *v } else { 0. };
@@ -215,6 +215,7 @@ impl PlayerMachine {
                 self.state.sub_delay = if v.is_finite() { *v } else { 0. };
             }
             SessionEvent::SubPos(v) => self.state.sub_pos = (*v).clamp(MIN_SUB_POS, MAX_SUB_POS),
+            SessionEvent::SubTextChanged(v) => self.state.current_sub_text.clone_from(v),
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
                 if *v {
@@ -334,6 +335,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::SubPos(_) => Some(22),
         SessionEvent::AudioDelay(_) => Some(23),
         SessionEvent::Seekable(_) => Some(24),
+        SessionEvent::SubTextChanged(_) => Some(25),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

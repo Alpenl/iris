@@ -15,6 +15,12 @@ pub mod window_routing;
 pub mod workbench;
 
 pub use iris_core::locale::{AppLocale, UiLocale};
+pub use iris_core::ownership::{
+    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership, StateChangeSource,
+};
+pub use iris_core::safe_mode::{
+    LaunchMode, SafeModeReason, StartupDecision, StartupHealthStore, resolve_launch_mode,
+};
 pub use text_match::{CaseInsensitiveNeedle, contains_lowercased_needle};
 
 pub use catalog::{
@@ -28,9 +34,9 @@ pub use catalog::{
 };
 pub use iris_updater::{UpdaterEvent, UpdaterState};
 pub use model::{
-    AppModel, EffectiveShellConfig, HostAnnotationCompletion, LocalOpenIntent, MediaOpenCommit,
-    PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome, PresetSwitchOutcome,
-    ResetAppearanceOutcome, ThemeSelectError,
+    AppModel, EffectiveShellConfig, GuardedPresetSwitchOutcome, HostAnnotationCompletion,
+    LocalOpenIntent, MediaOpenCommit, PhotoHistoryAction, PresetDeleteOutcome, PresetSaveOutcome,
+    PresetSwitchOutcome, ResetAppearanceOutcome, ThemeSelectError,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub use model::{
@@ -41,26 +47,38 @@ pub use model::{
 pub use playback::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
     PlaybackActionOutcome, PlaybackController, PlaybackDomainChanges, PlaybackEventReport,
-    PlaybackOrchestrator, PlaybackView, PlayerProgress, SessionPort, SlideshowContext,
-    SlideshowInterval, SlideshowState, SlideshowTick, SubtitleFlushOutcome, VideoAttachSlot,
-    WindowShutdownCoordinator, aspect_label, audio_channels_label, audio_eq_preset_label,
-    compute_now_playing, deinterlace_label, player_action_error_label,
+    PlaybackOrchestrator, PlaybackView, PlayerProgress, ReadableSubtitleTrack, SessionPort,
+    SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick, SubtitleFlushOutcome,
+    VideoAttachSlot, WindowShutdownCoordinator, aspect_label, audio_channels_label,
+    audio_eq_preset_label, compute_now_playing, controlled_state_key_for_command,
+    deinterlace_label, is_actively_playing, player_action_error_label,
     should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths, track_label,
     video_eq_profile_label,
 };
 pub use plugins::{
-    ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, CapabilityAuditEntry,
-    CapabilityAuditGroup, DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource,
-    MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS, OpenUrlOutcome,
-    PLUGIN_AUTO_CHECK_INTERVAL, PendingHostAnnotation, PluginBatchOutcome, PluginContext,
+    ActiveCustomWorkbench, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, AuxiliaryAction,
+    ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry, CapabilityAuditGroup,
+    CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
+    CatalogVisit, CatalogVisitEntry, CatalogVisitManager, DEFAULT_PLUGIN_REGISTRY_URL,
+    DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DiagnosticSource, DialAdjustment,
+    DialCancelReason, DialDragState, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome,
+    InFlightPlayEntry, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
+    MAX_DIAGNOSTIC_PLUGINS, MAX_PENDING_INTENTS, MAX_STALE_REQUERY_PAGES, NewCatalogVisit,
+    OpenUrlOutcome, PENDING_INTENT_TTL, PLUGIN_AUTO_CHECK_INTERVAL, PageApplyOutcome,
+    PendingHostAnnotation, PendingIntentKind, PlayEntryGate, PluginBatchOutcome, PluginContext,
     PluginController, PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges,
     PluginGithubCardState, PluginGithubMirror, PluginLogEntry, PluginModalState, PluginRegistry,
     PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
-    RegistryEntry, RegistryKind, SourceError, SourceErrorKind, SourceHealth, StartedThumbnailFetch,
-    ThumbKey, ThumbnailCache, ViewTimerSlot, can_seek_skip_range, capability_audit_groups,
-    error_code_label, filtered_registry_entries, find_plugin_playlist_index, plugin_theme_options,
-    plugin_theme_status_for, remote_search_query, resolve_playlist_current, run_view_timer,
-    should_record_progress, should_suppress_playback_error_toast,
+    RegistryEntry, RegistryKind, RuntimeReason, RuntimeState, SafeModePluginRecord,
+    ScopedPendingIntent, SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction,
+    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot,
+    WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome,
+    WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState,
+    build_workbench_consent_prompt, can_seek_skip_range, capability_audit_groups, error_code_label,
+    filtered_registry_entries, find_plugin_playlist_index, format_workbench_numeric_binding,
+    plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
+    resolve_workbench_text, run_view_timer, should_record_progress,
+    should_suppress_playback_error_toast,
 };
 pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};

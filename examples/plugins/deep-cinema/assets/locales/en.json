@@ -1,0 +1,12 @@
+{
+  "messages": {
+    "detail.more": "More",
+    "detail.watch": "Watch now",
+    "home.title": "Deep Cinema",
+    "nav.back": "Back",
+    "player.fullscreen": "Fullscreen",
+    "player.subtitle": "Subtitles",
+    "player.translate": "Translate subtitles",
+    "player.transport": "Play / Pause"
+  }
+}

@@ -523,12 +523,14 @@ impl WorkbenchController {
         settings.always_on_top = false;
         settings.window_fullscreen = false;
         settings.window_maximized = false;
+        let mut preset_rt = self.preset_rt.clone();
+        preset_rt.sync_external_runtime(&self.preset_rt, &settings);
         StartupWorkbench {
             locations: None,
             workbench: Self {
                 settings,
                 presets: self.presets.clone(),
-                preset_rt: self.preset_rt.clone(),
+                preset_rt,
                 pending_startup_preset: None,
                 startup_preset_transition: None,
                 pending_startup_open_source: None,
@@ -572,6 +574,7 @@ impl WorkbenchController {
         }
         if self.settings.window_frame != merged.window_frame
             || self.settings.dock_style != merged.dock_style
+            || self.settings.dock_precision_controls != merged.dock_precision_controls
             || self.settings.fit_window_to_video != merged.fit_window_to_video
             || self.settings.directory_side != merged.directory_side
             || self.settings.directory_width != merged.directory_width
@@ -611,17 +614,72 @@ impl WorkbenchController {
         changes
     }
 
+    /// Persists disabling `plugin_id` into `settings.conf` under strict Fail-Closed guarantees
+    /// for Safe Mode recovery. Returns `Err` and rolls back in-memory state if `settings.conf`
+    /// is write-blocked or cannot be saved, never claiming the plugin was disabled.
+    pub fn safe_mode_disable_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        if !iris_api::is_valid_id(plugin_id) {
+            return Err(self
+                .locale
+                .pick("无效的插件标识符", "Invalid plugin identifier")
+                .to_owned());
+        }
+        if self.is_settings_write_blocked() {
+            return Err(self
+                .locale
+                .pick(
+                    "settings.conf 处于只读保护状态，无法持久化禁用插件",
+                    "settings.conf is write-protected; cannot persist disabled plugin",
+                )
+                .to_owned());
+        }
+        let prev_settings = self.settings.clone();
+        let prev_rt = self.preset_rt.clone();
+        if !self
+            .settings
+            .disabled_plugins
+            .iter()
+            .any(|d| d == plugin_id)
+        {
+            self.settings.disabled_plugins.push(plugin_id.to_owned());
+        }
+        self.save_settings_with_forced_plugin(plugin_id);
+        if self.settings_save_pending() {
+            let _ = self.retry_settings_save();
+        }
+        if self.is_settings_write_blocked() || self.settings_save_pending() {
+            let blocked_now = self.is_settings_write_blocked();
+            self.settings = prev_settings;
+            self.preset_rt = prev_rt;
+            if blocked_now {
+                self.preset_rt.block_settings_writes();
+            }
+            return Err(self
+                .locale
+                .pick(
+                    "写入 settings.conf 失败，未标记该插件为已禁用",
+                    "Failed to save settings.conf; plugin was not marked disabled",
+                )
+                .to_owned());
+        }
+        Ok(())
+    }
+
     /// Persists user-edited `volume`, `speed`, and optional window geometry/mode into
     /// `settings.conf` during graceful window shutdown without letting window-local
-    /// toggles (`always_on_top`, `directory_open`) clobber peer windows' saved settings.
+    /// toggles (`always_on_top`, `directory_open`) or automation-owned playback speed
+    /// clobber peer windows' saved settings.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
         speed: f64,
+        speed_owned_by_automation: bool,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         let clamped_vol = volume.clamp(0., self.settings.max_volume());
-        let save_speed = (self.settings.remember_speed && !self.preset_rt.owns_speed())
+        let save_speed = (self.settings.remember_speed
+            && !self.preset_rt.owns_speed()
+            && !speed_owned_by_automation)
             .then(|| speed.clamp(MIN_SPEED, MAX_SPEED));
         let remember_win = self.settings.remember_window_size;
         let owns_win_size = self.preset_rt.owns_window_size();

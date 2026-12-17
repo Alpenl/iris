@@ -70,6 +70,13 @@ impl SourceRequests {
             views: BTreeMap::new(),
         }
     }
+    pub(crate) fn in_flight_count(&self, owner: &str) -> usize {
+        self.active
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|ticket| ticket.owner == owner && !ticket.cancel.is_cancelled())
+            .count()
+    }
     /// One table belongs to a host window. Source membership is checked by the
     /// manager before this method; plugins never allocate their own request IDs.
     pub(crate) fn open_view(

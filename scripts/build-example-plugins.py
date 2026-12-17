@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build protocol 2 SDK examples; install resulting archives through the host review."""
+"""Build protocol 2 SDK examples; install resulting archives through the host review.
+
+Archives are deterministic stored ZIPs: sorted relative paths, 1980-01-01 timestamps,
+0644 permissions. `plugin.json` is canonicalized, `plugin.wasm` comes from the release
+build, and every regular file under `assets/` is packed verbatim (symlinks rejected).
+"""
 import argparse
 import json
 import os
@@ -9,6 +14,8 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+ENTRY_LIMIT = 1024
 
 
 def cargo_target_dir(env: dict[str, str] | None = None) -> Path:
@@ -18,6 +25,41 @@ def cargo_target_dir(env: dict[str, str] | None = None) -> Path:
         return ROOT / "target"
     path = Path(raw)
     return path if path.is_absolute() else (ROOT / path)
+
+
+def collect_assets(plugin_dir: Path) -> dict[str, bytes]:
+    """Return `assets/**` regular files keyed by POSIX relative path; reject symlinks."""
+    assets_dir = plugin_dir / "assets"
+    if not assets_dir.exists() and not assets_dir.is_symlink():
+        return {}
+    if assets_dir.is_symlink() or not assets_dir.is_dir():
+        raise ValueError(f"{assets_dir}: assets must be a real directory")
+    collected: dict[str, bytes] = {}
+    seen_lower: set[str] = set()
+    for path in sorted(assets_dir.rglob("*")):
+        rel = path.relative_to(plugin_dir).as_posix()
+        if path.is_symlink():
+            raise ValueError(f"{plugin_dir}: symlink rejected in assets: {rel}")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"{plugin_dir}: unsupported filesystem object in assets: {rel}")
+        if rel.lower() in seen_lower:
+            raise ValueError(f"{plugin_dir}: case-insensitive duplicate asset: {rel}")
+        seen_lower.add(rel.lower())
+        collected[rel] = path.read_bytes()
+    if len(collected) + 2 > ENTRY_LIMIT:
+        raise ValueError(f"{plugin_dir}: package entry count exceeds {ENTRY_LIMIT}")
+    return collected
+
+
+def write_archive(target: Path, parts: dict[str, bytes]) -> None:
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name, data in sorted(parts.items()):
+            entry = zipfile.ZipInfo(name, ZIP_EPOCH)
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, data)
 
 
 def main():
@@ -45,13 +87,9 @@ def main():
         if manifest.get("entry"):
             name = next(name for candidate, name in crates if candidate == path)
             parts["plugin.wasm"] = (target_dir / "wasm32-unknown-unknown/release" / (name.replace("-", "_") + ".wasm")).read_bytes()
+        parts.update(collect_assets(path.parent))
         target = args.output / (manifest["id"] + ".irisplugin")
-        with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_STORED) as archive:
-            for name, data in sorted(parts.items()):
-                entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
-                entry.create_system = 3
-                entry.external_attr = 0o100644 << 16
-                archive.writestr(entry, data)
+        write_archive(target, parts)
         print(target)
 
 

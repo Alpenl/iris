@@ -11,6 +11,7 @@ The separate status badge reports picked-11 and has no matching toolbar action.
 import argparse
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import zipfile
@@ -27,7 +28,7 @@ def build_toolbar_fixture(directory: Path) -> Path:
         "id": PLUGIN_ID,
         "name": "Toolbar action probe",
         "version": "0.1.0",
-        "api_version": "0.0.2",
+        "api_version": runpy.run_path(str(Path(__file__).resolve().parents[1] / "iris-plugin.py"))["PLUGIN_API_VERSION"],
         "protocol": 2,
         "abi": 2,
         "entry": "plugin.wasm",

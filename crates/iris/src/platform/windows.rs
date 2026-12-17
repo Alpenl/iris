@@ -5,6 +5,7 @@ mod photo;
 pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -26,6 +27,7 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromWindow, ScreenToClient,
@@ -48,14 +50,22 @@ use windows::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+        },
+        Input::Touch::{
+            CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
+        },
         Shell::{ITaskbarList2, TaskbarList},
         WindowsAndMessaging::*,
     },
 };
 use windows::core::{HSTRING, Interface, PCWSTR, Result as WinResult, factory};
 
-use super::{MediaKey, NowPlaying, PinchEvent, apply_exif_orientation, valid_thumbnail_source};
+use super::{
+    MediaKey, NowPlaying, SafeModePromptChoice, apply_exif_orientation, valid_thumbnail_source,
+    win32_messagebox_result_to_choice,
+};
 
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -80,6 +90,50 @@ pub(super) fn show_profile_error(message: &str) {
                 PCWSTR(text.as_ptr()),
                 windows::core::w!("Iris"),
                 MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn is_safe_mode_shift_held() -> bool {
+    // SAFETY: `GetAsyncKeyState` is a stateless Win32 physical key query safe before GPUI starts.
+    unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 }
+}
+
+#[allow(dead_code)]
+pub(super) fn prompt_safe_mode_choice(title: &str, body: &str) -> SafeModePromptChoice {
+    let caption = HSTRING::from(title);
+    let text = HSTRING::from(body);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) <= 0 {
+            return SafeModePromptChoice::SafeMode;
+        }
+        let result = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND,
+        );
+        win32_messagebox_result_to_choice(result.0)
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn show_safe_mode_instance_conflict(title: &str, body: &str) {
+    let caption = HSTRING::from(title);
+    let text = HSTRING::from(body);
+    // SAFETY: Both UTF-16 strings are NUL-terminated and live until the
+    // synchronous dialog returns. No owner window exists before GPUI starts.
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) > 0 {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(caption.as_ptr()),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
             );
         }
     }
@@ -268,9 +322,22 @@ fn client_screen_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
+/// GPUI 0.3.0's hide-until-movement has no programmatic restore on Windows. Balance
+/// the UI thread's display count once per transition, including keyboard-only exits.
+pub(crate) fn set_cursor_hidden(hidden: bool) {
+    // SAFETY: IrisWindow owns the matching increment on this same UI thread.
+    unsafe {
+        ShowCursor(!hidden);
+    }
+}
+
 /// Returns whether the live Win32 cursor currently lies within `window`'s visible client
 /// bounds (covering the GPUI viewport, `WindowControlArea` caption buttons, and 4px `HTTOP`
 /// edge without invisible DWM shadow margins) and is not obscured by another window.
+///
+/// Retained on Windows because `gpui_platform_windows` 0.3.0's `handle_mouse_leave_msg`
+/// flips `hovered` on client↔non-client (`WindowControlArea` / `HTTOP`) transitions without
+/// dispatching `MouseExitEvent`.
 pub(crate) fn is_cursor_inside_window(window: &gpui::Window) -> bool {
     let Some(hwnd) = hwnd(window) else {
         return window.is_window_hovered();
@@ -361,9 +428,65 @@ pub(crate) fn sync_window_icon(window: &gpui::Window) {
     }
 }
 
-/// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity
-/// (preserving opaque DirectComposition window backing).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+/// Remove the Win11 accent tint applied by GPUI Transparent without changing the D3D clear color.
+fn disable_window_composition_accent(hwnd: HWND) {
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    // SAFETY: `user32.dll` is loaded in every GUI Win32 process; `GetProcAddress` returns
+    // `None` on builds without the undocumented export. Both structs live through the call.
+    unsafe {
+        let user32 = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"user32.dll".as_ptr().cast(),
+        );
+        if user32.is_null() {
+            return;
+        }
+        let Some(raw) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            user32,
+            c"SetWindowCompositionAttribute".as_ptr().cast(),
+        ) else {
+            return;
+        };
+        let set_attr = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetWindowCompositionAttributeFn,
+        >(raw);
+        let accent = AccentPolicy {
+            accent_state: 0, // ACCENT_DISABLED
+            accent_flags: 2,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 0x13, // WCA_ACCENT_POLICY
+            pv_data: (&raw const accent).cast_mut().cast(),
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set_attr(hwnd, &mut data);
+    }
+}
+
+/// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity.
+///
+/// Retained on Windows because `gpui_platform_windows` 0.3.0 leaves
+/// `Platform::set_window_appearance` as a no-op and re-applies system dark mode in
+/// `ImmersiveColorSet` (`events.rs`).
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, _cx: &gpui::App) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     let Some(hwnd) = hwnd(window) else { return };
@@ -397,11 +520,11 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool) {
 }
 
 pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
-    if let Some(hwnd) = hwnd(window) {
+    if let Some(top_hwnd) = hwnd(window) {
         let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe {
             let _ = SetWindowPos(
-                hwnd,
+                top_hwnd,
                 Some(after),
                 0,
                 0,
@@ -410,6 +533,7 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        sync_registered_underlay(top_hwnd);
     }
 }
 
@@ -449,54 +573,299 @@ impl Drop for SleepPreventer {
     }
 }
 
-const GID_ZOOM: u32 = 3;
-const GF_BEGIN: u32 = 0x0000_0001;
-const GF_END: u32 = 0x0000_0004;
-
-#[repr(C)]
-#[derive(Default)]
-struct WinPoints {
-    x: i16,
-    y: i16,
-}
-
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct GestureInfo {
-    cb_size: u32,
-    dw_flags: u32,
-    dw_id: u32,
-    hwnd_target: isize,
-    pts_location: WinPoints,
-    dw_instance_id: u32,
-    dw_sequence_id: u32,
-    ull_arguments: u64,
-    cb_extra_args: u32,
-}
-
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn GetGestureInfo(hgestureinfo: isize, pgestureinfo: *mut GestureInfo) -> i32;
-    fn CloseGestureInfoHandle(hgestureinfo: isize) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
 }
 
-struct WinPinchState {
+struct WinWindowState {
     prev_wndproc: WNDPROC,
-    tx: UnboundedSender<PinchEvent>,
+    prev_wndproc_raw: isize,
     scale_factor: f64,
-    last_distance: Option<f64>,
     is_fullscreen: bool,
     restore_maximized: bool,
     aspect_lock: Option<super::WindowAspectLock>,
+    underlay_hwnd: Option<isize>,
+    touch_zoom: Option<super::TouchZoom>,
 }
 
-static WIN_PINCH_STATES: LazyLock<Mutex<HashMap<isize, WinPinchState>>> =
+static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-unsafe extern "system" fn pinch_wndproc(
+fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&top_key)
+        .and_then(|st| st.underlay_hwnd)
+        .map(|raw| HWND(raw as *mut _))
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is writable 4-byte stack storage matching `DWMWA_CLOAKED`.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok_and(|()| cloaked != 0)
+}
+
+fn hide_underlay_hwnd(video_hwnd: HWND) {
+    // SAFETY: Runs on the UI thread that owns `video_hwnd`.
+    unsafe {
+        if IsWindow(Some(video_hwnd)).as_bool() {
+            let _ = SetWindowPos(
+                video_hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
+    // SetWindowPos, which may synchronously re-enter our window procedure.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
+        if IsIconic(top_hwnd).as_bool()
+            || !IsWindowVisible(top_hwnd).as_bool()
+            || is_window_cloaked(top_hwnd)
+        {
+            hide_underlay_hwnd(video_hwnd);
+            return Ok(());
+        }
+        let rect = client_screen_rect(top_hwnd)
+            .ok_or_else(|| anyhow::anyhow!("missing video host bounds"))?;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 {
+            hide_underlay_hwnd(video_hwnd);
+            return Ok(());
+        }
+        let topmost = |hwnd| (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+        if !topmost(top_hwnd) && topmost(video_hwnd) {
+            SetWindowPos(
+                video_hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )?;
+        }
+        SetWindowPos(
+            video_hwnd,
+            Some(top_hwnd),
+            rect.left,
+            rect.top,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        )?;
+    }
+    Ok(())
+}
+
+fn sync_registered_underlay(top_hwnd: HWND) {
+    if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
+        && let Err(err) = sync_video_underlay(top_hwnd, video_hwnd)
+    {
+        // Never leave the last frame visible at an obsolete desktop position.
+        hide_underlay_hwnd(video_hwnd);
+        log::warn!("could not position video window: {err:#}");
+    }
+}
+
+unsafe fn handle_wm_getminmaxinfo(hwnd: HWND, key: isize, lparam: LPARAM) {
+    let is_fullscreen = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .is_some_and(|s| s.is_fullscreen);
+    if is_fullscreen || lparam.0 == 0 {
+        return;
+    }
+    unsafe {
+        if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
+            return;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return;
+        }
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            d => d,
+        };
+        let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
+            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
+        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+        let rc_work = mi.rcWork;
+        let rc_mon = mi.rcMonitor;
+        mmi.ptMaxPosition.x = (rc_work.left - rc_mon.left) - frame;
+        mmi.ptMaxPosition.y = (rc_work.top - rc_mon.top) - frame;
+        mmi.ptMaxSize.x = (rc_work.right - rc_work.left) + frame * 2;
+        mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
+    }
+}
+
+unsafe fn handle_wm_sizing(hwnd: HWND, key: isize, wparam: WPARAM, lparam: LPARAM) -> bool {
+    unsafe {
+        if lparam.0 == 0 || IsZoomed(hwnd).as_bool() {
+            return false;
+        }
+        let Some(edge) = iris_app::ResizeEdge::from_win32_wmsz(wparam.0 as u32) else {
+            return false;
+        };
+        let (is_fullscreen, lock, fallback_scale) = {
+            let guard = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match guard.get(&key) {
+                Some(st) => (st.is_fullscreen, st.aspect_lock, st.scale_factor),
+                None => return false,
+            }
+        };
+        let Some(lock) = lock else {
+            return false;
+        };
+        if is_fullscreen || !lock.aspect.is_finite() || lock.aspect <= 0.0 {
+            return false;
+        }
+        let mut win_rc = RECT::default();
+        let mut cli_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_err() || GetClientRect(hwnd, &mut cli_rc).is_err() {
+            return false;
+        }
+        let nc_w = (win_rc.right - win_rc.left) - (cli_rc.right - cli_rc.left);
+        let nc_h = (win_rc.bottom - win_rc.top) - (cli_rc.bottom - cli_rc.top);
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 {
+            dpi as f32 / 96.0
+        } else {
+            fallback_scale as f32
+        }
+        .max(0.5);
+        let chrome_w = lock.chrome_w.max(0.0);
+        let chrome_h = lock.chrome_h.max(0.0);
+        let chrome_px = (
+            (chrome_w * scale).round() as i32,
+            (chrome_h * scale).round() as i32,
+        );
+        let min_cli_w = iris_app::MIN_WINDOW_SIZE.0.max(if chrome_w > 0.5 {
+            chrome_w + 220.0
+        } else {
+            0.0
+        });
+        let min_outer_px = (
+            (min_cli_w * scale).round() as i32 + nc_w.max(0),
+            (iris_app::MIN_WINDOW_SIZE.1 * scale).round() as i32 + nc_h.max(0),
+        );
+        let target = &mut *(lparam.0 as *mut RECT);
+        let (left, top, right, bottom) = iris_app::constrain_aspect_resize_rect(
+            (target.left, target.top, target.right, target.bottom),
+            edge,
+            lock.aspect,
+            chrome_px,
+            (nc_w, nc_h),
+            min_outer_px,
+        );
+        target.left = left;
+        target.top = top;
+        target.right = right;
+        target.bottom = bottom;
+        true
+    }
+}
+
+/// GPUI 0.3.0 Direct Manipulation registers PT_TOUCHPAD contacts only. Route GID_ZOOM
+/// from a touchscreen to the same window's pinch handler outside the native callback.
+pub(crate) fn touchscreen_pinches(
+    window: &gpui::Window,
+) -> Option<futures::channel::mpsc::Receiver<gpui::PinchEvent>> {
+    let key = hwnd(window)?.0 as isize;
+    let (tx, rx) = futures::channel::mpsc::channel(8);
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    states.get_mut(&key)?.touch_zoom = Some(super::TouchZoom { baseline: None, tx });
+    Some(rx)
+}
+
+fn handle_touch_zoom(hwnd: HWND, lparam: LPARAM) -> bool {
+    let handle = HGESTUREINFO(lparam.0 as *mut _);
+    let mut info = GESTUREINFO {
+        cbSize: std::mem::size_of::<GESTUREINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: WM_GESTURE carries a valid HGESTUREINFO until consumed or forwarded.
+    // Only close handles we consume. The previous procedure owns all other messages.
+    if unsafe { GetGestureInfo(handle, &mut info) }.is_err() || info.dwID != GID_ZOOM.0 {
+        return false;
+    }
+    let mut point = POINT {
+        x: info.ptsLocation.x.into(),
+        y: info.ptsLocation.y.into(),
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return false;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let phase = if info.dwFlags & GF_END != 0 {
+        gpui::TouchPhase::Ended
+    } else if info.dwFlags & GF_BEGIN != 0 {
+        gpui::TouchPhase::Started
+    } else {
+        gpui::TouchPhase::Moved
+    };
+    {
+        let mut states = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(state) = states.get_mut(&(hwnd.0 as isize)) else {
+            return false;
+        };
+        let Some(zoom) = &mut state.touch_zoom else {
+            return false;
+        };
+        let scale = if dpi == 0 {
+            state.scale_factor as f32
+        } else {
+            dpi as f32 / 96.
+        };
+        let position = gpui::point(
+            gpui::px(point.x as f32 / scale),
+            gpui::px(point.y as f32 / scale),
+        );
+        zoom.sample(info.dwSequenceID, info.ullArguments as u32, phase, position);
+    }
+    let _ = unsafe { CloseGestureInfoHandle(handle) };
+    true
+}
+
+unsafe extern "system" fn window_subclass_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -504,244 +873,310 @@ unsafe extern "system" fn pinch_wndproc(
 ) -> LRESULT {
     let key = hwnd.0 as isize;
     let prev = {
-        let guard = WIN_PINCH_STATES
+        let guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
-    if msg == WM_GETMINMAXINFO {
-        let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            let is_fullscreen = WIN_PINCH_STATES
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-                .is_some_and(|s| s.is_fullscreen);
-            if is_fullscreen || lparam.0 == 0 {
-                return;
-            }
-            if (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as i32) == 0 {
-                return;
-            }
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            if monitor.is_invalid() {
-                return;
-            }
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                return;
-            }
-            let dpi = match GetDpiForWindow(hwnd) {
-                0 => 96,
-                d => d,
-            };
-            let frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME.0, dpi)
-                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER.0, dpi);
-            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            let rc_work = mi.rcWork;
-            let rc_mon = mi.rcMonitor;
-            mmi.ptMaxPosition.x = (rc_work.left - rc_mon.left) - frame;
-            mmi.ptMaxPosition.y = (rc_work.top - rc_mon.top) - frame;
-            mmi.ptMaxSize.x = (rc_work.right - rc_work.left) + frame * 2;
-            mmi.ptMaxSize.y = (rc_work.bottom - rc_work.top) + frame * 2;
-        }));
-        return res;
-    }
-    if msg == WM_SIZING {
-        let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
-            if lparam.0 == 0 || IsZoomed(hwnd).as_bool() {
-                return false;
-            }
-            let Some(edge) = iris_app::ResizeEdge::from_win32_wmsz(wparam.0 as u32) else {
-                return false;
-            };
-            let (is_fullscreen, lock, fallback_scale) = {
-                let guard = WIN_PINCH_STATES
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match guard.get(&key) {
-                    Some(st) => (st.is_fullscreen, st.aspect_lock, st.scale_factor),
-                    None => return false,
-                }
-            };
-            let Some(lock) = lock else {
-                return false;
-            };
-            if is_fullscreen || !lock.aspect.is_finite() || lock.aspect <= 0.0 {
-                return false;
-            }
-            let mut win_rc = RECT::default();
-            let mut cli_rc = RECT::default();
-            if GetWindowRect(hwnd, &mut win_rc).is_err()
-                || GetClientRect(hwnd, &mut cli_rc).is_err()
-            {
-                return false;
-            }
-            let nc_w = (win_rc.right - win_rc.left) - (cli_rc.right - cli_rc.left);
-            let nc_h = (win_rc.bottom - win_rc.top) - (cli_rc.bottom - cli_rc.top);
-            let dpi = GetDpiForWindow(hwnd);
-            let scale = if dpi > 0 {
-                dpi as f32 / 96.0
-            } else {
-                fallback_scale as f32
-            }
-            .max(0.5);
-            let chrome_w = lock.chrome_w.max(0.0);
-            let chrome_h = lock.chrome_h.max(0.0);
-            let chrome_px = (
-                (chrome_w * scale).round() as i32,
-                (chrome_h * scale).round() as i32,
-            );
-            let min_cli_w = iris_app::MIN_WINDOW_SIZE.0.max(if chrome_w > 0.5 {
-                chrome_w + 220.0
-            } else {
-                0.0
-            });
-            let min_outer_px = (
-                (min_cli_w * scale).round() as i32 + nc_w.max(0),
-                (iris_app::MIN_WINDOW_SIZE.1 * scale).round() as i32 + nc_h.max(0),
-            );
-            let target = &mut *(lparam.0 as *mut RECT);
-            let (left, top, right, bottom) = iris_app::constrain_aspect_resize_rect(
-                (target.left, target.top, target.right, target.bottom),
-                edge,
-                lock.aspect,
-                chrome_px,
-                (nc_w, nc_h),
-                min_outer_px,
-            );
-            target.left = left;
-            target.top = top;
-            target.right = right;
-            target.bottom = bottom;
-            true
-        }))
-        .unwrap_or(false);
-        if handled {
-            return LRESULT(1);
+    match msg {
+        WM_GESTURE
+            if catch_unwind(AssertUnwindSafe(|| handle_touch_zoom(hwnd, lparam)))
+                .unwrap_or(false) =>
+        {
+            LRESULT(0)
         }
-    }
-    if msg == WM_GESTURE {
-        let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
-            let mut info = GestureInfo {
-                cb_size: std::mem::size_of::<GestureInfo>() as u32,
-                ..Default::default()
-            };
-            if GetGestureInfo(lparam.0, &mut info) != 0 && info.dw_id == GID_ZOOM {
-                let dist = (info.ull_arguments & 0xFFFF_FFFF) as f64;
-                let mut pt = POINT {
-                    x: i32::from(info.pts_location.x),
-                    y: i32::from(info.pts_location.y),
+        WM_GETMINMAXINFO => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_getminmaxinfo(hwnd, key, lparam);
+            }));
+            res
+        }
+        WM_SIZING => {
+            let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_sizing(hwnd, key, wparam, lparam)
+            }))
+            .unwrap_or(false);
+            if handled {
+                LRESULT(1)
+            } else {
+                unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_WINDOWPOSCHANGED
+        | WM_DPICHANGED
+        | WM_ACTIVATE
+        | WM_DISPLAYCHANGE
+        | WM_DWMCOMPOSITIONCHANGED => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            res
+        }
+        WM_SHOWWINDOW => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if wparam.0 == 0 {
+                    if let Some(video_hwnd) = registered_underlay_hwnd(key) {
+                        hide_underlay_hwnd(video_hwnd);
+                    }
+                } else {
+                    sync_registered_underlay(hwnd);
+                }
+            }));
+            res
+        }
+        WM_SIZE => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    if let Some(video_hwnd) = registered_underlay_hwnd(key) {
+                        hide_underlay_hwnd(video_hwnd);
+                    }
+                } else {
+                    sync_registered_underlay(hwnd);
+                }
+            }));
+            res
+        }
+        WM_DESTROY => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let video_hwnd = {
+                    let mut guard = WIN_WINDOW_STATES
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard
+                        .get_mut(&key)
+                        .and_then(|st| st.underlay_hwnd.take())
+                        .map(|raw| HWND(raw as *mut _))
                 };
-                let _ = ScreenToClient(hwnd, &mut pt);
-                let mut guard = WIN_PINCH_STATES
+                if let Some(video_hwnd) = video_hwnd {
+                    // Hide immediately so the underlay never lingers while GPUI tears down
+                    // `WinVideoSurface`; `WinVideoSurface::drop` joins its DComp worker
+                    // strictly BEFORE calling `DestroyWindow(video_hwnd)`.
+                    hide_underlay_hwnd(video_hwnd);
+                }
+            }));
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_NCDESTROY => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let removed = WIN_WINDOW_STATES
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(st) = guard.get_mut(&key) {
-                    if (info.dw_flags & GF_BEGIN) != 0 {
-                        st.last_distance = (dist > 0.).then_some(dist);
-                    } else {
-                        if let Some(prev_d) = st.last_distance
-                            && prev_d > 0.
-                            && dist > 0.
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+                if let Some(st) = removed {
+                    if let Some(raw) = st.underlay_hwnd {
+                        hide_underlay_hwnd(HWND(raw as *mut _));
+                    }
+                    unsafe {
+                        if GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+                            == window_subclass_wndproc as *const () as isize
                         {
-                            let delta = (dist / prev_d).log2() * 1.4;
-                            if delta.is_finite() && delta.abs() > 1e-4 {
-                                let dpi = GetDpiForWindow(hwnd);
-                                let scale = if dpi > 0 {
-                                    f64::from(dpi) / 96.0
-                                } else {
-                                    st.scale_factor
-                                }
-                                .max(1.0);
-                                let _ = st.tx.unbounded_send(PinchEvent {
-                                    delta,
-                                    position: [f64::from(pt.x) / scale, f64::from(pt.y) / scale],
-                                });
-                            }
+                            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, st.prev_wndproc_raw);
                         }
-                        st.last_distance = if (info.dw_flags & GF_END) != 0 {
-                            None
-                        } else if dist > 0. {
-                            Some(dist)
-                        } else {
-                            st.last_distance
-                        };
                     }
                 }
-                let _ = CloseGestureInfoHandle(lparam.0);
-                return true;
-            }
-            false
-        }))
-        .unwrap_or(false);
-        if handled {
-            return LRESULT(0);
+            }));
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
+        _ => unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) },
     }
-    unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
 }
 
-/// Intercepts Windows touch/precision-touchpad `WM_GESTURE` (`GID_ZOOM`) events via
-/// safe `WNDPROC` subclassing and restores the original `WNDPROC` on drop.
-pub(crate) struct PinchMonitor {
-    hwnd: HWND,
-    prev_wndproc: isize,
-}
-
-impl PinchMonitor {
-    pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<PinchEvent>)> {
-        let hwnd = hwnd(window)?;
-        let key = hwnd.0 as isize;
-        let (tx, rx) = unbounded();
-        let scale_factor = f64::from(window.scale_factor()).max(1.0);
-        let prev_raw =
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, pinch_wndproc as *const () as isize) };
-        if prev_raw == 0 {
-            return None;
-        }
-        let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
-        WIN_PINCH_STATES
+fn install_window_subclass(
+    top_hwnd: HWND,
+    scale_factor: f64,
+    is_fullscreen: bool,
+) -> anyhow::Result<()> {
+    let key = top_hwnd.0 as isize;
+    {
+        let guard = WIN_WINDOW_STATES
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                key,
-                WinPinchState {
-                    prev_wndproc,
-                    tx,
-                    scale_factor,
-                    last_distance: None,
-                    is_fullscreen: window.is_fullscreen(),
-                    restore_maximized: false,
-                    aspect_lock: None,
-                },
-            );
-        if !window.is_fullscreen() && unsafe { IsZoomed(hwnd).as_bool() } {
-            fit_maximized_to_work_area(hwnd);
-        }
-        Some((
-            Self {
-                hwnd,
-                prev_wndproc: prev_raw,
+            .unwrap_or_else(PoisonError::into_inner);
+        anyhow::ensure!(!guard.contains_key(&key), "video host already registered");
+    }
+    // SAFETY: Runs on the UI thread owning `top_hwnd`; restored on `WM_NCDESTROY`.
+    let prev_raw = unsafe {
+        SetWindowLongPtrW(
+            top_hwnd,
+            GWLP_WNDPROC,
+            window_subclass_wndproc as *const () as isize,
+        )
+    };
+    if prev_raw == 0 {
+        anyhow::bail!(
+            "installing video host window procedure: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(
+            key,
+            WinWindowState {
+                prev_wndproc,
+                prev_wndproc_raw: prev_raw,
+                scale_factor,
+                is_fullscreen,
+                restore_maximized: false,
+                aspect_lock: None,
+                underlay_hwnd: None,
+                touch_zoom: None,
             },
-            rx,
-        ))
+        );
+    if !is_fullscreen && unsafe { IsZoomed(top_hwnd).as_bool() } {
+        fit_maximized_to_work_area(top_hwnd);
+    }
+    Ok(())
+}
+
+const UNDERLAY_CLASS_NAME: PCWSTR = windows::core::w!("IrisVideoUnderlay");
+
+unsafe extern "system" fn underlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-impl Drop for PinchMonitor {
-    fn drop(&mut self) {
-        let key = self.hwnd.0 as isize;
-        unsafe {
-            let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, self.prev_wndproc);
+fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
+    static REGISTERED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(underlay_wndproc),
+                hInstance: hinst,
+                lpszClassName: UNDERLAY_CLASS_NAME,
+                ..Default::default()
+            };
+            // SAFETY: `wc` points to a static class name and valid `underlay_wndproc`.
+            let atom = unsafe { RegisterClassExW(&wc) };
+            if atom == 0 {
+                Err(format!(
+                    "RegisterClassExW(IrisVideoUnderlay) failed: {}",
+                    std::io::Error::last_os_error()
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+/// Unowned click-through Win32 popup HWND hosting Iris's DirectComposition video target
+/// directly behind GPUI's transparent top-level HWND.
+///
+/// Created and dropped on the UI thread; drop strictly AFTER the video worker exits and
+/// releases its `IDCompositionTarget`.
+pub(crate) struct WinVideoUnderlay {
+    top_hwnd: HWND,
+    video_hwnd: HWND,
+}
+
+impl WinVideoUnderlay {
+    pub(crate) fn create(window: &gpui::Window) -> anyhow::Result<Self> {
+        let top_hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))?;
+        disable_window_composition_accent(top_hwnd);
+        install_window_subclass(
+            top_hwnd,
+            f64::from(window.scale_factor()).max(1.0),
+            window.is_fullscreen(),
+        )?;
+
+        // SAFETY: Runs on GPUI's UI thread; `GetModuleHandleW(null)` yields the executable module.
+        let module = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
+        };
+        anyhow::ensure!(!module.is_null(), "GetModuleHandleW failed");
+        let hinst = HINSTANCE(module);
+        register_underlay_class(hinst)?;
+
+        // The popup stays hidden until registration and the first successful position update.
+        // Unowned (`hwndParent = None`) popup: owned popups and `WS_CHILD` windows always
+        // render above their owner/parent, whereas our DComp target must sit strictly behind
+        // GPUI 0.3.0's `topmost = false` DComp target on `top_hwnd`.
+        let ex_style =
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
+        // SAFETY: Runs on the UI thread with the registered class and valid bounds.
+        let video_hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                UNDERLAY_CLASS_NAME,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )?
+        };
+        // Own the popup before any fallible operation. Drop also undoes a partial registration.
+        let underlay = Self {
+            top_hwnd,
+            video_hwnd,
+        };
+        {
+            let mut guard = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let state = guard
+                .get_mut(&(top_hwnd.0 as isize))
+                .ok_or_else(|| anyhow::anyhow!("video host closed during popup creation"))?;
+            anyhow::ensure!(
+                state.underlay_hwnd.is_none(),
+                "video host already has a popup"
+            );
+            state.underlay_hwnd = Some(video_hwnd.0 as isize);
         }
-        WIN_PINCH_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
+        sync_video_underlay(top_hwnd, video_hwnd)?;
+        Ok(underlay)
+    }
+
+    pub(crate) fn top_hwnd(&self) -> isize {
+        self.top_hwnd.0 as isize
+    }
+
+    pub(crate) fn video_hwnd(&self) -> isize {
+        self.video_hwnd.0 as isize
+    }
+}
+
+impl Drop for WinVideoUnderlay {
+    fn drop(&mut self) {
+        let top_key = self.top_hwnd.0 as isize;
+        let video_key = self.video_hwnd.0 as isize;
+        {
+            let mut guard = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(st) = guard.get_mut(&top_key)
+                && st.underlay_hwnd == Some(video_key)
+            {
+                st.underlay_hwnd = None;
+            }
+        }
+        // SAFETY: Runs on the UI thread strictly after `WinVideoSurface::shutdown` joins
+        // its render worker and drops `IDCompositionTarget`.
+        unsafe {
+            if IsWindow(Some(self.video_hwnd)).as_bool() {
+                let _ = DestroyWindow(self.video_hwnd);
+            }
+        }
     }
 }
 
@@ -755,7 +1190,13 @@ impl Drop for WinRtApartment {
     }
 }
 
+type OpenControls = Box<dyn FnOnce() -> Option<TransportControls>>;
+
 pub(crate) struct MediaKeyBridge {
+    controls: LazyCell<Option<TransportControls>, OpenControls>,
+}
+
+struct TransportControls {
     controls: SystemMediaTransportControls,
     display: SystemMediaTransportControlsDisplayUpdater,
     timeline: SystemMediaTransportControlsTimelineProperties,
@@ -790,16 +1231,41 @@ impl MediaKeyBridge {
     }
 
     pub(crate) fn attach(window: &gpui::Window) -> Option<(Self, UnboundedReceiver<MediaKey>)> {
-        match Self::for_window(hwnd(window)?) {
-            Ok(bridge) => Some(bridge),
-            Err(err) => {
-                log::warn!("Could not attach Windows media controls: {err}");
-                None
-            }
-        }
+        let hwnd = hwnd(window)?;
+        let (tx, rx) = unbounded();
+        // GetForWindow and WinRT activation are synchronous. Photos and idle
+        // windows have no Now Playing metadata and never need an SMTC session.
+        // The bridge stays on the window STA and is dropped before its HWND.
+        let open: OpenControls = Box::new(move || {
+            TransportControls::for_window(hwnd, tx)
+                .inspect_err(|err| log::warn!("Could not attach Windows media controls: {err}"))
+                .ok()
+        });
+        Some((
+            Self {
+                controls: LazyCell::new(open),
+            },
+            rx,
+        ))
     }
 
-    fn for_window(hwnd: HWND) -> WinResult<(Self, UnboundedReceiver<MediaKey>)> {
+    pub(crate) fn update_now_playing(&mut self, media: Option<NowPlaying<'_>>) {
+        let controls = if media.is_some() {
+            LazyCell::force_mut(&mut self.controls).as_mut()
+        } else {
+            // Clear an existing session on stop or a switch to photos.
+            LazyCell::get_mut(&mut self.controls).and_then(Option::as_mut)
+        };
+        if let Some(controls) = controls
+            && let Err(err) = controls.publish(media)
+        {
+            log::warn!("Could not update Windows media controls: {err}");
+        }
+    }
+}
+
+impl TransportControls {
+    fn for_window(hwnd: HWND, tx: UnboundedSender<MediaKey>) -> WinResult<Self> {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let apartment = WinRtApartment(std::marker::PhantomData);
         let interop =
@@ -815,7 +1281,6 @@ impl MediaKeyBridge {
         let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
         timeline.SetStartTime(TimeSpan::default())?;
         timeline.SetMinSeekTime(TimeSpan::default())?;
-        let (tx, rx) = unbounded();
         let button_tx = tx.clone();
         let button_handler =
             TypedEventHandler::<SystemMediaTransportControls, ButtonArgs>::new(move |_, args| {
@@ -848,7 +1313,7 @@ impl MediaKeyBridge {
                 return Err(err);
             }
         };
-        let bridge = Self {
+        Ok(Self {
             controls,
             display,
             timeline,
@@ -856,14 +1321,7 @@ impl MediaKeyBridge {
             seek,
             published: None,
             _apartment: apartment,
-        };
-        Ok((bridge, rx))
-    }
-
-    pub(crate) fn update_now_playing(&mut self, media: Option<NowPlaying<'_>>) {
-        if let Err(err) = self.publish(media) {
-            log::warn!("Could not update Windows media controls: {err}");
-        }
+        })
     }
 
     fn publish(&mut self, media: Option<NowPlaying<'_>>) -> WinResult<()> {
@@ -924,7 +1382,7 @@ impl MediaKeyBridge {
     }
 }
 
-impl Drop for MediaKeyBridge {
+impl Drop for TransportControls {
     fn drop(&mut self) {
         let _ = self.controls.RemoveButtonPressed(self.buttons);
         let _ = self
@@ -1067,10 +1525,26 @@ pub(crate) fn synth_key_up(
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn synth_mouse(
     window: &gpui::Window,
+    cx: &gpui::App,
     action: super::SyntheticMouse,
     x: f64,
     y: f64,
 ) -> Option<Box<dyn FnOnce() -> bool>> {
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    };
+
+    // PostMessage(WM_LBUTTONDOWN) makes GPUI capture the real pointer but
+    // does not press the physical button. Windows can then insert a buttonless
+    // WM_MOUSEMOVE on repaint, which correctly cancels a real drag. Deliver
+    // the entire synthetic gesture to GPUI without taking OS capture.
+    let mut target = window.to_async(cx);
+    let position = point(px(x as f32), px(y as f32));
+    let mut dispatch = move |event| {
+        target
+            .update(|window, cx| window.dispatch_event(event, cx))
+            .is_ok()
+    };
     let handle = hwnd(window)?.0 as isize;
     let scale = window.scale_factor() as f64;
     let pos =
@@ -1079,8 +1553,10 @@ pub(crate) fn synth_mouse(
         let hwnd = HWND(handle as *mut _);
         let post = |msg, buttons| PostMessageW(Some(hwnd), msg, WPARAM(buttons), pos).is_ok();
         use super::SyntheticMouse;
-        if !matches!(action, SyntheticMouse::DragMove | SyntheticMouse::DragEnd)
-            && !post(WM_MOUSEMOVE, 0)
+        if !matches!(
+            action,
+            SyntheticMouse::DragStart | SyntheticMouse::DragMove | SyntheticMouse::DragEnd
+        ) && !post(WM_MOUSEMOVE, 0)
         {
             return false;
         }
@@ -1109,9 +1585,24 @@ pub(crate) fn synth_mouse(
                 )
                 .is_ok()
             }
-            SyntheticMouse::DragStart => post(WM_LBUTTONDOWN, 1),
-            SyntheticMouse::DragMove => post(WM_MOUSEMOVE, 1), // MK_LBUTTON
-            SyntheticMouse::DragEnd => post(WM_LBUTTONUP, 0),
+            SyntheticMouse::DragStart => dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            })),
+            SyntheticMouse::DragMove => dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Default::default(),
+            })),
+            SyntheticMouse::DragEnd => dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            })),
             SyntheticMouse::Click | SyntheticMouse::DoubleClick => {
                 // GPUI counts consecutive down messages itself on Windows.
                 let count = if action == SyntheticMouse::DoubleClick {
@@ -1126,6 +1617,7 @@ pub(crate) fn synth_mouse(
     }))
 }
 
+/// Win32 drag fallback (`gpui_platform_windows` 0.3.0 does not implement `start_window_move`).
 pub(crate) fn begin_window_drag(window: &gpui::Window) {
     if let Some(hwnd) = hwnd(window) {
         unsafe {
@@ -1192,15 +1684,11 @@ fn mark_taskbar_fullscreen(hwnd: HWND, fullscreen: bool) {
     }
 }
 
-pub(crate) fn is_window_maximized(window: &gpui::Window) -> bool {
-    !window.is_fullscreen() && hwnd(window).is_some_and(|h| unsafe { IsZoomed(h).as_bool() })
-}
-
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
     if window.is_fullscreen() {
         if let Some(h) = hwnd(window) {
             let key = h.0 as isize;
-            if let Some(st) = WIN_PINCH_STATES
+            if let Some(st) = WIN_WINDOW_STATES
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_mut(&key)
@@ -1229,7 +1717,7 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
         && unsafe { IsZoomed(hwnd).as_bool() }
     {
         let key = hwnd.0 as isize;
-        if let Some(st) = WIN_PINCH_STATES
+        if let Some(st) = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&key)
@@ -1249,7 +1737,7 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     }
     if let Some(h) = hwnd(window) {
         let key = h.0 as isize;
-        if let Some(st) = WIN_PINCH_STATES
+        if let Some(st) = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&key)
@@ -1260,38 +1748,6 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     window.toggle_fullscreen();
 }
 
-/// Returns the active monitor's logical bounds matching GPUI's `Window::bounds()` coordinate space,
-/// plus any top-docked taskbar inset from `rcWork`.
-pub(crate) fn active_display_bounds(window: &gpui::Window) -> Option<super::DisplayWorkBounds> {
-    let hwnd = hwnd(window)?;
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_invalid() {
-            return None;
-        }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return None;
-        }
-        let scale = window.scale_factor().max(0.5);
-        let mon = mi.rcMonitor;
-        let work = mi.rcWork;
-        Some(super::DisplayWorkBounds {
-            x: mon.left as f32 / scale,
-            y: mon.top as f32 / scale,
-            w: (mon.right - mon.left) as f32 / scale,
-            h: (mon.bottom - mon.top) as f32 / scale,
-            top_inset: ((work.top - mon.top).max(0) as f32) / scale,
-            left_inset: ((work.left - mon.left).max(0) as f32) / scale,
-            right_inset: ((mon.right - work.right).max(0) as f32) / scale,
-            bottom_inset: ((mon.bottom - work.bottom).max(0) as f32) / scale,
-        })
-    }
-}
-
 /// Updates the `WM_SIZING` aspect-ratio lock on the subclassed main HWND.
 pub(crate) fn sync_window_aspect_lock(
     window: &gpui::Window,
@@ -1299,7 +1755,7 @@ pub(crate) fn sync_window_aspect_lock(
 ) {
     let Some(hwnd) = hwnd(window) else { return };
     let key = hwnd.0 as isize;
-    if let Some(st) = WIN_PINCH_STATES
+    if let Some(st) = WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_mut(&key)
@@ -1318,14 +1774,7 @@ pub(crate) fn prepare_set_window_bounds(
     w: f32,
     h: f32,
 ) -> Option<Box<dyn FnOnce()>> {
-    if window.is_fullscreen()
-        || !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w < 480.
-        || h < 300.
-    {
+    if !super::valid_window_bounds_request(window.is_fullscreen(), x, y, w, h) {
         return None;
     }
     let handle = hwnd(window)?.0 as isize;
@@ -1335,7 +1784,7 @@ pub(crate) fn prepare_set_window_bounds(
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return;
         }
-        let is_fs = WIN_PINCH_STATES
+        let is_fs = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&handle)
@@ -1370,7 +1819,7 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
     let Some(hwnd) = hwnd(window) else { return };
     let key = hwnd.0 as isize;
     let restore_maximized = {
-        let mut guard = WIN_PINCH_STATES
+        let mut guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(st) = guard.get_mut(&key) {
@@ -1434,8 +1883,9 @@ pub(crate) fn titlebar_double_click(window: &gpui::Window) {
 }
 
 /// Captures the visible client rectangle of this window, including both
-/// DComp targets. The window must be unobscured and on-screen; unlike GDI
-/// window capture this also sees NOREDIRECTIONBITMAP composition surfaces.
+/// DComp targets (GPUI's top-level HWND and Iris's underlay HWND). The window
+/// must be unobscured and on-screen; unlike GDI window capture this also sees
+/// `WS_EX_NOREDIRECTIONBITMAP` composition surfaces.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub(crate) fn snapshot_window(window: &gpui::Window, path: &Path) -> anyhow::Result<()> {
     use windows::Win32::Graphics::Gdi::*;
@@ -1669,6 +2119,29 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn invalid_video_host_cannot_register_a_subclass_or_position_a_popup() {
+        let missing = super::HWND::default();
+        assert!(super::install_window_subclass(missing, 1., false).is_err());
+        assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
+        assert!(super::sync_video_underlay(missing, missing).is_err());
+    }
+
+    #[test]
+    fn idle_and_photo_updates_do_not_activate_windows_media_controls() {
+        let mut bridge = super::MediaKeyBridge {
+            controls: super::LazyCell::new(Box::new(|| None)),
+        };
+        bridge.update_now_playing(None);
+        assert!(super::LazyCell::get(&bridge.controls).is_none());
+        bridge.update_now_playing(Some(super::NowPlaying {
+            title: "clip".into(),
+            is_video: true,
+            state: &iris_core::player::PlaybackState::default(),
+        }));
+        assert!(matches!(super::LazyCell::get(&bridge.controls), Some(None)));
+    }
+
+    #[test]
     fn smtc_playback_rate_rejects_non_positive_and_non_finite_speeds() {
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.5] {
             assert_eq!(smtc_playback_rate(invalid), 1.0);
@@ -1763,5 +2236,14 @@ mod tests {
             })
             .expect("spawn MTA test thread");
         handle.join().expect("MTA test thread completed cleanly");
+    }
+
+    #[test]
+    fn accent_policy_abi_layout_matches_win32_wca_accent_policy() {
+        assert_eq!(std::mem::size_of::<super::AccentPolicy>(), 16);
+        assert_eq!(
+            std::mem::size_of::<super::WindowCompositionAttribData>(),
+            std::mem::size_of::<usize>() * 3
+        );
     }
 }

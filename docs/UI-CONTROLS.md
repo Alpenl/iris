@@ -42,7 +42,11 @@ Button::text("upd-check-btn", label, ButtonVariant::Secondary, ButtonSize::Md, t
 ```
 
 - 普通激活用 `on_click`。有焦点的按钮由 GPUI 将 Enter 和空格送到同一回调，避免再绑一次快捷键。预览用 `tab_index` 显式加入焦点组，该接口只在测试、调试或 `devtools` 构建中提供。禁用后即使焦点还在，操作也应无效，Tab 和 Shift-Tab 能继续移动。播放控件保留原有焦点和快捷键策略。
+- 滚轮与触控板滚动事件统一使用 `.on_scroll(...)` 与 `ScrollEvent`（GPUI 0.3.0 已弃用 `on_scroll_wheel` / `ScrollWheelEvent`）。
 - 行内独立动作使用 `on_click_in_row`，禁用时也截住冒泡。左右键共用可用条件时用 `on_click_and_right_down`。菜单需要按下即定位时用 `on_left_down`。标题栏的 `stop_mouse_down` 只隔离拖动等父级行为。
+- 文本单行/多行截断统一复用 [`kit::ellipsis_text` / `kit::ellipsis_text_lines`](../crates/iris/src/ui/kit/mod.rs)（底层调用 GPUI 0.3.0 原生 `.truncate()` 与 `.text_ellipsis().line_clamp(n)`，并保留换行符规范化；切勿将 `.truncate()` 与 `.line_clamp(...)` 串联，否则 `whitespace_nowrap` 会关闭多行换行）。
+- GPUI 0.3.0 在布局阶段烘焙文本颜色：任何包含文字且使用 `.hover(|s| s.text_color(...))` 或 `.group_hover(..., |s| s.text_color(...))` 的容器必须带有 `.id(...)`（`Stateful<Div>`），否则悬停变色不会在重布局时生效。
+- GPUI 0.3.0 默认按输入模态在按键后抑制 `.on_hover(...)` 回调；若控件需要在快捷键操作期间持续跟踪指针悬停（如[时间轴](../crates/iris/src/ui/controls/timeline.rs)），必须显式标注 `.hover_listener_mode(HoverListenerMode::InputModalityIndependent)`。
 - 从当前 [ThemeTokens 和 ThemeFonts](../crates/iris/src/theme/mod.rs) 取颜色、字号和几何尺寸。文案用 `UiLocale` 和现有文案表。普通提示用 `tip`，局部主题用 `tip_in(t, label, key)`。窄窗让长标签换行，检查中英文提示和完整点击区域。
 
 ## 表单上报目标值
@@ -126,4 +130,4 @@ checkbox(
 
 ## 设计参考
 
-参考 Zed 固定版本的 [ButtonLike](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/button_like.rs#L757-L905)、[CopyButton](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/copy_button.rs#L94-L149)、[Checkbox](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/toggle.rs#L275-L286)、[菜单焦点归还](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/popover_menu.rs#L282-L316)和[控件样例](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/icon_button.rs#L306-L445)。[Iris 锁定的 GPUI 0.2.2](../Cargo.toml) 已提供所需的元素状态、悬停组和焦点接口。沿用现有窗口树和调试管道即可，无需引入 Zed 的组件注册机制或升级 GPUI。
+参考 Zed 固定版本的 [ButtonLike](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/button_like.rs#L757-L905)、[CopyButton](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/copy_button.rs#L94-L149)、[Checkbox](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/toggle.rs#L275-L286)、[菜单焦点归还](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/popover_menu.rs#L282-L316)和[控件样例](https://github.com/zed-industries/zed/blob/7257a97d6b22b1f1c3776c5c7f1348bce1b1fcf9/crates/ui/src/components/button/icon_button.rs#L306-L445)。[Iris 锁定的 GPUI 0.3.0](../Cargo.toml) 已原生提供所需的元素状态、悬停组、截断与焦点接口。沿用现有窗口树和调试管道即可，无需引入 Zed 的组件注册机制。

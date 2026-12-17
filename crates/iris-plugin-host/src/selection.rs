@@ -209,6 +209,12 @@ impl SelectionGrants {
             values: BTreeMap::new(),
         }
     }
+    pub(crate) fn has_live_grants(&self) -> bool {
+        let now = Instant::now();
+        self.values
+            .values()
+            .any(|value| !value.cancel.is_cancelled() && value.expires > now)
+    }
     /// Only host selection actions call this. Guest fields cannot choose URIs.
     pub(crate) fn approve(
         &mut self,

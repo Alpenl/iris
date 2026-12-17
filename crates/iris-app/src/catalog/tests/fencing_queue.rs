@@ -264,6 +264,7 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
                     store,
                     settings,
                     active_source,
+                    ownership: None,
                 },
                 "demo.slow",
                 cmd_id,
@@ -604,19 +605,19 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         other => panic!("expected the queue head to cut in, got {other:?}"),
     }
     assert_eq!(rig.catalog.queue_return_anchor(), Some(&p1_uri));
-    let page = crate::sidebar_pages::PlaylistPage::build(&rig.catalog, &rig.plugins, Some(&u2));
-    assert!(page.playing_queue_item);
+    let view = crate::sidebar_pages::PlaylistView::new(&rig.catalog, &rig.plugins, Some(&u2));
+    assert!(view.playing_queue_item());
     assert!(
-        page.queue.is_empty(),
+        view.queue_is_empty(),
         "the playing queue item is not listed again"
     );
     assert_eq!(
-        page.position(),
+        view.position(),
         Some((1, 2)),
         "header counts the source item cut in on"
     );
-    assert_eq!(page.upcoming().len(), 1);
-    assert!(!page.number_grid);
+    assert_eq!(view.upcoming_range().len(), 1);
+    assert!(!view.number_grid());
     assert!(rig.catalog.can_step_media(&rig.plugins, Some(&u2), 1));
     match next(&mut rig, &u2) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, p2_uri),
@@ -780,6 +781,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 store,
                 settings,
                 active_source,
+                ownership: None,
             },
             "demo.playlist",
             "auth_org",
@@ -811,6 +813,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 store,
                 settings,
                 active_source,
+                ownership: None,
             },
             Instant::now(),
         )
@@ -826,6 +829,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 store,
                 settings,
                 active_source,
+                ownership: None,
             },
             "demo.playlist",
             "feed",
@@ -871,6 +875,7 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 store,
                 settings,
                 active_source,
+                ownership: None,
             },
             "demo.playlist",
             "feed",
@@ -1700,4 +1705,159 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, s2),
         other => panic!("expected prev from q4 to return to new anchor s2, got {other:?}"),
     }
+}
+
+#[test]
+fn replace_clear_and_non_queued_open_clear_stale_queue_return_and_played() {
+    let mut rig = CatalogRig::new("queue-return-reset");
+    let media_dir = rig.dir.0.join("series");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let e1 = media_dir.join("01.mkv");
+    let e2 = media_dir.join("02.mkv");
+    let e3 = media_dir.join("03.mkv");
+    for p in [&e1, &e2, &e3] {
+        std::fs::write(p, b"v").unwrap();
+    }
+    let s1 = MediaUri::Local(e1.clone());
+    let s2 = MediaUri::Local(e2.clone());
+    let s3 = MediaUri::Local(e3.clone());
+    let scan = library::scan_local_or_share(&media_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(media_dir),
+            entries: scan.entries,
+            subfolders: scan.subfolders,
+        },
+        &rig.plugins,
+        Some(&s1),
+        Some(&e1),
+    );
+
+    let q1 = MediaUri::HttpUrl("https://cdn.example.com/q1.mp4".into());
+    let q2 = MediaUri::HttpUrl("https://cdn.example.com/q2.mp4".into());
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q1.clone(), "Q1", Kind::Video))
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q2.clone(), "Q2", Kind::Video))
+    );
+
+    // Cut in from s1 -> q1 -> q2 so both `queue_return` and `queue_played` are populated.
+    let step_dir = |rig: &mut CatalogRig, cur: &MediaUri, delta: isize| {
+        rig.catalog.step(
+            &mut rig.plugins,
+            &mut rig.player,
+            &rig.settings,
+            Some(cur),
+            delta,
+            false,
+            false,
+            Instant::now(),
+        )
+    };
+    assert!(matches!(
+        step_dir(&mut rig, &s1, 1),
+        StepAction::OpenMediaUri { ref uri, .. } if uri == &q1
+    ));
+    assert!(matches!(
+        step_dir(&mut rig, &q1, 1),
+        StepAction::OpenMediaUri { ref uri, .. } if uri == &q2
+    ));
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s1));
+    assert_eq!(rig.catalog.queue_played().len(), 1);
+
+    // 1. Replacing the queue clears both `queue_return` and `queue_played`.
+    let q_new_path = rig.dir.0.join("q_new.mp4");
+    std::fs::write(&q_new_path, b"new").unwrap();
+    let q_new = MediaUri::Local(q_new_path.clone());
+    rig.catalog.replace_queue_from_entries(&[library::Entry {
+        path: q_new_path,
+        name: "q_new.mp4".into(),
+        kind: Kind::Video,
+        size: 3,
+        modified_secs: 0,
+    }]);
+    assert_eq!(rig.catalog.queue_return_anchor(), None);
+    assert!(rig.catalog.queue_played().is_empty());
+
+    // Cut in again from s2 -> q_new so `queue_return` is set again.
+    assert!(matches!(
+        step_dir(&mut rig, &s2, 1),
+        StepAction::OpenMediaUri { ref uri, .. } if uri == &q_new
+    ));
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s2));
+
+    // 2. Opening a queued item preserves `queue_return`, while opening a non-queued item
+    //    (even in privacy mode) clears `queue_return` so a future step won't jump back to `s2`.
+    rig.catalog
+        .record_media_opened(Some(q_new.clone()), false, None, false);
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s2));
+    rig.catalog
+        .record_media_opened(Some(s3.clone()), false, None, true);
+    assert_eq!(rig.catalog.queue_return_anchor(), None);
+
+    // 3. Clearing the queue clears both `queue_return` and `queue_played`.
+    //    Re-open s1 in normal (non-private) mode so a public cut-in establishes a return anchor.
+    rig.catalog
+        .record_media_opened(Some(s1.clone()), false, None, false);
+    assert!(matches!(
+        step_dir(&mut rig, &s1, 1),
+        StepAction::OpenMediaUri { ref uri, .. } if uri == &q_new
+    ));
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&s1));
+    rig.catalog.clear_queue();
+    assert_eq!(rig.catalog.queue_return_anchor(), None);
+    assert!(rig.catalog.queue_played().is_empty());
+}
+
+#[test]
+fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
+    let mut rig = CatalogRig::new("favorites-refresh-sync");
+    let media_dir = rig.dir.0.join("favs");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let f1 = media_dir.join("f1.mp4");
+    let f2 = media_dir.join("f2.mp4");
+    std::fs::write(&f1, b"1").unwrap();
+    std::fs::write(&f2, b"2").unwrap();
+    let u1 = MediaUri::Local(f1.clone());
+    let u2 = MediaUri::Local(f2.clone());
+
+    assert!(rig.catalog.toggle_favorite(&u1, &rig.plugins, None, None));
+    rig.catalog
+        .set_filter(MediaFilter::FavoritesOnly, Some(&u1));
+    let job1 = rig
+        .catalog
+        .begin_favorite_scan()
+        .expect("initial favorites scan");
+    assert!(rig.catalog.finish_favorite_scan(job1.run(), Some(&u1)));
+    assert_eq!(
+        rig.catalog
+            .items()
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f1.mp4"]
+    );
+    assert!(rig.catalog.begin_favorite_scan().is_none());
+
+    // Sibling window writes a second favorite directly to the shared app-data store on disk.
+    let mut peer_store = Store::load_from_dir(&rig.data_dir());
+    assert!(peer_store.toggle_favorite(&u2));
+
+    assert!(rig.catalog.refresh_shared_stores());
+    let job2 = rig
+        .catalog
+        .begin_favorite_scan()
+        .expect("refresh_shared_stores must clear stale favorite_items cache");
+    assert!(rig.catalog.finish_favorite_scan(job2.run(), Some(&u1)));
+    assert_eq!(
+        rig.catalog
+            .items()
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f1.mp4", "f2.mp4"]
+    );
 }

@@ -37,15 +37,16 @@ impl SourceDescriptor {
             if !crate::is_valid_id(&source.id)
                 || source.name.trim().is_empty()
                 || source.name.len() > 256
-                || source.name.chars().any(char::is_control)
+                || crate::manifest::has_disallowed_single_line_char(&source.name)
                 || !ids.insert(&source.id)
-                || source
-                    .subtitle
-                    .as_ref()
-                    .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+                || source.subtitle.as_ref().is_some_and(|s| {
+                    s.len() > 256 || crate::manifest::has_disallowed_single_line_char(s)
+                })
                 || source.icon.as_ref().is_some_and(|i| !crate::is_valid_id(i))
                 || source.badge.as_ref().is_some_and(|b| {
-                    b.trim().is_empty() || b.len() > 24 || b.chars().any(char::is_control)
+                    b.trim().is_empty()
+                        || b.len() > 24
+                        || crate::manifest::has_disallowed_single_line_char(b)
                 })
                 || source
                     .auth_command_id
@@ -67,6 +68,43 @@ pub struct EntryActionSpec {
     pub label: String,
     #[serde(default)]
     pub icon: Option<String>,
+}
+
+/// Lightweight dynamic source entry summary published via
+/// [`super::HostCommand::PublishSourceSummaries`] for declarative workbench views.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEntrySummary {
+    pub entry_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+impl SourceEntrySummary {
+    pub fn validate_all(entries: &[Self]) -> Result<(), &'static str> {
+        if entries.len() > 256 {
+            return Err("too many source entry summaries");
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in entries {
+            if entry.entry_id.is_empty()
+                || entry.entry_id.len() > 256
+                || crate::manifest::has_disallowed_single_line_char(&entry.entry_id)
+                || !ids.insert(entry.entry_id.as_str())
+                || entry.display_name.trim().is_empty()
+                || entry.display_name.len() > 256
+                || crate::manifest::has_disallowed_single_line_char(&entry.display_name)
+                || entry
+                    .icon
+                    .as_ref()
+                    .is_some_and(|ic| !crate::is_valid_id(ic))
+            {
+                return Err("invalid source entry summary");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Optional folder breadcrumb entry returned on [`SourcePage`].
@@ -470,6 +508,65 @@ mod tests {
             serde_json::from_str::<PlaybackSnapshot>(&serde_json::to_string(&snap).unwrap())
                 .unwrap(),
             snap
+        );
+    }
+
+    #[test]
+    fn source_entry_summary_validates_uniqueness_controls_and_strict_roundtrip() {
+        use super::SourceEntrySummary;
+
+        let valid = vec![
+            SourceEntrySummary {
+                entry_id: "ep1".into(),
+                display_name: "Episode 1".into(),
+                icon: Some("film".into()),
+            },
+            SourceEntrySummary {
+                entry_id: "ep2".into(),
+                display_name: "Episode 2".into(),
+                icon: None,
+            },
+        ];
+        assert!(SourceEntrySummary::validate_all(&valid).is_ok());
+
+        // Roundtrip includes explicit null icon for decode_exact parity.
+        let encoded = serde_json::to_value(&valid[1]).unwrap();
+        assert_eq!(encoded.get("icon"), Some(&serde_json::Value::Null));
+        assert!(
+            serde_json::from_str::<SourceEntrySummary>(
+                r#"{"entry_id":"ep1","display_name":"Ep 1","extra":1}"#
+            )
+            .is_err()
+        );
+
+        // Duplicate entry_id rejected.
+        let dup = vec![valid[0].clone(), valid[0].clone()];
+        assert!(SourceEntrySummary::validate_all(&dup).is_err());
+
+        // Empty display_name, bidi control, or invalid icon rejected.
+        assert!(
+            SourceEntrySummary::validate_all(&[SourceEntrySummary {
+                entry_id: "ep3".into(),
+                display_name: "   ".into(),
+                icon: None,
+            }])
+            .is_err()
+        );
+        assert!(
+            SourceEntrySummary::validate_all(&[SourceEntrySummary {
+                entry_id: "ep3".into(),
+                display_name: "bad\u{202E}name".into(),
+                icon: None,
+            }])
+            .is_err()
+        );
+        assert!(
+            SourceEntrySummary::validate_all(&[SourceEntrySummary {
+                entry_id: "ep3".into(),
+                display_name: "OK".into(),
+                icon: Some("../bad".into()),
+            }])
+            .is_err()
         );
     }
 }

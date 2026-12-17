@@ -1,0 +1,84 @@
+{
+  "kind": "flow",
+  "id": "dial-layout",
+  "direction": "row",
+  "compact_below": 560.0,
+  "gap": 24.0,
+  "padding": 20.0,
+  "background": "#15110C",
+  "children": [
+    {
+      "kind": "canvas",
+      "id": "dial",
+      "size": [240.0, 240.0],
+      "children": [
+        {
+          "kind": "svg_decor",
+          "id": "grooves",
+          "asset": "assets/disc-grooves.svg",
+          "center": [120.0, 120.0],
+          "size": [176.0, 176.0],
+          "tint": "#E7AB55",
+          "rotate_clock": { "clock": "effective_playback_time", "period_secs": 4.0 }
+        },
+        {
+          "kind": "region",
+          "id": "marks",
+          "fallback": [
+            { "kind": "line", "x1": 60.6, "y1": 179.4, "x2": 45.1, "y2": 194.9, "width": 2.0, "color": "muted" },
+            { "kind": "line", "x1": 42.4, "y1": 87.9, "x2": 22.1, "y2": 79.4, "width": 2.0, "color": "muted" },
+            { "kind": "line", "x1": 120.0, "y1": 36.0, "x2": 120.0, "y2": 14.0, "width": 2.0, "color": "muted" },
+            { "kind": "line", "x1": 197.6, "y1": 87.9, "x2": 217.9, "y2": 79.4, "width": 2.0, "color": "muted" },
+            { "kind": "line", "x1": 179.4, "y1": 179.4, "x2": 194.9, "y2": 194.9, "width": 2.0, "color": "muted" }
+          ]
+        },
+        {
+          "kind": "range",
+          "id": "position",
+          "bind": "playback.position",
+          "action": "seek_absolute",
+          "step": 5.0,
+          "shape": {
+            "kind": "arc",
+            "center": [120.0, 120.0],
+            "radius": 96.0,
+            "start_deg": 135.0,
+            "sweep_deg": 270.0,
+            "width": 6.0
+          },
+          "hit_width": 28.0,
+          "track": "dim",
+          "fill": "accent",
+          "label": { "message_key": "dial.seek" }
+        },
+        {
+          "kind": "button",
+          "id": "transport",
+          "action": "toggle_playback",
+          "shape": { "kind": "circle", "center": [120.0, 120.0], "radius": 32.0 },
+          "fill": "accent",
+          "foreground": "dark",
+          "icon": "play",
+          "label": { "message_key": "dial.play" }
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "meta",
+      "direction": "column",
+      "gap": 10.0,
+      "children": [
+        { "kind": "text", "id": "title", "bind": "media.title", "format": "plain", "foreground": "white", "font_size": 18.0 },
+        { "kind": "text", "id": "clock", "bind": "playback.position", "format": "time", "foreground": "muted", "font_size": 13.0 },
+        {
+          "kind": "button",
+          "id": "show-lyrics",
+          "action": "open_auxiliary",
+          "target": "lyrics",
+          "label": { "message_key": "lyrics.open" }
+        }
+      ]
+    }
+  ]
+}

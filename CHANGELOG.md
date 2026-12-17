@@ -6,9 +6,38 @@ All notable changes to Iris are documented in this file.
 
 ---
 
-## [v0.0.40] — 2026-12-13
+## [v0.0.43] — 2026-12-17
 
-**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.40/docs/PLUGIN_API_0_0_1_MIGRATION.md).
+**Iris now requires plugin API `0.0.3`.** Third-party plugins and themes built for earlier versions need an update before they can load. Check for compatible versions in **Settings → Plugins**. The bundled WebDAV and Guides plugins are ready to use. Plugin authors can see the [updated plugin guide](https://github.com/Alpenl/iris/blob/v0.0.43/docs/PLUGINS.md).
+
+### Playback and photos
+
+- Starting or resuming audio or video pauses playback in other Iris windows. You can still browse photos and animations while listening to music.
+- Turn on **Dock Precision Controls** in **Settings → Appearance → Window & Controls** to step through video one frame at a time or loop a section of audio or video. The **Study** preset enables these controls by default. Frame stepping is also available from **More** and the video’s right-click menu.
+- Local files start loading while Iris prepares a new window. On Windows, large static WebP, BMP and single-page TIFF images open faster, and very wide or tall images fit the window more reliably.
+
+### Workbenches and recovery
+
+- Plugins can provide a custom workbench for each window. Review the workbench before switching, then move the pointer to the top of the window to exit. Playback keeps its position.
+- You can add a media source from an empty source list. In workbenches with a single playback page, opening a local video takes you straight to that page. Going back to the catalog and returning preserves playback.
+- If a plugin prevents startup, quit Iris and launch it with `--safe-mode`. You can disable or remove the plugin, then restart normally. Local photo viewing and ratings remain available in Safe Mode.
+
+---
+
+## [v0.0.42] — 2026-12-14
+
+### Browsing plugin lists
+
+- Scrolling through Bilibili and other plugin lists now keeps your place and keyboard focus when the next page loads. The list no longer jumps back to the playing item or the first row.
+- The “Load more” row shows progress without shifting the list down.
+
+---
+
+## [v0.0.41] — 2026-12-13
+
+**Iris now requires plugin API `0.0.2`.** Third-party plugins and themes built for `0.0.1` need an update before Iris can load them. WebDAV and Guides ship with this release and already use the new API. Plugin authors can follow the [migration guide](https://github.com/Alpenl/iris/blob/v0.0.41/docs/PLUGIN_API_0_0_1_MIGRATION.md).
+
+You can update directly from v0.0.39. The v0.0.40 build stopped before publication because the macOS signing tool could not find the temporary keychain.
 
 ### Photos and playback
 
@@ -26,6 +55,12 @@ All notable changes to Iris are documented in this file.
 - The two-row control bar has been retired. If Iris cannot read a preset, it keeps the original file, loads the readable presets and blocks incomplete exports. You can still restore settings separately.
 - Importing a full settings backup as a shortcut file leaves your shortcuts intact.
 - Iris checks the staged app again before installing an update. On macOS, the first update to a persistent self-signed certificate may prompt for Keychain access. Later updates signed with the same certificate can usually reuse that permission.
+
+---
+
+## [v0.0.40] — 2026-12-13 (unpublished)
+
+The macOS signing step failed before publication. All changes are included in v0.0.41.
 
 ---
 

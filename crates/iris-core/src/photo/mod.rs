@@ -16,10 +16,10 @@ use std::path::Path;
 use crate::geometry::OrientationTransform;
 pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
-pub use sparse::{probe_capture_time, probe_remote};
+pub use sparse::{probe_capture_time, probe_capture_time_with_buf, probe_remote};
 pub use version::FileVersion;
 
-use containers::{ColourTag, Header, PhotoFormat, detect_photo_format};
+use containers::{ColourTag, Header, PhotoFormat, ProbeGoal, detect_photo_format};
 
 /// These local formats require a verified image preview. Extension matching
 /// alone never authorizes a decoder or a native presentation.
@@ -33,8 +33,44 @@ pub fn is_preview_format(path: &Path) -> bool {
         })
 }
 
-/// Longest side handed to mpv's GPU renderer (leaves 48 MP 8064×6048 untouched).
-const MAX_SIDE: u32 = 8192;
+/// Longest side handed to mpv's GPU renderer, including at actual size.
+pub(crate) const MAX_SIDE: u32 = 8192;
+
+// Small desktops cannot show a four-megapixel fit surface. Use the
+// virtual desktop (all monitors), not just the primary monitor, so moving
+// a window to a larger display never depends on the starting monitor.
+#[cfg(windows)]
+fn desktop_size() -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    };
+    // SAFETY: These queries have no pointer arguments or thread affinity.
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+/// A full 8K upload on Windows can leave DComp waiting over a second
+/// after decode. Only reduce pictures that already exceed the fit limit
+/// at MAX_SIDE. This preserves narrow strips and smaller originals.
+#[cfg(any(windows, test))]
+fn windows_fit_side(w: u32, h: u32, desktop: (i32, i32)) -> u32 {
+    const LIMIT: u64 = 4 << 20;
+    let (long, short) = (w.max(h), w.min(h));
+    if u64::from(long.min(MAX_SIDE)).pow(2) * u64::from(short) <= LIMIT * u64::from(long) {
+        return MAX_SIDE;
+    }
+    let pixels = match desktop {
+        (x, y) if x > 0 && y > 0 => (x as u64 * y as u64).clamp(1 << 20, LIMIT),
+        _ => LIMIT,
+    };
+    let edge = (pixels * u64::from(long) / u64::from(short)).isqrt();
+    // Match scale's even short axis without rounding an in-budget original.
+    (edge.min(u64::from(MAX_SIDE)) as u32) & !1
+}
 
 /// Window-local display choice. Never baked into a photo or a decoded frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,12 +118,30 @@ pub enum Mirror {
     Vertical,
 }
 
+/// Only classic, uncompressed BITMAPINFOHEADER pixels have a known layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmpLayout {
+    Opaque,
+    Bgra { offset: u32, bottom_up: bool },
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeifKind {
+    Generic,
+    AvifStill,
+}
+
 /// What a photo's header says.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Photo {
     pub colour: Option<Colour>,
     pub(crate) version: Option<FileVersion>,
     pub(crate) animation_candidate: bool,
+    pub bmp: Option<BmpLayout>,
+    /// Classic TIFF with a primary raster in IFD0. The decoder must still
+    /// verify the frame count, colour format and dimensions.
+    pub primary_tiff: bool,
     /// Stored pixel size, before any rotation.
     pub size: Option<(u32, u32)>,
     /// EXIF or HEIF mirror in source space, before clockwise rotation.
@@ -95,7 +149,7 @@ pub struct Photo {
     pub rotate_cw: u16,
     /// EXIF value before decoder-owned orientation is applied.
     pub exif_orientation: Option<u16>,
-    pub(crate) heif: bool,
+    pub(crate) heif: Option<HeifKind>,
     pub(crate) filter_orientation: bool,
     pub exif: Option<ExifSummary>,
 }
@@ -108,14 +162,15 @@ impl Photo {
     }
 
     pub fn is_heif(&self) -> bool {
-        self.heif
+        self.heif.is_some()
     }
 
     /// Returns whether `vf` (`hflip`/`vflip` + `format=rotate=...`) owns orientation
     /// instead of relying on `libavcodec`'s `DISPLAYMATRIX`.
     pub(crate) fn uses_filter_orientation(&self) -> bool {
         self.filter_orientation
-            || (self.heif && (self.size.is_some() || self.rotate_cw != 0 || self.mirror.is_some()))
+            || (self.is_heif()
+                && (self.size.is_some() || self.rotate_cw != 0 || self.mirror.is_some()))
     }
 
     /// Clockwise orientation of the displayed photo, before user rotation.
@@ -155,6 +210,16 @@ impl Photo {
         })
     }
 
+    pub(crate) fn mpv_fit_side(&self) -> u32 {
+        #[cfg(windows)]
+        if !self.animation_candidate
+            && let Some((w, h)) = self.size
+        {
+            return windows_fit_side(w, h, desktop_size());
+        }
+        MAX_SIDE
+    }
+
     /// Video filter chain with an optional extra clockwise rotation (`0/90/180/270`).
     pub(crate) fn vf_chain(&self, extra_rotate_cw: u16) -> Option<String> {
         self.vf_chain_with_transforms(
@@ -162,6 +227,7 @@ impl Photo {
             false,
             false,
             self.uses_filter_orientation(),
+            self.mpv_fit_side(),
         )
     }
 
@@ -173,15 +239,16 @@ impl Photo {
         extra_hflip: bool,
         extra_vflip: bool,
         set_filter_rotation: bool,
+        max_side: u32,
     ) -> Option<String> {
         let mut vf = Vec::new();
         if let Some((w, h)) = self.size
-            && w.max(h) > MAX_SIDE
+            && w.max(h) > max_side
         {
             vf.push(if w >= h {
-                format!("scale=w={MAX_SIDE}:h=-2")
+                format!("scale=w={max_side}:h=-2")
             } else {
-                format!("scale=w=-2:h={MAX_SIDE}")
+                format!("scale=w=-2:h={max_side}")
             });
         }
         let net_hflip = (self.mirror == Some(Mirror::Horizontal)) ^ extra_hflip;
@@ -213,6 +280,11 @@ impl Photo {
     /// Structured per-file `loadfile_with_options` key-value pairs.
     pub(crate) fn mpv_options(&self, background: PhotoBackground) -> Vec<(&'static str, String)> {
         let mut opts = background.mpv_options();
+        // Stream discovery can decode the AV1 packet a second time. A
+        // local still with verified primary AV1 properties needs no scan.
+        if self.heif == Some(HeifKind::AvifStill) {
+            opts.push(("demuxer-lavf-probe-info", "no".into()));
+        }
         if let Some(chain) = self.vf_chain(0) {
             opts.push(("vf", chain));
         }
@@ -276,25 +348,52 @@ fn finish_header(mut h: Header, fmt: PhotoFormat) -> Photo {
         size: h.size,
         version: None,
         animation_candidate: h.animation_candidate,
+        bmp: h.bmp,
+        primary_tiff: h.primary_tiff,
         mirror: h.mirror,
         rotate_cw: h.rotate_cw,
         exif_orientation: h.exif_orientation,
-        heif,
+        heif: heif.then_some(HeifKind::Generic),
         filter_orientation,
         exif: h.exif.filter(|e| !e.is_empty()),
     }
 }
 
 fn run_probe<R: Read + Seek>(r: &mut R, fmt: PhotoFormat) -> Header {
+    run_probe_with_goal(r, fmt, ProbeGoal::Full)
+}
+
+fn run_probe_with_goal<R: Read + Seek>(r: &mut R, fmt: PhotoFormat, goal: ProbeGoal) -> Header {
     let mut h = Header::default();
     match fmt {
-        PhotoFormat::Jpeg => containers::jpeg(r, &mut h, false),
-        PhotoFormat::Png => containers::png(r, &mut h, false),
-        PhotoFormat::Gif => containers::gif(r, &mut h),
-        PhotoFormat::Webp => containers::webp(r, &mut h, false),
-        PhotoFormat::Heif => heif::probe(r, &mut h, false),
-        PhotoFormat::Tiff => exif::tiff(r, &mut h, exif::Mode::Image),
-    };
+        PhotoFormat::Jpeg => {
+            let _ = containers::jpeg(r, &mut h, goal);
+        }
+        PhotoFormat::Png => {
+            let _ = containers::png(r, &mut h, goal);
+        }
+        PhotoFormat::Gif if goal == ProbeGoal::Full => {
+            let _ = containers::gif(r, &mut h);
+        }
+        PhotoFormat::Bmp if goal == ProbeGoal::Full => {
+            let _ = containers::bmp(r, &mut h);
+        }
+        PhotoFormat::Gif | PhotoFormat::Bmp => {}
+        PhotoFormat::Webp => {
+            let _ = containers::webp(r, &mut h, goal);
+        }
+        PhotoFormat::Heif => {
+            let _ = heif::probe(r, &mut h, goal);
+        }
+        PhotoFormat::Tiff => {
+            let mode = match goal {
+                ProbeGoal::Full => exif::Mode::Image,
+                ProbeGoal::OrientationOnly => exif::Mode::Orientation,
+                ProbeGoal::CaptureTimeOnly => exif::Mode::CaptureTime,
+            };
+            let _ = exif::tiff(r, &mut h, mode);
+        }
+    }
     h
 }
 
@@ -315,22 +414,22 @@ pub fn exif_orientation(path: &Path) -> u16 {
     let mut h = Header::default();
     match fmt {
         PhotoFormat::Jpeg => {
-            let _ = containers::jpeg(&mut r, &mut h, true);
+            let _ = containers::jpeg(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
-        PhotoFormat::Gif => return 1,
+        PhotoFormat::Gif | PhotoFormat::Bmp => return 1,
         PhotoFormat::Png => {
-            let _ = containers::png(&mut r, &mut h, true);
+            let _ = containers::png(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
         PhotoFormat::Webp => {
-            let _ = containers::webp(&mut r, &mut h, true);
+            let _ = containers::webp(&mut r, &mut h, ProbeGoal::OrientationOnly);
         }
         PhotoFormat::Tiff => {
             let _ = exif::tiff(&mut r, &mut h, exif::Mode::Orientation);
         }
         PhotoFormat::Heif => {
             let _ = match file_len {
-                Some(len) => heif::probe_with_len(&mut r, len, &mut h, true),
-                None => heif::probe(&mut r, &mut h, true),
+                Some(len) => heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::OrientationOnly),
+                None => heif::probe(&mut r, &mut h, ProbeGoal::OrientationOnly),
             };
             return source_transform_to_exif(h.mirror, h.rotate_cw);
         }
@@ -379,11 +478,12 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
             ..Photo::default()
         });
     };
+    let still_avif = opening && heif::still_avif_brand(prefix);
     let h = if fmt == PhotoFormat::Heif
         && let Some(len) = file_len
     {
         let mut h = Header::default();
-        let _ = heif::probe_with_len(&mut r, len, &mut h, false);
+        let _ = heif::probe_with_len(&mut r, len, &mut h, ProbeGoal::Full);
         h
     } else {
         run_probe(&mut r, fmt)
@@ -395,10 +495,13 @@ fn probe_local(path: &Path, opening: bool) -> anyhow::Result<Photo> {
     {
         anyhow::bail!("incomplete JPEG scan");
     }
-    Ok(Photo {
-        version,
-        ..finish_header(h, fmt)
-    })
+    let primary_av1 = still_avif && h.primary_av1 && matches!(h.size, Some((1.., 1..)));
+    let mut photo = finish_header(h, fmt);
+    photo.version = version;
+    if primary_av1 {
+        photo.heif = Some(HeifKind::AvifStill);
+    }
+    Ok(photo)
 }
 
 /// Look only after the main SOS, never in an embedded thumbnail. Check
@@ -436,8 +539,8 @@ pub fn probe_bytes(bytes: &[u8], name_or_ext_hint: Option<&str>) -> Photo {
 #[cfg(test)]
 mod tests {
     use super::{
-        Colour, Header, Mirror, Photo, containers, exif_orientation, probe, probe_bytes,
-        source_transform_to_exif,
+        BmpLayout, Colour, Header, MAX_SIDE, Mirror, Photo, containers, exif_orientation, probe,
+        probe_bytes, source_transform_to_exif, windows_fit_side,
     };
     use crate::test_util::TestDir;
     use std::path::{Path, PathBuf};
@@ -449,6 +552,138 @@ mod tests {
     fn media(rel: &str) -> Option<PathBuf> {
         let p = media_root().join(rel);
         p.exists().then_some(p)
+    }
+
+    #[test]
+    fn windows_fit_limits_upload_area_without_changing_detail_or_orientation() {
+        for (w, h) in [
+            (2048, 2048),
+            (2049, 2047),
+            (17000, 1024),
+            (0, 0),
+            (u32::MAX, 1),
+        ] {
+            assert_eq!(windows_fit_side(w, h, (1024, 768)), MAX_SIDE);
+        }
+        for (w, h, edge) in [
+            (7680, 4320, 2730),
+            (4320, 7680, 2730),
+            (8000, 6000, 2364),
+            (u32::MAX, u32::MAX, 2048),
+        ] {
+            assert_eq!(windows_fit_side(w, h, (3840, 2160)), edge);
+        }
+        assert_eq!(windows_fit_side(7680, 4320, (0, 0)), 2730);
+        assert_eq!(windows_fit_side(7680, 4320, (1920, 1080)), 1920);
+        assert_eq!(windows_fit_side(4320, 7680, (1024, 768)), 1364);
+        assert_eq!(windows_fit_side(4000, 40000, (3840, 2160)), 6476);
+        assert_eq!(windows_fit_side(1600, 900, (1024, 768)), MAX_SIDE);
+        let mut photo = Photo {
+            size: Some((7680, 4320)),
+            rotate_cw: 90,
+            filter_orientation: true,
+            ..Default::default()
+        };
+        let detail = photo.vf_chain_with_transforms(0, false, false, true, MAX_SIDE);
+        assert_eq!(detail.as_deref(), Some("format=rotate=90"));
+        assert_eq!(photo.display_dimensions(0), Some((4320, 7680)));
+        if cfg!(windows) {
+            let edge = photo.mpv_fit_side();
+            assert!((1364..=2730).contains(&edge));
+            assert_eq!(
+                photo.vf_chain(0),
+                Some(format!("scale=w={edge}:h=-2,format=rotate=90"))
+            );
+        } else {
+            assert_eq!(photo.vf_chain(0), detail);
+        }
+        photo.animation_candidate = true;
+        assert_eq!(photo.vf_chain(0), detail);
+    }
+
+    #[test]
+    fn only_primary_tiff_rasters_can_use_a_still_decoder() {
+        let mut data = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        for (tag, value) in [(256_u16, 17000_u32), (257, 1024), (274, 6)] {
+            data.extend(tag.to_le_bytes());
+            data.extend([4, 0, 1, 0, 0, 0]);
+            data.extend(value.to_le_bytes());
+        }
+        data.extend([0; 4]);
+        let image = probe_bytes(&data, None);
+        assert!(image.primary_tiff);
+        assert_eq!(image.display_dimensions(0), Some((1024, 17000)));
+        for tag in [254_u16, 255, 330, 50706, 34675] {
+            data[34..36].copy_from_slice(&tag.to_le_bytes());
+            let other = probe_bytes(&data, None);
+            assert!(!other.primary_tiff);
+            assert_eq!(other.size, Some((17000, 1024)));
+        }
+    }
+
+    #[test]
+    fn bmp_probe_bounds_mpv_uploads_and_preserves_top_down_dimensions() {
+        let header = |w: i32, h: i32| {
+            let mut b = [0_u8; 54];
+            b[..2].copy_from_slice(b"BM");
+            b[10..14].copy_from_slice(&54_u32.to_le_bytes());
+            b[14..18].copy_from_slice(&40_u32.to_le_bytes());
+            b[18..22].copy_from_slice(&w.to_le_bytes());
+            b[22..26].copy_from_slice(&h.to_le_bytes());
+            b[26..30].copy_from_slice(&[1, 0, 24, 0]);
+            b
+        };
+        for (w, h, filter) in [
+            (17000, 1024, Some("scale=w=8192:h=-2")),
+            (2400, -17000, Some("scale=w=-2:h=8192")),
+            (8192, -4096, None),
+        ] {
+            let photo = probe_bytes(&header(w, h), Some("renamed.png"));
+            assert_eq!(photo.size, Some((w as u32, h.unsigned_abs())));
+            assert_eq!(photo.bmp, Some(BmpLayout::Opaque));
+            assert_eq!(
+                photo
+                    .vf_chain_with_transforms(0, false, false, false, MAX_SIDE)
+                    .as_deref(),
+                filter
+            );
+            assert_eq!(photo.normalized_orientation(), Default::default());
+        }
+        for (w, h) in [(0, 1), (-1, 1), (1, 0), (1, i32::MIN)] {
+            assert_eq!(probe_bytes(&header(w, h), None).size, None);
+        }
+        let b = header(100, 200);
+        for n in 0..b.len() {
+            assert_eq!(probe_bytes(&b[..n], Some("sample.bmp")).size, None);
+        }
+        for i in [0, 10, 14, 26] {
+            let mut invalid = b;
+            invalid[i] = 0;
+            assert_eq!(probe_bytes(&invalid, Some("sample.bmp")).size, None);
+        }
+        for height in [1024, -1024] {
+            let mut data = header(17000, height);
+            data[10] = 70;
+            data[28] = 32;
+            assert_eq!(
+                probe_bytes(&data, None).bmp,
+                Some(BmpLayout::Bgra {
+                    offset: 70,
+                    bottom_up: height > 0,
+                })
+            );
+        }
+        for (len, bits, compression) in [(40, 32, 3), (40, 16, 3), (108, 24, 0), (124, 24, 0)] {
+            let mut data = header(17000, 1024).to_vec();
+            data.resize(14 + len, 0);
+            data[10] = (14 + len) as u8;
+            data[14] = len as u8;
+            data[28] = bits;
+            data[30] = compression;
+            let photo = probe_bytes(&data, None);
+            assert_eq!(photo.bmp, Some(BmpLayout::Other));
+            assert_eq!(photo.vf_chain(0).as_deref(), Some("scale=w=8192:h=-2"));
+        }
     }
 
     #[test]
@@ -561,9 +796,10 @@ mod tests {
             }),
             size: Some((4000, 40000)),
             rotate_cw: 90,
-            heif: true,
+            heif: Some(super::HeifKind::Generic),
             ..Default::default()
         };
+        let fit_edge = portrait.mpv_fit_side();
         assert_eq!(
             portrait.mpv_options(PhotoBackground::Light),
             vec![
@@ -571,7 +807,9 @@ mod tests {
                 ("background", "color".into()),
                 (
                     "vf",
-                    "scale=w=-2:h=8192,format=primaries=display-p3:gamma=srgb:rotate=90".into()
+                    format!(
+                        "scale=w=-2:h={fit_edge},format=primaries=display-p3:gamma=srgb:rotate=90"
+                    )
                 ),
                 ("gamut-mapping-mode", "clip".into()),
             ]
@@ -589,7 +827,7 @@ mod tests {
         // A source-space vertical flip preserves the P3 format tail.
         assert_eq!(
             portrait
-                .vf_chain_with_transforms(0, false, true, true)
+                .vf_chain_with_transforms(0, false, true, true, MAX_SIDE)
                 .as_deref(),
             Some("scale=w=-2:h=8192,vflip,format=primaries=display-p3:gamma=srgb:rotate=90")
         );
@@ -603,7 +841,7 @@ mod tests {
         };
         assert_eq!(
             p3_png
-                .vf_chain_with_transforms(0, true, false, false)
+                .vf_chain_with_transforms(0, true, false, false, MAX_SIDE)
                 .as_deref(),
             Some("hflip,format=primaries=display-p3:gamma=srgb")
         );
@@ -627,7 +865,7 @@ mod tests {
             });
             for extra in [0, 90, 180, 270] {
                 let chain = photo
-                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true)
+                    .vf_chain_with_transforms(extra, horizontal, !horizontal, true, MAX_SIDE)
                     .unwrap();
                 assert_eq!(
                     chain,

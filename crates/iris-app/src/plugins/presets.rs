@@ -153,6 +153,7 @@ fn convert_layout_spec(
         theme_id,
         window_frame: spec.window_frame.map(map_window_frame),
         dock_style: spec.dock_style.map(map_dock_style),
+        dock_precision_controls: None,
         fit_window_to_video: spec.fit_window_to_video.map(map_fit_window),
         directory_side: spec.directory_side.map(map_side),
         directory_width: spec.directory_width,

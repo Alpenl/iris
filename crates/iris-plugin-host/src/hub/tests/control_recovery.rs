@@ -62,6 +62,7 @@ fn non_quarantine_control_failure_fails_in_flight_requests_and_clears_readiness(
 
     let hub = f.hub();
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
+    activate(&client, "test.timeout");
     wait(|| {
         client.is_ready("test.timeout")
             && client

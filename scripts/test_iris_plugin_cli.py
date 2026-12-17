@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit and CLI tests for scripts/iris-plugin.py and devtools project gates."""
+import argparse
 import contextlib
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
@@ -7,6 +8,8 @@ import io
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 from pathlib import Path
 import socket
@@ -32,6 +35,53 @@ def _load_module(name: str, path: Path):
 
 iris_plugin = _load_module("iris_plugin_cli", SCRIPT_DIR / "iris-plugin.py")
 check_project = _load_module("check_project_gate", SCRIPT_DIR / "check-project.py")
+build_examples = _load_module("build_example_plugins", SCRIPT_DIR / "build-example-plugins.py")
+REPO = SCRIPT_DIR.parent
+EXAMPLES = REPO / "examples/plugins"
+DUMMY_WASM = b"\x00asm\x01\x00\x00\x00"
+
+
+def _copy_package(src: Path, dest: Path, *, wasm: bool = False) -> Path:
+    """Copy only what ships in a package (manifest + assets), optionally with a stub Wasm module."""
+    dest.mkdir(parents=True)
+    shutil.copyfile(src / "plugin.json", dest / "plugin.json")
+    if (src / "assets").is_dir():
+        shutil.copytree(src / "assets", dest / "assets")
+    if wasm:
+        (dest / "plugin.wasm").write_bytes(DUMMY_WASM)
+    return dest
+
+
+def _canonical(plugin_dir: Path):
+    return iris_plugin.run_canonical_validation(plugin_dir, argparse.Namespace())
+
+
+def _find_node(node, node_id):
+    if isinstance(node, dict):
+        if node.get("id") == node_id and "kind" in node:
+            return node
+        children = [*node.get("children", []), *node.get("fallback", [])]
+        if isinstance(node.get("item"), dict):
+            children.append(node["item"])
+        for child in children:
+            found = _find_node(child, node_id)
+            if found is not None:
+                return found
+    return None
+
+
+def _edit_json(path: Path, mutate) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mutate(data)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _edit_node(path: Path, node_id: str, mutate) -> None:
+    def apply(doc):
+        node = _find_node(doc, node_id)
+        assert node is not None, f"{node_id} not found in {path}"
+        mutate(node)
+    _edit_json(path, apply)
 
 
 class IrisPluginCliTests(unittest.TestCase):
@@ -129,6 +179,7 @@ class IrisPluginCliTests(unittest.TestCase):
             self.assertEqual(sums, f"{expected_sha}  {archive_name}\n")
             parsed = json.loads(stdout_a)
             self.assertEqual(parsed["sha256"], expected_sha)
+            self.assertEqual(parsed["validation"], iris_plugin.VERIFIED)
 
             with zipfile.ZipFile(out_a / archive_name) as zf:
                 infos = zf.infolist()
@@ -164,6 +215,13 @@ class IrisPluginCliTests(unittest.TestCase):
             "preset": ("preset.rs", "PresetSpec"),
             "preset.layout": ("preset.rs", "PresetLayoutSpec"),
             "preset.playback": ("preset.rs", "PresetPlaybackSpec"),
+            "workbench": ("workbench_view.rs", "WorkbenchSpec"),
+            "workbench.window": ("workbench_view.rs", "WorkbenchWindowSpec"),
+            "workbench.auxiliary": ("workbench_view.rs", "AuxiliaryWindowSpec"),
+            "locales": ("i18n.rs", "PluginLocalesSpec"),
+            "subtitle_transfer": ("v2/enhance.rs", "SubtitleTransferSpec"),
+            "component_slots": ("v2/manifest.rs", "ComponentSlotSpec"),
+            "auto_rules": ("v2/manifest.rs", "AutoRuleSpec"),
         }
         self.assertEqual(iris_plugin.MANIFEST_FIELDS.keys(), types.keys())
         for section, (path, name) in types.items():
@@ -454,6 +512,9 @@ class IrisPluginCliTests(unittest.TestCase):
             if mode == "light":
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((project / "dist/SHA256SUMS").is_file())
+                # Outside an Iris checkout there is no canonical validator: never a verified pass.
+                self.assertEqual(json.loads(result.stdout)["validation"], iris_plugin.UNVERIFIED)
+                self.assertIn("UNVERIFIED", result.stderr)
             else:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("theme.mode", result.stderr)
@@ -503,8 +564,379 @@ class IrisPluginCliTests(unittest.TestCase):
             "entry": None,
             "permissions": [],
         }
-        with self.assertRaisesRegex(ValueError, "must define 'theme' or 'preset'"):
+        with self.assertRaisesRegex(ValueError, "must define 'theme', 'preset', 'workbench', or 'component_slots'"):
             iris_plugin.validate_manifest(empty_decl)
+        iris_plugin.validate_manifest(empty_decl | {"workbench": {"view": "assets/main.json"}})
+        iris_plugin.validate_manifest(empty_decl | {"component_slots": [
+            {"id": "card", "slot_kind": "media.tools", "view": "assets/card.json", "title": None}]})
+        with self.assertRaisesRegex(ValueError, "workbench.window"):
+            iris_plugin.validate_manifest(empty_decl | {"workbench": {"view": "assets/main.json",
+                                                                      "window": {"chrome": "none"}}})
+
+    def test_known_capabilities_match_the_api(self):
+        source = (REPO / "crates/iris-api/src/v2/manifest.rs").read_text(encoding="utf-8")
+        body = source.split("pub enum Capability {", 1)[1].split("\n}", 1)[0]
+        variants = re.findall(r"(?m)^\s*(\w+),$", body)
+        expected = {re.sub(r"(?<!^)([A-Z])", r"_\1", v).lower() for v in variants}
+        self.assertEqual(iris_plugin.KNOWN_CAPABILITIES, expected)
+        self.assertIn("read_chapters", expected)
+        self.assertIn("subtitle_translate", expected)
+
+    def test_canonical_validator_accepts_every_positive_example(self):
+        cases = [
+            # (source dir, needs stub wasm, official namespace)
+            (EXAMPLES / "amber-dial", False, False),
+            (EXAMPLES / "deep-cinema", False, False),
+            (EXAMPLES / "cinema-ui", False, False),
+            (EXAMPLES / "slate-minimal", False, False),
+            (EXAMPLES / "watch-stats", True, False),
+            (EXAMPLES / "virtual-audio", True, False),
+            (EXAMPLES / "amber-dial-marks", True, False),
+            (EXAMPLES / "subtitle-translator", True, False),
+            (REPO / "crates/iris-plugin-guides", True, True),
+            (REPO / "crates/iris-plugin-webdav", True, True),
+        ]
+        reports = {}
+        for src, wasm, official in cases:
+            with self.subTest(example=src.name):
+                pkg = _copy_package(src, self.root / src.name, wasm=wasm)
+                argv = ["check", str(pkg), "--no-build", "--require-verified"]
+                if official:
+                    argv.append("--allow-official")
+                code, out, err = self._run_cli(*argv)
+                self.assertEqual(code, 0, msg=f"{src.name}: {err}")
+                result = json.loads(out)
+                self.assertEqual(result["validation"], iris_plugin.VERIFIED)
+                self.assertTrue(result["report"]["ok"])
+                self.assertEqual(result["report"]["api_version"], iris_plugin.PLUGIN_API_VERSION)
+                reports[src.name] = result["report"]
+
+        dial = reports["amber-dial"]["derived_scope"]
+        self.assertEqual(dial["region_ids"], ["marks"])
+        self.assertEqual(dial["auxiliary_targets"], ["lyrics"])
+        self.assertFalse(dial["has_viewport"])
+        self.assertEqual(set(dial["views"]), {"assets/player.json", "assets/lyrics.json"})
+        self.assertIn("seek_absolute", dial["actions"])
+        self.assertEqual(reports["amber-dial"]["plugin"]["permissions"], [])
+        self.assertEqual(reports["amber-dial-marks"]["plugin"]["permissions"], ["read_chapters"])
+        # A missing optional translation provider does not fail static validation.
+        cinema = reports["deep-cinema"]["derived_scope"]
+        self.assertTrue(cinema["has_viewport"])
+        self.assertEqual(cinema["slot_accepts"], ["media.tools"])
+        self.assertIn("translate_track", cinema["actions"])
+        self.assertTrue({"media.sources", "source.entries", "item.thumbnail"} <= set(cinema["bindings"]))
+        self.assertIsNone(reports["cinema-ui"]["derived_scope"])
+
+        # Same relative icon path, distinct bytes: packages never share assets by name.
+        self.assertNotEqual((EXAMPLES / "amber-dial/assets/play.svg").read_bytes(),
+                            (EXAMPLES / "deep-cinema/assets/play.svg").read_bytes())
+
+    def test_declarative_examples_pack_with_assets_and_archives_reverify(self):
+        for name in ("amber-dial", "deep-cinema"):
+            with self.subTest(example=name):
+                pkg = _copy_package(EXAMPLES / name, self.root / name)
+                code, out, err = self._run_cli("pack", str(pkg), "--out", str(self.root / f"dist-{name}"))
+                self.assertEqual(code, 0, err)
+                packed = json.loads(out)
+                self.assertEqual(packed["validation"], iris_plugin.VERIFIED)
+                self.assertIn("assets/play.svg", packed["entries"])
+                self.assertNotIn("plugin.wasm", packed["entries"])
+                code, out, err = self._run_cli("check", packed["archive"], "--require-verified")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["validation"], iris_plugin.VERIFIED)
+
+    def test_canonical_validator_and_pack_reject_contract_violations(self):
+        dial, cinema = "amber-dial", "deep-cinema"
+        cases = [
+            ("dangling settings_command_id", dial, "plugin.json",
+             lambda p: _edit_json(p / "plugin.json", lambda m: m.update(settings_command_id="missing_cmd")),
+             {"file": "plugin.json", "field": "settings_command_id"}),
+            ("dangling open_auxiliary target", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "show-lyrics", lambda n: n.update(target="lyrics2")),
+             {"code": "unknown_auxiliary_target", "object_id": "show-lyrics"}),
+            ("dangling pages.start", cinema, "assets/cinema.json",
+             lambda p: _edit_json(p / "assets/cinema.json", lambda d: d.update(start="missing_page")),
+             {"code": "unknown_pages_start", "object_id": "cinema"}),
+            ("two viewports in one layout", cinema, "assets/cinema.json",
+             lambda p: _edit_node(p / "assets/cinema.json", "player",
+                                  lambda n: n["children"].insert(1, {"kind": "viewport", "id": "screen2"})),
+             {"code": "duplicate_viewport", "object_id": "player"}),
+            ("item.name outside list/grid", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "title", lambda n: n.update(bind="item.name")),
+             {"code": "item_binding_outside_template", "object_id": "title"}),
+            ("duplicate interactive id", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "transport", lambda n: n.update(id="position")),
+             {"code": "duplicate_id"}),
+            ("unknown binding", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "title", lambda n: n.update(bind="media.artist")),
+             {"code": "schema", "file": "assets/player.json"}),
+            ("button with seek_absolute", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "transport", lambda n: n.update(action="seek_absolute")),
+             {"code": "button_seek_absolute", "object_id": "transport"}),
+            ("zero arc sweep", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "position", lambda n: n["shape"].update(sweep_deg=0.0)),
+             {"code": "invalid_geometry", "object_id": "position"}),
+            ("non-positive step", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "position", lambda n: n.update(step=0.0)),
+             {"code": "invalid_geometry", "object_id": "position"}),
+            ("unknown view key", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "position", lambda n: n.update(glow=True)),
+             {"file": "assets/player.json", "field": "glow"}),
+            ("unknown manifest key", dial, "plugin.json",
+             lambda p: _edit_json(p / "plugin.json", lambda m: m["workbench"].update(theme="amber")),
+             {"file": "plugin.json", "field": "theme"}),
+            ("missing default locale key", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "transport",
+                                  lambda n: n.update(label={"message_key": "dial.missing"})),
+             {"code": "missing_locale_key", "object_id": "transport"}),
+            ("unsafe svg icon", dial, "assets/play.svg",
+             lambda p: (p / "assets/play.svg").write_text(
+                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><script>x()</script></svg>'),
+             {"code": "unsafe_svg", "file": "assets/play.svg"}),
+        ]
+        for label, base, culprit, mutate, expected in cases:
+            with self.subTest(case=label):
+                pkg = _copy_package(EXAMPLES / base, self.root / re.sub(r"\W+", "-", label))
+                mutate(pkg)
+                validation = _canonical(pkg)
+                self.assertEqual(validation.status, iris_plugin.REJECTED, label)
+                diagnostics = validation.report["diagnostics"]
+                self.assertTrue(
+                    any(all(d.get(k) == v for k, v in expected.items()) for d in diagnostics),
+                    f"{label}: expected {expected} in {diagnostics}",
+                )
+                for diag in diagnostics:
+                    self.assertEqual(set(diag), {"file", "object_id", "field", "code", "reason", "hint"})
+                    self.assertTrue(diag["reason"] and diag["hint"])
+
+                code, _, err = self._run_cli("pack", str(pkg))
+                self.assertNotEqual(code, 0, label)
+                self.assertIn(culprit, err, label)
+                for key, value in expected.items():
+                    if key != "code":
+                        self.assertIn(value, err, label)
+                self.assertFalse((pkg / "dist").exists(), f"{label}: rejected package must not be written")
+
+        # The dangling settings command is reported by the CLI `check` with file + field.
+        pkg = _copy_package(EXAMPLES / dial, self.root / "check-settings")
+        _edit_json(pkg / "plugin.json", lambda m: m.update(settings_command_id="missing_cmd"))
+        code, out, err = self._run_cli("check", str(pkg))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["validation"], iris_plugin.REJECTED)
+        self.assertRegex(err, r"plugin\.json \[example\.amber-dial\] settings_command_id: invalid settings command")
+
+    def test_workbench_template_init_check_pack_end_to_end(self):
+        proj = self.root / "wb"
+        with patch.object(iris_plugin, "_scaffold_sdk", side_effect=AssertionError("no SDK for workbench")):
+            code, out, err = self._run_cli("init", str(proj), "--id", "vendor.dial", "--name", "Dial",
+                                           "--template", "workbench", "--version", "0.2.0")
+        self.assertEqual(code, 0, err)
+        self.assertIn("vendor.dial", out)
+        self.assertFalse((proj / "Cargo.toml").exists())
+        self.assertFalse((proj / "vendor").exists())
+        manifest = json.loads((proj / "plugin.json").read_text(encoding="utf-8"))
+        self.assertIsNone(manifest["entry"])
+        self.assertEqual(manifest["permissions"], [])
+        self.assertEqual(manifest["api_version"], iris_plugin.PLUGIN_API_VERSION)
+        self.assertEqual(manifest["workbench"]["view"], "assets/player.json")
+        workflow = (proj / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("rustup", workflow)
+
+        code, out, err = self._run_cli("check", str(proj), "--require-verified")
+        self.assertEqual(code, 0, err)
+        checked = json.loads(out)
+        self.assertEqual(checked["validation"], iris_plugin.VERIFIED)
+        self.assertTrue(checked["report"]["derived_scope"]["has_viewport"])
+
+        archives = []
+        for run in ("a", "b"):
+            code, out, err = self._run_cli("pack", str(proj), "--out", str(self.root / f"wb-{run}"))
+            self.assertEqual(code, 0, err)
+            packed = json.loads(out)
+            self.assertEqual(packed["validation"], iris_plugin.VERIFIED)
+            self.assertEqual(packed["entries"], ["assets/locales/en.json", "assets/locales/zh-Hans.json",
+                                                 "assets/play.svg", "assets/player.json", "plugin.json"])
+            archives.append(Path(packed["archive"]).read_bytes())
+        self.assertEqual(archives[0], archives[1])
+        code, _, err = self._run_cli("check", str(self.root / "wb-a/vendor.dial-v0.2.0.irisplugin"))
+        self.assertEqual(code, 0, err)
+
+    def test_unverified_is_explicit_when_validation_is_disabled_or_unavailable(self):
+        pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "dial")
+        code, out, err = self._run_cli("check", str(pkg), "--no-verify")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["validation"], iris_plugin.UNVERIFIED)
+        self.assertIn("UNVERIFIED", err)
+        code, _, err = self._run_cli("check", str(pkg), "--no-verify", "--require-verified")
+        self.assertEqual(code, 1)
+        self.assertIn("UNVERIFIED", err)
+        code, out, err = self._run_cli("pack", str(pkg), "--no-verify", "--out", str(self.root / "dist"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["validation"], iris_plugin.UNVERIFIED)
+        code, _, err = self._run_cli("pack", str(pkg), "--no-verify", "--require-verified",
+                                     "--out", str(self.root / "dist-required"))
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.root / "dist-required").exists())
+
+        with patch.object(iris_plugin, "ROOT", self.root / "not-a-checkout"), \
+                patch.dict(iris_plugin._CHECKOUT_VALIDATOR, clear=True), \
+                patch.dict(os.environ, {"IRIS_PLUGIN_VALIDATOR": ""}):
+            code, out, err = self._run_cli("check", str(pkg))
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["validation"], iris_plugin.UNVERIFIED)
+        self.assertIsNone(result["report"])
+        self.assertIn("not inside an Iris checkout", result["reason"])
+
+    @unittest.skipIf(os.name == "nt", "shebang-based fake validator executables")
+    def test_explicit_validator_and_iris_check_archive_entry_points(self):
+        pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "dial")
+        fake = self.root / "fake-validator"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "assert sys.argv[1] == '--dir'\n"
+            "print(json.dumps({'ok': False, 'api_version': '0.0.3', 'diagnostics': [{'file': 'plugin.json',"
+            " 'object_id': None, 'field': 'name', 'code': 'fake', 'reason': 'fake rejection', 'hint': 'h'}]}))\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        code, out, err = self._run_cli("check", str(pkg), "--validator", str(fake))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["validator"], str(fake))
+        self.assertIn("fake rejection", err)
+
+        fake_iris = self.root / "iris"
+        fake_iris.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys, zipfile\n"
+            "assert sys.argv[1] == '--check-plugin-archive'\n"
+            "names = zipfile.ZipFile(sys.argv[2]).namelist()\n"
+            "assert 'plugin.json' in names and 'assets/player.json' in names, names\n"
+            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            encoding="utf-8",
+        )
+        fake_iris.chmod(0o755)
+        code, out, err = self._run_cli("check", str(pkg), "--iris-bin", str(fake_iris))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["validation"], iris_plugin.VERIFIED)
+
+        broken = self.root / "broken-validator"
+        broken.write_text(f"#!{sys.executable}\nimport sys\nprint('not json')\nsys.exit(0)\n", encoding="utf-8")
+        broken.chmod(0o755)
+        code, _, err = self._run_cli("check", str(pkg), "--validator", str(broken))
+        self.assertEqual(code, 1)
+        self.assertIn("failed", err)
+
+    def test_check_archive_rejects_traversal_symlinks_and_missing_manifest(self):
+        manifest = (EXAMPLES / "amber-dial/plugin.json").read_bytes()
+
+        def make(name, entries):
+            path = self.root / name
+            with zipfile.ZipFile(path, "w") as zf:
+                for entry_name, data, mode in entries:
+                    info = zipfile.ZipInfo(entry_name, (1980, 1, 1, 0, 0, 0))
+                    info.external_attr = mode << 16
+                    zf.writestr(info, data)
+            return path
+
+        regular = stat.S_IFREG | 0o644
+        for name, entries, needle in [
+            ("traversal.irisplugin", [("plugin.json", manifest, regular), ("../evil.txt", b"x", regular)], "evil"),
+            ("symlink.irisplugin", [("plugin.json", manifest, regular),
+                                    ("assets/link.svg", b"/etc/passwd", stat.S_IFLNK | 0o777)], "symlink"),
+            ("stray.irisplugin", [("plugin.json", manifest, regular), ("notes.txt", b"x", regular)], "notes.txt"),
+            ("empty.irisplugin", [("assets/a.txt", b"x", regular)], "plugin.json"),
+        ]:
+            with self.subTest(archive=name):
+                code, _, err = self._run_cli("check", str(make(name, entries)))
+                self.assertNotEqual(code, 0)
+                self.assertIn(needle, err)
+
+    def test_preview_dry_run_isolates_profile_from_daily_environment(self):
+        daily = self.root / "daily"
+        (daily / "plugins-v2").mkdir(parents=True)
+        (daily / "settings.conf").write_text("plugin_developer_mode = false\ntheme_id = graphite\n", encoding="utf-8")
+        (daily / "plugins-v2/installed.json").write_text("{}", encoding="utf-8")
+        (daily / "vault.json").write_text("{\"secret\": \"daily\"}", encoding="utf-8")
+        before = {p: p.read_bytes() for p in daily.rglob("*") if p.is_file()}
+        daily_env = {
+            "IRIS_SETTINGS": str(daily / "settings.conf"),
+            "IRIS_PLUGINS_V2": str(daily / "plugins-v2"),
+            "IRIS_TEST_VAULT": str(daily / "vault.json"),
+            "IRIS_CONTROL": str(daily / "ctl.sock"),
+            "IRIS_BIN": str(self.root / "missing-iris"),
+        }
+        profile = self.root / "preview-profile"
+        with patch.dict(os.environ, daily_env):
+            code, out, err = self._run_cli("preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+                                           "--profile-dir", str(profile))
+            self.assertEqual(code, 0, err)
+            for key, value in daily_env.items():
+                self.assertEqual(os.environ[key], value, "daily environment must stay untouched")
+        plan = json.loads(out)
+        self.assertFalse(plan["launched"])
+        self.assertTrue(plan["offline"])
+        self.assertEqual(plan["validation"], iris_plugin.VERIFIED)
+        resolved = profile.resolve()
+        self.assertEqual(set(plan["env"]), {"IRIS_SETTINGS", "IRIS_PLUGINS_V2", "IRIS_TEST_VAULT", "IRIS_CONTROL"})
+        for key, value in plan["env"].items():
+            self.assertNotEqual(value, daily_env.get(key))
+            if os.name != "nt" or key != "IRIS_CONTROL":
+                self.assertTrue(Path(value).is_relative_to(resolved), f"{key}={value} escapes the profile")
+        settings = (profile / "settings.conf").read_text(encoding="utf-8")
+        self.assertIn("plugin_developer_mode = true", settings)
+        self.assertIn("auto_update = off", settings)
+        dev = Path(plan["dev_dir"])
+        self.assertTrue((dev / "plugin.json").is_file() and (dev / "assets/player.json").is_file())
+        self.assertEqual(plan["control_command"], f"plugin_dev_open {dev}")
+        self.assertEqual(before, {p: p.read_bytes() for p in daily.rglob("*") if p.is_file()})
+
+        env = iris_plugin.preview_environment(resolved, base_env={"PATH": "/bin", "IRIS_FUTURE": "x",
+                                                                  "iris_lower": "y"})
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertNotIn("IRIS_FUTURE", env)
+        self.assertNotIn("iris_lower", env)
+
+        # A real (unmarked, non-empty) directory is never adopted as a preview profile.
+        code, _, err = self._run_cli("preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+                                     "--profile-dir", str(daily))
+        self.assertNotEqual(code, 0)
+        self.assertIn("refusing", err)
+        self.assertEqual(before, {p: p.read_bytes() for p in daily.rglob("*") if p.is_file()})
+        # A previous preview profile (marked) is recycled.
+        code, _, err = self._run_cli("preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+                                     "--profile-dir", str(profile), "--online")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("auto_update", (profile / "settings.conf").read_text(encoding="utf-8"))
+
+    def test_build_example_plugins_packs_assets_deterministically(self):
+        parts = build_examples.collect_assets(EXAMPLES / "amber-dial")
+        self.assertEqual(sorted(parts), sorted([
+            "assets/disc-grooves.svg", "assets/lyrics.json", "assets/locales/en.json",
+            "assets/locales/ja.json", "assets/locales/zh-Hans.json", "assets/play.svg", "assets/player.json",
+        ]))
+        parts["plugin.json"] = b"{}\n"
+        a, b = self.root / "a.irisplugin", self.root / "b.irisplugin"
+        build_examples.write_archive(a, parts)
+        build_examples.write_archive(b, dict(reversed(list(parts.items()))))
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+        with zipfile.ZipFile(a) as zf:
+            self.assertEqual(zf.namelist(), sorted(parts))
+            for info in zf.infolist():
+                self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(info.external_attr, 0o100644 << 16)
+        self.assertEqual(build_examples.collect_assets(EXAMPLES / "cinema-ui"), {})
+        if hasattr(os, "symlink"):
+            pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "linked")
+            try:
+                os.symlink(pkg / "plugin.json", pkg / "assets/link.json")
+            except OSError:
+                return
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                build_examples.collect_assets(pkg)
 
     def test_check_thread_spawns_rejects_std_thread_scope(self):
         rel = Path("crates/iris-core/src/example.rs")
@@ -515,6 +947,286 @@ class IrisPluginCliTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AssertionError, "unregistered OS thread"):
                 check_project.check_thread_spawns(rel, snippet)
+
+    def test_validator_parity_limits_extended_manifest_svg_and_cross_view_regions(self):
+        # 6.1: View & Locale JSON must be capped at 64 KiB (MESSAGE_LIMIT), matching Host.
+        view_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "big-view")
+        big_padding = " " * (iris_plugin.MESSAGE_LIMIT + 16)
+        (view_pkg / "assets/player.json").write_text(
+            big_padding + (view_pkg / "assets/player.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        res = _canonical(view_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["file"] == "assets/player.json" and d["code"] == "too_large"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+
+        locale_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "big-locale")
+        (locale_pkg / "assets/locales/en.json").write_text(
+            big_padding + (locale_pkg / "assets/locales/en.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        res = _canonical(locale_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["file"] == "assets/locales/en.json" and d["code"] == "too_large"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+
+        # 6.2: Extended manifest checks (theme, preset, network, url_patterns, text/bidi controls).
+        extended_cases = [
+            ("bad theme hex color", "cinema-ui", "theme",
+             lambda m: m["theme"].update(accent="not-hex")),
+            ("bad theme inline svg", "cinema-ui", "theme",
+             lambda m: m["theme"].update(icons={"play": '<svg width="2048" height="2048"><path d="M0 0"/></svg>'})),
+            ("bad preset speed", "cinema-ui", "preset",
+             lambda m: m.update(preset={"name": "Bad", "playback": {"speed": 100.0}})),
+            ("bad preset sub_pos", "cinema-ui", "preset",
+             lambda m: m.update(preset={"name": "Bad", "playback": {"sub_pos": 200}})),
+            ("bad network port 0", "cinema-ui", "network",
+             lambda m: m.update(network={"net_hosts": [{"host": "example.com", "schemes": ["https"], "ports": [0]}]})),
+            ("bad network tcp wildcard", "cinema-ui", "network",
+             lambda m: m.update(network={"tcp_targets": [{"host": "*.example.com", "schemes": ["tls"], "ports": [443]}]})),
+            ("bad url pattern", "cinema-ui", "url_patterns",
+             lambda m: m.update(url_patterns=["https://*.com/*"])),
+            ("bidi control in author", "cinema-ui", "author",
+             lambda m: m.update(author="Evil\u202eAuthor")),
+        ]
+        for label, base, expected_field, mutate in extended_cases:
+            with self.subTest(case=label):
+                pkg = _copy_package(EXAMPLES / base, self.root / re.sub(r"\W+", "-", label))
+                _edit_json(pkg / "plugin.json", mutate)
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["file"] == "plugin.json" and d["field"] == expected_field
+                        for d in res.report["diagnostics"]),
+                    f"{label}: expected field {expected_field!r} in {res.report['diagnostics']}",
+                )
+
+        # 6.3: Canonical SVG safety parity (2048px, %, nested <svg>, 100:1 viewBox, closing-tag attrs,
+        # and positive parity on exact 16,384B SVG + trailing newline).
+        svg_bad_cases = [
+            ("2048px svg", '<svg width="2048" height="2048"><rect x="0" y="0" width="10" height="10"/></svg>'),
+            ("percent units svg", '<svg width="100%" height="100%"><rect x="0" y="0" width="10" height="10"/></svg>'),
+            ("nested svg", '<svg viewBox="0 0 24 24"><svg viewBox="0 0 12 12"><path d="M0 0"/></svg></svg>'),
+            ("100:1 viewBox", '<svg viewBox="0 0 100 1"><path d="M0 0"/></svg>'),
+            ("case-mismatched viewbox", '<svg viewbox="0 0 24 24"><path d="M0 0"/></svg>'),
+            ("closing tag attrs", '<svg viewBox="0 0 24 24"><path d="M0 0"></path x="1"></svg>'),
+        ]
+        for label, svg_body in svg_bad_cases:
+            with self.subTest(svg_case=label):
+                pkg = _copy_package(EXAMPLES / "amber-dial", self.root / ("svg-" + re.sub(r"\W+", "-", label)))
+                (pkg / "assets/play.svg").write_text(svg_body, encoding="utf-8")
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["file"] == "assets/play.svg" and d["code"] == "unsafe_svg"
+                        for d in res.report["diagnostics"]),
+                    f"{label}: {res.report['diagnostics']}",
+                )
+
+        exact_svg_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "svg-exact-16k-nl")
+        prefix = '<svg viewBox="0 0 24 24"><path d="'
+        suffix = '"/></svg>'
+        exact_16k_plus_nl = prefix + ("M" * (16384 - len(prefix) - len(suffix))) + suffix + "\n"
+        self.assertEqual(len(exact_16k_plus_nl), 16385)
+        (exact_svg_pkg / "assets/play.svg").write_text(exact_16k_plus_nl, encoding="utf-8")
+        res = _canonical(exact_svg_pkg)
+        self.assertEqual(res.status, iris_plugin.VERIFIED, res.report)
+
+        # 6.5: Cross-view duplicate_region_id rejected by canonical validator & pack.
+        dup_region_pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "dup-region")
+        _edit_json(
+            dup_region_pkg / "assets/lyrics.json",
+            lambda doc: doc["children"].append({"kind": "region", "id": "marks", "fallback": []}),
+        )
+        res = _canonical(dup_region_pkg)
+        self.assertEqual(res.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "duplicate_region_id" and d["file"] == "assets/lyrics.json"
+                for d in res.report["diagnostics"]),
+            res.report,
+        )
+        code, _, err = self._run_cli("pack", str(dup_region_pkg))
+        self.assertNotEqual(code, 0)
+        self.assertIn("duplicate region id", err)
+
+    @unittest.skipIf(os.name == "nt", "shebang-based fake executables")
+    def test_preview_does_not_hijack_iris_bin_as_validator(self):
+        # 6.4: preview --iris-bin is the GUI executable to launch, NEVER invoked as validator.
+        fake_gui = self.root / "fake-iris-gui"
+        fake_gui.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('GUI binary must NOT be invoked as validator\\n')\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        fake_gui.chmod(0o755)
+
+        profile = self.root / "preview-no-hijack"
+        code, out, err = self._run_cli(
+            "preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+            "--profile-dir", str(profile), "--iris-bin", str(fake_gui),
+        )
+        self.assertEqual(code, 0, msg=f"preview failed when --iris-bin passed: {err}")
+        plan = json.loads(out)
+        self.assertEqual(plan["validation"], iris_plugin.VERIFIED)
+        self.assertEqual(plan["command"], [str(fake_gui)])
+        self.assertFalse(plan["launched"])
+
+        # Explicit --validator on preview still overrides the checkout validator.
+        fake_val = self.root / "fake-preview-validator"
+        fake_val.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "assert sys.argv[1] == '--dir'\n"
+            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            encoding="utf-8",
+        )
+        fake_val.chmod(0o755)
+        profile2 = self.root / "preview-explicit-val"
+        code, out, err = self._run_cli(
+            "preview", str(EXAMPLES / "amber-dial"), "--dry-run",
+            "--profile-dir", str(profile2),
+            "--iris-bin", str(fake_gui),
+            "--validator", str(fake_val),
+        )
+        self.assertEqual(code, 0, err)
+        plan2 = json.loads(out)
+        self.assertEqual(plan2["validation"], iris_plugin.VERIFIED)
+        self.assertEqual(plan2["command"], [str(fake_gui)])
+
+    def test_parity_package_paths_entry_budget_zip_dirs_fifo_and_reserved_id(self):
+        # 6.7a: Standalone validate-manifest rejects reserved iris.* ID unless --allow-official.
+        reserved_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "iris-fake")
+        _edit_json(reserved_pkg / "plugin.json", lambda m: m.update(id="iris.fake"))
+        res_denied = _canonical(reserved_pkg)
+        self.assertEqual(res_denied.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "reserved_plugin_id" and d["field"] == "id"
+                for d in res_denied.report["diagnostics"]),
+            res_denied.report,
+        )
+        res_allowed = iris_plugin.run_canonical_validation(
+            reserved_pkg, argparse.Namespace(allow_official=True)
+        )
+        self.assertEqual(res_allowed.status, iris_plugin.VERIFIED, res_allowed.report)
+
+        # 6.7b: Standalone validate-manifest rejects invalid asset names (spaces, trailing dot, CON) & FIFOs.
+        for label, rel_path in [
+            ("space", "assets/bad name.txt"),
+            ("trailing-dot", "assets/bad."),
+            ("windows-reserved", "assets/CON.txt"),
+        ]:
+            with self.subTest(asset_path=label):
+                # Win32 strips trailing dots and treats CON as a device. A ZIP
+                # preserves the exact spelling on every platform.
+                archive = self.root / f"bad-path-{label}.irisplugin"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr("plugin.json", (EXAMPLES / "cinema-ui/plugin.json").read_bytes())
+                    zf.writestr(rel_path, b"x")
+                with self.assertRaisesRegex(ValueError, "invalid archive path"):
+                    iris_plugin.extract_archive_safely(archive, self.root / f"bad-path-out-{label}")
+                if os.name == "nt" and label in ("trailing-dot", "windows-reserved"):
+                    continue
+                pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / f"bad-path-{label}")
+                p = pkg / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x")
+                res = _canonical(pkg)
+                self.assertEqual(res.status, iris_plugin.REJECTED, label)
+                self.assertTrue(
+                    any(d["code"] == "invalid_asset_path" for d in res.report["diagnostics"]),
+                    res.report,
+                )
+
+        if hasattr(os, "mkfifo"):
+            fifo_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "fifo-dev")
+            (fifo_pkg / "assets").mkdir()
+            os.mkfifo(fifo_pkg / "assets/pipe.dat")
+            res = _canonical(fifo_pkg)
+            self.assertEqual(res.status, iris_plugin.REJECTED)
+            self.assertTrue(
+                any(d["code"] == "asset_non_regular" for d in res.report["diagnostics"]),
+                res.report,
+            )
+
+        # 6.7c: Dev-dir ENTRY_LIMIT counts plugin.json + assets/ dir + asset files (1024 exact).
+        budget_pkg = _copy_package(EXAMPLES / "cinema-ui", self.root / "entry-budget")
+        assets = budget_pkg / "assets"
+        assets.mkdir()
+        # plugin.json (1) + assets/ (1) + 1022 files = 1024 -> accepted
+        for i in range(1022):
+            (assets / f"f{i:04d}.txt").write_bytes(b"a")
+        _, parts = iris_plugin.collect_package_parts(budget_pkg, release=True, no_build=True)
+        self.assertEqual(len(parts), 1023)
+        self.assertEqual(_canonical(budget_pkg).status, iris_plugin.VERIFIED)
+        # Adding one more file makes 1025 > ENTRY_LIMIT -> rejected by BOTH iris-plugin.py and validate-manifest!
+        (assets / "f1022.txt").write_bytes(b"a")
+        with self.assertRaisesRegex(ValueError, "ENTRY_LIMIT"):
+            iris_plugin.collect_package_parts(budget_pkg, release=True, no_build=True)
+        res_over = _canonical(budget_pkg)
+        self.assertEqual(res_over.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["code"] == "entry_limit" for d in res_over.report["diagnostics"]),
+            res_over.report,
+        )
+
+        # 6.7d: extract_archive_safely checks ZIP dir collisions, non-zero dir size, and FIFO/socket modes
+        # BEFORE skipping info.is_dir().
+        manifest = (EXAMPLES / "cinema-ui/plugin.json").read_bytes()
+        regular = stat.S_IFREG | 0o644
+        directory = stat.S_IFDIR | 0o755
+        fifo = stat.S_IFIFO | 0o644
+
+        def make_zip(name, entries):
+            path = self.root / name
+            with zipfile.ZipFile(path, "w") as zf:
+                for entry_name, data, mode in entries:
+                    info = zipfile.ZipInfo(entry_name, (1980, 1, 1, 0, 0, 0))
+                    info.external_attr = mode << 16
+                    zf.writestr(info, data)
+            return path
+
+        bad_archives = [
+            ("dir-case-collision.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"", directory),
+              ("assets/SUB/", b"", directory)],
+             "duplicate"),
+            ("dir-file-case-collision.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"", directory),
+              ("assets/SUB", b"x", regular)],
+             "duplicate"),
+            ("dir-nonzero-size.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/sub/", b"payload", directory)],
+             "zero size"),
+            ("fifo-entry.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/pipe.dat", b"", fifo)],
+             "unix file mode"),
+            ("fifo-dir-entry.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/pipe/", b"", fifo)],
+             "unix file mode"),
+            ("dir-mode-on-file.irisplugin",
+             [("plugin.json", manifest, regular),
+              ("assets/fakefile", b"", directory)],
+             "directory unix mode"),
+        ]
+        for archive_name, entries, needle in bad_archives:
+            with self.subTest(archive=archive_name):
+                arc = make_zip(archive_name, entries)
+                with self.assertRaisesRegex(ValueError, needle):
+                    iris_plugin.extract_archive_safely(arc, self.root / ("out-" + archive_name))
 
 
 if __name__ == "__main__":

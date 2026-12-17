@@ -1,4 +1,5 @@
-//! Independent D3D11 device, composed below GPUI on the same HWND.
+//! Independent D3D11 device, composed on a click-through underlay HWND synced
+//! immediately behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP` window.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
@@ -9,12 +10,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{VideoReset, VideoSurfaceBackend};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_core::logging::{self, EventLevel};
 use iris_core::player::{ActiveVideoTrack, VideoRecoveryHandle};
 use iris_mpv::render::{RenderContext, RenderHandle};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HMODULE, HWND, RECT},
     Graphics::{
@@ -72,6 +72,7 @@ pub(super) struct WinVideoSurface {
     photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
+    underlay: Option<crate::platform::WinVideoUnderlay>,
     scale: Cell<f64>,
     last_monitor_check: Instant,
 }
@@ -82,17 +83,16 @@ impl VideoSurfaceBackend for WinVideoSurface {
         mpv: RenderHandle,
         recovery: VideoRecoveryHandle,
     ) -> Result<(Self, UnboundedReceiver<VideoReset>)> {
-        let hwnd = match HasWindowHandle::window_handle(window)
-            .map_err(|e| anyhow!("{e:?}"))?
-            .as_raw()
-        {
-            RawWindowHandle::Win32(h) => h.hwnd.get(),
-            h => return Err(anyhow!("unexpected window handle {h:?}")),
-        };
+        // GPUI 0.3.0 binds `CreateTargetForHwnd(top_hwnd, false)`, so Iris hosts its own
+        // DComp target on an unowned click-through underlay HWND synced behind `top_hwnd`.
+        let underlay = crate::platform::WinVideoUnderlay::create(window)
+            .context("creating Windows video underlay")?;
+        let top_hwnd_raw = underlay.top_hwnd();
+        let video_hwnd_raw = underlay.video_hwnd();
         // SDR output; use the monitor's ICC when one is installed. HDR/EDR is
         // intentionally not inferred from a 10-bit source or an HDR desktop.
         mpv.set_display_color_target("bt.709", "srgb")?;
-        let initial_monitor = monitor_of(HWND(hwnd as *mut _));
+        let initial_monitor = monitor_of(HWND(top_hwnd_raw as *mut _));
         let mut profile = DisplayProfile::default();
         profile.refresh(initial_monitor, &mpv);
         let render_mpv = mpv.clone();
@@ -121,9 +121,16 @@ impl VideoSurfaceBackend for WinVideoSurface {
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::VideoSurface, move || {
                 // COM and every D3D/render resource remain on this thread.
                 let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let raw_hwnd = HWND(hwnd as *mut _);
-                let renderer =
-                    unsafe { Renderer::new(raw_hwnd, render_mpv.clone(), callback_wake.clone()) };
+                let top_hwnd = HWND(top_hwnd_raw as *mut _);
+                let video_hwnd = HWND(video_hwnd_raw as *mut _);
+                let renderer = unsafe {
+                    Renderer::new(
+                        top_hwnd,
+                        video_hwnd,
+                        render_mpv.clone(),
+                        callback_wake.clone(),
+                    )
+                };
                 match renderer {
                     Ok(initial_renderer) => {
                         let _ = ready_tx.send(Ok(()));
@@ -166,11 +173,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             if layout.stopped {
                                 break;
                             }
-                            minimized = unsafe { IsIconic(raw_hwnd).as_bool() };
+                            // Check minimized state on GPUI's top-level HWND, never the popup underlay.
+                            minimized = unsafe { IsIconic(top_hwnd).as_bool() };
                             let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
                             if layout.monitor_check != last_check_gen || (due && photo_visible) {
                                 last_check_gen = layout.monitor_check;
-                                let monitor = monitor_of(raw_hwnd);
+                                let monitor = monitor_of(top_hwnd);
                                 if due || monitor != current_monitor {
                                     current_monitor = monitor;
                                     profile.refresh(monitor, &render_mpv);
@@ -229,7 +237,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     );
                                     drop(renderer);
                                     let Some(rebuilt) = rebuild_renderer(
-                                        raw_hwnd,
+                                        top_hwnd,
+                                        video_hwnd,
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -237,7 +246,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     ) else {
                                         break;
                                     };
-                                    current_monitor = monitor_of(raw_hwnd);
+                                    current_monitor = monitor_of(top_hwnd);
                                     profile.queued = None;
                                     profile.refresh(current_monitor, &render_mpv);
                                     checked = Instant::now();
@@ -304,6 +313,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     photos,
                     wake,
                     worker: Some(worker),
+                    underlay: Some(underlay),
                     scale: Cell::new(scale),
                     last_monitor_check: Instant::now(),
                 },
@@ -311,6 +321,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             )),
             Err(e) => {
                 let _ = worker.join();
+                drop(underlay);
                 Err(e)
             }
         }
@@ -341,15 +352,19 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 .is_some_and(|worker| !worker.is_finished())
     }
 
-    fn awaiting_photo_present(&self) -> bool {
-        self.worker
+    fn awaiting_photo_present(&self, generation: u64) -> bool {
+        if self
+            .worker
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-            && self
-                .photos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .awaiting_present
+            .is_none_or(|worker| worker.is_finished())
+        {
+            return false;
+        }
+        let mut photos = self.photos.lock().unwrap_or_else(PoisonError::into_inner);
+        if photos.request_mpv(generation) {
+            self.request_redraw();
+        }
+        photos.awaiting_present
     }
 
     fn request_redraw(&self) {
@@ -411,6 +426,8 @@ impl WinVideoSurface {
                 log::error!("video worker panicked");
             }
         }
+        // Release the underlay HWND strictly AFTER the worker exits and drops its DComp target.
+        self.underlay.take();
     }
 }
 
@@ -475,8 +492,41 @@ fn skip_render_update(render: &RenderContext) -> iris_mpv::Result<bool> {
     Ok(true)
 }
 
+/// Present queues work. DComp can commit the visual while the GPU is still
+/// drawing the first replacement buffer. Drain only this device's rendering
+/// before the desktop flush, once per mpv photo load.
+fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::{Foundation::HANDLE, Graphics::Dxgi::IDXGIDevice2};
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{CreateEventW, WaitForSingleObject},
+    };
+
+    let dxgi: IDXGIDevice2 = device.cast()?;
+    // SAFETY: The worker owns the unnamed event. No layout or request
+    // locks are held while waiting. A device removal also signals the event.
+    unsafe {
+        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let event = OwnedHandle::from_raw_handle(event);
+        dxgi.EnqueueSetEvent(HANDLE(event.as_raw_handle()))?;
+        // Bound worker shutdown on a stalled device. Leave the handoff
+        // pending for normal frame recovery if rendering has not finished.
+        match WaitForSingleObject(event.as_raw_handle(), 2000) {
+            WAIT_OBJECT_0 => device.GetDeviceRemovedReason()?,
+            WAIT_TIMEOUT => anyhow::bail!("photo GPU work timed out"),
+            _ => return Err(std::io::Error::last_os_error().into()),
+        }
+    }
+    Ok(())
+}
+
 fn rebuild_renderer(
-    hwnd: HWND,
+    top_hwnd: HWND,
+    video_hwnd: HWND,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -507,7 +557,7 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe { Renderer::new(hwnd, mpv.clone(), wake.clone()) } {
+        match unsafe { Renderer::new(top_hwnd, video_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -537,6 +587,7 @@ fn monitor_of(hwnd: HWND) -> isize {
 }
 
 struct Renderer {
+    // Top-level GPUI HWND used for client pixel size queries; the DComp target binds to `video_hwnd`.
     hwnd: HWND,
     render: RenderContext,
     swap: IDXGISwapChain1,
@@ -554,10 +605,16 @@ struct Renderer {
     photos: Option<photo::Scene>,
     size: (u32, u32),
     has_frame: bool,
+    visual_attached: bool,
 }
 
 impl Renderer {
-    unsafe fn new(hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
+    unsafe fn new(
+        top_hwnd: HWND,
+        video_hwnd: HWND,
+        mpv: RenderHandle,
+        wake: mpsc::SyncSender<()>,
+    ) -> Result<Self> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
@@ -604,7 +661,7 @@ impl Renderer {
             unsafe { factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)? };
         unsafe { clear_swap_black(&device, &context, &backdrop_swap)? };
         let comp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
-        let target = unsafe { comp.CreateTargetForHwnd(hwnd, false)? };
+        let target = unsafe { comp.CreateTargetForHwnd(video_hwnd, false)? };
         let root_visual = unsafe { comp.CreateVisual()? };
         let backdrop_visual = unsafe { comp.CreateVisual()? };
         let backdrop_scale = unsafe { comp.CreateScaleTransform()? };
@@ -637,7 +694,7 @@ impl Renderer {
             &[("backend", "d3d11")],
         );
         Ok(Self {
-            hwnd,
+            hwnd: top_hwnd,
             render,
             swap,
             comp,
@@ -653,7 +710,36 @@ impl Renderer {
             photos: None,
             size: (1, 1),
             has_frame: false,
+            visual_attached: true,
         })
+    }
+
+    unsafe fn detach_visual(&mut self) -> Result<()> {
+        if self.visual_attached {
+            // SAFETY: Only this render worker owns the DComp device and visual tree.
+            // Detach only `self.visual`, preserving `_backdrop_visual` underneath.
+            unsafe {
+                self._root_visual.RemoveVisual(&self.visual)?;
+                self.visual_attached = false;
+                self.comp.Commit()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn attach_visual(&mut self, commit: bool) -> Result<()> {
+        if !self.visual_attached {
+            // SAFETY: Only this render worker owns the DComp device and visual tree.
+            unsafe {
+                self._root_visual
+                    .AddVisual(&self.visual, true, &self._backdrop_visual)?;
+                self.visual_attached = true;
+                if commit {
+                    self.comp.Commit()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     unsafe fn draw(
@@ -670,6 +756,12 @@ impl Renderer {
             && layout.rect[2] > 0.
             && layout.rect[3] > 0.;
         if !valid_geometry || minimized {
+            if !valid_geometry {
+                // Hide stale video/photo content behind non-player custom workbench
+                // pages while preserving the opaque black `_backdrop_visual`.
+                // SAFETY: Only this render worker owns the DComp visual tree.
+                unsafe { self.detach_visual()? };
+            }
             // Keep the latest image in mpv's current frame and redraw it with
             // the restored geometry even if no new frame arrives.
             self.layout = None;
@@ -684,12 +776,15 @@ impl Renderer {
         let geometry_changed = self
             .layout
             .is_none_or(|prev| prev.rect != layout.rect || prev.scale != layout.scale);
+        let needs_attach = !self.visual_attached;
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        let repaint = new_frame || geometry_changed || (handoff.is_some() && self.has_frame);
-        if !repaint {
-            return Ok(());
+        // The load notification can arrive just after this worker submitted
+        // the new frame. Fence that submission without drawing it a second
+        // time. Minimized and native scenes invalidate layout on their own.
+        if !new_frame && !geometry_changed && !needs_attach {
+            return self.confirm_photo_present(handoff, pending);
         }
         let client_size = client_pixel_size(self.hwnd);
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_size);
@@ -709,7 +804,7 @@ impl Renderer {
             }
             self.size = size;
         }
-        let immediate_present = geometry_changed || size_changed;
+        let immediate_present = geometry_changed || size_changed || needs_attach;
         if new_frame || self.has_frame {
             let texture: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
             unsafe {
@@ -737,10 +832,19 @@ impl Renderer {
             unsafe {
                 self.visual.SetOffsetX2(ox)?;
                 self.visual.SetOffsetY2(oy)?;
+                self.attach_visual(false)?;
                 self.comp.Commit()?;
             }
             self.layout = Some(layout);
         }
+        self.confirm_photo_present(handoff, pending)
+    }
+
+    fn confirm_photo_present(
+        &self,
+        handoff: Option<Arc<[super::PhotoPlane]>>,
+        pending: &Mutex<photo::Requests>,
+    ) -> Result<()> {
         if self.has_frame
             && let Some(request) = handoff
         {
@@ -751,6 +855,7 @@ impl Renderer {
             // all locks, once per photo handoff, never during normal video.
             unsafe {
                 self.comp.WaitForCommitCompletion()?;
+                wait_for_photo_render(&self._device)?;
                 DwmFlush()?;
             }
             pending

@@ -3,7 +3,7 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::Mirror;
-use super::containers::{ColourTag, Header, MAX_EXIF, MAX_ICC, add_mirror};
+use super::containers::{ColourTag, Header, MAX_EXIF, MAX_ICC, ProbeGoal, add_mirror};
 use super::exif;
 use super::icc::{be16, be32};
 
@@ -171,17 +171,26 @@ fn find(atoms: &[Atom], kind: &[u8; 4]) -> Option<Span> {
     atoms.iter().find(|(k, _)| k == kind).map(|(_, span)| *span)
 }
 
-pub(super) fn probe<R: Read + Seek>(
-    r: &mut R,
-    h: &mut Header,
-    orientation_only: bool,
-) -> Option<()> {
+/// A sequence can advertise still-image compatibility as well as avis
+/// or msf1. Require the complete brand list in the buffered prefix.
+pub(super) fn still_avif_brand(prefix: &[u8]) -> bool {
+    if prefix.get(4..12) != Some(b"ftypavif") {
+        return false;
+    }
+    let Some(brands) = prefix.get(16..be32(prefix) as usize) else {
+        return false;
+    };
+    let (brands, tail) = brands.as_chunks::<4>();
+    tail.is_empty() && !brands.is_empty() && !brands.iter().any(|b| matches!(b, b"avis" | b"msf1"))
+}
+
+pub(super) fn probe<R: Read + Seek>(r: &mut R, h: &mut Header, goal: ProbeGoal) -> Option<()> {
     let end = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
     // Do not eagerly preload `meta` here: callers include `probe_remote`'s sparse HTTP
     // Range reader (where preloading unread `meta`/`idat` bytes wastes Range requests)
     // and `probe_bytes`'s in-memory `Cursor`.
-    probe_inner(r, end, h, orientation_only, false)
+    probe_inner(r, end, h, goal, false)
 }
 
 /// Probes local-file HEIF/AVIF starting from offset 0 when the caller already knows
@@ -190,9 +199,9 @@ pub(super) fn probe_with_len<R: Read + Seek>(
     r: &mut R,
     file_len: u64,
     h: &mut Header,
-    orientation_only: bool,
+    goal: ProbeGoal,
 ) -> Option<()> {
-    probe_inner(r, file_len, h, orientation_only, true)
+    probe_inner(r, file_len, h, goal, true)
 }
 
 fn probe_meta(
@@ -200,7 +209,7 @@ fn probe_meta(
     file: Span,
     body: Span,
     h: &mut Header,
-    orientation_only: bool,
+    goal: ProbeGoal,
 ) -> Option<()> {
     let meta = children(r, body.after(4)?);
     let primary = find(&meta, b"pitm").and_then(|span| match span.prefix::<1>(r)?[0] {
@@ -208,15 +217,17 @@ fn probe_meta(
         1 => Some(be32(&span.after(4)?.prefix::<4>(r)?)),
         _ => None,
     });
-    if let Some(iprp) = find(&meta, b"iprp") {
-        properties(r, iprp, primary, h, orientation_only);
+    if goal != ProbeGoal::CaptureTimeOnly
+        && let Some(iprp) = find(&meta, b"iprp")
+    {
+        properties(r, iprp, primary, h, goal == ProbeGoal::OrientationOnly);
     }
-    if !orientation_only
+    if goal != ProbeGoal::OrientationOnly
         && let Some(data) = exif_item(r, file, &meta, primary)
         && let Some(offset) = data.get(..4).map(be32)
         && let Some(tiff) = data.get(4..).and_then(|b| b.get(offset as usize..))
     {
-        exif::tiff(&mut Cursor::new(tiff), h, exif::Mode::Summary);
+        exif::tiff(&mut Cursor::new(tiff), h, goal.exif_mode());
     }
     Some(())
 }
@@ -225,7 +236,7 @@ fn probe_inner<R: Read + Seek>(
     r: &mut R,
     file_len: u64,
     h: &mut Header,
-    orientation_only: bool,
+    goal: ProbeGoal,
     preload_meta: bool,
 ) -> Option<()> {
     let file = Span {
@@ -281,9 +292,9 @@ fn probe_inner<R: Read + Seek>(
                 .unwrap_or(MAX_META_WINDOW)
                 .min(MAX_META_WINDOW);
             let mut wr = WindowReader::from_current(r, body.start, window_cap);
-            return probe_meta(&mut wr, file, body, h, orientation_only);
+            return probe_meta(&mut wr, file, body, h, goal);
         }
-        return probe_meta(r, file, body, h, orientation_only);
+        return probe_meta(r, file, body, h, goal);
     }
     None
 }
@@ -319,6 +330,11 @@ fn properties(
             {
                 for i in indices {
                     if let Some(atom) = i.checked_sub(1).and_then(|i| props.get(i)) {
+                        // A thumbnail can have an AV1 configuration of its own.
+                        // Only trust the explicitly identified primary item.
+                        if !orientation_only && primary.is_some() && &atom.0 == b"av1C" {
+                            h.primary_av1 = matches!(atom.1.prefix::<4>(r), Some([0x81, ..]));
+                        }
                         property(r, *atom, h, true, orientation_only);
                     }
                 }
@@ -681,7 +697,7 @@ mod tests {
             bytes_read: 0,
         };
         let mut h = Header::default();
-        assert!(probe(&mut counting, &mut h, false).is_some());
+        assert!(probe(&mut counting, &mut h, ProbeGoal::Full).is_some());
         assert_eq!(h.size, Some((4000, 3000)));
         assert_eq!(h.rotate_cw, 90);
         assert!(
@@ -694,7 +710,13 @@ mod tests {
         let mut h_local = Header::default();
         let mut local_cursor = Cursor::new(file.as_slice());
         assert!(
-            probe_with_len(&mut local_cursor, file.len() as u64, &mut h_local, false).is_some()
+            probe_with_len(
+                &mut local_cursor,
+                file.len() as u64,
+                &mut h_local,
+                ProbeGoal::Full
+            )
+            .is_some()
         );
         assert_eq!(h_local.size, Some((4000, 3000)));
         assert_eq!(h_local.rotate_cw, 90);

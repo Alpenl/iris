@@ -1,6 +1,7 @@
 //! Single authoritative playback domain state (`PlaybackOrchestrator` / `PlaybackController`),
 //! generation-bound `PendingSubtitles`, GPU reset recovery predicate, and sleep/NowPlaying targets.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,11 +9,14 @@ use anyhow::{Result, anyhow};
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_core::library::{self, Kind};
 use iris_core::locale::UiLocale;
-use iris_core::player::{AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
+use iris_core::player::{
+    AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
+};
 
 use super::ports::{NowPlayingSnapshot, SessionPort};
 use super::shutdown::VideoAttachSlot;
-use super::view::PlaybackView;
+use super::view::{PlaybackView, ReadableSubtitleTrack};
 
 pub const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub const NOW_PLAYING_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -102,6 +106,12 @@ pub const fn should_recover_after_gpu_reset(
     }
 }
 
+/// Pure predicate identifying active timed (`Video` / `Audio`) playback.
+/// Still photos, unloaded/opening media, paused items, and EOF-settled items return `false`.
+pub const fn is_actively_playing(kind: Option<Kind>, state: &PlaybackState) -> bool {
+    matches!(kind, Some(Kind::Video | Kind::Audio)) && state.loaded && !state.paused && !state.ended
+}
+
 /// Pure target-state calculation for the platform display sleep preventer (`IOPMAssertion` / `SetThreadExecutionState`).
 pub const fn should_prevent_display_sleep(kind: Option<Kind>, state: &PlaybackState) -> bool {
     matches!(kind, Some(Kind::Video)) && state.loaded && !state.paused && !state.ended
@@ -159,6 +169,20 @@ pub struct PlaybackOrchestrator<S = Session> {
     /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
     pub(super) frame_step_pending: bool,
     pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
+    pub(super) privacy_mode: bool,
+    pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
+    pub(super) subtitle_revision_seq: u64,
+    pub(super) ownership: SessionOwnership,
+    /// Set when this window yielded timed playback to a sibling (or cancelled an in-flight
+    /// unpause) until mpv acknowledges `SessionEvent::Paused(true)` or this window explicitly
+    /// resumes/starts timed playback. Suppresses stale `Paused(false)` / `Loaded` bounce-backs.
+    pub(super) yielded: bool,
+    /// Load generation of an in-flight timed media prepare/open that was yielded to a sibling
+    /// before playback settled, so completion stays paused without claiming playback.
+    pub(super) yielded_load_generation: Option<u64>,
+    /// Set when an explicit unpause was sent while `state.paused || state.ended || yielded`
+    /// remained true asynchronously, so a sibling yield before mpv's ack still sends `SetPaused(true)`.
+    pub(super) unpause_pending: bool,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -218,7 +242,72 @@ impl<S> PlaybackOrchestrator<S> {
             scrub_seek_pending: false,
             frame_step_pending: false,
             folder_playback: None,
+            privacy_mode: false,
+            subtitle_track_revisions: BTreeMap::new(),
+            subtitle_revision_seq: 1,
+            ownership: SessionOwnership::new(),
+            yielded: false,
+            yielded_load_generation: None,
+            unpause_pending: false,
         }
+    }
+
+    pub fn set_privacy_mode(&mut self, enabled: bool) {
+        self.privacy_mode = enabled;
+    }
+
+    pub const fn privacy_mode(&self) -> bool {
+        self.privacy_mode
+    }
+
+    pub fn ownership(&self) -> &SessionOwnership {
+        &self.ownership
+    }
+
+    pub fn ownership_mut(&mut self) -> &mut SessionOwnership {
+        &mut self.ownership
+    }
+
+    pub fn is_speed_owned_by_automation(&self) -> bool {
+        self.ownership.is_speed_owned_by_automation()
+    }
+
+    pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
+        self.ownership.record_user_change(key);
+    }
+
+    pub fn record_preset_ownership(&mut self, key: ControlledStateKey) {
+        self.ownership.record_preset_change(key);
+    }
+
+    pub fn resolve_automation_conflict(
+        &mut self,
+        key: ControlledStateKey,
+        chosen_owner: AutomationOwner,
+    ) {
+        self.ownership.resolve_conflict(key, chosen_owner);
+    }
+
+    pub fn release_automation_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
+        self.ownership.release_owner(plugin_id)
+    }
+
+    pub fn subtitle_track_revision(&self, track_id: i64) -> u64 {
+        self.subtitle_track_revisions
+            .get(&track_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
+    pub fn bump_subtitle_track_revision(&mut self, track_id: i64) -> u64 {
+        self.subtitle_revision_seq = self.subtitle_revision_seq.saturating_add(1).max(2);
+        let next = self.subtitle_revision_seq;
+        self.subtitle_track_revisions.insert(track_id, next);
+        next
+    }
+
+    pub(crate) fn session_and_ownership_mut(&mut self) -> (&mut S, &mut SessionOwnership) {
+        (&mut self.session, &mut self.ownership)
     }
 
     pub fn set_locale(&mut self, locale: UiLocale) {
@@ -280,12 +369,61 @@ impl<S> PlaybackOrchestrator<S> {
     pub fn cached_stats(&self) -> Option<&MediaStats> {
         self.cached_stats.as_ref()
     }
+
+    pub(crate) fn clear_playback_claim(&mut self) {
+        self.yielded = false;
+        self.yielded_load_generation = None;
+        self.unpause_pending = false;
+    }
+
+    pub(super) const fn is_yielded(&self) -> bool {
+        self.yielded
+            || match self.yielded_load_generation {
+                Some(generation) => generation == self.load_generation,
+                None => false,
+            }
+    }
 }
 
 impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Read-only, non-blocking view of the session for renderers.
     pub fn view(&self) -> PlaybackView<'_, S> {
-        PlaybackView::new(&self.session, self.locale)
+        self.view_with_privacy(self.privacy_mode)
+    }
+
+    /// Read-only, non-blocking view of the session with explicit privacy redaction override.
+    pub fn view_with_privacy(&self, privacy_mode: bool) -> PlaybackView<'_, S> {
+        PlaybackView::new(
+            &self.session,
+            self.locale,
+            privacy_mode,
+            &self.subtitle_track_revisions,
+        )
+    }
+
+    /// Lists all text-based subtitle tracks along with their current per-track `content_revision`.
+    pub fn readable_subtitle_tracks(&self) -> Vec<ReadableSubtitleTrack> {
+        self.view().readable_subtitle_tracks()
+    }
+
+    /// Bumps `content_revision` for every subtitle track currently present in the session
+    /// (called on media open and subtitle track updates) and returns `(track_id, revision)` pairs.
+    pub fn bump_all_subtitle_track_revisions(&mut self, clear_prior: bool) -> Vec<(i64, u64)> {
+        if clear_prior {
+            self.subtitle_track_revisions.clear();
+        }
+        let ids: Vec<i64> = self
+            .session
+            .tracks_of(TrackKind::Sub)
+            .into_iter()
+            .map(|tr| tr.id)
+            .collect();
+        let mut updated = Vec::with_capacity(ids.len());
+        for id in ids {
+            let rev = self.bump_subtitle_track_revision(id);
+            updated.push((id, rev));
+        }
+        updated
     }
 
     /// Only repeated local photo turns contend with an earlier still decode.
@@ -304,6 +442,35 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Target state for the platform display sleep preventer.
     pub fn should_prevent_sleep(&self) -> bool {
         should_prevent_display_sleep(self.session.kind(), self.session.state())
+    }
+
+    /// Returns `true` when this orchestrator is actively playing timed (`Video` / `Audio`) media.
+    pub fn is_actively_playing(&self) -> bool {
+        is_actively_playing(self.session.kind(), self.session.state())
+    }
+
+    pub(super) fn is_timed_media(&self) -> bool {
+        matches!(self.session.kind(), Some(Kind::Video | Kind::Audio)) && !self.session.is_failed()
+    }
+
+    /// Returns `true` right after a media open commits iff this window opened timed (`Video` /
+    /// `Audio`) media unpaused and was not yielded to a sibling while preparing.
+    pub fn should_claim_playback_after_open(&self, media_load_pending: bool) -> bool {
+        if media_load_pending || !self.is_timed_media() || self.is_yielded() {
+            return false;
+        }
+        let st = self.session.state();
+        !st.paused && !st.ended
+    }
+
+    /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
+    /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
+    pub fn holds_active_playback_claim(&self) -> bool {
+        if !self.is_timed_media() || self.is_yielded() {
+            return false;
+        }
+        let st = self.session.state();
+        (!st.paused && !st.ended) || self.unpause_pending
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).

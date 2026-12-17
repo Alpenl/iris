@@ -116,7 +116,8 @@ impl Review {
         } else {
             Provenance::User
         };
-        let package = Package::from_zip(&bytes, provenance).map_err(|err| (err, None))?;
+        let package = Package::from_zip_detailed(&bytes, provenance)
+            .map_err(|err| (err.code, err.format_summary()))?;
         check_manifest_api_compat(&package.manifest)?;
         let module = package
             .wasm()
@@ -195,12 +196,16 @@ impl Review {
         } else {
             Provenance::User
         };
+        let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+            self.manifest.subtitle_transfer.as_ref(),
+        )?;
         installer.install_from(
             &self.bytes,
             Approval {
                 digest: self.digest,
                 grants,
                 network: self.manifest.network,
+                subtitle_transfer,
                 previous,
             },
             provenance,

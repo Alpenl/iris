@@ -52,17 +52,37 @@ impl TrackState {
     }
 }
 
-fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
-    let raw = mpv.get_property_string("track-list").ok()?;
+fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
+    let Ok(raw) = mpv.get_property_string("track-list") else {
+        return Vec::new();
+    };
     if raw.len() > 1 << 20 {
-        return None;
+        return Vec::new();
     }
-    let values: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-    values.iter().take(1024).find(|v| {
-        v["external-filename"].as_str() == Some(track.url())
-            && v["type"].as_str() == Some(if track.is_audio() { "audio" } else { "sub" })
-    })?["id"]
-        .as_i64()
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return Vec::new();
+    };
+    values
+        .iter()
+        .take(1024)
+        .filter_map(|v| {
+            let url = v["external-filename"].as_str()?.to_owned();
+            let is_audio = match v["type"].as_str()? {
+                "audio" => true,
+                "sub" => false,
+                _ => return None,
+            };
+            let id = v["id"].as_i64()?;
+            Some((url, is_audio, id))
+        })
+        .collect()
+}
+
+fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
+    parse_native_tracks(mpv)
+        .into_iter()
+        .find(|(url, is_audio, _)| *is_audio == track.is_audio() && url == track.url())
+        .map(|(_, _, id)| id)
 }
 
 impl TrackState {
@@ -317,12 +337,92 @@ impl TrackState {
         self.pending.clear();
         self.retired.clear();
     }
+    pub fn reconcile_after_overflow(&mut self, mpv: &Mpv, current_entry: Option<i64>) {
+        let old_pending = std::mem::take(&mut self.pending);
+        let native_tracks = if current_entry.is_some()
+            && old_pending
+                .values()
+                .any(|p| matches!(p, Pending::Add { .. }))
+        {
+            parse_native_tracks(mpv)
+        } else {
+            Vec::new()
+        };
+        let is_present = |track: &dyn ExternalTrack| -> bool {
+            native_tracks
+                .iter()
+                .any(|(url, is_audio, _)| *is_audio == track.is_audio() && url == track.url())
+        };
+        let mut had_stop = false;
+        let mut unwanted_present: Vec<Arc<dyn ExternalTrack>> = Vec::new();
+
+        for (_, pending) in old_pending {
+            match pending {
+                Pending::Add {
+                    track,
+                    entry_id,
+                    wanted,
+                    stopping,
+                } => {
+                    let same_entry = current_entry.is_some() && entry_id == current_entry;
+                    if !stopping
+                        && wanted
+                        && same_entry
+                        && track.is_live()
+                        && is_present(track.as_ref())
+                    {
+                        let key = (track.owner().to_string(), track.id().to_string());
+                        if let Some(old) = self.active.insert(key, Arc::clone(&track)) {
+                            if old.url() == track.url() {
+                                self.retired.push(old);
+                            } else {
+                                unwanted_present.push(old);
+                            }
+                        }
+                    } else if same_entry && is_present(track.as_ref()) {
+                        unwanted_present.push(track);
+                    } else {
+                        self.retired.push(track);
+                    }
+                }
+                Pending::Remove { track, .. } => {
+                    self.retired.push(track);
+                }
+                Pending::Stop => {
+                    had_stop = true;
+                }
+            }
+        }
+
+        for track in unwanted_present {
+            let url_in_use = self.active.values().any(|t| t.url() == track.url());
+            if url_in_use {
+                self.retired.push(track);
+            } else {
+                let hold = track.clone();
+                if let Err(err) = self.remove(mpv, track) {
+                    self.retired.push(hold);
+                    log::warn!("removing stale track after overflow failed: {err}");
+                }
+            }
+        }
+
+        if (had_stop || current_entry.is_none())
+            && !self.retired.is_empty()
+            && let Ok(barrier) = self.receipts.next()
+            && mpv.command_with_reply(barrier, &["ignore"]).is_ok()
+        {
+            self.track_stop(barrier);
+        }
+    }
 }
 
 impl Session {
     pub fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> Result<()> {
         ensure!(
-            self.machine.state.loaded && track.is_live(),
+            matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
+                && self.machine.state.loaded
+                && track.is_live(),
             "attachment has no live media"
         );
         ensure!(
@@ -437,7 +537,11 @@ impl Session {
     }
 
     pub fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> Result<()> {
-        ensure!(self.machine.state.loaded, "invalid timeline");
+        ensure!(
+            matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
+                && self.machine.state.loaded,
+            "invalid timeline"
+        );
         validate_plugin_chapters(chapters)?;
         self.enhancements.timeline_owner = Some(owner);
         self.machine.state.chapters = chapters.to_vec();
@@ -457,20 +561,31 @@ impl Session {
         }
     }
 
-    pub(super) fn plugin_chapter_seek(&self, command: &Command) -> Option<f64> {
+    /// Resolves a chapter navigation command when a plugin owns the timeline.
+    ///
+    /// Returns `None` when no plugin owns the timeline or `command` is not a chapter
+    /// navigation command. Returns `Some(Some(time))` to seek to a valid chapter, or
+    /// `Some(None)` to consume an out-of-bounds / pre-chapter-0 command as a no-op.
+    pub(super) fn plugin_chapter_seek(&self, command: &Command) -> Option<Option<f64>> {
         self.enhancements.timeline_owner.as_ref()?;
-        let index = match command {
-            Command::SelectChapter(index) => *index,
-            Command::NextChapter => (self.machine.state.current_chapter + 1).max(0) as usize,
-            Command::PrevChapter => (self.machine.state.current_chapter - 1).max(0) as usize,
+        let target_index: Option<usize> = match command {
+            Command::SelectChapter(index) => Some(*index),
+            Command::NextChapter => {
+                usize::try_from(self.machine.state.current_chapter.saturating_add(1)).ok()
+            }
+            Command::PrevChapter => {
+                if self.machine.state.current_chapter < 0 {
+                    None
+                } else {
+                    Some(self.machine.state.current_chapter.saturating_sub(1) as usize)
+                }
+            }
             _ => return None,
         };
         Some(
-            self.machine
-                .state
-                .chapters
-                .get(index)
-                .map_or(self.machine.state.time_pos, |c| c.time),
+            target_index
+                .and_then(|index| self.machine.state.chapters.get(index))
+                .map(|c| c.time),
         )
     }
 }
@@ -580,6 +695,241 @@ mod tests {
         });
         assert!(session.enhancements.retired_luts.is_empty());
         assert_eq!(Arc::strong_count(&lut), 1);
+        session.shutdown();
+    }
+
+    struct StubTrack {
+        owner: &'static str,
+        id: &'static str,
+        url: &'static str,
+    }
+
+    impl super::ExternalTrack for StubTrack {
+        fn owner(&self) -> &str {
+            self.owner
+        }
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn label(&self) -> &str {
+            "Stub"
+        }
+        fn lang(&self) -> Option<&str> {
+            None
+        }
+        fn is_audio(&self) -> bool {
+            false
+        }
+        fn url(&self) -> &str {
+            self.url
+        }
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn overflow_reconciles_pending_tracks_and_retired_luts_even_in_idle_and_failed() {
+        use std::time::{Duration, Instant};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+
+        let lut: Arc<dyn MonitorLutFilter> = Arc::new(StubLut);
+        let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
+            owner: "plug",
+            id: "sub1",
+            url: "memory://sub1",
+        });
+
+        // Simulate orphaned CommandReply receipts lost before QueueOverflow while Idle.
+        session
+            .enhancements
+            .retired_luts
+            .push((9001, Arc::clone(&lut)));
+        session.enhancements.tracks.pending.insert(
+            9002,
+            super::Pending::Add {
+                track: Arc::clone(&track),
+                entry_id: Some(42),
+                wanted: true,
+                stopping: true,
+            },
+        );
+        session
+            .enhancements
+            .tracks
+            .pending
+            .insert(9003, super::Pending::Stop);
+        assert!(session.enhancements.tracks.has_pending_adds());
+
+        session.apply(&SessionEvent::QueueOverflow);
+
+        // Pending::Add must be cleared immediately so deferred local subtitles are never trapped.
+        assert!(!session.enhancements.tracks.has_pending_adds());
+        assert_eq!(session.enhancements.retired_luts.len(), 1);
+        assert_ne!(
+            session.enhancements.retired_luts[0].0, 9001,
+            "retired LUT must be folded onto a fresh FIFO barrier receipt"
+        );
+
+        // Wait for real libmpv to deliver the fresh `ignore` barrier CommandReply events.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && (!session.enhancements.retired_luts.is_empty()
+                || session.enhancements.tracks.has_retired_or_pending())
+        {
+            if let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            session.enhancements.retired_luts.is_empty(),
+            "retired LUT barrier never released"
+        );
+        assert!(
+            !session.enhancements.tracks.has_retired_or_pending(),
+            "retired track barrier never released"
+        );
+        assert_eq!(Arc::strong_count(&lut), 1);
+        assert_eq!(Arc::strong_count(&track), 1);
+        session.shutdown();
+    }
+
+    #[test]
+    fn position_normalization_native_photo_guards_and_plugin_chapter_seek() {
+        use super::{Chapter, Command};
+        use crate::player::parse_jump_timestamp;
+
+        let mut session = Session::new_headless(true).unwrap();
+
+        // [CORE-27] Negative and non-finite positions normalize to 0.0 so Jump-to-Time works.
+        for bad in [-0.04, -100.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            session.apply(&SessionEvent::Position(bad));
+            assert_eq!(session.state().time_pos, 0.0, "input {bad:?}");
+            assert_eq!(
+                parse_jump_timestamp("01:30", session.state().time_pos, 180.0),
+                Some(90.0)
+            );
+        }
+        session.apply(&SessionEvent::Position(12.5));
+        assert_eq!(session.state().time_pos, 12.5);
+
+        // [CORE-28] NativePhoto must reject plugin tracks and timelines, and stop() clears stale owner/rotation.
+        session.machine.show_native_photo(
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///photo.png".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Photo,
+                photo: None,
+            },
+            (1200, 800),
+        );
+        assert!(session.is_native_photo());
+        assert!(session.state().loaded);
+        let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
+            owner: "plug",
+            id: "sub1",
+            url: "memory://sub1",
+        });
+        assert!(session.attach_plugin_track(track).is_err());
+        assert!(
+            session
+                .set_plugin_timeline(
+                    "plug".into(),
+                    &[Chapter {
+                        title: "Intro".into(),
+                        time: 10.0,
+                    }]
+                )
+                .is_err()
+        );
+        session.enhancements.timeline_owner = Some("stale".into());
+        session.visual.source_rotation = 90;
+        session.stop().unwrap();
+        assert!(session.enhancements.timeline_owner.is_none());
+        assert_eq!(session.visual.source_rotation, 0);
+
+        // [CORE-30] Plugin chapter navigation: PrevChapter before chapter 0 and OOB commands are consumed no-ops.
+        session.machine.begin_load(
+            1,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///video.mp4".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = session.machine.promote_opening_to_loaded();
+        session
+            .set_plugin_timeline(
+                "plug".into(),
+                &[
+                    Chapter {
+                        title: "C1".into(),
+                        time: 10.0,
+                    },
+                    Chapter {
+                        title: "C2".into(),
+                        time: 60.0,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // t=5s -> current_chapter = -1: PrevChapter must NOT jump forward to 10s.
+        session.apply(&SessionEvent::Position(5.0));
+        assert_eq!(session.state().current_chapter, -1);
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::PrevChapter),
+            Some(None)
+        );
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::NextChapter),
+            Some(Some(10.0))
+        );
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::SelectChapter(99)),
+            Some(None)
+        );
+        session.execute(Command::PrevChapter).unwrap();
+        assert_eq!(session.state().time_pos, 5.0);
+
+        // t=65s -> current_chapter = 1: NextChapter past end is a no-op (no self-seek).
+        session.apply(&SessionEvent::Position(65.0));
+        assert_eq!(session.state().current_chapter, 1);
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::NextChapter),
+            Some(None)
+        );
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::PrevChapter),
+            Some(Some(10.0))
+        );
+
+        // Empty plugin chapters consume all chapter commands as no-ops.
+        session.set_plugin_timeline("plug".into(), &[]).unwrap();
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::PrevChapter),
+            Some(None)
+        );
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::NextChapter),
+            Some(None)
+        );
+        assert_eq!(
+            session.plugin_chapter_seek(&Command::SelectChapter(0)),
+            Some(None)
+        );
         session.shutdown();
     }
 }

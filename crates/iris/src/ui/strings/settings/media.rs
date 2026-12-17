@@ -26,12 +26,11 @@ pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) ->
     }
 }
 
-pub(in crate::ui) const fn video_playback_section(loc: UiLocale) -> &'static str {
-    loc.pick("播放行为", "Playback")
-}
-
-pub(in crate::ui) const fn folder_skip_title(loc: UiLocale) -> &'static str {
-    loc.pick("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder")
+l10n! {
+    pub(in crate::ui), {
+        video_playback_section => ("播放行为", "Playback");
+        folder_skip_title => ("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder");
+    }
 }
 
 pub(in crate::ui) fn folder_skip_value(loc: UiLocale, seconds: u16) -> String {
@@ -53,18 +52,11 @@ pub(in crate::ui) const fn folder_skip_unavailable(loc: UiLocale, private: bool)
     }
 }
 
-pub(in crate::ui) const fn folder_skip_blocked(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "无法读取此设置，已保留原文件。",
-        "Could not read these settings. The original file is unchanged.",
-    )
-}
-
-pub(in crate::ui) const fn folder_skip_save_failed(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "未能保存，请检查当前文件夹和设置文件。",
-        "Could not save. Check the current folder and settings file.",
-    )
+l10n! {
+    pub(in crate::ui), {
+        folder_skip_blocked => ("无法读取此设置，已保留原文件。", "Could not read these settings. The original file is unchanged.");
+        folder_skip_save_failed => ("未能保存，请检查当前文件夹和设置文件。", "Could not save. Check the current folder and settings file.");
+    }
 }
 
 pub(in crate::ui) const fn folder_skip_copy(
@@ -90,12 +82,11 @@ pub(in crate::ui) const fn folder_skip_copy(
     }
 }
 
-pub(in crate::ui) const fn video_decoding_section(loc: UiLocale) -> &'static str {
-    loc.pick("解码与画面", "Decoding")
-}
-
-pub(in crate::ui) const fn video_screenshots_section(loc: UiLocale) -> &'static str {
-    loc.pick("截图", "Screenshots")
+l10n! {
+    pub(in crate::ui), {
+        video_decoding_section => ("解码与画面", "Decoding");
+        video_screenshots_section => ("截图", "Screenshots");
+    }
 }
 
 pub(in crate::ui) const fn mouse_action_options(loc: UiLocale) -> [(&'static str, MouseAction); 7] {
@@ -401,34 +392,18 @@ pub(in crate::ui) const fn screenshot_format_copy(loc: UiLocale) -> (&'static st
     )
 }
 
-pub(in crate::ui) const fn screenshot_dir_title(loc: UiLocale) -> &'static str {
-    loc.pick("截图保存目录", "Screenshot Folder")
-}
+l10n! {
+    pub(in crate::ui), {
+        screenshot_dir_title => ("截图保存目录", "Screenshot Folder");
+        choose_folder_btn => ("选择目录", "Choose Folder");
+        shot_dir_reset_toast => ("已恢复默认截图目录", "Restored default screenshot folder");
 
-pub(in crate::ui) const fn choose_folder_btn(loc: UiLocale) -> &'static str {
-    loc.pick("选择目录", "Choose Folder")
-}
-
-pub(in crate::ui) const fn shot_dir_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认截图目录", "Restored default screenshot folder")
-}
-
-// ── Subtitles & Audio tab ─────────────────────────────────────────────────────
-
-pub(in crate::ui) const fn sub_font_applied_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已应用字幕字体", "Applied subtitle font")
-}
-
-pub(in crate::ui) const fn sub_style_section_label(loc: UiLocale) -> &'static str {
-    loc.pick("字幕样式", "Subtitle Styling")
-}
-
-pub(in crate::ui) const fn reset_sub_style_all_btn(loc: UiLocale) -> &'static str {
-    loc.pick("重置全部样式", "Reset All Styles")
-}
-
-pub(in crate::ui) const fn sub_style_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认字幕样式", "Restored default subtitle styling")
+        // ── Subtitles & Audio tab ─────────────────────────────────────────────────────
+        sub_font_applied_toast => ("已应用字幕字体", "Applied subtitle font");
+        sub_style_section_label => ("字幕样式", "Subtitle Styling");
+        reset_sub_style_all_btn => ("重置全部样式", "Reset All Styles");
+        sub_style_reset_toast => ("已恢复默认字幕样式", "Restored default subtitle styling");
+    }
 }
 
 pub(in crate::ui) const fn sub_font_copy(loc: UiLocale) -> (&'static str, &'static str) {
@@ -441,9 +416,7 @@ pub(in crate::ui) const fn sub_font_copy(loc: UiLocale) -> (&'static str, &'stat
     )
 }
 
-pub(in crate::ui) const fn sub_font_reset_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已恢复默认字幕字体", "Restored default subtitle font")
-}
+l10n!(pub(in crate::ui) sub_font_reset_toast => ("已恢复默认字幕字体", "Restored default subtitle font"););
 
 pub(in crate::ui) const fn sub_font_placeholder(loc: UiLocale) -> &'static str {
     if crate::platform::IS_MACOS {
@@ -508,9 +481,7 @@ pub(in crate::ui) const fn ass_override_options(loc: UiLocale) -> [(&'static str
     ]
 }
 
-pub(in crate::ui) const fn audio_processing_section(loc: UiLocale) -> &'static str {
-    loc.pick("音频处理", "Audio Processing")
-}
+l10n!(pub(in crate::ui) audio_processing_section => ("音频处理", "Audio Processing"););
 
 pub(in crate::ui) const fn audio_channels_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (

@@ -6,11 +6,13 @@ use std::time::Instant;
 
 use iris_api::v2::{Capability, ErrorCode, Id, SourceErrorKind};
 use iris_core::media_uri::MediaUri;
-use iris_plugin_host::SourceError;
+use iris_plugin_host::{PluginStatus, SourceError};
 
 use super::PluginController;
+use super::lifecycle::PendingIntentKind;
 use super::ports::{
-    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort,
+    OpenUrlOutcome, PluginBatchOutcome, PluginContext, PluginPlaybackMutation, PluginSideEffect,
+    SessionPort,
 };
 use super::sources::{
     ActiveSource, PendingBrowseRequest, PendingResolveRequest, PendingSourceErrorTarget,
@@ -27,7 +29,135 @@ pub enum PluginPlaylistStep {
     ReplayCurrent,
 }
 
+struct SourceMeta {
+    plugin_id: String,
+    plugin_name: String,
+    source_id: String,
+    source_name: String,
+    supports_search: bool,
+    auth_command_id: Option<String>,
+}
+
+impl SourceMeta {
+    fn apply_to(self, ps: &mut PluginSourceView) {
+        ps.plugin_name = self.plugin_name;
+        if ps.source_name != self.source_name {
+            if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
+                ps.title = self.source_name.clone();
+            }
+            ps.source_name = self.source_name;
+        }
+        ps.supports_search = self.supports_search;
+        ps.auth_command_id = self.auth_command_id;
+    }
+
+    fn into_loading_view(
+        self,
+        folder_id: Option<String>,
+        remote_search_query: Option<String>,
+    ) -> PluginSourceView {
+        PluginSourceView {
+            plugin_id: self.plugin_id,
+            plugin_name: self.plugin_name,
+            source_id: self.source_id,
+            title: self.source_name.clone(),
+            source_name: self.source_name,
+            supports_search: self.supports_search,
+            auth_command_id: self.auth_command_id,
+            folder_id,
+            parent_id: None,
+            breadcrumbs: Vec::new(),
+            next_page: None,
+            authenticated: true,
+            auth_hint: None,
+            loading: true,
+            error: None,
+            has_loaded: false,
+            stale_listing: false,
+            remote_search_query,
+        }
+    }
+}
+
 impl PluginController {
+    pub(super) fn push_rejected_toast(
+        &self,
+        out: &mut PluginBatchOutcome,
+        zh: &'static str,
+        en: &'static str,
+        error: ErrorCode,
+    ) {
+        out.push_toast(self.format_rejected(zh, en, error), true);
+    }
+
+    fn format_rejected(&self, zh: &'static str, en: &'static str, error: ErrorCode) -> String {
+        let prefix = self.locale.pick(zh, en);
+        format!(
+            "{prefix} · {}",
+            crate::i18n::error_code_label(self.locale, error)
+        )
+    }
+
+    fn prepare_resolve_media<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        out: &mut PluginBatchOutcome,
+    ) -> bool {
+        if self.cancel_resolve_load() {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+        }
+        save_player_progress_sync(
+            ctx.player,
+            ctx.store,
+            ctx.settings.resume_playback,
+            self.stream.scoped_released,
+            ctx.settings.privacy_mode,
+        );
+        let (advanced, adv_out) = self.advance_media(ctx.player);
+        out.merge(adv_out);
+        advanced
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_resolve(
+        &mut self,
+        out: &mut PluginBatchOutcome,
+        plugin_id: &str,
+        source_id: String,
+        entry_id: String,
+        title: Option<String>,
+        req_id: Id,
+        now: Instant,
+    ) {
+        self.browse.pending_resolve = Some(PendingResolveRequest {
+            req_id,
+            deadline: now + SOURCE_TIMEOUT,
+            plugin_id: plugin_id.to_owned(),
+            source_id,
+            entry_id,
+            title,
+        });
+        out.effects.push(PluginSideEffect::MediaResolveStarted);
+        out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
+            plugin_id: plugin_id.to_owned(),
+            request_id: req_id,
+            timeout: SOURCE_TIMEOUT,
+        });
+        out.domain.playback_changed = true;
+    }
+
+    fn can_lazy_wake_media_source(&self, plugin_id: &str) -> bool {
+        self.window.list().iter().any(|info| {
+            info.id == plugin_id
+                && info.enabled
+                && info.has_capability(Capability::MediaSource)
+                && matches!(
+                    info.status,
+                    PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                )
+        })
+    }
+
     /// Offer a settings action only for a known installation problem. A disconnected
     /// host or a plugin still attaching should not send users to reinstall it.
     pub fn source_setup_action(&self, plugin_id: &str) -> Option<&'static str> {
@@ -37,7 +167,12 @@ impl PluginController {
         match self.list().iter().find(|info| info.id == plugin_id) {
             None => Some(self.locale.pick("安装插件", "Install plugin")),
             Some(info) if !info.enabled => Some(self.locale.pick("启用插件", "Enable plugin")),
-            Some(info) if matches!(info.status, iris_plugin_host::PluginStatus::Failed(_)) => {
+            Some(info)
+                if matches!(
+                    info.status,
+                    PluginStatus::Failed(_) | PluginStatus::FaultSuspended
+                ) =>
+            {
                 Some(self.locale.pick("检查插件", "Check plugin"))
             }
             _ => None,
@@ -61,7 +196,7 @@ impl PluginController {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);
                 out.domain.playback_changed = true;
             }
-            PendingSourceErrorTarget::Browse { source_id } => {
+            PendingSourceErrorTarget::Browse { source_id, append } => {
                 self.browse.mark_source_failed(plugin_id, &source_id);
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == plugin_id
@@ -76,6 +211,7 @@ impl PluginController {
                     );
                     ps.stale_listing = has_last_seen;
                     out.domain.catalog_changed = true;
+                    out.domain.catalog_pagination = append;
                 }
             }
         }
@@ -120,12 +256,97 @@ impl PluginController {
         now: Instant,
     ) -> (bool, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
-        let Some((pid, pname, s)) = self
+        if self.safe_mode {
+            out.push_toast(
+                self.locale.pick(
+                    "安全模式下插件数据源不可用",
+                    "Plugin media sources are unavailable in Safe Mode",
+                ),
+                false,
+            );
+            return (false, out);
+        }
+        let media_source = self
             .window
             .media_sources()
             .into_iter()
             .find(|(pid, _, s)| *pid == plugin_id && s.id == source_id)
-        else {
+            .map(|(pid, pname, s)| SourceMeta {
+                plugin_id: pid.to_owned(),
+                plugin_name: pname.to_owned(),
+                source_id: source_id.to_owned(),
+                source_name: s.name.clone(),
+                supports_search: s.supports_search,
+                auth_command_id: s.auth_command_id.clone(),
+            });
+
+        // Clicking a static summary entry (or manifest-declared source) of a Dormant/Loading
+        // plugin wakes it on demand via `activate_plugin` + `ScopedPendingIntent`.
+        let summary_fallback = if media_source.is_none() {
+            self.find_source_summary(plugin_id, source_id)
+                .map(|summary| summary.display_name.clone())
+        } else {
+            None
+        };
+        let needs_lazy_wake = !self.window.is_ready(plugin_id)
+            || (media_source.is_none() && summary_fallback.is_some());
+        if needs_lazy_wake
+            && self.can_lazy_wake_media_source(plugin_id)
+            && (media_source.is_some() || summary_fallback.is_some())
+        {
+            let has_live_descriptor = media_source.is_some();
+            let meta = media_source.unwrap_or_else(|| SourceMeta {
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: self.display_name(plugin_id),
+                source_id: source_id.to_owned(),
+                source_name: summary_fallback.unwrap_or_else(|| source_id.to_owned()),
+                supports_search: false,
+                auth_command_id: None,
+            });
+            let same_location = matches!(
+                &*active_source,
+                ActiveSource::Plugin(ps)
+                    if ps.plugin_id == meta.plugin_id
+                        && ps.source_id == source_id
+                        && ps.folder_id == folder_id
+            );
+            if let Err(error) = self.enqueue_pending_intent_for_plugin(
+                &meta.plugin_id,
+                PendingIntentKind::BrowseSource {
+                    source_id: source_id.to_owned(),
+                    folder_id: folder_id.clone(),
+                    page,
+                    query: query.clone(),
+                },
+                now,
+            ) {
+                self.push_rejected_toast(
+                    &mut out,
+                    "目录请求未能提交",
+                    "Browse request rejected",
+                    error,
+                );
+                return (false, out);
+            }
+            if !same_location {
+                self.retain_only_browse_intent_for(&meta.plugin_id);
+                out.merge(self.browse.close_view(&self.window, active_source));
+            }
+            out.domain.catalog_changed = true;
+            if same_location && let ActiveSource::Plugin(ps) = active_source {
+                if has_live_descriptor {
+                    meta.apply_to(ps);
+                }
+                ps.loading = true;
+                ps.error = None;
+            } else {
+                *active_source =
+                    ActiveSource::Plugin(Box::new(meta.into_loading_view(folder_id, query)));
+            }
+            return (true, out);
+        }
+
+        let Some(meta) = media_source else {
             out.merge(self.cancel_requests_for(active_source, Some(plugin_id), Some(source_id)));
             out.push_toast(
                 self.locale.pick(
@@ -136,13 +357,7 @@ impl PluginController {
             );
             return (false, out);
         };
-        let (pid, pname, sname, supports_search, auth_cmd) = (
-            pid.to_owned(),
-            pname.to_owned(),
-            s.name.clone(),
-            s.supports_search,
-            s.auth_command_id.clone(),
-        );
+        let pid = meta.plugin_id.clone();
         let same_location = matches!(
             &*active_source,
             ActiveSource::Plugin(ps)
@@ -157,7 +372,7 @@ impl PluginController {
         } else {
             (Vec::new(), BTreeMap::new())
         };
-        let query = query.and_then(|q| remote_search_query(supports_search, &q));
+        let query = query.and_then(|q| remote_search_query(meta.supports_search, &q));
         let issued = if append {
             self.browse
                 .view
@@ -168,7 +383,34 @@ impl PluginController {
                     self.window
                         .next_page(&pid, *view, page.as_deref().unwrap_or(""))
                 })
+                .map(|req| (None, req))
         } else {
+            self.window
+                .browse(
+                    &pid,
+                    build_browse_target(
+                        source_id,
+                        folder_id.clone(),
+                        query.clone(),
+                        filters.clone(),
+                    ),
+                )
+                .map(|(view, req)| (Some(view), req))
+        };
+        let (new_view, req_id) = match issued {
+            Ok(pair) => pair,
+            Err(error) => {
+                log::warn!("browse request rejected for {pid}: {error:?}");
+                self.push_rejected_toast(
+                    &mut out,
+                    "目录请求未能提交",
+                    "Browse request rejected",
+                    error,
+                );
+                return (false, out);
+            }
+        };
+        if let Some(view) = new_view {
             let close_out = if same_location {
                 self.browse
                     .close_view_keeping_pages(&self.window, active_source)
@@ -176,36 +418,12 @@ impl PluginController {
                 self.close_browse(active_source)
             };
             out.merge(close_out);
+            self.browse.view = Some((pid.clone(), view));
             self.browse.source_filters = preserved_filters;
-            self.browse.filter_values = filters.clone();
-            self.window
-                .browse(
-                    &pid,
-                    build_browse_target(source_id, folder_id.clone(), query.clone(), filters),
-                )
-                .map(|(view, request)| {
-                    self.browse.view = Some((pid.clone(), view));
-                    request
-                })
-        };
-        let req_id = match issued {
-            Ok(id) => id,
-            Err(error) => {
-                log::warn!("browse request rejected for {pid}: {error:?}");
-                out.domain.catalog_changed = true;
-                let prefix = self
-                    .locale
-                    .pick("目录请求未能提交", "Browse request rejected");
-                out.push_toast(
-                    format!(
-                        "{prefix} · {}",
-                        crate::i18n::error_code_label(self.locale, error)
-                    ),
-                    true,
-                );
-                return (false, out);
-            }
-        };
+            self.browse.filter_values = filters;
+        }
+        out.domain.catalog_changed = true;
+        out.domain.catalog_pagination = append;
         self.browse.cancel_browse(active_source);
         self.browse.pending_browse = Some(PendingBrowseRequest {
             req_id,
@@ -222,41 +440,23 @@ impl PluginController {
         if (append || same_location)
             && let ActiveSource::Plugin(ps) = active_source
         {
+            meta.apply_to(ps);
             ps.loading = true;
             ps.error = None;
             if !append {
                 ps.remote_search_query = query;
             }
         } else {
-            *active_source = ActiveSource::Plugin(Box::new(PluginSourceView {
-                plugin_id: pid,
-                plugin_name: pname,
-                source_id: source_id.to_owned(),
-                source_name: sname.clone(),
-                supports_search,
-                auth_command_id: auth_cmd,
-                folder_id,
-                parent_id: None,
-                title: sname,
-                breadcrumbs: Vec::new(),
-                next_page: None,
-                authenticated: true,
-                auth_hint: None,
-                loading: true,
-                error: None,
-                has_loaded: false,
-                stale_listing: false,
-                remote_search_query: query,
-            }));
+            *active_source =
+                ActiveSource::Plugin(Box::new(meta.into_loading_view(folder_id, query)));
         }
-        out.domain.catalog_changed = true;
         (true, out)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_entry<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         plugin_id: &str,
         source_id: &str,
         entry_id: &str,
@@ -265,47 +465,15 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        let precheck = if !validate_resolve_args(source_id, entry_id, variant.as_deref()) {
-            Err(ErrorCode::InvalidArgument)
-        } else {
-            self.window
-                .precheck_capability(plugin_id, Capability::MediaSource)
-        };
-        if let Err(error) = precheck {
-            if error != ErrorCode::InvalidArgument
-                && let Some(action) = self.source_setup_action(plugin_id)
-            {
-                let name = self.display_name(plugin_id);
-                let settings = self.locale.pick("设置 → 插件", "Settings → Plugins");
-                out.push_toast(format!("{action} · {name} · {settings}"), true);
-                return out;
-            }
-            log::warn!("resolve precheck rejected for {plugin_id}: {error:?}");
-            let prefix = self
-                .locale
-                .pick("解析请求未能提交", "Resolve request rejected");
-            out.push_toast(
-                format!(
-                    "{prefix} · {}",
-                    crate::i18n::error_code_label(self.locale, error)
-                ),
-                true,
+        if !validate_resolve_args(source_id, entry_id, variant.as_deref()) {
+            log::warn!("resolve precheck rejected for {plugin_id}: InvalidArgument");
+            self.push_rejected_toast(
+                &mut out,
+                "解析请求未能提交",
+                "Resolve request rejected",
+                ErrorCode::InvalidArgument,
             );
-            return out;
-        }
-        if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
-        }
-        save_player_progress_sync(
-            ctx.player,
-            ctx.store,
-            ctx.settings.resume_playback,
-            self.stream.scoped_released,
-            ctx.settings.privacy_mode,
-        );
-        let (advanced, adv_out) = self.advance_media(ctx.player);
-        out.merge(adv_out);
-        if !advanced {
             return out;
         }
         let folder_id = match &*ctx.active_source {
@@ -314,39 +482,103 @@ impl PluginController {
             }
             _ => None,
         };
+        if !self.window.is_ready(plugin_id) && self.can_lazy_wake_media_source(plugin_id) {
+            if !self.prepare_resolve_media(&mut ctx, &mut out) {
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                return out;
+            }
+            if let Err(error) = self.enqueue_pending_intent_for_plugin(
+                plugin_id,
+                PendingIntentKind::ResolveEntry {
+                    source_id: source_id.to_owned(),
+                    folder_id,
+                    entry_id: entry_id.to_owned(),
+                    title,
+                    variant,
+                },
+                now,
+            ) {
+                self.push_rejected_toast(
+                    &mut out,
+                    "解析请求未能提交",
+                    "Resolve request rejected",
+                    error,
+                );
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                out.domain.playback_changed = true;
+                return out;
+            }
+            out.effects.push(PluginSideEffect::MediaResolveStarted);
+            out.domain.playback_changed = true;
+            return out;
+        }
+        if let Err(error) = self
+            .window
+            .precheck_capability(plugin_id, Capability::MediaSource)
+        {
+            if let Some(action) = self.source_setup_action(plugin_id) {
+                let name = self.display_name(plugin_id);
+                let settings = self.locale.pick("设置 → 插件", "Settings → Plugins");
+                out.push_toast(format!("{action} · {name} · {settings}"), true);
+            } else {
+                log::warn!("resolve precheck rejected for {plugin_id}: {error:?}");
+                self.push_rejected_toast(
+                    &mut out,
+                    "解析请求未能提交",
+                    "Resolve request rejected",
+                    error,
+                );
+            }
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            return out;
+        }
+        if !self.prepare_resolve_media(&mut ctx, &mut out) {
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            return out;
+        }
+        out.merge(self.dispatch_ready_resolve_entry(
+            plugin_id, source_id, folder_id, entry_id, title, variant, now,
+        ));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_ready_resolve_entry(
+        &mut self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        entry_id: &str,
+        title: Option<String>,
+        variant: Option<String>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
         match self
             .window
             .resolve(plugin_id, source_id, folder_id, entry_id, variant)
         {
             Ok(req_id) => {
-                self.browse.pending_resolve = Some(PendingResolveRequest {
-                    req_id,
-                    deadline: now + SOURCE_TIMEOUT,
-                    plugin_id: plugin_id.to_owned(),
-                    source_id: source_id.to_owned(),
-                    entry_id: entry_id.to_owned(),
+                self.record_pending_resolve(
+                    &mut out,
+                    plugin_id,
+                    source_id.to_owned(),
+                    entry_id.to_owned(),
                     title,
-                });
-                out.effects.push(PluginSideEffect::MediaResolveStarted);
-                out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
-                    plugin_id: plugin_id.to_owned(),
-                    request_id: req_id,
-                    timeout: SOURCE_TIMEOUT,
-                });
-                out.domain.playback_changed = true;
+                    req_id,
+                    now,
+                );
             }
             Err(error) => {
                 log::warn!("resolve request rejected for {plugin_id}: {error:?}");
-                let prefix = self
-                    .locale
-                    .pick("解析请求未能提交", "Resolve request rejected");
-                out.push_toast(
-                    format!(
-                        "{prefix} · {}",
-                        crate::i18n::error_code_label(self.locale, error)
-                    ),
-                    true,
+                self.push_rejected_toast(
+                    &mut out,
+                    "解析请求未能提交",
+                    "Resolve request rejected",
+                    error,
                 );
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                out.domain.playback_changed = true;
             }
         }
         out
@@ -441,17 +673,19 @@ impl PluginController {
             current,
         )?;
         let len = self.stream.playlist.len();
+        let end_of_playlist_outcome = |locale: iris_core::locale::UiLocale| {
+            let mut out = PluginBatchOutcome::default();
+            out.push_toast(
+                locale.pick("已播完插件播放列表", "Reached end of plugin playlist"),
+                false,
+            );
+            Some(PluginPlaylistStep::Outcome(out))
+        };
         if len == 1 {
             return if wrap {
                 Some(PluginPlaylistStep::ReplayCurrent)
             } else {
-                let mut out = PluginBatchOutcome::default();
-                out.push_toast(
-                    self.locale
-                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                    false,
-                );
-                Some(PluginPlaylistStep::Outcome(out))
+                end_of_playlist_outcome(self.locale)
             };
         }
         let target_idx = if shuffle {
@@ -469,13 +703,7 @@ impl PluginController {
             if (0..len as isize).contains(&next_slot) {
                 self.stream.playlist_shuffle_plan[next_slot as usize]
             } else if !wrap {
-                let mut out = PluginBatchOutcome::default();
-                out.push_toast(
-                    self.locale
-                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                    false,
-                );
-                return Some(PluginPlaylistStep::Outcome(out));
+                return end_of_playlist_outcome(self.locale);
             } else {
                 self.stream.playlist_shuffle_seed =
                     self.stream.playlist_shuffle_seed.wrapping_add(1);
@@ -501,13 +729,7 @@ impl PluginController {
         } else {
             let next = index as isize + delta;
             if !wrap && !(0..len as isize).contains(&next) {
-                let mut out = PluginBatchOutcome::default();
-                out.push_toast(
-                    self.locale
-                        .pick("已播完插件播放列表", "Reached end of plugin playlist"),
-                    false,
-                );
-                return Some(PluginPlaylistStep::Outcome(out));
+                return end_of_playlist_outcome(self.locale);
             }
             next.rem_euclid(len as isize) as usize
         };
@@ -528,7 +750,7 @@ impl PluginController {
 
     pub fn open_user_url<P: SessionPort>(
         &mut self,
-        ctx: PluginContext<'_, P>,
+        mut ctx: PluginContext<'_, P>,
         url: &str,
         selected: &str,
         now: Instant,
@@ -546,6 +768,107 @@ impl PluginController {
                 out,
             );
         };
+        if !self.prepare_resolve_media(&mut ctx, &mut out) {
+            return (
+                OpenUrlOutcome::ValidationError(
+                    self.locale
+                        .pick("媒体切换暂未完成", "Media switch incomplete")
+                        .into(),
+                ),
+                out,
+            );
+        }
+        if !self.window.is_ready(&plugin) {
+            if let Err(error) = self.enqueue_pending_intent_for_plugin(
+                &plugin,
+                PendingIntentKind::ResolveUrl { url: parsed_url },
+                now,
+            ) {
+                return (
+                    OpenUrlOutcome::ValidationError(self.format_rejected(
+                        "解析请求未能提交",
+                        "Resolve request rejected",
+                        error,
+                    )),
+                    out,
+                );
+            }
+            out.effects.push(PluginSideEffect::MediaResolveStarted);
+            out.domain.playback_changed = true;
+            return (OpenUrlOutcome::ResolvedByPlugin, out);
+        }
+        match self.dispatch_ready_resolve_url_checked(&plugin, &parsed_url, now) {
+            Ok(dispatch_out) => {
+                out.merge(dispatch_out);
+                (OpenUrlOutcome::ResolvedByPlugin, out)
+            }
+            Err(error) => (
+                OpenUrlOutcome::ValidationError(self.format_rejected(
+                    "解析请求未能提交",
+                    "Resolve request rejected",
+                    error,
+                )),
+                out,
+            ),
+        }
+    }
+
+    pub(super) fn dispatch_ready_resolve_url(
+        &mut self,
+        plugin: &str,
+        parsed_url: &str,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        match self.dispatch_ready_resolve_url_checked(plugin, parsed_url, now) {
+            Ok(out) => out,
+            Err(error) => {
+                let mut out = PluginBatchOutcome::default();
+                self.push_rejected_toast(
+                    &mut out,
+                    "解析请求未能提交",
+                    "Resolve request rejected",
+                    error,
+                );
+                out.effects.push(PluginSideEffect::MediaLoadCancelled);
+                out.domain.playback_changed = true;
+                out
+            }
+        }
+    }
+
+    fn dispatch_ready_resolve_url_checked(
+        &mut self,
+        plugin: &str,
+        parsed_url: &str,
+        now: Instant,
+    ) -> Result<PluginBatchOutcome, ErrorCode> {
+        let mut out = PluginBatchOutcome::default();
+        match self.window.resolve_url(plugin, parsed_url) {
+            Ok(req_id) => {
+                self.record_pending_resolve(
+                    &mut out,
+                    plugin,
+                    String::new(),
+                    String::new(),
+                    None,
+                    req_id,
+                    now,
+                );
+                Ok(out)
+            }
+            Err(error) => {
+                log::warn!("resolve_url failed for {plugin}: {error:?}");
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn stop_active_playback_ref<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
         if self.cancel_resolve_load() {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
@@ -556,51 +879,34 @@ impl PluginController {
             self.stream.scoped_released,
             ctx.settings.privacy_mode,
         );
+        if let Err(err) = ctx.player.stop() {
+            log::warn!("stop playback command failed: {err:#}");
+        }
         let (advanced, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
         if !advanced {
-            return (
-                OpenUrlOutcome::ValidationError(
-                    self.locale
-                        .pick("媒体切换暂未完成", "Media switch incomplete")
-                        .into(),
-                ),
-                out,
-            );
+            self.drop_stale_pending_intents_on_media_change();
+            self.stream.stream_plugin = None;
+            self.stream.active_stream_meta = None;
+            self.stream.clear_playlist();
+            self.stream.clear_resolved_timeline();
+            out.merge(self.reset_timed_overlays());
         }
-        match self.window.resolve_url(&plugin, &parsed_url) {
-            Ok(req_id) => {
-                self.browse.pending_resolve = Some(PendingResolveRequest {
-                    req_id,
-                    deadline: now + SOURCE_TIMEOUT,
-                    plugin_id: plugin.clone(),
-                    source_id: String::new(),
-                    entry_id: String::new(),
-                    title: None,
-                });
-                out.effects.push(PluginSideEffect::MediaResolveStarted);
-                out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
-                    plugin_id: plugin,
-                    request_id: req_id,
-                    timeout: SOURCE_TIMEOUT,
-                });
-                out.domain.playback_changed = true;
-                (OpenUrlOutcome::ResolvedByPlugin, out)
-            }
-            Err(error) => {
-                log::warn!("resolve_url failed for {plugin}: {error:?}");
-                let prefix = self
-                    .locale
-                    .pick("解析请求未能提交", "Resolve request rejected");
-                (
-                    OpenUrlOutcome::ValidationError(format!(
-                        "{prefix} · {}",
-                        crate::i18n::error_code_label(self.locale, error)
-                    )),
-                    out,
-                )
-            }
-        }
+        self.window.clear_active_stream();
+        self.stream.scoped_released = false;
+        self.bind_current_file(ctx.player);
+        out.domain.stream_meta_cleared = true;
+        out.domain.playback_changed = true;
+        out.playback_mutation = Some(PluginPlaybackMutation::Stopped);
+        out.claimed_playback = false;
+        out.effects.push(PluginSideEffect::PlaybackStopped);
+        let closed = self
+            .window
+            .broadcast(&iris_api::v2::HostEvent::MediaClosed {
+                generation: self.window.generation(),
+            });
+        out.merge(self.apply_poll_report_ref(ctx, closed, now));
+        out
     }
 
     pub fn cleanup_playback<P: SessionPort>(
@@ -665,32 +971,7 @@ impl PluginController {
                     .is_some_and(|(cur_sid, _)| cur_sid == target_sid)
         });
         if uri_matches || meta_matches || owner_matches || playlist_matches {
-            save_player_progress_sync(
-                ctx.player,
-                ctx.store,
-                ctx.settings.resume_playback,
-                self.stream.scoped_released,
-                ctx.settings.privacy_mode,
-            );
-            let _ = ctx.player.stop();
-            ctx.player.release_scoped();
-            self.window.clear_active_stream();
-            self.stream.scoped_released = false;
-            self.stream.stream_plugin = None;
-            self.stream.playlist_current = None;
-            self.stream.active_stream_meta = None;
-            self.stream.clear_resolved_timeline();
-            self.clear_last_state_snapshot();
-            out.merge(self.reset_timed_overlays());
-            out.domain.stream_meta_cleared = true;
-            out.domain.playback_changed = true;
-            out.effects.push(PluginSideEffect::PlaybackStopped);
-            let closed = self
-                .window
-                .broadcast(&iris_api::v2::HostEvent::MediaClosed {
-                    generation: self.window.generation(),
-                });
-            out.merge(self.apply_poll_report_ref(ctx, closed, now));
+            out.merge(self.stop_active_playback_ref(ctx, now));
         } else if self.stream.clear_meta_for(pid, sid) {
             out.domain.stream_meta_cleared = true;
         }

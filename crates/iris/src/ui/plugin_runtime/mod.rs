@@ -4,7 +4,7 @@
 
 pub(in crate::ui) mod annotations;
 mod consent;
-pub(in crate::ui) use consent::render_host_consent;
+pub(in crate::ui) use consent::{format_digest_chunks, meta_field, render_host_consent};
 pub(in crate::ui) mod overlay;
 pub(in crate::ui) mod sources;
 mod thumbnails;

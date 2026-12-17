@@ -2,8 +2,10 @@
 //! `WindowSession`, modal submit state, source browse/resolve correlation, stream
 //! playlist & variant metadata, host consent sheets, and enhancement/overlay state.
 
+mod catalog_visits;
 mod commands;
 mod consent;
+mod custom_workbench;
 mod diagnostics;
 mod directory;
 mod dispatch;
@@ -16,18 +18,22 @@ mod presets;
 mod sources;
 mod thumbnails;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
 use iris_api::v2::{
-    Capability, ErrorCode, Generation, Id, WireU64,
+    Capability, ComponentSlotSpec, ErrorCode, Generation, Id, SubtitleTransferSpec, WireU64,
     enhance::{Chapter as ApiChapter, HeatRange, SkipRange},
-    source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceFilter},
+    source::{
+        PlaybackSnapshot, PlaylistEntry, SourceDescriptor, SourceEntry, SourceEntrySummary,
+        SourceFilter,
+    },
 };
 use iris_api::{
-    CommandSpec, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec, StatusBadge,
-    ToolbarButton, UiThemeSpec,
+    CommandSpec, DecorNode, OverlayNode, PluginModal, SidebarPanel, SourceProviderSpec,
+    StatusBadge, ToolbarButton, UiThemeSpec, WorkbenchSpec,
 };
 use iris_core::catalog::{QueueOrder, SidebarMode};
 use iris_core::locale::UiLocale;
@@ -35,13 +41,29 @@ use iris_core::player::AspectMode;
 use iris_core::settings::OnEof;
 use iris_core::store::Store;
 use iris_plugin_host::{
-    OriginSummary, OverlayFrame, PluginHost, PluginInfo, PluginUpdaterHandle, ReviewSummary,
-    WindowSession,
+    BeginSubtitleTranslationParams, OriginSummary, OverlayFrame, PluginHost, PluginInfo,
+    PluginLifecycleSnapshot, PluginUpdaterHandle, ReviewSummary, SafeModeInventory,
+    SubtitleTransferGrant, ValidatedWorkbenchBundle, WindowSession,
 };
 
 pub use crate::i18n::error_code_label;
+pub use catalog_visits::{
+    CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
+    CatalogVisit, CatalogVisitEntry, CatalogVisitManager, InFlightPlayEntry,
+    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PageApplyOutcome, PlayEntryGate,
+    StaleCursorRecoveryAction,
+};
 pub use commands::PluginPlaylistStep;
 pub use consent::REVIEW_EXPIRY;
+pub use custom_workbench::{
+    ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome,
+    DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialAdjustment, DialCancelReason,
+    DialDragState, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome,
+    MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, WorkbenchButtonState, WorkbenchConsentPrompt,
+    WorkbenchDialState, WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason,
+    WorkbenchPageEntry, WorkbenchPageState, build_workbench_consent_prompt,
+    format_workbench_numeric_binding, resolve_workbench_text,
+};
 pub use directory::{
     AuditCapabilityGroup, CapabilityAuditEntry, CapabilityAuditGroup, PluginDirectoryState,
     PluginThemeOption, PluginThemeStatus, capability_audit_groups, filtered_registry_entries,
@@ -53,9 +75,13 @@ pub use iris_api::SourceErrorKind;
 pub use iris_plugin_host::{
     DEFAULT_PLUGIN_REGISTRY_URL, DiagnosticSource, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
     MAX_DIAGNOSTIC_PLUGINS, PluginDiagnosticsSnapshot, PluginLogEntry, PluginRegistry, QuotaItem,
-    RegistryEntry, RegistryKind, SourceError,
+    RegistryEntry, RegistryKind, RuntimeReason, RuntimeState, SafeModePluginRecord, SourceError,
+};
+pub use lifecycle::{
+    MAX_PENDING_INTENTS, PENDING_INTENT_TTL, PendingIntentKind, ScopedPendingIntent,
 };
 pub use modal::{PluginModalState, ViewTimerSlot, run_view_timer};
+pub(crate) use ports::PluginPlaybackMutation;
 pub use ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext, PluginDomainChanges,
     PluginSideEffect, SessionPort,
@@ -67,7 +93,7 @@ pub use sources::{
 };
 pub use thumbnails::{
     MAX_REMOTE_THUMB_CONCURRENT, QUOTA_RETRY_COOLDOWN, StartedThumbnailFetch, ThumbKey,
-    ThumbnailCache,
+    ThumbnailCache, ThumbnailFetchKey,
 };
 
 use consent::HostConsentState;
@@ -130,10 +156,13 @@ pub struct PluginController {
     host: Arc<PluginHost>,
     owns_host: bool,
     owns_github_updater: bool,
+    safe_mode: bool,
     window: WindowSession,
     last_tick: Instant,
-    deferred: Vec<(String, String)>,
+    pending_intents: Vec<ScopedPendingIntent>,
     deferred_preset_activation: Option<String>,
+    subtitle_track_revisions: BTreeMap<i64, u64>,
+    alive_workbench_ids: BTreeSet<Id>,
     browse: BrowseState,
     stream: StreamPlaybackState,
     consent: HostConsentState,
@@ -144,7 +173,11 @@ pub struct PluginController {
     directory: PluginDirectoryState,
     workspace_meta: WorkspaceSnapshotMeta,
     selected_theme_plugin: Option<String>,
-    cached_theme_summary: Option<(Arc<iris_plugin_host::Binding>, ActiveThemeSummary)>,
+    cached_theme_summary: Option<(
+        String,
+        Option<Arc<iris_plugin_host::Binding>>,
+        ActiveThemeSummary,
+    )>,
     cached_state_listener_bindings: Vec<Arc<iris_plugin_host::Binding>>,
     last_state_snapshot: Option<PlaybackSnapshot>,
     last_state_media_uri: Option<iris_core::media_uri::MediaUri>,
@@ -154,22 +187,22 @@ pub struct PluginController {
 }
 
 impl PluginController {
-    /// Opens a window session against an owned `host`, seeding initial theme overrides and deferred commands.
+    /// Opens a window session against an owned `host`, seeding initial theme overrides.
     pub fn open_window(
         host: PluginHost,
         disabled_plugins: &[String],
         theme_id: &str,
-        deferred: Vec<(String, String)>,
         now: Instant,
     ) -> (Self, UnboundedReceiver<()>) {
+        let safe_mode = host.is_safe_mode();
         Self::open_window_inner(
             Arc::new(host),
             true,
-            Arc::new(PluginUpdaterHandle::disabled()),
-            true,
+            (!safe_mode).then(|| Arc::new(PluginUpdaterHandle::disabled())),
+            !safe_mode,
+            safe_mode,
             disabled_plugins,
             theme_id,
-            deferred,
             now,
         )
     }
@@ -178,53 +211,66 @@ impl PluginController {
     /// singleton `Arc<PluginUpdaterHandle>`. Closing this window shuts down only its
     /// [`WindowSession`], leaving the shared `PluginHost` and GitHub updater alive for
     /// sibling windows until app quit.
-    #[allow(clippy::too_many_arguments)]
     pub fn open_shared_window(
         host: Arc<PluginHost>,
         github_updater: Arc<PluginUpdaterHandle>,
         disabled_plugins: &[String],
         theme_id: &str,
-        deferred: Vec<(String, String)>,
         now: Instant,
     ) -> (Self, UnboundedReceiver<()>) {
+        let safe_mode = host.is_safe_mode();
         Self::open_window_inner(
             host,
             false,
-            github_updater,
+            (!safe_mode).then_some(github_updater),
             false,
+            safe_mode,
             disabled_plugins,
             theme_id,
-            deferred,
             now,
         )
+    }
+
+    /// Opens a Safe Mode window session against a Safe Mode [`PluginHost`]:
+    /// skips plugin themes, plugin presets, plugin workbenches, and sets the GitHub
+    /// plugin auto-updater handle to `None` (zero background polling or Wasm execution).
+    pub fn open_safe_mode_window(
+        host: Arc<PluginHost>,
+        now: Instant,
+    ) -> (Self, UnboundedReceiver<()>) {
+        Self::open_window_inner(host, false, None, false, true, &[], "graphite", now)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn open_window_inner(
         host: Arc<PluginHost>,
         owns_host: bool,
-        github_updater: Arc<PluginUpdaterHandle>,
+        github_updater: Option<Arc<PluginUpdaterHandle>>,
         owns_github_updater: bool,
+        safe_mode: bool,
         disabled_plugins: &[String],
         theme_id: &str,
-        deferred: Vec<(String, String)>,
         now: Instant,
     ) -> (Self, UnboundedReceiver<()>) {
-        let (window, wake_rx) = host.open_window(disabled_plugins, theme_id);
+        let effective_theme_id = if safe_mode { "graphite" } else { theme_id };
+        let (window, wake_rx) = host.open_window(disabled_plugins, effective_theme_id);
         let mut modal = PluginModalState::default();
-        if window.active_modal().is_some() {
+        if !safe_mode && window.active_modal().is_some() {
             modal.mark_focus_pending();
         }
         let mut github = GithubPluginOrchestrator::default();
-        github.handle = github_updater;
+        github.handle = if safe_mode { None } else { github_updater };
         let mut ctrl = Self {
             host,
             owns_host,
-            owns_github_updater,
+            owns_github_updater: owns_github_updater && !safe_mode,
+            safe_mode,
             window,
             last_tick: now,
-            deferred,
+            pending_intents: Vec::new(),
             deferred_preset_activation: None,
+            subtitle_track_revisions: BTreeMap::new(),
+            alive_workbench_ids: BTreeSet::new(),
             browse: BrowseState::default(),
             stream: StreamPlaybackState::default(),
             consent: HostConsentState::default(),
@@ -236,10 +282,16 @@ impl PluginController {
             workspace_meta: WorkspaceSnapshotMeta {
                 locale: "zh-hans".into(),
                 theme_mode: "dark".into(),
-                active_theme_id: theme_id.to_owned(),
+                active_theme_id: effective_theme_id.to_owned(),
                 ..WorkspaceSnapshotMeta::default()
             },
-            selected_theme_plugin: theme_id.strip_prefix("plugin:").map(str::to_owned),
+            selected_theme_plugin: (!safe_mode)
+                .then(|| {
+                    effective_theme_id
+                        .strip_prefix("plugin:")
+                        .map(str::to_owned)
+                })
+                .flatten(),
             cached_theme_summary: None,
             cached_state_listener_bindings: Vec::new(),
             last_state_snapshot: None,
@@ -250,6 +302,25 @@ impl PluginController {
         };
         ctrl.refresh_window_slot_cache();
         (ctrl, wake_rx)
+    }
+
+    pub const fn is_safe_mode(&self) -> bool {
+        self.safe_mode
+    }
+
+    /// Reads installed plugin metadata on disk without executing any plugin code.
+    pub fn safe_mode_inventory(&self) -> SafeModeInventory {
+        self.host.read_safe_mode_inventory()
+    }
+
+    /// Uninstalls an installed third-party plugin directly on disk in Safe Mode.
+    pub fn safe_mode_uninstall(&self, plugin_id: &str, delete_data: bool) -> Result<(), ErrorCode> {
+        self.host.safe_mode_uninstall(plugin_id, delete_data)
+    }
+
+    /// Returns atomic plugin lifecycle counters from the underlying [`PluginHost`].
+    pub fn telemetry(&self) -> PluginLifecycleSnapshot {
+        self.host.telemetry()
     }
 
     pub fn set_locale(&mut self, locale: UiLocale) {
@@ -268,8 +339,10 @@ impl PluginController {
     /// and `PluginUpdaterHandle` only when exclusively owned by this controller.
     pub fn shutdown(&self) {
         self.cancel_host_annotations();
-        if self.owns_github_updater {
-            self.github.handle.shutdown();
+        if self.owns_github_updater
+            && let Some(handle) = self.github.handle.as_ref()
+        {
+            handle.shutdown();
         }
         self.window.shutdown();
         if self.owns_host {
@@ -344,13 +417,41 @@ impl PluginController {
             .any(|b| b.is_live())
     }
 
+    fn is_static_theme_plugin_available(&self, plugin_id: &str) -> bool {
+        self.window.list().iter().any(|p| {
+            p.id == plugin_id
+                && p.enabled
+                && matches!(
+                    p.status,
+                    iris_plugin_host::PluginStatus::Dormant
+                        | iris_plugin_host::PluginStatus::Loading
+                        | iris_plugin_host::PluginStatus::Ready
+                )
+                && p.has_ui_theme_grant()
+        })
+    }
+
     pub(crate) fn active_theme_summary(&self) -> Option<&ActiveThemeSummary> {
-        self.cached_theme_summary
-            .as_ref()
-            .and_then(|(b, s)| b.is_live().then_some(s))
+        if self.safe_mode {
+            return None;
+        }
+        let selected = self.selected_theme_plugin.as_deref()?;
+        let (pid, binding, summary) = self.cached_theme_summary.as_ref()?;
+        if pid != selected {
+            return None;
+        }
+        let valid = match binding {
+            Some(b) => b.is_live(),
+            None => self.is_static_theme_plugin_available(pid),
+        };
+        valid.then_some(summary)
     }
 
     pub(super) fn refresh_theme_summary(&mut self) {
+        if self.safe_mode {
+            self.cached_theme_summary = None;
+            return;
+        }
         let active = self
             .selected_theme_plugin
             .as_ref()
@@ -361,15 +462,20 @@ impl PluginController {
     fn refresh_theme_summary_with(&mut self, active: Option<&UiThemeSpec>) {
         self.cached_theme_summary = active.and_then(|t| {
             let pid = self.selected_theme_plugin.as_deref()?;
-            let binding = self
-                .window
-                .list()
-                .iter()
-                .find(|p| p.id == pid)
-                .and_then(|p| p.binding.as_ref())
-                .filter(|b| b.is_live())?
-                .clone();
+            let info = self.window.list().iter().find(|p| {
+                p.id == pid
+                    && p.enabled
+                    && matches!(
+                        p.status,
+                        iris_plugin_host::PluginStatus::Dormant
+                            | iris_plugin_host::PluginStatus::Loading
+                            | iris_plugin_host::PluginStatus::Ready
+                    )
+                    && p.has_ui_theme_grant()
+            })?;
+            let binding = info.binding.as_ref().filter(|b| b.is_live()).cloned();
             Some((
+                pid.to_owned(),
                 binding,
                 ActiveThemeSummary {
                     mode: t.mode,
@@ -406,19 +512,262 @@ impl PluginController {
     }
 
     pub fn source_providers(&self) -> Vec<(String, SourceProviderSpec)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         self.window.source_providers()
     }
 
     pub fn media_sources(&self) -> Vec<(&str, &str, &SourceDescriptor)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         self.window.media_sources()
     }
 
+    /// Returns static source entry summaries published by enabled `MediaSource` plugins
+    /// (including `Dormant` plugins such as WebDAV showing `"家庭 NAS"` without booting Wasm).
+    pub fn source_summaries(&self) -> Vec<(&str, &str, &[SourceEntrySummary])> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        self.window.source_summaries()
+    }
+
+    /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
+    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        self.window.activate_plugin(plugin_id)
+    }
+
+    /// Releases this window's active UI dependency on `plugin_id` so it may transition to `Standby`.
+    pub fn release_plugin_ui(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        self.window.release_plugin_ui(plugin_id)
+    }
+
+    /// Requests a single explicit manual retry for a `FaultSuspended` or auto-paused plugin.
+    pub fn retry_suspended_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        self.window.retry_suspended_plugin(plugin_id)
+    }
+
+    /// Lists enabled plugins declaring a declarative custom workbench.
+    pub fn workbenches(&self) -> Vec<(&str, &str, &WorkbenchSpec)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        self.window.workbenches()
+    }
+
+    /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
+    pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
+        if self.safe_mode {
+            return None;
+        }
+        self.window.workbench_bundle(plugin_id)
+    }
+
+    /// Lists validated component slots contributed by enabled plugins (optionally filtered by `slot_kind`).
+    pub fn component_slots(
+        &self,
+        slot_kind: Option<&str>,
+    ) -> Vec<(&str, &ComponentSlotSpec, Arc<ValidatedWorkbenchBundle>)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        self.window.component_slots(slot_kind)
+    }
+
+    /// Lists enabled plugins authorized for scoped subtitle translation (`SubtitleTranslate`, zero raw net).
+    pub fn subtitle_translators(&self) -> Vec<(&str, &str, &SubtitleTransferSpec)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        self.window.subtitle_translators()
+    }
+
+    /// Content-addressed immutable package asset lookup strictly keyed by
+    /// `(installation_id, content_digest, normalized_path)`.
+    pub fn load_plugin_asset(
+        &self,
+        installation_id: &str,
+        content_digest: [u8; 32],
+        normalized_path: &str,
+    ) -> Option<Arc<[u8]>> {
+        if self.safe_mode {
+            return None;
+        }
+        self.window
+            .load_package_asset(installation_id, content_digest, normalized_path)
+            .or_else(|| {
+                self.host
+                    .load_package_asset(installation_id, content_digest, normalized_path)
+            })
+    }
+
+    /// Allocates and registers a live custom workbench instance identifier on this window.
+    pub fn open_workbench_instance(&mut self) -> Result<Id, ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        let id = self.window.open_workbench_instance()?;
+        self.alive_workbench_ids.insert(id);
+        Ok(id)
+    }
+
+    /// Closes a custom workbench instance, revoking subtitle translation grants and dropping
+    /// pending workbench-scoped intents.
+    pub fn close_workbench_instance(&mut self, workbench_instance_id: Id) {
+        self.alive_workbench_ids.remove(&workbench_instance_id);
+        self.cancel_pending_intents_for_workbench(workbench_instance_id);
+        self.window.close_workbench_instance(workbench_instance_id);
+    }
+
+    /// Updates the current subtitle track revision on `WindowSession`, revoking any grants
+    /// or pending subtitle translation intents bound to older revisions of `track_id`.
+    pub fn set_subtitle_track_revision(&mut self, track_id: i64, revision: u64) {
+        self.subtitle_track_revisions.insert(track_id, revision);
+        self.drop_stale_subtitle_translation_intents(track_id, revision);
+        if !self.safe_mode {
+            self.window.set_subtitle_track_revision(track_id, revision);
+        }
+    }
+
+    /// Explicitly revokes an active subtitle translation grant.
+    pub fn revoke_subtitle_translation(&self, grant_id: Id) -> bool {
+        if self.safe_mode {
+            return false;
+        }
+        self.window.revoke_subtitle_translation(grant_id)
+    }
+
+    /// Starts a scoped, single-use subtitle translation request immediately on `WindowSession`.
+    pub fn begin_subtitle_translation(
+        &mut self,
+        params: BeginSubtitleTranslationParams,
+    ) -> Result<SubtitleTransferGrant, ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        self.window.begin_subtitle_translation(params)
+    }
+
+    /// Requests a declarative workbench region update (`DecorNode`s). If the plugin is `Dormant`
+    /// or `Loading`, activates it on demand and enqueues a [`ScopedPendingIntent`] that revalidates
+    /// digest/generation/capability before delivering at most once upon `Ready`.
+    pub fn request_workbench_region(
+        &mut self,
+        plugin_id: &str,
+        region_id: &str,
+        canvas_size: [f32; 2],
+        duration_secs: f64,
+        chapters: &[ApiChapter],
+        now: Instant,
+    ) -> Result<(), ErrorCode> {
+        if self.safe_mode {
+            return Err(ErrorCode::Denied);
+        }
+        if !iris_api::is_valid_id(plugin_id)
+            || !iris_api::is_valid_id(region_id)
+            || !canvas_size[0].is_finite()
+            || !canvas_size[1].is_finite()
+            || canvas_size[0] <= 0.0
+            || canvas_size[1] <= 0.0
+            || !duration_secs.is_finite()
+            || duration_secs < 0.0
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let Some(info) = self.window.list().iter().find(|p| p.id == plugin_id) else {
+            return Err(ErrorCode::StaleHandle);
+        };
+        if !info.enabled {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if !chapters.is_empty() && !info.has_capability(Capability::ReadChapters) {
+            return Err(ErrorCode::Denied);
+        }
+        let has_region = info
+            .workbench
+            .as_ref()
+            .is_some_and(|bundle| bundle.has_region(region_id));
+        if !has_region {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        // Pure declarative workbenches without Wasm code do not handle region requests.
+        let has_wasm = info
+            .manifest
+            .as_deref()
+            .is_some_and(|manifest| manifest.entry.is_some());
+        if !has_wasm {
+            return Ok(());
+        }
+        if self.window.is_ready(plugin_id) {
+            return self.window.request_workbench_region(
+                plugin_id,
+                region_id,
+                canvas_size,
+                duration_secs,
+                chapters,
+            );
+        }
+        match info.status {
+            iris_plugin_host::PluginStatus::Dormant
+            | iris_plugin_host::PluginStatus::Loading
+            | iris_plugin_host::PluginStatus::Ready => {
+                self.enqueue_pending_intent_for_plugin(
+                    plugin_id,
+                    PendingIntentKind::WorkbenchRegion {
+                        region_id: region_id.to_owned(),
+                        canvas_size,
+                        duration_secs,
+                        chapters: chapters.to_vec(),
+                    },
+                    now,
+                )?;
+                Ok(())
+            }
+            iris_plugin_host::PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
+            iris_plugin_host::PluginStatus::Failed(code) => Err(code),
+            _ => Err(ErrorCode::StaleHandle),
+        }
+    }
+
+    /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.
+    pub fn workbench_region_nodes(&self, plugin_id: &str, region_id: &str) -> &[DecorNode] {
+        if self.safe_mode {
+            return &[];
+        }
+        self.window.workbench_region_nodes(plugin_id, region_id)
+    }
+
+    /// Advances the seek generation on `WindowSession` without advancing media generation
+    /// (preserving active full-track subtitle translation grants across ordinary seeks).
+    pub fn notify_seek_advanced(&mut self) {
+        if !self.safe_mode {
+            let _ = self.window.advance_seek();
+        }
+    }
+
     pub fn commands(&self) -> Vec<(&str, &str, &CommandSpec)> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         self.window.commands()
     }
 
     /// Returns all sanitized, capability-enforced workspace presets contributed by enabled plugins.
     pub fn plugin_presets(&self) -> Vec<iris_core::preset::WorkspacePreset> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         presets::plugin_presets_as_workspace(&self.window)
     }
 
@@ -426,23 +775,38 @@ impl PluginController {
         &self,
         full_id: &str,
     ) -> Option<iris_core::preset::WorkspacePreset> {
+        if self.safe_mode {
+            return None;
+        }
         presets::find_plugin_preset(&self.window, full_id)
     }
 
     pub(crate) fn find_plugin_preset_name(&self, full_id: &str) -> Option<String> {
+        if self.safe_mode {
+            return None;
+        }
         presets::find_plugin_preset_name(&self.window, full_id)
     }
 
     pub(crate) fn preset_claims_sidebar(&self, plugin_id: &str) -> bool {
+        if self.safe_mode {
+            return false;
+        }
         presets::preset_claims_sidebar(&self.window, plugin_id)
     }
 
     pub(crate) fn plugin_preset_ids(&self) -> Vec<String> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         presets::plugin_preset_ids(&self.window)
     }
 
     /// Raw manifest/runtime preset specification contributed by `plugin_id` (if enabled).
     pub fn preset_for_plugin(&self, plugin_id: &str) -> Option<iris_api::PresetSpec> {
+        if self.safe_mode {
+            return None;
+        }
         self.window.preset_for(plugin_id).cloned()
     }
 
@@ -484,11 +848,22 @@ impl PluginController {
     }
 
     pub fn active_theme(&self) -> Option<UiThemeSpec> {
+        if self.safe_mode {
+            return None;
+        }
         self.window.active_theme()
     }
 
     pub fn select_theme(&mut self, theme_id: &str) -> Result<Option<UiThemeSpec>, ErrorCode> {
         let desired = theme_id.strip_prefix("plugin:").map(str::to_owned);
+        if self.safe_mode {
+            if desired.is_some() {
+                return Err(ErrorCode::Denied);
+            }
+            self.selected_theme_plugin = None;
+            self.cached_theme_summary = None;
+            return Ok(None);
+        }
         self.window.select_theme(desired.clone())?;
         self.selected_theme_plugin = desired;
         let active = self.window.active_theme();
@@ -497,6 +872,9 @@ impl PluginController {
     }
 
     pub fn selectable_plugin_themes(&self) -> Vec<PluginThemeOption> {
+        if self.safe_mode {
+            return Vec::new();
+        }
         plugin_theme_options(self.window.list())
     }
 
@@ -638,11 +1016,18 @@ impl PluginController {
     }
 
     pub fn has_pending_resolve(&self) -> bool {
-        self.browse.pending_resolve.is_some()
+        self.browse.pending_resolve.is_some() || self.has_pending_resolve_intent()
     }
 
     pub fn has_pending_browse(&self) -> bool {
-        self.browse.pending_browse.is_some()
+        self.browse.pending_browse.is_some() || self.has_pending_browse_intent()
+    }
+
+    pub fn has_pending_pagination(&self) -> bool {
+        self.browse
+            .pending_browse
+            .as_ref()
+            .is_some_and(|r| r.append)
     }
 
     pub fn active_stream_meta(&self) -> Option<&ActiveStreamMeta> {
@@ -796,6 +1181,11 @@ impl PluginController {
                 return pname.to_owned();
             }
         }
+        if let Some(entry) = self.find_source_summary(plugin_id, source_id)
+            && !entry.display_name.trim().is_empty()
+        {
+            return entry.display_name.clone();
+        }
         self.locale.pick("插件源", "Plugin Source").into()
     }
 
@@ -806,6 +1196,22 @@ impl PluginController {
             .find(|(pid, _, desc)| *pid == plugin_id && desc.id == source_id)
             .or_else(|| sources.iter().find(|(pid, _, _)| *pid == plugin_id))
             .and_then(|(_, _, desc)| desc.icon.clone())
+            .or_else(|| {
+                self.find_source_summary(plugin_id, source_id)
+                    .and_then(|entry| entry.icon.clone())
+            })
+    }
+
+    pub(super) fn find_source_summary(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+    ) -> Option<&SourceEntrySummary> {
+        self.source_summaries()
+            .into_iter()
+            .filter(|(pid, _, _)| *pid == plugin_id)
+            .flat_map(|(_, _, entries)| entries.iter())
+            .find(|entry| entry.entry_id == source_id)
     }
 
     /// Synchronizes plugin stream ownership after a non-plugin or plugin media open finishes.
@@ -814,19 +1220,22 @@ impl PluginController {
         if !player.has_scoped_stream() {
             self.window.clear_active_stream();
             self.stream.stream_plugin = None;
+            self.stream.active_stream_meta = None;
             self.stream.clear_playlist();
             self.stream.clear_resolved_timeline();
         }
     }
 
     pub fn close_browse(&mut self, active_source: &mut ActiveSource) -> PluginBatchOutcome {
+        self.cancel_pending_browse_intents(None, None);
         self.browse.close_view(&self.window, active_source)
     }
 
     /// Cancels any in-flight plugin `resolve` request without disturbing directory browsing.
     pub fn cancel_resolve_load(&mut self) -> bool {
+        let cancelled_intent = self.cancel_pending_resolve_intents(None, None);
         let Some(pending) = self.browse.cancel_resolve() else {
-            return false;
+            return cancelled_intent;
         };
         let _ = self
             .window
@@ -841,7 +1250,9 @@ impl PluginController {
         sid: Option<&str>,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        if self.browse.has_browse_for(pid, sid)
+        let had_pending_browse_intent = self.cancel_pending_browse_intents(pid, sid);
+        if had_pending_browse_intent
+            || self.browse.has_browse_for(pid, sid)
             || matches!(
                 active_source,
                 ActiveSource::Plugin(view)
@@ -851,7 +1262,10 @@ impl PluginController {
         {
             out.merge(self.close_browse(active_source));
         }
-        if self.browse.has_media_load_for(pid, sid) && self.cancel_resolve_load() {
+        let had_resolve_intent = self.cancel_pending_resolve_intents(pid, sid);
+        if had_resolve_intent
+            || (self.browse.has_media_load_for(pid, sid) && self.cancel_resolve_load())
+        {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
         }
         out
@@ -867,31 +1281,74 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
         // Prune cached last-seen listings / health for sources that no longer exist.
-        let live_sources: Vec<(String, String, String)> = self
+        let live_sources: Vec<(String, String, String, String, bool, Option<String>)> = self
             .window
             .media_sources()
             .into_iter()
-            .map(|(pid, _, src)| (pid.to_owned(), src.id.clone(), src.name.clone()))
+            .map(|(pid, pname, src)| {
+                (
+                    pid.to_owned(),
+                    pname.to_owned(),
+                    src.id.clone(),
+                    src.name.clone(),
+                    src.supports_search,
+                    src.auth_command_id.clone(),
+                )
+            })
+            .collect();
+        let live_summaries: Vec<(String, String)> = self
+            .source_summaries()
+            .into_iter()
+            .flat_map(|(pid, _, entries)| {
+                entries
+                    .iter()
+                    .map(move |entry| (pid.to_owned(), entry.entry_id.clone()))
+            })
             .collect();
         self.browse.retain_live_sources(|pid, sid| {
             live_sources
                 .iter()
-                .any(|(live_pid, live_sid, _)| live_pid == pid && live_sid == sid)
+                .any(|(live_pid, _, live_sid, _, _, _)| live_pid == pid && live_sid == sid)
+                || live_summaries
+                    .iter()
+                    .any(|(sum_pid, sum_sid)| sum_pid == pid && sum_sid == sid)
         });
         let ActiveSource::Plugin(ps) = active_source else {
             return out;
         };
-        if let Some((_, _, fresh_name)) = live_sources
+        if let Some((_, fresh_pname, _, fresh_name, fresh_search, fresh_auth)) = live_sources
             .iter()
-            .find(|(pid, sid, _)| pid == &ps.plugin_id && sid == &ps.source_id)
+            .find(|(pid, _, sid, _, _, _)| pid == &ps.plugin_id && sid == &ps.source_id)
         {
+            let mut updated = false;
+            if ps.plugin_name != *fresh_pname {
+                ps.plugin_name = fresh_pname.clone();
+                updated = true;
+            }
             if ps.source_name != *fresh_name {
                 if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
                     ps.title = fresh_name.clone();
                 }
                 ps.source_name = fresh_name.clone();
+                updated = true;
+            }
+            if ps.supports_search != *fresh_search {
+                ps.supports_search = *fresh_search;
+                updated = true;
+            }
+            if ps.auth_command_id != *fresh_auth {
+                ps.auth_command_id = fresh_auth.clone();
+                updated = true;
+            }
+            if updated {
                 out.domain.catalog_changed = true;
             }
+        } else if self.has_pending_browse_intent_for(&ps.plugin_id, &ps.source_id)
+            || live_summaries
+                .iter()
+                .any(|(pid, sid)| pid == &ps.plugin_id && sid == &ps.source_id)
+        {
+            // Keep the loading placeholder while a Dormant source plugin wakes up.
         } else {
             let (pid, sid) = (ps.plugin_id.clone(), ps.source_id.clone());
             self.browse.evict_last_seen(Some(&pid), Some(&sid));
@@ -907,6 +1364,7 @@ impl PluginController {
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
         self.annotations.media_changed();
         self.clear_last_state_snapshot();
+        self.subtitle_track_revisions.clear();
         let mut out = PluginBatchOutcome::default();
         let had_scoped = player.has_scoped_stream();
         if had_scoped {
@@ -914,11 +1372,15 @@ impl PluginController {
         }
         match self.window.advance_media() {
             Ok(()) => {
+                self.drop_stale_pending_intents_on_media_change();
                 if had_scoped {
                     self.stream.scoped_released = true;
                     out.domain.playback_changed = true;
                 }
                 self.stream.stream_plugin = None;
+                if self.stream.active_stream_meta.take().is_some() {
+                    out.domain.stream_meta_cleared = true;
+                }
                 self.stream.clear_playlist();
                 self.stream.clear_resolved_timeline();
                 out.merge(self.reset_timed_overlays());
@@ -928,6 +1390,9 @@ impl PluginController {
                 if had_scoped {
                     self.stream.scoped_released = true;
                     out.domain.playback_changed = true;
+                    if self.stream.active_stream_meta.take().is_some() {
+                        out.domain.stream_meta_cleared = true;
+                    }
                 }
                 log::warn!("advance_plugin_media failed: {error:?}");
                 let prefix = self
@@ -982,6 +1447,7 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        self.notify_seek_advanced();
         if self.overlay_frame.take().is_some() {
             out.domain.overlay_changed = true;
         }
@@ -1078,7 +1544,9 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        self.reconcile_lifetimes_ref(&mut ctx, now)
+        let mut out = self.reconcile_lifetimes_ref(&mut ctx, now);
+        out.merge(self.drain_pending_intents_ref(&mut ctx, now));
+        out
     }
 
     fn reconcile_lifetimes_ref<P: SessionPort>(

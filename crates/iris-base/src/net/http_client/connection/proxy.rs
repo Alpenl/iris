@@ -442,7 +442,8 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
                 net_str.trim().parse::<IpAddr>(),
                 prefix_str.trim().parse::<u32>(),
             )
-            && ip_in_cidr(ip, net_ip.to_canonical(), prefix)
+            && let Some((canon_net, canon_prefix)) = canonicalize_cidr(net_ip, prefix)
+            && ip_in_cidr(ip, canon_net, canon_prefix)
         {
             return true;
         }
@@ -480,6 +481,22 @@ fn split_rule_host_port(rule: &str) -> (&str, Option<u16>) {
         return (h, Some(port));
     }
     (rule, None)
+}
+
+fn canonicalize_cidr(net_ip: IpAddr, prefix: u32) -> Option<(IpAddr, u32)> {
+    match net_ip {
+        IpAddr::V4(_) if prefix <= 32 => Some((net_ip, prefix)),
+        IpAddr::V6(v6) if prefix <= 128 => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                prefix
+                    .checked_sub(96)
+                    .map(|v4_prefix| (IpAddr::V4(v4), v4_prefix))
+            } else {
+                Some((IpAddr::V6(v6), prefix))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u32) -> bool {

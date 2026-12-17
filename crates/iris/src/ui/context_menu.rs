@@ -18,9 +18,10 @@ use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, OpenCommandPalette, OpenFile,
-    OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
-    ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
+    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, FrameBack, FrameForward,
+    OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, RefreshDirectory, RotateCw,
+    TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode,
+    ToggleWindowFrame,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
@@ -68,6 +69,8 @@ enum ContextAction {
     ToggleLoop,
     CycleAbLoop,
     ClearAbLoop,
+    FrameBack,
+    FrameForward,
     CycleAspect,
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
@@ -194,7 +197,7 @@ pub(super) fn render_context_menu(
         m,
         &menu.target,
         cx.can_select_mixed_files_and_dirs(),
-        platform::is_window_maximized(window),
+        window.is_maximized(),
         window.scale_factor() as f64,
     );
     let focused_ix = m
@@ -270,7 +273,7 @@ pub(super) fn render_context_menu(
                 this.notify_ui(cx);
             }),
         )
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
                 .left(px(x))
@@ -570,6 +573,24 @@ fn viewport_context_entries(
                     m.key_hint("clear_ab_loop"),
                     false,
                     ContextAction::ClearAbLoop,
+                ));
+            }
+            if kind == Some(Kind::Video) {
+                out.push(ContextEntry::item(
+                    "cm-vp-frame-back",
+                    None,
+                    super::strings::actions::action_title(loc, "frame_back"),
+                    m.key_hint("frame_back"),
+                    false,
+                    ContextAction::FrameBack,
+                ));
+                out.push(ContextEntry::item(
+                    "cm-vp-frame-forward",
+                    None,
+                    super::strings::actions::action_title(loc, "frame_forward"),
+                    m.key_hint("frame_forward"),
+                    false,
+                    ContextAction::FrameForward,
                 ));
             }
         }
@@ -1136,7 +1157,7 @@ impl WindowShell {
             self,
             &menu.target,
             cx.can_select_mixed_files_and_dirs(),
-            platform::is_window_maximized(window),
+            window.is_maximized(),
             window.scale_factor() as f64,
         );
         let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
@@ -1172,7 +1193,7 @@ impl WindowShell {
             self,
             &menu.target,
             can_select_mixed,
-            platform::is_window_maximized(window),
+            window.is_maximized(),
             window.scale_factor() as f64,
         );
         let len = entries.len();
@@ -1245,6 +1266,14 @@ impl WindowShell {
             ContextAction::ClearAbLoop => {
                 self.notify_ui(cx);
                 self.clear_ab_loop(&ClearAbLoop, w, cx);
+            }
+            ContextAction::FrameBack => {
+                self.notify_ui(cx);
+                self.frame_back(&FrameBack, w, cx);
+            }
+            ContextAction::FrameForward => {
+                self.notify_ui(cx);
+                self.frame_forward(&FrameForward, w, cx);
             }
             ContextAction::CycleAspect => {
                 self.notify_ui(cx);
@@ -1534,7 +1563,6 @@ impl WindowShell {
                 folder_id,
             } => {
                 self.pin_bookmark(title, uri, folder_id, cx);
-                self.notify_ui(cx);
             }
             ContextAction::MediaToggleFavorite(uri) => {
                 self.app.toggle_favorite(&uri);
@@ -1547,10 +1575,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ContextAction::MediaResetProgress(uri) => {
-                self.app.reset_progress(&uri);
-                let wid = self.window_id;
-                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-                self.notify_ui(cx);
+                self.reset_item_progress(&uri, cx);
             }
             ContextAction::CopyText(copy_str) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_str));

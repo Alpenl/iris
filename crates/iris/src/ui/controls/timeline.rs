@@ -4,9 +4,9 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, Context, Entity, HoverListenerMode, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    StyledImage, Window, canvas, div, prelude::FluentBuilder, px, relative,
 };
 use iris_core::library::Kind;
 use iris_core::player::format_time;
@@ -678,6 +678,7 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
 
     timeline("timeline")
         .when(valid_dur, |d| d.cursor_pointer())
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
             let dur = this.playback_view().state().duration;
             let next = *hovered && dur.is_finite() && dur > 0.;

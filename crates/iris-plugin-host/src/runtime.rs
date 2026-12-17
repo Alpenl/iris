@@ -12,11 +12,12 @@ pub(crate) use super::services::{Resources, Setup};
 use super::{
     actor::{Actor, Spawn},
     engine::CompiledModule,
-    installation::{Installed, Installer},
+    installation::{Installed, Installer, UpdateCommitState},
     instance::next_id,
     json_error,
     ledger::{Reservation, Resource},
     network::{NetworkGrant, consent::OriginStore},
+    package::{PackageAssetMap, ValidatedWorkbenchBundle},
     services::ControlServices,
     storage::Storage,
 };
@@ -24,8 +25,64 @@ use iris_api::v2::{
     ErrorCode, Generation, HostEvent, Id, LogLevel, Manifest, Role, source::SourceDescriptor,
 };
 use iris_base::rt::CancelToken;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 pub(super) use window::WindowState;
+
+#[derive(Default)]
+struct StandbyGateState {
+    evicted: bool,
+    in_flight_admissions: usize,
+}
+
+/// Shared mutex gate serializing standby eviction against concurrent UI/IoPool
+/// admissions (`WindowAccess::background_with` and `PlaybackPermit::prepare`).
+#[derive(Default)]
+pub(crate) struct StandbyGate {
+    inner: Mutex<StandbyGateState>,
+}
+
+pub(super) struct StandbyAdmissionGuard {
+    gate: Arc<StandbyGate>,
+}
+
+impl Drop for StandbyAdmissionGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_admissions = state.in_flight_admissions.saturating_sub(1);
+    }
+}
+
+impl StandbyGate {
+    pub(super) fn try_begin_admission(
+        self: &Arc<Self>,
+    ) -> Result<StandbyAdmissionGuard, ErrorCode> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.evicted {
+            return Err(ErrorCode::Cancelled);
+        }
+        state.in_flight_admissions = state.in_flight_admissions.saturating_add(1);
+        Ok(StandbyAdmissionGuard { gate: self.clone() })
+    }
+
+    pub(crate) fn try_evict(&self, is_still_idle: impl FnOnce() -> bool) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.evicted {
+            return true;
+        }
+        if state.in_flight_admissions > 0 || !is_still_idle() {
+            return false;
+        }
+        state.evicted = true;
+        true
+    }
+
+    pub(super) fn mark_stopped(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).evicted = true;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LogDecision {
@@ -87,17 +144,22 @@ pub(crate) struct Control {
     control_id: Id,
     installed: Installed,
     manifest: Arc<Manifest>,
+    workbench: Option<Arc<ValidatedWorkbenchBundle>>,
+    assets: PackageAssetMap,
     module: Option<Arc<CompiledModule>>,
     setup: Setup,
     network: NetworkGrant,
     origins: OriginStore,
+    storage: Arc<Storage>,
     services: Arc<ControlServices>,
     actor: Option<Actor>,
+    telemetry_counted: bool,
     windows: BTreeMap<Id, WindowState>,
     sources: Vec<SourceDescriptor>,
     log_limiter: LogRateLimiter,
     stopped: bool,
     quarantined: Option<ErrorCode>,
+    standby_gate: Arc<StandbyGate>,
     _lease: Reservation,
 }
 impl Control {
@@ -131,6 +193,8 @@ impl Control {
             .wasm()
             .map(|bytes| setup.resources.engine.compile(bytes, cancel))
             .transpose()?;
+        let assets = package.assets();
+        let workbench = package.workbench;
         let manifest = Arc::new(package.manifest);
         let lease = setup.resources.ledger.reserve(
             &installed.installation_id,
@@ -157,17 +221,21 @@ impl Control {
         }) {
             origins.restore(&network, cancel)?;
         }
-        let storage = Arc::new(Storage::new(
+        let staged =
+            installed.commit_state == UpdateCommitState::PendingFirstUse && module.is_some();
+        let storage = Arc::new(Storage::new_with_staging(
             setup.state_directory.clone(),
             installed.installation_id.clone(),
+            installed.digest,
             setup.vault.clone(),
             setup.resources.ledger.clone(),
+            staged,
         )?);
         let services = Arc::new(ControlServices::new(
             installed.installation_id.clone(),
             setup.resources.ledger.clone(),
             network.clone(),
-            storage,
+            storage.clone(),
             installed.grants.clone(),
             setup.temporary_directory.join(&installed.installation_id),
             setup.resources.cleaner.queue(),
@@ -204,7 +272,7 @@ impl Control {
                 capabilities: installed.grants.clone(),
                 snapshot: None,
             };
-            actor.send(
+            actor.send_init(
                 iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT)
                     .map_err(json_error)?,
             )?;
@@ -220,6 +288,10 @@ impl Control {
         } else {
             Vec::new()
         };
+        let telemetry_counted = actor.is_some();
+        if telemetry_counted {
+            setup.resources.telemetry.inc_active_control_instances();
+        }
         setup.resources.diagnostics.record_lifecycle(
             &installed.plugin_id,
             &format!("插件已加载 v{}", manifest.version),
@@ -228,22 +300,72 @@ impl Control {
             control_id: Id(next_id()?),
             installed,
             manifest,
+            workbench,
+            assets,
             module,
             setup,
             network,
             origins,
+            storage,
             services,
             actor,
+            telemetry_counted,
             windows: BTreeMap::new(),
             sources,
             log_limiter: LogRateLimiter::new(),
             stopped: false,
             quarantined: None,
+            standby_gate: Arc::new(StandbyGate::default()),
             _lease: lease,
         })
     }
     pub(crate) fn shared_manifest(&self) -> Arc<Manifest> {
         self.manifest.clone()
+    }
+    pub(crate) fn shared_workbench(&self) -> Option<Arc<ValidatedWorkbenchBundle>> {
+        self.workbench.clone()
+    }
+    pub(crate) fn assets(&self) -> PackageAssetMap {
+        self.assets.clone()
+    }
+    pub(crate) fn has_wasm(&self) -> bool {
+        self.actor.is_some()
+    }
+    pub(crate) fn is_actor_initialized(&self) -> bool {
+        self.actor.as_ref().is_none_or(Actor::initialized)
+    }
+    pub(crate) fn pending_actor_work(&self) -> usize {
+        self.actor.as_ref().map_or(0, Actor::pending_work_count)
+    }
+    pub(crate) fn active_streams_count(&self) -> usize {
+        let owner = Some(self.installed.installation_id.as_str());
+        let ledger = &self.setup.resources.ledger;
+        (ledger.used(owner, Resource::PlaybackSession)
+            + ledger.used(owner, Resource::EnhancementTrack)
+            + ledger.used(owner, Resource::StreamStore)
+            + ledger.used(owner, Resource::WebSocket)
+            + ledger.used(owner, Resource::Tcp)
+            + ledger.used(owner, Resource::Http)) as usize
+    }
+    pub(crate) fn active_tasks_count(&self) -> usize {
+        let owner = Some(self.installed.installation_id.as_str());
+        self.setup.resources.ledger.used(owner, Resource::Task) as usize
+    }
+    pub(crate) fn active_auth_count(&self) -> usize {
+        let owner = Some(self.installed.installation_id.as_str());
+        self.setup.resources.ledger.used(owner, Resource::Auth) as usize
+    }
+    pub(crate) fn standby_gate(&self) -> &Arc<StandbyGate> {
+        &self.standby_gate
+    }
+    pub(crate) fn verify_staged_storage(&self) -> Result<(), ErrorCode> {
+        self.storage.verify_staged()
+    }
+    pub(crate) fn commit_staged_storage(&self) -> Result<(), ErrorCode> {
+        self.storage.commit_staged()
+    }
+    pub(crate) fn mark_confirmed(&mut self, updated: Installed) {
+        self.installed = updated;
     }
     pub(crate) fn installed(&self) -> &Installed {
         &self.installed

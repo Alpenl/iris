@@ -20,7 +20,7 @@ use crate::catalog::{
     default_playlist_export_dir,
 };
 use crate::playback::{NowPlayingSnapshot, SessionPort, SlideshowState};
-use crate::plugins::PluginBatchOutcome;
+use crate::plugins::{DialCancelReason, PluginBatchOutcome};
 use crate::workbench::WorkbenchDomainChanges;
 
 /// A surface rejection changes the renderer of an existing photograph.
@@ -120,6 +120,12 @@ impl<S: SessionPort> AppModel<S> {
             .rebuild_rows_for_player(&self.plugins, self.playback.session());
         self.playback
             .on_media_open_succeeded(self.workbench.settings.photo_default);
+        self.sync_subtitle_track_revisions_to_plugins();
+        if let Some(wb) = self.custom_workbench.as_mut() {
+            wb.dial.cancel(DialCancelReason::MediaChanged);
+            wb.button.cancel();
+        }
+        self.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn finish_local_media_open(&mut self, resume: f64) {
@@ -191,15 +197,15 @@ impl<S: SessionPort> AppModel<S> {
         action
     }
 
-    /// Data of the 播放列表 sidebar page for the media now playing or loading.
-    pub fn playlist_page(&self) -> crate::sidebar_pages::PlaylistPage {
+    /// Zero-clone indexed view of the 播放列表 sidebar page for the media now playing or loading.
+    pub fn playlist_view(&self) -> crate::sidebar_pages::PlaylistView<'_> {
         let cur = self
             .playback
             .pending_path()
             .map(Path::to_path_buf)
             .map(MediaUri::Local)
             .or_else(|| self.playback.session().current_media_uri());
-        crate::sidebar_pages::PlaylistPage::build(&self.catalog, &self.plugins, cur.as_ref())
+        crate::sidebar_pages::PlaylistView::new(&self.catalog, &self.plugins, cur.as_ref())
     }
 
     /// Continue-watching / recent items visible on the Browse home and empty-state surfaces.
@@ -449,8 +455,8 @@ impl<S: SessionPort> AppModel<S> {
         Some((uri, now_fav))
     }
 
-    pub fn reset_progress(&mut self, uri: &MediaUri) {
-        self.catalog.reset_progress(uri);
+    pub fn reset_progress(&mut self, uri: &MediaUri) -> std::io::Result<bool> {
+        self.catalog.reset_progress(uri)
     }
 
     pub fn clear_recent(&mut self) -> std::io::Result<()> {
@@ -474,7 +480,7 @@ impl<S: SessionPort> AppModel<S> {
         pruned
     }
 
-    pub fn clear_progress(&mut self) -> usize {
+    pub fn clear_progress(&mut self) -> std::io::Result<usize> {
         self.catalog.clear_progress()
     }
 
@@ -482,11 +488,16 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.pin_current_location()
     }
 
-    pub fn pin_bookmark(&mut self, name: String, uri: MediaUri, folder_id: Option<String>) {
-        self.catalog.pin_bookmark(name, uri, folder_id);
+    pub fn pin_bookmark(
+        &mut self,
+        name: String,
+        uri: MediaUri,
+        folder_id: Option<String>,
+    ) -> std::result::Result<PinnedBookmark, &'static str> {
+        self.catalog.pin_bookmark(name, uri, folder_id)
     }
 
-    pub fn remove_bookmark(&mut self, id: &str) -> bool {
+    pub fn remove_bookmark(&mut self, id: &str) -> std::result::Result<bool, &'static str> {
         self.catalog.remove_bookmark(id)
     }
 

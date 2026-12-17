@@ -1,0 +1,12 @@
+{
+  "messages": {
+    "detail.more": "更多操作",
+    "detail.watch": "立即观看",
+    "home.title": "深海影院",
+    "nav.back": "返回",
+    "player.fullscreen": "全屏",
+    "player.subtitle": "字幕",
+    "player.translate": "翻译字幕",
+    "player.transport": "播放 / 暂停"
+  }
+}

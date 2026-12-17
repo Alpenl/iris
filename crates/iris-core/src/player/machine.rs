@@ -559,6 +559,7 @@ impl PlayerMachine {
         self.state.vflip = false;
         self.state.sub_delay = 0.;
         self.state.secondary_sub.clear();
+        self.state.current_sub_text = None;
         self.state.audio_delay = 0.;
         self.state.ended = false;
         self.state.loaded = false;
@@ -583,6 +584,7 @@ impl PlayerMachine {
         self.state.tracks.clear();
         self.state.chapters.clear();
         self.state.secondary_sub.clear();
+        self.state.current_sub_text = None;
         self.state.audio_delay = 0.;
         self.state.loaded = false;
         self.state.ended = false;
@@ -697,6 +699,7 @@ impl PlayerMachine {
         };
         self.source = next;
         self.state.loaded = false;
+        self.state.current_sub_text = None;
     }
 
     pub fn attach_failed_enhancements(&mut self, next: FailedEnhancements) {

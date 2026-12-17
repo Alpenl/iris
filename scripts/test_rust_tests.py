@@ -83,9 +83,11 @@ class IgnoredCoverageTests(unittest.TestCase):
             env = {"GITHUB_ACTIONS": "false", "IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD": "1",
                    "IRIS_VERIFIED_OFFICIAL_PLUGINS": "official",
                    "IRIS_V2_PREBUILT_FIXTURES": "bundle"}
+            # Keep stdlib subprocess intact. Python on Windows can run `ver`
+            # through it while gathering platform.machine() for the receipt.
             with (contextlib.chdir(caller), patch.dict(os.environ, env), patch.object(ci, "ROOT", root),
                   patch.object(run_evidence, "source_state", return_value=("a" * 40, False)),
-                  patch.object(ci.subprocess, "run") as run, patch.object(
+                  patch.object(ci, "subprocess") as processes, patch.object(
                       ci, "run_workspace_v2_tests", side_effect=InterruptedError
                   ) as suites, self.assertRaises(InterruptedError)):
                 ci.main([])
@@ -99,7 +101,7 @@ class IgnoredCoverageTests(unittest.TestCase):
             for path in (c_guest, rust_guest, examples / "example.irisplugin",
                          official / "iris.guides.irisplugin", official / "iris.webdav.irisplugin"):
                 self.assertEqual((host / path).read_bytes(), b"current")
-            self.assertEqual(run.call_args.kwargs["env"]["IRIS_VERIFIED_OFFICIAL_PLUGINS"], str(official))
+            self.assertEqual(processes.run.call_args.kwargs["env"]["IRIS_VERIFIED_OFFICIAL_PLUGINS"], str(official))
 
     def test_verified_smoke_and_exact_ignored_cases_are_published_together(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -150,8 +152,13 @@ class IgnoredCoverageTests(unittest.TestCase):
               patch.object(ci, "resolve_workspace_test_executables", return_value=bins),
               patch.object(ci, "list_ignored", return_value=inventory),
               patch.object(ci, "_run_buffered_command", side_effect=execute),
-              patch.object(ci.subprocess, "run", side_effect=invoke), contextlib.redirect_stdout(io.StringIO())):
+              patch.object(ci, "check_archives") as archives,
+              patch.object(ci, "subprocess") as processes, contextlib.redirect_stdout(io.StringIO())):
+            processes.run.side_effect = invoke
             ci.main([])
+            archives.assert_called_once()
+            self.assertEqual(archives.call_args.args[:3],
+                             (executable, root.resolve() / "bundle/examples", root.resolve() / "official"))
             directory = root / "target/v2-ci"
             jit, receipt = run_evidence.load_evidence(directory / "jit-smoke.json", "jit-smoke")
             audit, cases = run_evidence.load_evidence(directory / "ignored-tests.json", "ignored-tests")

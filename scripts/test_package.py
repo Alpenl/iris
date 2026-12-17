@@ -163,7 +163,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
             rust_version="1.100",
             extra_members='"crates/iris", "crates/iris-plugin-host"',
             default_members='"crates/iris"',
-            host_deps='gpui = { version = "=0.2.2", default-features = false }\n',
+            host_deps='gpui = { version = "=0.3.0", default-features = false }\n',
             anyhow_spec='"1"',
             lints='[workspace.lints.clippy]\ndbg_macro = "deny"\n',
             dev_profile='[profile.dev]\ndebug = 0\n',
@@ -236,7 +236,7 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
                 version="0.0.26",
                 extra_members='"crates/iris-base", "crates/iris-app", "crates/iris"',
                 default_members='"crates/iris", "crates/iris-app"',
-                host_deps='gpui = "=0.2.2"\nwasmtime = "=51.0.0"\nlog = "0.4"\n',
+                host_deps='gpui = "=0.3.0"\nwasmtime = "=51.0.0"\nlog = "0.4"\n',
                 lints='[workspace.lints.clippy]\ntodo = "deny"\nallow_attributes = "warn"\n',
                 dev_profile='[profile.dev]\ndebug = 2\n',
                 comment="# Host-side workspace refactor comment\n",
@@ -882,6 +882,9 @@ class MacDependencyTests(unittest.TestCase):
                 return header + "".join(f"\t{dep} (compatibility version 1.0.0, current version 1.0.0)\n"
                                         for dep in self.dependencies[binary.name])
             return header + "cmd LC_RPATH\ncmdsize 32\npath /old build/prefix/lib (offset 12)\n"
+        if args[0] == "strip":
+            self.assertEqual(args, ["strip", "-S", self.executable])
+            return ""
         self.assertEqual(args[0], "install_name_tool")
         return ""
 
@@ -898,6 +901,8 @@ class MacDependencyTests(unittest.TestCase):
         self.dylib("lib/private/libhelper.dylib", "@rpath/private/libhelper.dylib")
         self.dependencies["libmpv.2.dylib"].append(dep)
         graph = self.resolve([mpv_id, system])
+        self.assertEqual([cmd for cmd in self.commands if cmd[0] == "strip"],
+                         [["strip", "-S", self.executable]])
         self.assertEqual(graph[self.executable.name], [mpv_id, system])
         self.assertEqual({path.name for path in self.frameworks.iterdir()}, {"libmpv.2.dylib", "libhelper.dylib"})
         self.assertIn(["install_name_tool", "-change", mpv_id, "@rpath/libmpv.2.dylib", self.executable], self.commands)
@@ -984,6 +989,7 @@ class MacDependencyTests(unittest.TestCase):
                         {"target": "macos-arm64", "files": self.files},
                         stage_dir,
                     )
+            self.assertFalse(any(cmd[0] == "strip" for cmd in self.commands))
             expected_mpv = "libmpv.1.dylib" if used_symlinks else "libmpv.dylib"
             if used_symlinks:
                 self.assertTrue((stage_dir / "libmpv.dylib").is_symlink())
@@ -1019,26 +1025,27 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL other"):
                     package.windows_dependencies(*args, debug_executable=True)
 
-    def test_windows_display_profile_uses_system_mscms_only(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
-            prefix.mkdir()
-            stage.mkdir()
-            manifest = {"files": {}}
-            with patch.object(package, "imports_pe", return_value=["Mscms.DLL"]):
-                graph = package.windows_dependencies(exe, prefix, manifest, stage)
-                self.assertEqual(graph, {"iris.exe": ["Mscms.DLL"]})
-                self.assertEqual(list(stage.iterdir()), [])
-                # An unverified SDK copy must not fall through to the OS list.
-                (prefix / "mscms.dll").write_bytes(b"not a verified SDK file")
-                with self.assertRaisesRegex(RuntimeError, "Unverified media DLL"):
-                    package.windows_dependencies(exe, prefix, manifest, stage)
-            for name in ("mscms-extra.dll", r"subdir\mscms.dll"):
-                with self.subTest(name=name), patch.object(package, "imports_pe", return_value=[name]):
-                    with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL"):
+    def test_windows_display_profile_and_accessibility_use_system_imports(self):
+        for dll in ("Mscms.DLL", "UIAutomationCore.DLL"):
+            with self.subTest(dll=dll), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                exe, prefix, stage = root / "iris.exe", root / "sdk", root / "stage"
+                prefix.mkdir()
+                stage.mkdir()
+                manifest = {"files": {}}
+                with patch.object(package, "imports_pe", return_value=[dll]):
+                    graph = package.windows_dependencies(exe, prefix, manifest, stage)
+                    self.assertEqual(graph, {"iris.exe": [dll]})
+                    self.assertEqual(list(stage.iterdir()), [])
+                    # An unverified SDK copy must not fall through to the OS list.
+                    (prefix / dll.lower()).write_bytes(b"not a verified SDK file")
+                    with self.assertRaisesRegex(RuntimeError, "Unverified media DLL"):
                         package.windows_dependencies(exe, prefix, manifest, stage)
-            self.assertEqual(list(stage.iterdir()), [])
+                for name in (f"{Path(dll).stem}-extra.dll", f"subdir\\{dll}"):
+                    with self.subTest(name=name), patch.object(package, "imports_pe", return_value=[name]):
+                        with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL"):
+                            package.windows_dependencies(exe, prefix, manifest, stage)
+                self.assertEqual(list(stage.iterdir()), [])
 
     def test_application_inputs_excludes_deleted_icon_concepts(self):
         self.assertFalse((package.ROOT / "Resources/IconConcepts").exists())
@@ -1741,12 +1748,12 @@ class CheckProjectHelperTests(unittest.TestCase):
                 report.write_text(json.dumps({"version": 0, "reports": [{"id": 1, "per_package": per_package}]}), encoding="utf-8")
                 check_project.check_future_incompatibilities(report)
 
-        check({"block@0.1.6": block, "proc-macro-error2@2.0.1": proc_macro})
+        check({"block@0.1.6": block})
         for bad in (
+            {"proc-macro-error2@2.0.1": proc_macro},
             {"block@0.1.7": block},
             {"block@0.1.6": block + "> warning: another lint\n"},
             {"block@0.1.6": proc_macro},
-            {"proc-macro-error2@2.0.1": "nothing parsed\n"},
         ):
             with self.assertRaisesRegex(RuntimeError, "Unexpected Cargo future incompatibility"):
                 check(bad)
@@ -1783,15 +1790,16 @@ class CheckProjectHelperTests(unittest.TestCase):
             "    └── gpui-tools v1.0.0\n"
         )
         check_project.check_no_transitive_gpui(tree)
-        with self.assertRaises(AssertionError) as ctx:
-            check_project.check_no_transitive_gpui(tree + "        └── gpui v0.2.2 (*)\n")
-        self.assertIn("iris-app -> iris-plugin-host -> gpui-tools -> gpui", str(ctx.exception))
-        self.assertNotIn("safe", str(ctx.exception))
-        self.assertNotIn("iris-core", str(ctx.exception))
+        for forbidden_crate in ("gpui", "gpui_platform_macos", "gpui_platform_windows", "gpui-macros"):
+            with self.subTest(crate=forbidden_crate), self.assertRaises(AssertionError) as ctx:
+                check_project.check_no_transitive_gpui(tree + f"        └── {forbidden_crate} v0.3.0 (*)\n")
+            self.assertIn(f"iris-app -> iris-plugin-host -> gpui-tools -> {forbidden_crate}", str(ctx.exception))
+            self.assertNotIn("safe", str(ctx.exception))
+            self.assertNotIn("iris-core", str(ctx.exception))
         with self.assertRaisesRegex(AssertionError, "iris-app -> gpui"):
-            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.2.2\n")
+            check_project.check_no_transitive_gpui("iris-app v0.0.2\n└── gpui v0.3.0\n")
         with self.assertRaisesRegex(AssertionError, "gpui"):
-            check_project.check_no_transitive_gpui("unknown prefix gpui v0.2.2\n")
+            check_project.check_no_transitive_gpui("unknown prefix gpui v0.3.0\n")
 
     def test_gpui_gate_tracks_renames_and_target_specific_dev_and_build_edges(self):
         with tempfile.TemporaryDirectory() as directory:

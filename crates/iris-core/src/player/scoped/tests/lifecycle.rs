@@ -740,6 +740,9 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
 
 #[test]
 fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_recovery() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let video = format!(
         "YUV4MPEG2 W2 H2 F10:1 Ip A1:1 C420jpeg\n{}",
         "FRAME\nxxxxxx".repeat(40)

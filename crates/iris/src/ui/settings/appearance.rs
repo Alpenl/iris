@@ -7,24 +7,23 @@ use crate::ui::kit::IconSize;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-    rgb,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
-use iris_app::{PluginThemeOption, WorkbenchDomainChanges};
+use iris_app::PluginThemeOption;
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DockStyle, MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize, WindowFrame,
 };
 
 use super::super::WindowShell;
-use super::super::kit::form::{StepAvailability, chip_button, segmented, setting_row, stepper_for};
+use super::super::kit::form::{
+    StepAvailability, chip_button, segmented, setting_row, stepper_for, toggle,
+};
 use super::super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, render_text_field,
 };
-use super::super::kit::{
-    badge_pill, ellipsis_text, hbetween, hstack, icon, tab_strip_item, vstack,
-};
+use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, icon, vstack};
 use super::super::state::{AppearanceView, settings_keys};
 use super::super::strings::chrome::reset_appearance_label;
 use super::super::strings::settings as s_str;
@@ -52,29 +51,6 @@ impl WindowShell {
         self.overlays.reset_settings_scroll();
         self.notify_ui(cx);
     }
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: AppearanceView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("appearance-view", view as usize),
-            s_str::appearance_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_appearance_view(view, w, cx);
-        }))
-    }))
 }
 
 fn render_theme_card(
@@ -149,15 +125,7 @@ fn render_theme_card(
         .into_any_element()
 }
 
-fn workbench_listener<E: 'static>(
-    model: &Entity<WindowShell>,
-    change: impl Fn(&mut WindowShell) -> WorkbenchDomainChanges + 'static,
-) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-    model_listener(model, move |this, _, _, cx| {
-        let wb = change(this);
-        this.apply_workbench_changes(wb, None, cx);
-    })
-}
+use super::wb_listener as workbench_listener;
 
 fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> Div {
     vstack(2.)
@@ -285,6 +253,7 @@ fn window_layout_section(
     model: &Entity<WindowShell>,
     frame: WindowFrame,
     dock: DockStyle,
+    precision_controls: bool,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
@@ -331,6 +300,20 @@ fn window_layout_section(
                 t,
                 model,
                 |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::dock_precision_controls_label(loc),
+            s_str::dock_precision_controls_hint(loc),
+            toggle(
+                "set-dock-precision-controls",
+                precision_controls,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    this.set_dock_precision_controls_pref(*next, Some(w), cx);
+                }),
             ),
             t,
         ))
@@ -687,6 +670,7 @@ pub(super) fn settings_appearance(
                     model,
                     s.window_frame,
                     s.dock_style,
+                    s.dock_precision_controls,
                     loc,
                     t,
                 ))
@@ -699,7 +683,18 @@ pub(super) fn settings_appearance(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            "appearance-view",
+            &VIEWS,
+            view,
+            |v| v as usize,
+            |v| s_str::appearance_view_label(loc, v),
+            |_| None,
+            WindowShell::show_appearance_view,
+            t,
+            cx,
+        ))
         .child(page)
 }
 

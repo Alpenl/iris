@@ -109,7 +109,7 @@ pub struct PendingResolveRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingSourceErrorTarget {
-    Browse { source_id: String },
+    Browse { source_id: String, append: bool },
     Resolve,
 }
 
@@ -195,6 +195,7 @@ impl BrowseState {
             let pending = self.cancel_browse(active_source)?;
             return Some(PendingSourceErrorTarget::Browse {
                 source_id: pending.source_id,
+                append: pending.append,
             });
         }
         None
@@ -736,11 +737,23 @@ pub(super) fn select_url_resolver(
             ));
         }
         if let Err(error) = window.precheck_capability(&plugin, Capability::UrlResolver) {
-            let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
-            return Err(OpenUrlOutcome::ValidationError(format!(
-                "{prefix} · {}",
-                crate::i18n::error_code_label(locale, error)
-            )));
+            let can_lazy_activate = error == ErrorCode::Backpressure
+                && window.list().iter().any(|info| {
+                    info.id == plugin
+                        && info.enabled
+                        && matches!(
+                            info.status,
+                            PluginStatus::Dormant | PluginStatus::Loading | PluginStatus::Ready
+                        )
+                        && info.has_capability(Capability::UrlResolver)
+                });
+            if !can_lazy_activate {
+                let prefix = locale.pick("解析请求未能提交", "Resolve request rejected");
+                return Err(OpenUrlOutcome::ValidationError(format!(
+                    "{prefix} · {}",
+                    crate::i18n::error_code_label(locale, error)
+                )));
+            }
         }
         Ok(Some((plugin, parsed.to_string())))
     } else {

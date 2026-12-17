@@ -7,6 +7,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use iris_core::catalog::QueueOrder;
+use iris_core::ownership::{
+    AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
+};
 use iris_core::player::Command;
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
@@ -18,7 +21,9 @@ use iris_core::settings::{
 use iris_core::store::FolderSkip;
 
 use super::AppModel;
-use crate::playback::{EofOutcome, PlaybackActionOutcome, PlaybackEventReport, SessionPort};
+use crate::playback::{
+    EofOutcome, PlaybackActionOutcome, PlaybackEventReport, SessionPort, SubtitleFlushOutcome,
+};
 use crate::workbench::WorkbenchDomainChanges;
 
 impl<S> AppModel<S> {
@@ -228,14 +233,103 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.sub_ass_override = AssOverride::No;
         self.commit_sub_style(None)
     }
+    pub fn seek_absolute(&mut self, seconds: f64) -> PlaybackActionOutcome {
+        let out = self.playback.seek_absolute(seconds);
+        if out.error.is_none() {
+            self.plugins.notify_seek_advanced();
+        }
+        out
+    }
+
     pub fn seek_relative_step(&mut self, forward: bool) -> PlaybackActionOutcome {
-        self.playback
-            .seek_relative_step(self.workbench.settings.seek_step, forward)
+        let out = self
+            .playback
+            .seek_relative_step(self.workbench.settings.seek_step, forward);
+        if out.error.is_none() {
+            self.plugins.notify_seek_advanced();
+        }
+        out
     }
 
     pub fn seek_relative_large(&mut self, forward: bool) -> PlaybackActionOutcome {
-        self.playback
-            .seek_relative_large(self.workbench.settings.seek_step, forward)
+        let out = self
+            .playback
+            .seek_relative_large(self.workbench.settings.seek_step, forward);
+        if out.error.is_none() {
+            self.plugins.notify_seek_advanced();
+        }
+        out
+    }
+
+    /// Returns this window's per-session playback automation ownership arbiter.
+    pub fn playback_ownership(&self) -> &SessionOwnership {
+        self.playback.ownership()
+    }
+
+    /// Routes a plugin automation command through per-session ownership arbitration,
+    /// returning `(outcome, playback_outcome, optional_conflict_notice)`.
+    pub fn apply_plugin_automation_command(
+        &mut self,
+        plugin_id: &str,
+        rule_id: &str,
+        command: Command,
+    ) -> (
+        AutomationOutcome,
+        Option<PlaybackActionOutcome>,
+        Option<String>,
+    ) {
+        let key = crate::playback::controlled_state_key_for_command(&command);
+        let owner = AutomationOwner::new(plugin_id, rule_id);
+        let (outcome, pb_out) = self.playback.request_automation_command(owner, command);
+        let conflict_notice = match (&outcome, key) {
+            (
+                AutomationOutcome::ConflictPending {
+                    active_owner,
+                    challenger,
+                },
+                Some(state_key),
+            ) => Some(crate::i18n::automation_conflict_notice(
+                self.active_locale,
+                state_key,
+                active_owner,
+                challenger,
+            )),
+            _ => None,
+        };
+        (outcome, pb_out, conflict_notice)
+    }
+
+    /// Resolves a pending automation ownership conflict in favor of `winner`.
+    pub fn resolve_automation_conflict(
+        &mut self,
+        key: ControlledStateKey,
+        winner: AutomationOwner,
+    ) {
+        self.playback.ownership_mut().resolve_conflict(key, winner);
+    }
+
+    /// Bumps the monotonic `content_revision` for subtitle `track_id` and immediately notifies
+    /// `WindowSession` so any stale subtitle translation grants bound to older revisions are revoked.
+    pub fn notify_subtitle_track_reloaded(&mut self, track_id: i64) -> u64 {
+        let rev = self.playback.bump_subtitle_track_revision(track_id);
+        self.plugins.set_subtitle_track_revision(track_id, rev);
+        rev
+    }
+
+    /// Flushes deferred external subtitles onto playback and propagates bumped track revisions
+    /// to `WindowSession`.
+    pub fn flush_pending_subtitles(&mut self) -> SubtitleFlushOutcome {
+        let out = self.playback.flush_pending_subtitles();
+        self.sync_subtitle_track_revisions_to_plugins();
+        out
+    }
+
+    pub(super) fn sync_subtitle_track_revisions_to_plugins(&mut self) {
+        let tracks = self.playback.readable_subtitle_tracks();
+        for item in tracks {
+            self.plugins
+                .set_subtitle_track_revision(item.track.id, item.content_revision);
+        }
     }
 
     pub fn recover_after_gpu_reset(
@@ -388,7 +482,8 @@ impl<S: SessionPort> AppModel<S> {
                 self.last_non_loop_on_eof
             }
         } else {
-            if !self.is_queue_active_for_current() {
+            if !self.is_queue_active_for_current() && !self.workbench.settings.on_eof.is_loop_file()
+            {
                 self.last_non_loop_on_eof = self.workbench.settings.on_eof;
             }
             OnEof::Loop
@@ -413,6 +508,17 @@ impl<S: SessionPort> AppModel<S> {
             effective_on_eof,
             now,
         );
+        if report.changes.seeked {
+            self.plugins.notify_seek_advanced();
+        }
+        if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
+            self.sync_subtitle_track_revisions_to_plugins();
+        }
+        if let Some(wb) = self.custom_workbench.as_mut() {
+            let st = self.playback.session().state();
+            let media_gen = self.plugins.generation().media;
+            wb.dial.on_playback_tick(st.time_pos, media_gen, now);
+        }
         if report.eof_outcome == EofOutcome::SaveAndSettle
             && report.eof_natural_settle
             && self.queue_stop_after_current
@@ -420,5 +526,24 @@ impl<S: SessionPort> AppModel<S> {
             self.queue_stop_after_current = false;
         }
         report
+    }
+
+    /// Silently yields active, opening, or pending timed (`Video` / `Audio`) playback in this
+    /// window to a sibling window that claimed playback (no OSD).
+    pub fn yield_playback_to_sibling(&mut self) -> bool {
+        self.playback.yield_playback(self.has_media_load_pending())
+    }
+
+    /// Returns `true` right after a media open commits iff this window opened timed (`Video` /
+    /// `Audio`) media unpaused and was not yielded to a sibling while preparing.
+    pub fn should_claim_playback_after_open(&self) -> bool {
+        self.playback
+            .should_claim_playback_after_open(self.has_media_load_pending())
+    }
+
+    /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
+    /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
+    pub fn holds_active_playback_claim(&self) -> bool {
+        self.playback.holds_active_playback_claim()
     }
 }

@@ -167,11 +167,22 @@ pub(super) fn preview_from_rgba(
 
 pub(super) fn premultiply_bgra(data: &mut [u8]) {
     for pixel in data.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        let a = pixel[3];
+        if a == 255 {
+            pixel.swap(0, 2);
+        } else if a == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else {
+            let a = u32::from(a);
+            let r = u32::from(pixel[0]) * a + 128;
+            let g = u32::from(pixel[1]) * a + 128;
+            let b = u32::from(pixel[2]) * a + 128;
+            pixel[0] = ((b + (b >> 8)) >> 8) as u8;
+            pixel[1] = ((g + (g >> 8)) >> 8) as u8;
+            pixel[2] = ((r + (r >> 8)) >> 8) as u8;
         }
-        pixel.swap(0, 2);
     }
 }
 
@@ -190,6 +201,29 @@ mod tests {
         assert_eq!(surface.source, (1, 1));
         assert!(surface.bytes >= 4);
         assert!(photo_from_rgba(image::RgbaImage::new(8193, 1)).is_none());
+    }
+
+    #[test]
+    fn premultiply_bgra_matches_exact_division_for_all_65536_channel_alpha_pairs() {
+        for a in 0u8..=255 {
+            let mut batch = Vec::with_capacity(256 * 4);
+            for c in 0u8..=255 {
+                batch.extend_from_slice(&[c, c.wrapping_add(1), 255 - c, a]);
+            }
+            premultiply_bgra(&mut batch);
+            for c in 0u8..=255 {
+                let px = &batch[usize::from(c) * 4..][..4];
+                let expected = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+                assert_eq!(px[0], expected(255 - c), "B mismatch for c={c}, a={a}");
+                assert_eq!(
+                    px[1],
+                    expected(c.wrapping_add(1)),
+                    "G mismatch for c={c}, a={a}"
+                );
+                assert_eq!(px[2], expected(c), "R mismatch for c={c}, a={a}");
+                assert_eq!(px[3], a, "A mismatch for c={c}, a={a}");
+            }
+        }
     }
 
     #[test]

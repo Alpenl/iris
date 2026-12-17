@@ -421,11 +421,11 @@ impl WindowShell {
         self.broadcast_workspace_changed_now(Some(window), cx);
         self.text_inputs.search_open = !self.text_inputs.search_open;
         if self.text_inputs.search_open {
-            self.text_inputs.search_focus.focus(window);
+            self.text_inputs.search_focus.focus(window, cx);
         } else {
             self.text_inputs.search_input.clear();
             self.clear_directory_search(cx);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.notify_ui(cx);
     }
@@ -501,11 +501,11 @@ impl WindowShell {
             return;
         }
         if self.overlays.toggle_palette() {
-            self.begin_overlay_focus(window);
+            self.begin_overlay_focus(window, cx);
             self.cancel_inline_plugin_form(Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
-            self.text_inputs.palette_focus.focus(window);
+            self.text_inputs.palette_focus.focus(window, cx);
         } else {
             self.text_inputs.palette_input.clear();
         }
@@ -556,6 +556,36 @@ impl WindowShell {
         self.reconcile_app_menu();
         if self.has_host_consent() {
             self.cancel_host_consent(window, cx);
+            return;
+        }
+        if self.workbench_ui.bar_drag.is_some()
+            || self
+                .app
+                .active_custom_workbench()
+                .is_some_and(|wb| wb.dial.is_dragging())
+        {
+            let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
+            return;
+        }
+        if self.workbench_ui.entry_menu.is_some() {
+            self.close_entry_menu(window, cx);
+            return;
+        }
+        if self.pending_subtitle_transfer.is_some() {
+            self.cancel_subtitle_transfer_prompt(window, cx);
+            return;
+        }
+        if self.pending_automation_conflict.take().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+            return;
+        }
+        if self.pending_workbench_consent.is_some() {
+            self.cancel_custom_workbench_consent(window, cx);
+            return;
+        }
+        if self.pending_preset_stream_guard.is_some() {
+            self.cancel_preset_stream_guard(window, cx);
             return;
         }
         let modal_layer = if self.has_floating_plugin_modal() {
@@ -627,7 +657,7 @@ impl WindowShell {
                     self.notify_ui(cx);
                 } else if self.sidebar_kb_nav_active() {
                     self.catalog_ui.sidebar_kb_active = false;
-                    self.focus.focus(window);
+                    self.focus.focus(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
                 }

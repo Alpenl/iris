@@ -48,7 +48,13 @@ impl WindowOccupancy {
                 None => Self::Idle,
             };
         }
-        if has_error { Self::Failed } else { Self::Idle }
+        if has_error {
+            Self::Failed
+        } else if kind.is_some() {
+            Self::Loading
+        } else {
+            Self::Idle
+        }
     }
 
     /// Returns `true` when opening new external/explicit media should spawn a new
@@ -313,6 +319,40 @@ mod tests {
             WindowOccupancy::Loading
         );
         assert!(WindowOccupancy::Loading.is_protected());
+    }
+
+    #[test]
+    fn opening_media_with_kind_is_classified_as_loading_and_protected() {
+        for kind in [Kind::Video, Kind::Audio, Kind::Photo] {
+            let occ = WindowOccupancy::from_state(Some(kind), false, false, false, false, false);
+            assert_eq!(occ, WindowOccupancy::Loading);
+            assert!(occ.is_protected());
+            assert!(!occ.is_background_reusable());
+            // An explicit failure still classifies as Failed even if `kind` is retained.
+            assert_eq!(
+                WindowOccupancy::from_state(Some(kind), false, false, false, false, true),
+                WindowOccupancy::Failed
+            );
+        }
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[
+                    WindowOccupancy::Video,
+                    WindowOccupancy::from_state(
+                        Some(Kind::Video),
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                    ),
+                ],
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
     }
 
     #[test]

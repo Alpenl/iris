@@ -35,6 +35,7 @@ impl ExifSummary {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Orientation,
+    CaptureTime,
     Summary,
     Image,
 }
@@ -138,8 +139,11 @@ impl Entry<'_> {
 
     // Cameras use both legacy ASCII fields containing UTF-8 bytes and the
     // explicit UTF-8 type introduced in Exif 3.0. Discard malformed fields.
-    fn text<R: Read + Seek>(self, r: &mut R) -> Option<String> {
-        let mut scratch = [0; 256];
+    fn text_into<'a, R: Read + Seek>(
+        self,
+        r: &mut R,
+        scratch: &'a mut [u8; 256],
+    ) -> Option<&'a str> {
         let out = scratch.get_mut(..usize::try_from(self.count).ok()?)?;
         self.read(r, out)?;
         let text = std::str::from_utf8(out.split(|&b| b == 0).next()?).ok()?;
@@ -149,7 +153,12 @@ impl Entry<'_> {
             return None;
         }
         let text = text.trim_start_matches('\u{feff}').trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn text<R: Read + Seek>(self, r: &mut R) -> Option<String> {
+        let mut scratch = [0; 256];
+        self.text_into(r, &mut scratch).map(str::to_owned)
     }
 
     fn sensitivity(self) -> Option<u32> {
@@ -251,7 +260,7 @@ pub struct CaptureTime {
 
 // Only DateTimeOriginal identifies capture. IFD0 DateTime (0x0132) describes
 // file modification, and DateTimeDigitized can refer to a later scan.
-fn capture_time(value: String) -> Option<(String, CaptureTime)> {
+fn parse_capture_time(value: &str) -> Option<CaptureTime> {
     if value.len() != 19
         || !value.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 | 13 | 16 => b == b':',
@@ -283,7 +292,27 @@ fn capture_time(value: String) -> Option<(String, CaptureTime)> {
         + y / 400
         + i64::from(months[..month].iter().sum::<u16>() + day - 1);
     let seconds = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute * 60 + second);
-    Some((value, CaptureTime { seconds, nanos: 0 }))
+    Some(CaptureTime { seconds, nanos: 0 })
+}
+
+fn capture_time(value: String) -> Option<(String, CaptureTime)> {
+    parse_capture_time(&value).map(|time| (value, time))
+}
+
+fn parse_subsec_nanos(digits: &str) -> Option<u32> {
+    if digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32))
+}
+
+fn parse_offset_seconds(zone: &str) -> Option<i64> {
+    if !valid_offset(zone) {
+        return None;
+    }
+    let minutes = zone[1..3].parse::<i64>().ok()? * 60 + zone[4..].parse::<i64>().ok()?;
+    let sign = if zone.starts_with('-') { -1 } else { 1 };
+    Some(sign * minutes * 60)
 }
 
 /// All offsets are relative to the start of this TIFF stream, including embedded EXIF.
@@ -306,9 +335,53 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         _ => return None,
     };
     let entries = layout.directory(r, ifd, 4096)?;
+    if mode == Mode::CaptureTime {
+        let mut sub_ifd = None;
+        for bytes in entries.chunks_exact(layout.entry_size()) {
+            let e = layout.entry(bytes);
+            if e.tag == 0x8769 {
+                sub_ifd = e.integer();
+                break;
+            }
+        }
+        if let Some(sub_entries) = sub_ifd.and_then(|off| layout.directory(r, off, 128)) {
+            let mut time = None;
+            let mut subsec_nanos = None;
+            let mut offset_secs = None;
+            let mut scratch = [0u8; 256];
+            for bytes in sub_entries.chunks_exact(layout.entry_size()) {
+                let e = layout.entry(bytes);
+                match (e.tag, e.ty) {
+                    (0x9003, 2) => {
+                        time = e.text_into(r, &mut scratch).and_then(parse_capture_time);
+                    }
+                    (0x9011, 2) => {
+                        offset_secs = e.text_into(r, &mut scratch).and_then(parse_offset_seconds);
+                    }
+                    (0x9291, 2) => {
+                        subsec_nanos = e.text_into(r, &mut scratch).and_then(parse_subsec_nanos);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(mut ct) = time {
+                if let Some(nanos) = subsec_nanos {
+                    ct.nanos = nanos;
+                }
+                if let Some(delta) = offset_secs {
+                    ct.seconds -= delta;
+                }
+                h.capture_time = Some(ct);
+            }
+        }
+        return Some(());
+    }
     let mut summary = ExifSummary::default();
     let (mut make, mut model, mut sub_ifd, mut icc) = (None, None, None, None);
     let (mut width, mut height) = (None, None);
+    // A TIFF-based RAW may put a small preview in IFD0. Keep its dimensions
+    // for metadata, but never authorize that preview as the original image.
+    let mut primary = mode == Mode::Image && !layout.big;
     for bytes in entries.chunks_exact(layout.entry_size()) {
         let e = layout.entry(bytes);
         if e.tag == 0x0112
@@ -323,11 +396,15 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
             continue;
         }
         match (e.tag, e.ty) {
+            (254, _) => primary &= e.integer() == Some(0), // NewSubfileType
+            (255, _) => primary &= e.integer() == Some(1), // SubfileType
+            (330 | 50706, _) => primary = false,           // SubIFDs or DNGVersion
             (256, _) => width = e.integer().and_then(|v| u32::try_from(v).ok()),
             (257, _) => height = e.integer().and_then(|v| u32::try_from(v).ok()),
             (34675, 1 | 7) if mode == Mode::Image && (1..=MAX_ICC as u64).contains(&e.count) => {
                 icc = Some(e)
             }
+            (34675, _) => primary = false,
             (0x010f, 2 | 129) => make = e.text(r),
             (0x0110, 2 | 129) => model = e.text(r),
             (0x8769, _) => sub_ifd = e.integer(),
@@ -402,15 +479,12 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         }
         if let Some((mut date, mut time)) = original {
             if let Some(digits) = subsecond {
-                time.nanos = digits.parse::<u32>().ok()? * 10u32.pow(9 - digits.len() as u32);
+                time.nanos = parse_subsec_nanos(&digits)?;
                 date.push('.');
                 date.push_str(&digits);
             }
             if let Some(zone) = offset {
-                let minutes =
-                    zone[1..3].parse::<i64>().ok()? * 60 + zone[4..].parse::<i64>().ok()?;
-                let sign = if zone.starts_with('-') { -1 } else { 1 };
-                time.seconds -= sign * minutes * 60;
+                time.seconds -= parse_offset_seconds(&zone)?;
                 date.push(' ');
                 date.push_str(&zone);
             }
@@ -426,6 +500,7 @@ pub(super) fn tiff<R: Read + Seek>(r: &mut R, h: &mut Header, mode: Mode) -> Opt
         e.read(r, &mut profile)?;
         h.colour = Some(ColourTag::Icc(profile));
     }
+    h.primary_tiff = primary && h.size.is_some();
     Some(())
 }
 

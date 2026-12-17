@@ -79,6 +79,7 @@ pub(super) struct MoreLayout {
     pub(super) is_photo: bool,
     pub(super) is_visual: bool,
     pub(super) can_jump_time: bool,
+    pub(super) can_frame_step: bool,
     pub(super) overflow: Vec<DockOverflowControl>,
     pub(super) has_overflow_rows: bool,
     pub(super) show_lower_rot: bool,
@@ -117,6 +118,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
         && !state.is_live
         && state.duration.is_finite()
         && state.duration > 0.;
+    let can_frame_step = is_video && state.loaded && !state.is_live;
     let vis = m.current_dock_visibility(window);
     let overflow = kind
         .and_then(|k| vis.map(|v| v.overflow_controls(k)))
@@ -148,6 +150,7 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
         is_photo,
         is_visual,
         can_jump_time,
+        can_frame_step,
         overflow,
         has_overflow_rows,
         show_lower_rot,
@@ -319,6 +322,24 @@ pub(super) fn build_more_model(
                 PopoverAction::ClearAbLoop,
             );
         }
+    }
+    if layout.can_frame_step {
+        push_lower(
+            &mut nodes,
+            "more-frame-back",
+            super::super::strings::actions::action_title(loc, "frame_back").into(),
+            m.key_hint("frame_back"),
+            false,
+            PopoverAction::FrameBack,
+        );
+        push_lower(
+            &mut nodes,
+            "more-frame-forward",
+            super::super::strings::actions::action_title(loc, "frame_forward").into(),
+            m.key_hint("frame_forward"),
+            false,
+            PopoverAction::FrameForward,
+        );
     }
     if layout.show_lower_shot {
         push_lower(

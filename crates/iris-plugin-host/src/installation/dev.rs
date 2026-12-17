@@ -28,39 +28,59 @@ pub(crate) enum DevReloadDecision {
         version: String,
         new_permissions: Vec<Capability>,
         network_changed: bool,
+        subtitle_transfer_changed: bool,
         prior_manifest_unavailable: bool,
         review: Box<Review>,
     },
 }
 
+#[cfg(test)]
 pub(crate) fn load_dev_candidate(
     path: &Path,
     ledger: &Ledger,
 ) -> Result<(Package, Vec<u8>, Reservation), ErrorCode> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ErrorCode::IoError)?;
+    load_dev_candidate_detailed(path, ledger).map_err(|(err, _)| err)
+}
+
+pub(crate) type LoadedDevCandidate = (Package, Vec<u8>, Reservation);
+pub(crate) type DetailedLoadError = (ErrorCode, Option<String>);
+
+pub(crate) fn load_dev_candidate_detailed(
+    path: &Path,
+    ledger: &Ledger,
+) -> Result<LoadedDevCandidate, DetailedLoadError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| (ErrorCode::IoError, None))?;
     if is_symlink_or_reparse(&meta) {
-        return Err(ErrorCode::Unsupported);
+        return Err((ErrorCode::Unsupported, None));
     }
-    let owner = format!("dev-candidate-{}", next_id()?);
-    let mut lease = ledger.reserve(
-        &owner,
-        &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
-    )?;
+    let owner = format!("dev-candidate-{}", next_id().map_err(|e| (e, None))?);
+    let mut lease = ledger
+        .reserve(
+            &owner,
+            &[(Resource::HostBytes, (EXPANDED_LIMIT + PACKAGE_LIMIT) as u64)],
+        )
+        .map_err(|e| (e, None))?;
     if meta.is_dir() {
-        let package = Package::from_dev_dir(path)?;
-        let bytes = package.to_stored_zip()?;
-        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
-        let package = package.account(ledger, &owner)?;
+        let package =
+            Package::from_dev_dir_detailed(path).map_err(|err| (err.code, err.format_summary()))?;
+        let bytes = package.to_stored_zip().map_err(|e| (e, None))?;
+        lease
+            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
+            .map_err(|e| (e, None))?;
+        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
         Ok((package, bytes, lease))
     } else if meta.is_file() {
-        let file = open_regular_nofollow(path)?;
-        let bytes = read_bounded(file, PACKAGE_LIMIT)?;
-        let package = Package::from_zip(&bytes, Provenance::User)?;
-        lease.replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])?;
-        let package = package.account(ledger, &owner)?;
+        let file = open_regular_nofollow(path).map_err(|e| (e, None))?;
+        let bytes = read_bounded(file, PACKAGE_LIMIT).map_err(|e| (e, None))?;
+        let package = Package::from_zip_detailed(&bytes, Provenance::User)
+            .map_err(|err| (err.code, err.format_summary()))?;
+        lease
+            .replace(&[(Resource::HostBytes, (bytes.capacity() as u64).max(4096))])
+            .map_err(|e| (e, None))?;
+        let package = package.account(ledger, &owner).map_err(|e| (e, None))?;
         Ok((package, bytes, lease))
     } else {
-        Err(ErrorCode::Unsupported)
+        Err((ErrorCode::Unsupported, None))
     }
 }
 
@@ -87,8 +107,7 @@ impl Installer {
         if cancel.is_cancelled() {
             return Err((ErrorCode::Cancelled, None));
         }
-        let (package, bytes, _lease) =
-            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) = load_dev_candidate_detailed(path, &resources.ledger)?;
         super::review::check_manifest_api_compat(&package.manifest)?;
         drop(package);
         Review::from_bytes_detailed(bytes, None, self, resources, cancel, false)
@@ -126,8 +145,7 @@ impl Installer {
         if self.is_bundled(expected_plugin_id) {
             return Err((ErrorCode::Denied, None));
         }
-        let (package, bytes, _lease) =
-            load_dev_candidate(path, &resources.ledger).map_err(|err| (err, None))?;
+        let (package, bytes, _lease) = load_dev_candidate_detailed(path, &resources.ledger)?;
         let plugin_id = package.manifest.id.clone();
         if plugin_id != expected_plugin_id {
             return Err((ErrorCode::InvalidArgument, None));
@@ -149,9 +167,19 @@ impl Installer {
             .filter(|cap| !prior.grants.contains(cap))
             .collect();
         let network_changed = prior.network != package.manifest.network;
+        let manifest_subtitle_transfer =
+            crate::url_resolver::canonicalize_optional_subtitle_transfer(
+                package.manifest.subtitle_transfer.as_ref(),
+            )
+            .map_err(|err| (err, None))?;
+        let subtitle_transfer_changed = prior.subtitle_transfer != manifest_subtitle_transfer;
         let prior_manifest_unavailable = prior_manifest.is_none();
 
-        if prior_manifest_unavailable || !new_permissions.is_empty() || network_changed {
+        if prior_manifest_unavailable
+            || !new_permissions.is_empty()
+            || network_changed
+            || subtitle_transfer_changed
+        {
             let version = package.manifest.version.clone();
             drop(package);
             let mut review =
@@ -162,6 +190,7 @@ impl Installer {
                 version,
                 new_permissions,
                 network_changed,
+                subtitle_transfer_changed,
                 prior_manifest_unavailable,
                 review: Box::new(review),
             });
@@ -187,16 +216,18 @@ impl Installer {
         let version = package.manifest.version.clone();
         let digest = package.digest;
         let network = prior.network.clone();
+        let subtitle_transfer = prior.subtitle_transfer.clone();
         let prev_pin = Some((prior.installation_id.clone(), prior.digest));
-        drop(package);
 
         let installed = self
-            .install_from(
+            .install_package(
                 &bytes,
+                package,
                 Approval {
                     digest,
                     grants,
                     network,
+                    subtitle_transfer,
                     previous: prev_pin,
                 },
                 Provenance::User,
@@ -613,6 +644,118 @@ mod tests {
         );
         drop(review);
         assert_eq!(rig.resources.ledger.used(None, Resource::HostBytes), before);
+    }
+
+    #[test]
+    fn dev_reload_escalates_when_subtitle_transfer_changes() {
+        let mut rig = DevRig::new();
+        let dev = rig.dir("dev-sub");
+        let write_sub = |version: &str, transfer: serde_json::Value, marker: i32| {
+            let manifest = serde_json::json!({
+                "id": "vendor.sub",
+                "name": "Dev Subtitle",
+                "version": version,
+                "api_version": iris_api::PLUGIN_API_VERSION,
+                "protocol": 2,
+                "abi": 2,
+                "entry": "plugin.wasm",
+                "permissions": ["subtitle_translate"],
+                "subtitle_transfer": transfer,
+            });
+            std::fs::write(
+                dev.join("plugin.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dev.join("plugin.wasm"), minimal_wasm(marker)).unwrap();
+        };
+
+        write_sub(
+            "0.1.0",
+            serde_json::json!({ "mode": "local_only", "disclosure": "Local" }),
+            1,
+        );
+        let prior = rig
+            .installer
+            .review_dev_path(&dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+            .approve_with_cleanup(
+                &mut rig.installer,
+                BTreeSet::from([Capability::SubtitleTranslate]),
+                false,
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        // Changing LocalOnly -> HostMediated must escalate with subtitle_transfer_changed = true.
+        write_sub(
+            "0.2.0",
+            serde_json::json!({
+                "mode": "host_mediated",
+                "endpoints": ["https://translate.example.com/v1/sub"],
+                "max_payload_bytes": 65536,
+                "disclosure": "Remote"
+            }),
+            2,
+        );
+        let DevReloadDecision::Escalated {
+            subtitle_transfer_changed,
+            new_permissions,
+            network_changed,
+            review,
+            ..
+        } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.sub", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("dev reload changing subtitle_transfer must escalate");
+        };
+        assert!(subtitle_transfer_changed);
+        assert!(new_permissions.is_empty());
+        assert!(!network_changed);
+        assert_eq!(rig.installer.record("vendor.sub").unwrap(), Some(prior));
+
+        // Approving review persists the canonical HostMediated spec.
+        let v2 = review
+            .approve_with_cleanup(
+                &mut rig.installer,
+                BTreeSet::from([Capability::SubtitleTranslate]),
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            v2.subtitle_transfer.as_ref().unwrap().endpoints,
+            vec!["https://translate.example.com/v1/sub"]
+        );
+
+        // Hot-reloading Wasm with unchanged canonical subtitle_transfer succeeds silently.
+        write_sub(
+            "0.2.1",
+            serde_json::json!({
+                "mode": "host_mediated",
+                "endpoints": ["https://TRANSLATE.EXAMPLE.COM:443/v1/sub"],
+                "max_payload_bytes": 65536,
+                "disclosure": "Remote"
+            }),
+            3,
+        );
+        let DevReloadDecision::Applied { installed: v3, .. } = rig
+            .installer
+            .apply_or_review_dev_reload("vendor.sub", &dev, &rig.resources, &CancelToken::new())
+            .unwrap()
+        else {
+            panic!("unchanged canonical subtitle_transfer should hot-reload silently");
+        };
+        assert_eq!(v3.subtitle_transfer, v2.subtitle_transfer);
+    }
+
+    #[test]
+    fn dev_windows_junction_rejected_when_applicable() {
+        let rig = DevRig::new();
+        let dev = rig.dir("dev-junc-base");
+        write_dev_plugin(&dev, "vendor.jbase", "0.1.0", &["ui_status"], None, 1);
 
         #[cfg(windows)]
         {

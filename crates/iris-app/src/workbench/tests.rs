@@ -87,6 +87,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     );
     assert_eq!(startup.settings().window_frame, WindowFrame::Standard);
     assert_eq!(startup.settings().dock_style, DockStyle::Standard);
+    assert!(!startup.settings().dock_precision_controls);
     assert_eq!(startup.settings().osd_anchor, OsdAnchor::TopCenter);
 
     let mut wb = startup.workbench;
@@ -113,8 +114,18 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(wb.settings().directory_open);
     assert_eq!(wb.settings().seek_step, 15.0);
 
+    assert_eq!(
+        wb.set_dock_precision_controls(false),
+        WorkbenchDomainChanges::empty()
+    );
+    let precision_changes = wb.set_dock_precision_controls(true);
+    assert!(precision_changes.changed && precision_changes.layout_changed);
+    assert!(!precision_changes.theme_changed);
+    assert!(wb.settings().dock_precision_controls);
+
     let disk_after_style = Settings::load_from(&settings_file);
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
+    assert!(disk_after_style.dock_precision_controls);
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -138,6 +149,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().theme_id, "graphite");
     assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+    assert!(!wb.settings().dock_precision_controls);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top);
     assert_eq!(wb.settings().ui_size, UiSize::Standard);
@@ -293,6 +305,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((-1400.0, 80.0)),
             normal_size: Some((1500.0, 880.0)),
@@ -314,6 +327,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         80.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 60.0)),
             normal_size: Some((200.0, 150.0)),
@@ -336,6 +350,7 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     wb.persist_shutdown_baseline(
         75.0,
         1.0,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((500.0, 500.0)),
             normal_size: Some((1920.0, 1080.0)),
@@ -454,7 +469,7 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
         Some("Ctrl+U")
     );
     let scheme_changes = wb.set_keymap_scheme(KeymapScheme::MpvClassic);
-    assert!(scheme_changes.keymap_changed);
+    assert!(scheme_changes.unwrap().keymap_changed);
     assert_eq!(wb.keymap().scheme, KeymapScheme::MpvClassic);
 
     wb.reset_shortcut_binding("plugin:iris.guides:thirds");
@@ -586,7 +601,13 @@ fn shortcut_recorder_enforces_reserved_chords_scope_conflicts_schemes_and_reset(
             .unwrap_err()
             .contains("Failed to save keymap.json")
     );
+    assert_eq!(
+        io_wb.record_normalized_shortcut("plugin:iris.guides:thirds", "Workspace", "alt-g", true),
+        ShortcutRecordOutcome::SaveFailed
+    );
+    assert!(io_wb.set_keymap_scheme(KeymapScheme::MpvClassic).is_none());
     assert_eq!(io_wb.keymap().scheme, KeymapScheme::Iina);
+    assert!(io_wb.keymap().overrides.is_empty());
 }
 
 #[test]
@@ -946,6 +967,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     win_b.persist_shutdown_baseline(
         65.0,
         1.25,
+        false,
         Some(WindowStateSnapshot {
             normal_origin: Some((120.0, 90.0)),
             normal_size: Some((1024.0, 680.0)),
@@ -1272,7 +1294,7 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     assert!(!wb.retry_settings_save());
     peer.apply_sync_snapshot(&wb.export_sync_snapshot());
     assert!(peer.is_settings_write_blocked());
-    peer.persist_shutdown_baseline(48., 1.0, None);
+    peer.persist_shutdown_baseline(48., 1.0, false, None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
 
@@ -1342,4 +1364,41 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         assert_eq!(Settings::load_from(&path).ui_size, expected_base);
         assert_eq!(std::fs::read_to_string(&presets).unwrap(), original);
     }
+}
+
+#[test]
+fn secondary_window_cloned_from_compact_preset_syncs_external_runtime_baseline() {
+    use iris_core::preset::PresetLayout;
+
+    let dir = TempWorkbenchDir::new("compact-secondary-sync");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+    let mut win_a = StartupWorkbench::from_paths(settings_file.clone(), keymap_file).workbench;
+    let compact = win_a.presets().get("compact").cloned().unwrap();
+    let _ = win_a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
+    assert!(win_a.settings().always_on_top);
+    assert!(!win_a.is_preset_modified());
+
+    // Secondary window clears window-local flags (`always_on_top`, `window_fullscreen`, `window_maximized`)
+    // and must keep its PresetRuntime aligned so it neither shows as modified nor corrupts baseline on sync.
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+    assert_eq!(win_b.settings().active_preset, "compact");
+    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.is_preset_modified());
+    assert!(!win_b.baseline_settings().always_on_top);
+
+    // Editing an unrelated setting in Window B and syncing back to Window A preserves baseline & preset cleanly.
+    let _ = win_b.set_seek_step(9.0);
+    assert!(!win_b.is_preset_modified());
+    let delta = win_a.apply_sync_snapshot(&win_b.export_sync_snapshot());
+    assert!(delta.changed);
+    assert_eq!(win_a.settings().seek_step, 9.0);
+    assert!(win_a.settings().always_on_top);
+    assert!(!win_a.is_preset_modified());
+
+    // Reverting Window B back to default restores baseline `always_on_top = false` and keeps `seek_step = 9.0`.
+    let _ = win_b.switch_to_resolved_preset("default", None, PresetLayout::default());
+    assert!(!win_b.settings().always_on_top);
+    assert_eq!(win_b.settings().seek_step, 9.0);
+    assert!(!Settings::load_from(&settings_file).always_on_top);
 }

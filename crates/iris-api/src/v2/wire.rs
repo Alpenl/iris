@@ -1,7 +1,10 @@
 use super::{
     Capability, Generation, Id, Role, WireU64,
     enhance::{AnnotationEdit, Chapter, EnhancementResource, OverlayWindow, SubtitleFormat},
-    source::{PlaybackSnapshot, PlaylistEntry, ResolvedMedia, SourceDescriptor, SourcePage},
+    source::{
+        PlaybackSnapshot, PlaylistEntry, ResolvedMedia, SourceDescriptor, SourceEntrySummary,
+        SourcePage,
+    },
     stream::{ManifestFormat, StreamContext},
 };
 pub use crate::source::SourceErrorKind;
@@ -9,7 +12,7 @@ pub use crate::workbench::{
     AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, QueueOrder, SidebarTab,
 };
 use crate::{
-    OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceManageAction, StatusBadge,
+    DecorNode, OverlayNode, PluginModal, PresetSpec, SidebarPanel, SourceManageAction, StatusBadge,
     ToolbarButton, UiThemeSpec,
 };
 use serde::{Deserialize, Serialize};
@@ -207,6 +210,55 @@ pub enum HostEvent<T> {
     PresetActivated,
     /// Dispatched exclusively to the owning plugin when its active preset is exited.
     PresetDeactivated,
+    /// Requests decorative [`DecorNode`] primitives for a declared workbench `ViewNode::Region`.
+    WorkbenchRegionRequest {
+        region_id: String,
+        width: f32,
+        height: f32,
+        generation: Generation,
+        position: f64,
+        duration: f64,
+        paused: bool,
+    },
+    /// Dispatched when the user requests translating a readable text subtitle track.
+    ///
+    /// Wire semantics of `source_blob` depend on `Manifest.subtitle_transfer.mode`:
+    /// - [`SubtitleTransferMode::LocalOnly`](super::SubtitleTransferMode::LocalOnly):
+    ///   `source_blob` is a readable host-allocated Blob handle containing the UTF-8 source
+    ///   subtitle document (consume with `take_blob`).
+    /// - [`SubtitleTransferMode::HostMediated`](super::SubtitleTransferMode::HostMediated):
+    ///   subtitle plaintext NEVER enters Wasm memory. `source_blob` is an **opaque transfer
+    ///   reference ID** (calling `take_blob` on it fails with [`ErrorCode::StaleHandle`](super::ErrorCode::StaleHandle)).
+    ///   Pass `source_blob` verbatim as [`HostCommand::ExecuteScopedSubtitleTransfer::transfer_id`]
+    ///   along with a UTF-8 request template (`<= MESSAGE_LIMIT`, 64 KiB) containing `"{{subtitle}}"`
+    ///   for host-side substitution.
+    SubtitleTranslateRequest {
+        request_id: Id,
+        media: Id,
+        generation: Generation,
+        track_id: i64,
+        #[serde(default)]
+        source_lang: Option<String>,
+        target_lang: String,
+        format: SubtitleFormat,
+        /// Readable source Blob handle in `LocalOnly` mode, or an opaque transfer reference ID
+        /// in `HostMediated` mode (must be echoed as `ExecuteScopedSubtitleTransfer.transfer_id`;
+        /// never call `take_blob` on it in `HostMediated` mode).
+        source_blob: Id,
+    },
+    /// Delivers the host-mediated result of [`HostCommand::ExecuteScopedSubtitleTransfer`].
+    SubtitleTransferCompleted {
+        request_id: Id,
+        transfer_id: Id,
+        #[serde(default)]
+        status: Option<u16>,
+        #[serde(default)]
+        response_blob: Option<Id>,
+        #[serde(default)]
+        error_code: Option<i32>,
+        #[serde(default)]
+        error_message: Option<String>,
+    },
     Shutdown,
     /// Forward-compatibility fallback for future host events unknown to older guests.
     #[serde(other)]
@@ -506,6 +558,51 @@ pub enum HostCommand {
     CopyToClipboard {
         text: String,
     },
+    /// Updates a declared workbench `ViewNode::Region` with strictly non-interactive vector decor.
+    SetWorkbenchRegion {
+        region_id: String,
+        generation: Generation,
+        #[serde(default)]
+        nodes: Vec<DecorNode>,
+    },
+    /// Publishes dynamic lightweight entry summaries for one of this plugin's own `MediaSource`s.
+    PublishSourceSummaries {
+        source_id: String,
+        #[serde(default)]
+        folder_id: Option<String>,
+        #[serde(default)]
+        entries: Vec<SourceEntrySummary>,
+    },
+    /// Requests the host to perform a strictly scoped, single-use, user-consented HTTPS subtitle
+    /// translation transfer to a declared `Manifest.subtitle_transfer.endpoints` URL in
+    /// [`SubtitleTransferMode::HostMediated`](super::SubtitleTransferMode::HostMediated) mode.
+    ExecuteScopedSubtitleTransfer {
+        request_id: Id,
+        /// Must match [`HostEvent::SubtitleTranslateRequest::source_blob`] (the host-issued
+        /// opaque transfer reference ID).
+        transfer_id: Id,
+        endpoint: String,
+        #[serde(default)]
+        content_type: Option<String>,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        /// Host-allocated Blob handle containing the bounded UTF-8 request payload template
+        /// (`<= MESSAGE_LIMIT`, 64 KiB). The host substitutes every `"{{subtitle}}"` placeholder
+        /// in host memory (JSON-string-escaped when `content_type` is `application/json` or
+        /// `*+json`); an empty template sends raw subtitle text.
+        payload_blob: Id,
+    },
+    /// Submits a translated UTF-8 subtitle document answering an active [`HostEvent::SubtitleTranslateRequest`].
+    SubmitTranslatedSubtitle {
+        request_id: Id,
+        media: Id,
+        generation: Generation,
+        label: String,
+        lang: String,
+        format: SubtitleFormat,
+        /// Host-allocated Blob handle containing the translated UTF-8 subtitle payload.
+        subtitle_blob: Id,
+    },
     /// Structured diagnostic log emitted to host logs (redacted and rate-limited).
     Log {
         level: LogLevel,
@@ -598,19 +695,24 @@ impl HostCommand {
             Self::SetSources { .. }
             | Self::RefreshSource { .. }
             | Self::ProvideSourcePage { .. }
+            | Self::PublishSourceSummaries { .. }
             | Self::OpenSourceEntry { .. }
             | Self::OpenSourceFolder { .. } => grants.contains(&Capability::MediaSource),
             Self::AttachSubtitle { .. }
             | Self::AttachAudioTrack { .. }
             | Self::SetMonitorLut { .. }
             | Self::SetTimelineMeta { .. } => grants.contains(&Capability::MediaEnhance),
+            Self::ExecuteScopedSubtitleTransfer { .. } | Self::SubmitTranslatedSubtitle { .. } => {
+                grants.contains(&Capability::SubtitleTranslate)
+            }
             Self::EditAnnotation { .. } | Self::ReadAnnotation { .. } => {
                 grants.contains(&Capability::Annotations)
             }
             Self::CopyToClipboard { .. }
             | Self::Log { .. }
             | Self::SetPreset { .. }
-            | Self::ActivatePreset { .. } => true,
+            | Self::ActivatePreset { .. }
+            | Self::SetWorkbenchRegion { .. } => true,
         }
     }
 
@@ -649,6 +751,8 @@ impl HostCommand {
                     out.push(*blob);
                 }
             }
+            Self::ExecuteScopedSubtitleTransfer { payload_blob, .. } => out.push(*payload_blob),
+            Self::SubmitTranslatedSubtitle { subtitle_blob, .. } => out.push(*subtitle_blob),
             Self::TogglePlayback
             | Self::SetPaused { .. }
             | Self::StopPlayback
@@ -722,6 +826,8 @@ impl HostCommand {
             | Self::EditAnnotation { .. }
             | Self::ReadAnnotation { .. }
             | Self::RequestOrigin { .. }
+            | Self::SetWorkbenchRegion { .. }
+            | Self::PublishSourceSummaries { .. }
             | Self::CopyToClipboard { .. }
             | Self::Log { .. } => {}
         }
@@ -1096,5 +1202,133 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn api_0_0_3_workbench_region_source_summary_and_subtitle_transfer_wire_contracts() {
+        use super::{HostCommand, HostEvent};
+        use crate::v2::{
+            Capability, Generation, Id, enhance::SubtitleFormat, source::SourceEntrySummary,
+        };
+        use crate::{Color, DecorNode};
+        use std::collections::BTreeSet;
+
+        // 1. New HostEvents round-trip cleanly and ignore additive future fields.
+        let region_req: HostEvent<serde_json::Value> = serde_json::from_str(
+            r#"{"event":"workbench_region_request","region_id":"tonearm","width":240.0,"height":240.0,"generation":{"media":"1","seek":"2","context":"3"},"position":42.5,"duration":240.0,"paused":false,"future_hz":60}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            region_req,
+            HostEvent::WorkbenchRegionRequest { ref region_id, paused: false, .. } if region_id == "tonearm"
+        ));
+
+        let sub_req: HostEvent<serde_json::Value> = serde_json::from_str(
+            r#"{"event":"subtitle_translate_request","request_id":"10","media":"2","generation":{"media":"2","seek":"0","context":"1"},"track_id":3,"source_lang":"ja","target_lang":"zh-Hans","format":"sub_rip","source_blob":"99"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            sub_req,
+            HostEvent::SubtitleTranslateRequest {
+                request_id: Id(10),
+                track_id: 3,
+                format: SubtitleFormat::SubRip,
+                source_blob: Id(99),
+                ..
+            }
+        ));
+
+        let transfer_done: HostEvent<serde_json::Value> = serde_json::from_str(
+            r#"{"event":"subtitle_transfer_completed","request_id":"10","transfer_id":"11","status":200,"response_blob":"100"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            transfer_done,
+            HostEvent::SubtitleTransferCompleted {
+                request_id: Id(10),
+                transfer_id: Id(11),
+                status: Some(200),
+                response_blob: Some(Id(100)),
+                error_code: None,
+                error_message: None,
+            }
+        ));
+
+        // 2. SetWorkbenchRegion authorization, roundtrip, and strict unknown-field rejection.
+        let set_region = HostCommand::SetWorkbenchRegion {
+            region_id: "tonearm".into(),
+            generation: Generation::default(),
+            nodes: vec![DecorNode::Line {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 20.0,
+                y2: 40.0,
+                width: 2.0,
+                color: Color::Accent,
+                opacity: 1.0,
+            }],
+        };
+        assert!(set_region.authorized(&BTreeSet::new()));
+        assert!(set_region.blobs().is_empty());
+        let encoded_region = serde_json::to_string(&set_region).unwrap();
+        let decoded_region: HostCommand = serde_json::from_str(&encoded_region).unwrap();
+        assert!(matches!(
+            decoded_region,
+            HostCommand::SetWorkbenchRegion { ref region_id, ref nodes, .. }
+                if region_id == "tonearm" && nodes.len() == 1
+        ));
+        assert!(
+            serde_json::from_str::<HostCommand>(
+                r#"{"command":"set_workbench_region","region_id":"r","generation":{"media":"0","seek":"0","context":"0"},"extra":1}"#
+            )
+            .is_err()
+        );
+
+        // 3. PublishSourceSummaries requires MediaSource, carries no blobs, and validates summaries.
+        let pub_summaries = HostCommand::PublishSourceSummaries {
+            source_id: "nas".into(),
+            folder_id: Some("/movies".into()),
+            entries: vec![SourceEntrySummary {
+                entry_id: "m1".into(),
+                display_name: "Film 1".into(),
+                icon: Some("film".into()),
+            }],
+        };
+        assert!(pub_summaries.authorized(&BTreeSet::from([Capability::MediaSource])));
+        assert!(!pub_summaries.authorized(&BTreeSet::from([Capability::ReadState])));
+        assert!(pub_summaries.blobs().is_empty());
+
+        // 4. ExecuteScopedSubtitleTransfer & SubmitTranslatedSubtitle require SubtitleTranslate
+        // and detach their respective Blobs via HostCommand::blobs()!
+        let exec_transfer = HostCommand::ExecuteScopedSubtitleTransfer {
+            request_id: Id(10),
+            transfer_id: Id(11),
+            endpoint: "https://translate.example.com/v1/subtitles".into(),
+            content_type: Some("application/json".into()),
+            headers: vec![("Accept".into(), "application/json".into())],
+            payload_blob: Id(501),
+        };
+        assert!(exec_transfer.authorized(&BTreeSet::from([Capability::SubtitleTranslate])));
+        assert!(!exec_transfer.authorized(&BTreeSet::from([Capability::NetHttp])));
+        assert_eq!(exec_transfer.blobs(), vec![Id(501)]);
+        let encoded_exec = serde_json::to_string(&exec_transfer).unwrap();
+        let decoded_exec: HostCommand = serde_json::from_str(&encoded_exec).unwrap();
+        assert_eq!(decoded_exec.blobs(), vec![Id(501)]);
+
+        let submit_sub = HostCommand::SubmitTranslatedSubtitle {
+            request_id: Id(10),
+            media: Id(2),
+            generation: Generation::default(),
+            label: "Chinese (Translated)".into(),
+            lang: "zh-Hans".into(),
+            format: SubtitleFormat::WebVtt,
+            subtitle_blob: Id(502),
+        };
+        assert!(submit_sub.authorized(&BTreeSet::from([Capability::SubtitleTranslate])));
+        assert!(!submit_sub.authorized(&BTreeSet::from([Capability::MediaEnhance])));
+        assert_eq!(submit_sub.blobs(), vec![Id(502)]);
+        let encoded_submit = serde_json::to_string(&submit_sub).unwrap();
+        let decoded_submit: HostCommand = serde_json::from_str(&encoded_submit).unwrap();
+        assert_eq!(decoded_submit.blobs(), vec![Id(502)]);
     }
 }

@@ -241,7 +241,15 @@ fn window_closed_is_delivered_even_after_global_generation_advances() {
             ..Generation::default()
         })
         .unwrap();
-    actor.send(br#"{"event":"probe"}"#.to_vec()).unwrap();
+    // A toast must target a live window. The closed window cannot receive it.
+    actor.open_window(Id(2), Generation::default()).unwrap();
+    actor
+        .send_window(
+            Id(2),
+            Generation::default(),
+            br#"{"event":"probe"}"#.to_vec(),
+        )
+        .unwrap();
     let mut saw_closed = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !saw_closed && std::time::Instant::now() < deadline {
@@ -418,7 +426,7 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
         "ctx-scope".into(),
         Role::Control,
         Generation::default(),
-        BTreeSet::new(),
+        BTreeSet::from([Capability::MediaSource]),
         Ledger::default(),
         Arc::new(Reject),
         Arc::new(|| {}),
@@ -461,17 +469,40 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
     assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
     assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_preset));
 
-    // CopyToClipboard is allowed ONLY when user_initiated is true.
+    // CopyToClipboard is allowed ONLY when user_initiated is true and within a window.
     let copy_cmd = [HostCommand::CopyToClipboard {
         text: "hello".into(),
     }];
-    assert!(shared.validate_commands_detailed(&copy_cmd, true).is_ok());
+    assert!(
+        shared
+            .validate_commands_detailed(&copy_cmd, Some(Id(1)), true)
+            .is_ok()
+    );
     assert_eq!(
         shared
-            .validate_commands_detailed(&copy_cmd, false)
+            .validate_commands_detailed(&copy_cmd, Some(Id(1)), false)
             .unwrap_err()
             .0,
         ErrorCode::Denied
+    );
+    // Global/Init (`window == None`) rejects non-global commands before `initialized = true`.
+    let toast_cmd = [HostCommand::ShowToast {
+        message: "hi".into(),
+    }];
+    assert_eq!(
+        shared
+            .validate_commands_detailed(&toast_cmd, None, false)
+            .unwrap_err()
+            .0,
+        ErrorCode::Denied
+    );
+    let global_cmd = [HostCommand::SetSources {
+        sources: Vec::new(),
+    }];
+    assert!(
+        shared
+            .validate_commands_detailed(&global_cmd, None, false)
+            .is_ok()
     );
     // Sending non-user-interactive event (Tick) with user_initiated=true still stamps false.
     let tick = serde_json::to_vec(&iris_api::v2::HostEvent::<serde_json::Value>::Tick {

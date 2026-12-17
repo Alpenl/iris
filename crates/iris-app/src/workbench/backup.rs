@@ -599,7 +599,7 @@ mod tests {
             uri: MediaUri::Local(PathBuf::from("/kept")),
             folder_id: None,
         };
-        loc_km.add_bookmark(kept_bm.clone());
+        loc_km.add_bookmark(kept_bm.clone()).unwrap();
 
         std::fs::remove_file(&km_fail_keymap).unwrap();
         std::fs::create_dir_all(&km_fail_keymap).unwrap();
@@ -631,7 +631,7 @@ mod tests {
         let _ = wb_loc.set_theme_id("nord");
         let _ = wb_loc.set_keymap_scheme(KeymapScheme::MpvClassic);
         let mut loc_fail = LocationStore::load_from(&loc_fail_locations);
-        loc_fail.add_bookmark(kept_bm.clone());
+        loc_fail.add_bookmark(kept_bm.clone()).unwrap();
 
         std::fs::remove_file(&loc_fail_locations).unwrap();
         std::fs::create_dir_all(&loc_fail_locations).unwrap();

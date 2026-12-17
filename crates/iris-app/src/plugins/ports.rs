@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use iris_api::v2::Id;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
@@ -21,6 +22,7 @@ pub struct PluginContext<'a, P: SessionPort> {
     pub store: &'a mut Store,
     pub settings: &'a Settings,
     pub active_source: &'a mut ActiveSource,
+    pub ownership: Option<&'a mut SessionOwnership>,
 }
 
 /// Pure domain change summary produced by [`super::PluginController`].
@@ -30,6 +32,8 @@ pub struct PluginContext<'a, P: SessionPort> {
 pub struct PluginDomainChanges {
     pub locations_reloaded: bool,
     pub catalog_changed: bool,
+    /// A continuation of the current listing started or finished, including failure.
+    pub catalog_pagination: bool,
     pub favorites_changed: bool,
     pub theme_changed: bool,
     pub presets_changed: bool,
@@ -44,6 +48,7 @@ pub struct PluginDomainChanges {
     pub overlay_changed: bool,
     pub annotations_changed: bool,
     pub uninstalled_changed: bool,
+    pub workbench_region_changed: bool,
 }
 
 impl PluginDomainChanges {
@@ -51,6 +56,7 @@ impl PluginDomainChanges {
         Self {
             locations_reloaded: self.locations_reloaded || other.locations_reloaded,
             catalog_changed: self.catalog_changed || other.catalog_changed,
+            catalog_pagination: self.catalog_pagination || other.catalog_pagination,
             favorites_changed: self.favorites_changed || other.favorites_changed,
             theme_changed: self.theme_changed || other.theme_changed,
             presets_changed: self.presets_changed || other.presets_changed,
@@ -65,6 +71,8 @@ impl PluginDomainChanges {
             overlay_changed: self.overlay_changed || other.overlay_changed,
             annotations_changed: self.annotations_changed || other.annotations_changed,
             uninstalled_changed: self.uninstalled_changed || other.uninstalled_changed,
+            workbench_region_changed: self.workbench_region_changed
+                || other.workbench_region_changed,
         }
     }
 }
@@ -158,6 +166,27 @@ pub enum PluginSideEffect {
     ClearOwnerGlyphs(String),
     ClearAllGlyphs,
     ResetThumbnails,
+    AutomationConflict {
+        key: ControlledStateKey,
+        active_owner: AutomationOwner,
+        challenger: AutomationOwner,
+    },
+    SubtitleTranslationStarted {
+        grant_id: Id,
+        request_id: Id,
+        track_id: i64,
+        track_revision: u64,
+    },
+}
+
+/// Crate-internal playback pause/resume transition recorded during a plugin batch so
+/// `AppModel::reconcile_plugin_outcome` can synchronize `PlaybackOrchestrator`'s yield tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginPlaybackMutation {
+    Resumed,
+    Paused { superseded_unpause: bool },
+    Toggled { was_paused_or_ended: bool },
+    Stopped,
 }
 
 /// Complete domain delta and ordered side-effect batch returned by [`super::PluginController`].
@@ -165,6 +194,10 @@ pub enum PluginSideEffect {
 pub struct PluginBatchOutcome {
     pub dirty_slots: DirtySlots,
     pub status_changed: bool,
+    /// `true` when a plugin playback command explicitly resumed timed (`Video` / `Audio`)
+    /// playback and should yield any actively playing sibling windows.
+    pub claimed_playback: bool,
+    pub(crate) playback_mutation: Option<PluginPlaybackMutation>,
     pub domain: PluginDomainChanges,
     pub effects: Vec<PluginSideEffect>,
 }
@@ -173,6 +206,24 @@ impl PluginBatchOutcome {
     pub fn merge(&mut self, mut other: Self) {
         self.dirty_slots.merge(other.dirty_slots);
         self.status_changed |= other.status_changed;
+        if let Some(next) = other.playback_mutation {
+            let had_unpause = self.claimed_playback
+                || matches!(
+                    self.playback_mutation,
+                    Some(PluginPlaybackMutation::Resumed)
+                );
+            self.playback_mutation = Some(match next {
+                PluginPlaybackMutation::Paused { superseded_unpause } => {
+                    PluginPlaybackMutation::Paused {
+                        superseded_unpause: superseded_unpause || had_unpause,
+                    }
+                }
+                other_mut => other_mut,
+            });
+            self.claimed_playback = other.claimed_playback;
+        } else {
+            self.claimed_playback |= other.claimed_playback;
+        }
         self.domain = self.domain.merge(other.domain);
         self.effects.append(&mut other.effects);
     }

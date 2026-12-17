@@ -96,6 +96,11 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (clean_theme, theme_id, THEME),
             (l.window_frame, window_frame, WINDOW_FRAME),
             (l.dock_style, dock_style, DOCK_STYLE),
+            (
+                l.dock_precision_controls,
+                dock_precision_controls,
+                DOCK_PRECISION_CONTROLS
+            ),
             (l.fit_window_to_video, fit_window_to_video, FIT_WINDOW),
             (l.directory_side, directory_side, DIR_SIDE),
             (l.directory_open, directory_open, DIR_OPEN),

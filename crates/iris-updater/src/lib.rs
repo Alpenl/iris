@@ -100,12 +100,14 @@ pub struct ReleaseUpdateInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedUpdate {
     pub version: String,
-    pub tag: String,
-    pub html_url: String,
     pub kind: TargetAssetKind,
     pub staging_dir: PathBuf,
     /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.
     pub payload_path: PathBuf,
+    /// Expected SHA-256 hex digest of the staged payload (installer file SHA-256 for
+    /// `WindowsSetupExe`, canonical tree SHA-256 for Windows directory payloads, or
+    /// verified package/tree digest for macOS bundles).
+    pub payload_sha256: String,
     /// True when this payload was reconstructed from a signed incremental `.delta.zip`.
     pub used_delta: bool,
     /// Validated relative POSIX paths to remove during Windows in-place directory delta swaps.
@@ -229,7 +231,7 @@ pub enum UpdaterState {
 /// Asynchronous event emitted by the `iris-updater` background worker thread.
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {
-    StateChanged(UpdaterState),
+    StateChanged { job_id: u64, state: UpdaterState },
 }
 
 /// Endpoint and directory configuration for [`UpdaterHandle`].
@@ -308,18 +310,42 @@ impl UpdaterHandle {
         &self,
         initial_state: UpdaterState,
         spawn_err_kind: UpdaterErrorKind,
+        spawn_err_retry: Option<ReleaseUpdateInfo>,
         manual: bool,
         run: F,
-    ) -> bool
+    ) -> Option<u64>
     where
         F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
+    {
+        self.start_job_with_spawner(
+            initial_state,
+            spawn_err_kind,
+            spawn_err_retry,
+            manual,
+            run,
+            |task| spawn_thread(ThreadRole::AppUpdater, task).map(|_| ()),
+        )
+    }
+
+    fn start_job_with_spawner<F, S>(
+        &self,
+        initial_state: UpdaterState,
+        spawn_err_kind: UpdaterErrorKind,
+        spawn_err_retry: Option<ReleaseUpdateInfo>,
+        manual: bool,
+        run: F,
+        spawner: S,
+    ) -> Option<u64>
+    where
+        F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
+        S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
     {
         let cancel = CancelToken::new();
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.is_some() {
-                return false;
+                return None;
             }
             *guard = Some(ActiveJob {
                 id: job_id,
@@ -332,7 +358,7 @@ impl UpdaterHandle {
 
         // Spawn before emitting `initial_state` (emitted first by the worker to keep FIFO order)
         // so `WouldBlock` never leaves the UI stuck in `Checking`/`Downloading`.
-        let spawned = spawn_thread(ThreadRole::AppUpdater, move || {
+        let spawned = spawner(Box::new(move || {
             let emitter = JobEmitter {
                 job_id,
                 active: active_slot.clone(),
@@ -354,9 +380,12 @@ impl UpdaterHandle {
                 && still_active
                 && !cancel.is_cancelled()
             {
-                let _ = tx.unbounded_send(UpdaterEvent::StateChanged(outcome));
+                let _ = tx.unbounded_send(UpdaterEvent::StateChanged {
+                    job_id,
+                    state: outcome,
+                });
             }
-        });
+        }));
 
         if let Err(err) = spawned {
             {
@@ -366,26 +395,31 @@ impl UpdaterHandle {
                 }
             }
             if err.kind() != io::ErrorKind::WouldBlock {
-                let _ = self
-                    .tx
-                    .unbounded_send(UpdaterEvent::StateChanged(UpdaterState::Error {
+                let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged {
+                    job_id,
+                    state: UpdaterState::Error {
                         kind: spawn_err_kind,
                         message: err.to_string(),
-                        retry_info: None,
+                        retry_info: spawn_err_retry,
                         manual,
-                    }));
+                    },
+                });
+                return Some(job_id);
             }
-            return false;
+            return None;
         }
-        true
+        Some(job_id)
     }
 
     /// Starts a non-blocking release check (and optional background download + staging).
-    /// Returns `false` if an update check or download is already in flight.
-    pub fn start_check(&self, manual: bool, auto_download: bool) -> bool {
+    /// Returns the monotonic `job_id` assigned to events for this request, or `None` if an
+    /// update check or download is already in flight (or the singleton worker slot returned
+    /// `WouldBlock`, in which case no event is emitted).
+    pub fn start_check(&self, manual: bool, auto_download: bool) -> Option<u64> {
         self.start_job(
             UpdaterState::Checking { manual },
             UpdaterErrorKind::SpawnCheckThread,
+            None,
             manual,
             move |config, cancel, emitter| {
                 run_check_and_optional_download(&config, auto_download, manual, &cancel, &emitter)
@@ -394,7 +428,9 @@ impl UpdaterHandle {
     }
 
     /// Starts downloading & staging an already-discovered [`ReleaseUpdateInfo`].
-    pub fn start_download(&self, info: ReleaseUpdateInfo) -> bool {
+    /// Returns the monotonic `job_id` assigned to events for this request, or `None` if another
+    /// update job is already active (or the singleton worker slot returned `WouldBlock`).
+    pub fn start_download(&self, info: ReleaseUpdateInfo) -> Option<u64> {
         let is_delta = info.delta.is_some();
         let total_bytes = info
             .delta
@@ -407,9 +443,11 @@ impl UpdaterHandle {
             total_bytes,
             is_delta,
         };
+        let retry_info = Some(info.clone());
         self.start_job(
             initial,
             UpdaterErrorKind::SpawnDownloadThread,
+            retry_info,
             true,
             move |config, cancel, emitter| run_download_job(&config, info, true, &cancel, &emitter),
         )
@@ -443,7 +481,10 @@ impl JobEmitter {
         }
         let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.cancel.is_cancelled() && guard.as_ref().is_some_and(|job| job.id == self.job_id) {
-            let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged(state));
+            let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged {
+                job_id: self.job_id,
+                state,
+            });
         }
     }
 }
@@ -668,6 +709,7 @@ fn run_download_job(
 
 pub(crate) const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
+pub(crate) const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 
 #[derive(Debug)]
 pub(crate) enum StageError {
@@ -726,9 +768,19 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                if seg.is_empty() {
+                let Some(seg_str) = seg.to_str() else {
                     return Err(StageError::InvalidArchive(format!(
-                        "empty ZIP path segment: {raw}"
+                        "non-UTF-8 ZIP path segment: {raw}"
+                    ))
+                    .into());
+                };
+                if seg_str.is_empty()
+                    || seg_str.ends_with('.')
+                    || seg_str.ends_with(' ')
+                    || seg_str.contains(':')
+                {
+                    return Err(StageError::InvalidArchive(format!(
+                        "unsafe ZIP path segment: {raw}"
                     ))
                     .into());
                 }
@@ -746,14 +798,20 @@ pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(clean)
 }
 
-#[cfg(unix)]
 pub(crate) fn validate_relative_symlink_target(
     entry_rel: &Path,
     raw_target: &str,
 ) -> anyhow::Result<PathBuf> {
+    if raw_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+        return Err(StageError::InvalidArchive(
+            "ZIP symlink target exceeds 4096 byte limit".into(),
+        )
+        .into());
+    }
     if raw_target.is_empty()
         || raw_target.contains('\0')
         || raw_target.contains('\\')
+        || raw_target.starts_with('/')
         || Path::new(raw_target).is_absolute()
     {
         return Err(

@@ -1,0 +1,1909 @@
+//! Declarative custom workbench view renderer (`ViewNode` 13 variants + `DecorNode` regions),
+//! trusted host `"graphite"` consent modals, and auxiliary tool windows (Issue #269).
+//!
+//! Architectural invariants:
+//! - ZERO per-frame Wasm calls: `SvgDecor` rotation is driven purely by host `DecorClock`,
+//!   requesting animation frames ONLY while actively playing and visible.
+//! - Shared `CanvasTransform` drives both vector painting (`PathBuilder::arc_to`,
+//!   `window.paint_path`, `window.paint_svg`) and inverse-transform pointer hit-testing.
+//! - Trusted host consent dialogs (`WorkbenchConsentPrompt`, `SubtitleTransferPromptState`,
+//!   `PresetStreamGuard`) ALWAYS resolve `"graphite"` tokens (`ThemeTokens::resolve_scaled("graphite", None, ...)`),
+//!   so plugin themes can never disguise or spoof security boundaries.
+//! - `AuxiliaryWorkbenchWindow` reads live state exclusively from its parent `IrisWindow`'s
+//!   `PlaybackView` — ZERO new `Session` or `PluginHost` window sessions.
+
+mod auxiliary;
+mod canvas;
+mod layout;
+
+pub(in crate::ui) use auxiliary::AuxiliaryWorkbenchWindow;
+pub(in crate::ui) use layout::render_trusted_workbench_modals;
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Rgba,
+    ScrollHandle, SharedString, Styled, Window, div, px,
+};
+use iris_api::v2::{
+    Id, SubtitleTransferMode, WireU64, enhance::Chapter as ApiChapter, enhance::SubtitleFormat,
+};
+use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
+use iris_app::{
+    AuxiliaryAction, ButtonMeaning, CatalogEntryKey, DialCancelReason, DialReleaseOutcome,
+    DialStepOutcome, NewCatalogVisit, PlayEntryGate, WorkbenchExitReason,
+    format_workbench_numeric_binding, resolve_workbench_text,
+};
+use iris_core::media_uri::MediaUri;
+use iris_plugin_host::{
+    BeginSubtitleTranslationParams, SUBTITLE_TRANSFER_MAX_BYTES, ValidatedWorkbenchBundle,
+};
+
+use super::actions::OpenFile;
+use super::state::PopoverKind;
+use super::window_manager::WindowManager;
+use super::{IrisWindow, WindowShell};
+use crate::theme::ThemeTokens;
+
+/// Default amber progress accent (`#F3B85F`) when a `Range` node omits explicit `fill`.
+pub(super) const DEFAULT_RANGE_FILL: u32 = 0xF3B85FFF;
+/// Default charcoal arc track (`#374049`) when a `Range` node omits explicit `track`.
+pub(super) const DEFAULT_RANGE_TRACK: u32 = 0x374049FF;
+
+/// Trusted host-owned state for the single-use subtitle transfer consent modal.
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct SubtitleTransferPromptState {
+    pub(in crate::ui) track: iris_core::player::Track,
+    pub(in crate::ui) track_label: String,
+    pub(in crate::ui) track_revision: u64,
+    pub(in crate::ui) generation: iris_api::v2::Generation,
+    pub(in crate::ui) source_lang: Option<String>,
+    target_lang: Option<&'static str>,
+    routes: Vec<TranslationRoute>,
+    selected: Option<usize>,
+    pub(in crate::ui) workbench_instance_id: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranslationRoute {
+    plugin_id: String,
+    name: String,
+    installation_id: String,
+    digest: [u8; 32],
+    max_bytes: usize,
+    mode: SubtitleTransferMode,
+    destination: Option<String>,
+    disclosure: Option<String>,
+}
+
+impl SubtitleTransferPromptState {
+    fn route(&self) -> Option<&TranslationRoute> {
+        self.routes.get(self.selected?)
+    }
+
+    pub(in crate::ui) fn involves_any(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
+        self.routes.iter().any(|route| pred(&route.plugin_id))
+    }
+
+    pub(in crate::ui) fn all_routes_match(
+        &self,
+        mut pred: impl FnMut(&str, &str, [u8; 32]) -> bool,
+    ) -> bool {
+        !self.routes.is_empty()
+            && self
+                .routes
+                .iter()
+                .all(|route| pred(&route.plugin_id, &route.installation_id, route.digest))
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn test_for_plugin(plugin_id: &str) -> Self {
+        Self {
+            track: iris_core::player::Track {
+                id: 1,
+                kind: iris_core::player::TrackKind::Sub,
+                title: String::new(),
+                lang: "en".into(),
+                codec: "srt".into(),
+                selected: true,
+                external: true,
+                external_path: None,
+                is_text_codec: true,
+            },
+            track_label: String::new(),
+            track_revision: 1,
+            generation: Default::default(),
+            source_lang: Some("en".into()),
+            workbench_instance_id: Some(Id(1)),
+            target_lang: Some("zh-Hans"),
+            selected: Some(0),
+            routes: vec![TranslationRoute {
+                plugin_id: plugin_id.to_owned(),
+                name: "Translate".into(),
+                installation_id: format!("install-{plugin_id}"),
+                digest: [7; 32],
+                max_bytes: 1024,
+                mode: SubtitleTransferMode::LocalOnly,
+                destination: None,
+                disclosure: None,
+            }],
+        }
+    }
+
+    fn can_submit(&self) -> bool {
+        self.route().is_some() && self.target_lang.is_some()
+    }
+}
+
+/// Active linear (`RangeShape::Bar`) pointer drag state mirroring `WorkbenchDialState` invariants:
+/// 0 seeks on press/move, at most 1 `seek_absolute` on verified release, 0 seeks on cancel.
+#[derive(Clone, Debug)]
+pub(super) struct LinearRangeDragState {
+    pub(super) target_id: String,
+    pub(super) media_generation: Id,
+    pub(super) duration_secs: f64,
+    pub(super) preview_ratio: f64,
+}
+
+/// Lightweight window-local UI state supporting custom declarative workbenches without
+/// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
+#[derive(Default)]
+pub(in crate::ui) struct WorkbenchUiState {
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) seek_dispatches: u64,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) arc_geometry: std::rc::Rc<Cell<Option<[f32; 5]>>>,
+    pub(in crate::ui) startup_settled_notified: bool,
+    pub(in crate::ui) entry_menu: Option<EntryMenu>,
+    pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
+    pub(super) list_scroll: ScrollHandle,
+    pub(super) grid_scroll: ScrollHandle,
+    pub(super) last_region_sync: Option<(Id, Id, usize, u64)>,
+    pub(super) decor_effective_secs: Cell<f64>,
+    pub(super) decor_last_instant: Cell<Option<Instant>>,
+    pub(super) bar_drag: Option<LinearRangeDragState>,
+    pub(super) last_grid_columns: Cell<Option<usize>>,
+}
+
+impl WorkbenchUiState {
+    /// Advances the host-owned monotonic `EffectivePlaybackTime` clock strictly while
+    /// actively playing; freezes cleanly on pause/buffering/stop with zero jumps.
+    pub(super) fn sample_effective_playback_secs(
+        &self,
+        playing: bool,
+        speed: f64,
+        now: Instant,
+    ) -> f64 {
+        let current = self.decor_effective_secs.get();
+        if !playing {
+            self.decor_last_instant.set(None);
+            return current;
+        }
+        let next = match self.decor_last_instant.get() {
+            Some(prev) => {
+                let dt = now.saturating_duration_since(prev).as_secs_f64().min(0.25);
+                let rate = if speed.is_finite() && speed > 0.0 {
+                    speed
+                } else {
+                    1.0
+                };
+                current + dt * rate
+            }
+            None => current,
+        };
+        self.decor_effective_secs.set(next);
+        self.decor_last_instant.set(Some(now));
+        next
+    }
+
+    pub(in crate::ui) fn reset_on_exit(&mut self) {
+        self.entry_menu = None;
+        self.last_pre_enter_normal_size = None;
+        self.last_region_sync = None;
+        self.bar_drag = None;
+        self.decor_last_instant.set(None);
+        self.last_grid_columns.set(None);
+    }
+}
+
+/// Item-scoped binding context populated while rendering `List` or `Grid` templates.
+#[derive(Clone, Debug)]
+pub(super) struct ItemBindContext {
+    pub(super) item_name: String,
+    pub(super) source_plugin_id: Option<String>,
+    pub(super) source_id: Option<String>,
+    pub(super) source_installation_id: Option<String>,
+    pub(super) entry_key: Option<CatalogEntryKey>,
+    pub(super) thumbnail_uri: Option<MediaUri>,
+    pub(super) is_folder: bool,
+}
+
+/// Bind the visible choices to the catalog row the user actually opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct EntryMenu {
+    workbench_id: Id,
+    visit_id: u64,
+    plugin_id: String,
+    digest: [u8; 32],
+    key: CatalogEntryKey,
+    folder_id: Option<String>,
+    name: String,
+    choices: Vec<iris_api::v2::source::EntryActionSpec>,
+    selected: Option<usize>,
+}
+
+impl EntryMenu {
+    fn confirmed_action(&self, current: Option<Self>) -> Option<&str> {
+        let mut current = current?;
+        current.selected = self.selected;
+        (current == *self).then_some(())?;
+        Some(&self.choices.get(self.selected?)?.id)
+    }
+}
+
+/// Shared render context threaded through recursive declarative view rendering.
+#[derive(Clone)]
+pub(super) struct WorkbenchRenderCtx {
+    pub(super) plugin_id: String,
+    pub(super) digest_hex: String,
+    pub(super) workbench_instance_id: Id,
+    pub(super) bundle: Arc<ValidatedWorkbenchBundle>,
+    pub(super) active_locale: String,
+    pub(super) system_locale: Option<String>,
+    pub(super) tokens: ThemeTokens,
+    pub(super) in_slot: bool,
+}
+
+impl WorkbenchRenderCtx {
+    /// Derives a child context for rendering a component slot view.
+    /// Returns `None` if already inside a component slot, enforcing non-reentrant slot expansion.
+    pub(super) fn enter_slot(
+        &self,
+        plugin_id: String,
+        digest_hex: String,
+        bundle: Arc<ValidatedWorkbenchBundle>,
+    ) -> Option<Self> {
+        if self.in_slot {
+            return None;
+        }
+        Some(Self {
+            plugin_id,
+            digest_hex,
+            workbench_instance_id: self.workbench_instance_id,
+            bundle,
+            active_locale: self.active_locale.clone(),
+            system_locale: self.system_locale.clone(),
+            tokens: self.tokens,
+            in_slot: true,
+        })
+    }
+}
+
+/// Resolves a declarative [`Color`] against host [`ThemeTokens`] or `#RRGGBB[AA]`.
+pub(super) use super::plugin_ui::overlay::resolve_plugin_color as resolve_view_color;
+
+/// Resolves a declarative [`Color`] scaled by `opacity` (`0.0..=1.0`).
+pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -> Rgba {
+    super::plugin_ui::overlay::resolve_plugin_color_alpha(color, opacity, 1.0, t)
+}
+
+/// Builds host-side reactive text bindings (strictly host-rendered; zero plaintext crosses into Wasm).
+pub(super) fn build_binding_map(
+    shell: &WindowShell,
+    item: Option<&ItemBindContext>,
+    format: Option<TextFormat>,
+) -> BTreeMap<ViewBinding, String> {
+    let mut map = BTreeMap::new();
+    let view = shell.playback_view();
+    let st = view.state();
+    let media_gen = shell.plugins().generation().media;
+    let now = Instant::now();
+
+    let (display_secs, display_ratio) = if let Some(bar) = shell
+        .workbench_ui
+        .bar_drag
+        .as_ref()
+        .filter(|b| b.media_generation == media_gen)
+    {
+        let secs = (bar.preview_ratio * bar.duration_secs).clamp(0.0, bar.duration_secs);
+        (secs, bar.preview_ratio.clamp(0.0, 1.0))
+    } else if let Some(wb) = shell.app.active_custom_workbench() {
+        wb.dial
+            .displayed_position(st.time_pos, st.duration, media_gen, now)
+    } else if st.duration.is_finite() && st.duration > 0.0 && st.time_pos.is_finite() {
+        let pos = st.time_pos.clamp(0.0, st.duration);
+        (pos, (pos / st.duration).clamp(0.0, 1.0))
+    } else {
+        (0.0, 0.0)
+    };
+
+    let formatted_pos = match format.unwrap_or(TextFormat::Time) {
+        TextFormat::Time => format_workbench_numeric_binding(TextFormat::Time, display_secs),
+        TextFormat::Percent => format_workbench_numeric_binding(TextFormat::Percent, display_ratio),
+        TextFormat::Speed => format_workbench_numeric_binding(TextFormat::Speed, st.speed),
+        TextFormat::Plain => format_workbench_numeric_binding(TextFormat::Plain, display_secs),
+    };
+    map.insert(ViewBinding::PlaybackPosition, formatted_pos);
+
+    let title = view
+        .current_title()
+        .map(str::to_owned)
+        .or_else(|| {
+            view.current()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| shell.ui_locale().pick("未打开媒体", "No Media").to_owned());
+    map.insert(ViewBinding::MediaTitle, title);
+
+    let lyrics = view.current_sub_text().unwrap_or("").to_owned();
+    map.insert(ViewBinding::LyricsCurrentLine, lyrics);
+
+    if let Some(selected_name) = resolve_selected_entry_name(shell) {
+        map.insert(ViewBinding::SelectionName, selected_name);
+    }
+    if let Some(it) = item {
+        map.insert(ViewBinding::ItemName, it.item_name.clone());
+    }
+    map
+}
+
+fn resolve_selected_entry_name(shell: &WindowShell) -> Option<String> {
+    let visits = shell.app.catalog_visits();
+    if let Some(wb) = shell.app.active_custom_workbench()
+        && let Some(entry) = wb.pages.current.as_ref()
+        && let Some(key) = entry.selected_entry.as_ref()
+    {
+        if let Some(vid) = entry.visit_id
+            && let Some(found) = visits.visit(vid).and_then(|v| v.find_entry(key))
+        {
+            return Some(found.entry.name.clone());
+        }
+        if let Some(found) = visits.active_visit().and_then(|v| v.find_entry(key)) {
+            return Some(found.entry.name.clone());
+        }
+    }
+    visits
+        .active_visit()
+        .and_then(|v| {
+            v.selected_entry_id
+                .as_ref()
+                .and_then(|key| v.find_entry(key))
+        })
+        .map(|e| e.entry.name.clone())
+}
+
+pub(super) fn resolve_localized_text(
+    shell: &WindowShell,
+    rctx: &WorkbenchRenderCtx,
+    spec: &TextSpec,
+    item: Option<&ItemBindContext>,
+    format: Option<TextFormat>,
+) -> String {
+    let bindings = build_binding_map(shell, item, format);
+    let sys_slice: Vec<&str> = rctx.system_locale.as_deref().into_iter().collect();
+    resolve_workbench_text(
+        &rctx.bundle,
+        Some(rctx.active_locale.as_str()),
+        &sys_slice,
+        spec,
+        &bindings,
+    )
+}
+
+/// Resolves a button icon ID against the active workbench's scoped plugin asset lease first,
+/// falling back cleanly to host icons (and switching `"play"` -> `"pause"` when playing).
+pub(super) fn resolve_button_icon_uri(
+    shell: &WindowShell,
+    rctx: &WorkbenchRenderCtx,
+    icon_id: &str,
+    action: ViewAction,
+) -> Option<SharedString> {
+    let st = shell.playback_view().state();
+    let effective_id =
+        if action == ViewAction::TogglePlayback && icon_id == "play" && st.loaded && !st.paused {
+            "pause"
+        } else {
+            icon_id
+        };
+    let lookup_plugin_icon = |key: &str| -> Option<SharedString> {
+        let lease = shell.workbench_assets.as_ref()?;
+        let asset_path = if let Some(wb) = shell.app.active_custom_workbench()
+            && wb.plugin_id == rctx.plugin_id
+        {
+            wb.spec.icons.get(key).map(String::as_str)
+        } else {
+            shell
+                .plugins()
+                .list()
+                .iter()
+                .find(|p| p.id == rctx.plugin_id)
+                .and_then(|info| info.manifest.as_ref())
+                .and_then(|m| m.workbench.as_ref())
+                .and_then(|w| w.icons.get(key))
+                .map(String::as_str)
+        }?;
+        lease.path(&rctx.digest_hex, asset_path)
+    };
+    if let Some(uri) = lookup_plugin_icon(effective_id) {
+        return Some(uri);
+    }
+    if let Some(path) = crate::assets::custom_icon_path(effective_id) {
+        return Some(path);
+    }
+    if effective_id != icon_id
+        && let Some(uri) = lookup_plugin_icon(icon_id)
+    {
+        return Some(uri);
+    }
+    crate::assets::custom_icon_path(icon_id)
+}
+
+/// Resolves a `SvgDecor` asset path strictly through the current window's scoped asset lease.
+pub(super) fn resolve_decor_svg_uri(
+    shell: &WindowShell,
+    rctx: &WorkbenchRenderCtx,
+    asset_path: &str,
+) -> Option<SharedString> {
+    shell
+        .workbench_assets
+        .as_ref()
+        .and_then(|lease| lease.path(&rctx.digest_hex, asset_path))
+}
+
+/// Computes the semantic meaning token for [`iris_app::WorkbenchButtonState`] press/release verification.
+pub(super) fn compute_button_meaning(
+    shell: &WindowShell,
+    node_id: &str,
+    action: ViewAction,
+    target: Option<&str>,
+    item: Option<&ItemBindContext>,
+) -> ButtonMeaning {
+    let st = shell.playback_view().state();
+    let semantic_token = match action {
+        ViewAction::TogglePlayback => {
+            if st.loaded && !st.paused {
+                "pause".to_owned()
+            } else {
+                "play".to_owned()
+            }
+        }
+        ViewAction::ToggleFullscreen => {
+            if shell.is_fullscreen() {
+                "exit_fullscreen".to_owned()
+            } else {
+                "enter_fullscreen".to_owned()
+            }
+        }
+        ViewAction::BrowseSource => item
+            .and_then(|it| {
+                Some(format!(
+                    "src:{}:{}",
+                    it.source_plugin_id.as_deref()?,
+                    it.source_id.as_deref()?
+                ))
+            })
+            .unwrap_or_else(|| "src:none".to_owned()),
+        ViewAction::OpenEntry | ViewAction::PlayEntry | ViewAction::EntryActions => item
+            .and_then(|it| it.entry_key.as_ref())
+            .or_else(|| {
+                shell
+                    .app
+                    .active_custom_workbench()
+                    .and_then(|wb| wb.pages.current.as_ref())
+                    .and_then(|p| p.selected_entry.as_ref())
+            })
+            .map(|k| {
+                format!(
+                    "{}:{}:{}",
+                    k.provider_installation_id, k.source_id, k.entry_id
+                )
+            })
+            .unwrap_or_else(|| "entry:none".to_owned()),
+        ViewAction::TranslateTrack => {
+            let tracks = shell.app.readable_subtitle_tracks();
+            let translators = shell.app.subtitle_translators();
+            let track_sig = tracks
+                .iter()
+                .find(|t| t.track.selected)
+                .map(|t| format!("{}:{}", t.track.id, t.content_revision))
+                .unwrap_or_else(|| "none".to_owned());
+            format!("translate:{track_sig}:{}", translators.len())
+        }
+        ViewAction::ChooseSubtitle => format!("sub:{}", st.subs_visible),
+        ViewAction::OpenAuxiliary => format!("aux:{}", target.unwrap_or("")),
+        ViewAction::NavigateBack => {
+            let cur = shell
+                .app
+                .active_custom_workbench()
+                .and_then(|wb| wb.pages.current_page_id())
+                .unwrap_or("");
+            format!("back:{cur}")
+        }
+        ViewAction::NavigateTo => format!("nav:{}", target.unwrap_or("")),
+        ViewAction::SeekAbsolute => "seek".to_owned(),
+    };
+    ButtonMeaning {
+        node_id: node_id.to_owned(),
+        action,
+        target: target.map(str::to_owned),
+        semantic_token,
+    }
+}
+
+/// Hit testing and accessible actions must use the same page as the viewport.
+fn active_subtree_contains(
+    node: &ViewNode,
+    current_page: Option<&str>,
+    matches_node: &impl Fn(&ViewNode) -> bool,
+) -> bool {
+    match node {
+        ViewNode::Canvas { children, .. } | ViewNode::Flow { children, .. } => children
+            .iter()
+            .any(|child| active_subtree_contains(child, current_page, matches_node)),
+        ViewNode::Pages {
+            start, children, ..
+        } => {
+            let wanted = current_page.unwrap_or(start.as_str());
+            children
+                .iter()
+                .find(|c| c.id() == Some(wanted))
+                .or_else(|| children.iter().find(|c| c.id() == Some(start.as_str())))
+                .or_else(|| children.first())
+                .is_some_and(|page| active_subtree_contains(page, current_page, matches_node))
+        }
+        ViewNode::List { item, .. } | ViewNode::Grid { item, .. } => {
+            active_subtree_contains(item, current_page, matches_node)
+        }
+        _ => matches_node(node),
+    }
+}
+
+/// Finds the declared canvas size enclosing `region_id`, defaulting to `[240.0, 240.0]`.
+fn find_region_canvas_size(
+    node: &ViewNode,
+    region_id: &str,
+    current_canvas: [f32; 2],
+) -> Option<[f32; 2]> {
+    match node {
+        ViewNode::Canvas { size, children, .. } => children
+            .iter()
+            .find_map(|c| find_region_canvas_size(c, region_id, *size)),
+        ViewNode::Flow { children, .. } | ViewNode::Pages { children, .. } => children
+            .iter()
+            .find_map(|c| find_region_canvas_size(c, region_id, current_canvas)),
+        ViewNode::Region { id, .. } if id == region_id => Some(current_canvas),
+        _ => None,
+    }
+}
+
+/// Renders the active custom declarative workbench inside `IrisWindow`'s main content area.
+pub(in crate::ui) fn render_custom_workbench(
+    model: &Entity<WindowShell>,
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> AnyElement {
+    let t = ThemeTokens::of(cx);
+    let (rctx, main_view, has_visible_viewport, needs_region_sync) = {
+        let m = model.read(cx);
+        let Some(wb) = m.app.active_custom_workbench() else {
+            return div().flex_1().size_full().into_any_element();
+        };
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        m.workbench_ui.arc_geometry.set(None);
+        let has_vp = wb.bundle.main_view.as_ref().is_some_and(|doc| {
+            active_subtree_contains(&doc.root, wb.pages.current_page_id(), &|n| {
+                matches!(n, ViewNode::Viewport { .. })
+            })
+        });
+
+        let media_gen = m.plugins().generation().media;
+        let st = m.playback_view().state();
+        let dur_ms = if st.duration.is_finite() && st.duration > 0.0 {
+            (st.duration * 1000.0).round() as u64
+        } else {
+            0
+        };
+        let stamp = (
+            wb.workbench_instance_id,
+            media_gen,
+            st.chapters.len(),
+            dur_ms,
+        );
+        let has_wasm = m
+            .plugins()
+            .list()
+            .iter()
+            .find(|p| p.id == wb.plugin_id)
+            .and_then(|p| p.manifest.as_deref())
+            .is_some_and(|man| man.entry.is_some());
+        let region_sync = has_wasm
+            && !wb.bundle.derived_scope.region_ids.is_empty()
+            && m.workbench_ui.last_region_sync != Some(stamp);
+
+        let rctx = WorkbenchRenderCtx {
+            plugin_id: wb.plugin_id.clone(),
+            digest_hex: crate::assets::format_digest_hex(&wb.content_digest),
+            workbench_instance_id: wb.workbench_instance_id,
+            bundle: Arc::clone(&wb.bundle),
+            active_locale: wb.active_locale.clone(),
+            system_locale: crate::platform::system_locale_tag(),
+            tokens: t,
+            in_slot: false,
+        };
+        (
+            rctx,
+            wb.bundle.main_view.clone(),
+            has_vp,
+            region_sync.then_some(stamp),
+        )
+    };
+
+    // Hide/show the window's single native VideoSurface WITHOUT unloading media when switching
+    // between non-player and player pages. Only mutate when visibility actually flips.
+    let want_hidden = !has_visible_viewport;
+    if model.read(cx).active().is_hidden_for_workbench() != want_hidden {
+        model.update(cx, |shell, _| {
+            shell.active_mut().set_hidden_for_workbench(want_hidden);
+        });
+    }
+
+    // Request Wasm decorative region updates on demand (ZERO per-frame Wasm calls!).
+    if let Some(stamp) = needs_region_sync {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                shell.request_workbench_regions_for_stamp(stamp, cx);
+            });
+        });
+    }
+
+    let vp = window.viewport_size();
+    let titlebar_h =
+        if model.read(cx).shell_presentation().titlebar == super::chrome::TitlebarState::Docked {
+            f32::from(t.titlebar_h)
+        } else {
+            0.0
+        };
+    let allocated_w = f32::from(vp.width).max(1.0);
+    let allocated_h = (f32::from(vp.height) - titlebar_h).max(1.0);
+
+    let content = match main_view {
+        Some(doc) => layout::render_view_node(
+            model,
+            &rctx,
+            &doc.root,
+            None,
+            true,
+            allocated_w,
+            allocated_h,
+            window,
+            cx,
+        ),
+        None => layout::render_empty_workbench_fallback(model, t, cx),
+    };
+
+    div()
+        .id("custom-workbench-root")
+        // A focused range is a sibling of the viewport, not its descendant.
+        // Put playback bindings on their common ancestor. Focused controls
+        // still consume their own keys before workspace actions.
+        .key_context(model.read(cx).surface_key_context(window))
+        .when(!has_visible_viewport, |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .size(px(0.))
+                    .track_focus(&model.read(cx).focus),
+            )
+        })
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(content)
+        .into_any_element()
+}
+
+impl WindowShell {
+    /// Requests updated Wasm `DecorNode` regions once per `(workbench_instance_id, media_gen, chapters, duration)`.
+    pub(super) fn request_workbench_regions_for_stamp(
+        &mut self,
+        stamp: (Id, Id, usize, u64),
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench_ui.last_region_sync == Some(stamp) {
+            return;
+        }
+        let (plugin_id, region_ids, main_root) = {
+            let Some(wb) = self.app.active_custom_workbench() else {
+                return;
+            };
+            if wb.workbench_instance_id != stamp.0 {
+                return;
+            }
+            (
+                wb.plugin_id.clone(),
+                wb.bundle.derived_scope.region_ids.clone(),
+                wb.bundle.main_view.as_ref().map(|d| d.root.clone()),
+            )
+        };
+        let (duration, chapters) = {
+            let st = self.playback_view().state();
+            let dur = if st.duration.is_finite() && st.duration >= 0.0 {
+                st.duration
+            } else {
+                0.0
+            };
+            let chaps: Vec<ApiChapter> = st
+                .chapters
+                .iter()
+                .map(|c| ApiChapter {
+                    title: c.title.clone(),
+                    start_ms: WireU64(if c.time.is_finite() && c.time > 0.0 {
+                        (c.time * 1000.0).round() as u64
+                    } else {
+                        0
+                    }),
+                })
+                .collect();
+            (dur, chaps)
+        };
+        self.workbench_ui.last_region_sync = Some(stamp);
+        let now = Instant::now();
+        for region_id in region_ids {
+            let canvas_size = main_root
+                .as_ref()
+                .and_then(|root| find_region_canvas_size(root, &region_id, [240.0, 240.0]))
+                .unwrap_or([240.0, 240.0]);
+            let _ = self.app.request_workbench_region(
+                &plugin_id,
+                &region_id,
+                canvas_size,
+                duration,
+                &chapters,
+                now,
+            );
+        }
+        self.notify_ui(cx);
+    }
+
+    /// Cancels any active workbench dial/bar drag or pressed button with ZERO seeks.
+    pub(in crate::ui) fn cancel_workbench_interactions(
+        &mut self,
+        reason: DialCancelReason,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = self.workbench_ui.bar_drag.take().is_some();
+        if let Some(wb) = self.app.active_custom_workbench_mut() {
+            changed |= wb.dial.cancel(reason);
+            changed |= wb.button.cancel();
+        }
+        if changed {
+            self.notify_ui(cx);
+        }
+        changed
+    }
+
+    /// Commits a single verified `seek_absolute` from dial drag release, bar release, or discrete step.
+    pub(super) fn commit_workbench_seek(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.workbench_ui.seek_dispatches += 1;
+        }
+        let out = self.app.seek_absolute(seconds);
+        if out.error.is_some()
+            && let Some(wb) = self.app.active_custom_workbench_mut()
+        {
+            wb.dial.on_seek_error();
+        }
+        self.apply_playback_action(out, cx);
+        self.notify_ui(cx);
+    }
+
+    fn accepts_range_input(&self, wb_id: Id, media: Id, node_id: &str) -> bool {
+        !self.has_active_modal()
+            && self.plugins().generation().media == media
+            && self.app.active_custom_workbench().is_some_and(|wb| {
+                wb.workbench_instance_id == wb_id
+                    && wb.bundle.main_view.as_ref().is_some_and(|doc| {
+                        active_subtree_contains(
+                            &doc.root,
+                            wb.pages.current_page_id(),
+                            &|n| matches!(n, ViewNode::Range {id, ..} if id == node_id),
+                        )
+                    })
+            })
+    }
+
+    fn adjust_workbench_range(
+        &mut self,
+        wb_id: Id,
+        media: Id,
+        node_id: &str,
+        adjustment: iris_app::DialAdjustment,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_range_input(wb_id, media, node_id) || self.workbench_ui.bar_drag.is_some()
+        {
+            return;
+        }
+        let (pos, duration, seekable) = {
+            let st = self.playback_view().state();
+            let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+            (st.time_pos, st.duration, seekable)
+        };
+        if let Some(wb) = self.app.active_custom_workbench_mut()
+            && let DialStepOutcome::SeekAbsolute(target_secs) = wb.dial.adjust_dial(
+                node_id,
+                adjustment,
+                pos,
+                duration,
+                seekable,
+                media,
+                Instant::now(),
+            )
+        {
+            self.commit_workbench_seek(target_secs, cx);
+        }
+    }
+
+    /// Completes a dial release after re-verifying live workbench instance & media generation.
+    pub(super) fn release_workbench_dial(
+        &mut self,
+        expected_workbench_id: Id,
+        node_id: &str,
+        release_point: Option<[f32; 2]>,
+        cx: &mut Context<Self>,
+    ) {
+        let (duration, seekable, media_gen) = {
+            let st = self.playback_view().state();
+            let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+            (st.duration, seekable, self.plugins().generation().media)
+        };
+        let seekable =
+            seekable && self.accepts_range_input(expected_workbench_id, media_gen, node_id);
+        let outcome = {
+            let Some(wb) = self.app.active_custom_workbench_mut() else {
+                return;
+            };
+            if wb.workbench_instance_id != expected_workbench_id
+                || !wb.dial.dragging().is_some_and(|d| d.target_id == node_id)
+            {
+                return;
+            }
+            let Some(point) = release_point else {
+                wb.dial.cancel(DialCancelReason::LayoutDiscontinuity);
+                self.notify_ui(cx);
+                return;
+            };
+            // Mouse-up need not be preceded by a matching move event.
+            wb.dial.move_pointer(point);
+            wb.dial
+                .release(media_gen, node_id, seekable, duration, Instant::now())
+        };
+        match outcome {
+            DialReleaseOutcome::SeekAbsolute(target_secs) => {
+                self.commit_workbench_seek(target_secs, cx);
+            }
+            DialReleaseOutcome::Cancelled | DialReleaseOutcome::Idle => {
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    /// Executes a fixed host-owned declarative [`ViewAction`] triggered by direct user interaction.
+    pub(super) fn execute_workbench_action(
+        &mut self,
+        expected_workbench_id: Id,
+        action: ViewAction,
+        target: Option<&str>,
+        item: Option<&ItemBindContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_active_modal() {
+            return;
+        }
+        let Some(active_wb_id) = self
+            .app
+            .active_custom_workbench()
+            .map(|wb| wb.workbench_instance_id)
+        else {
+            return;
+        };
+        if active_wb_id != expected_workbench_id {
+            return;
+        }
+
+        match action {
+            ViewAction::TogglePlayback => {
+                self.dispatch_action_id("toggle_pause", window, cx);
+            }
+            ViewAction::ToggleFullscreen => {
+                self.dispatch_action_id("toggle_fullscreen", window, cx);
+            }
+            ViewAction::OpenAuxiliary => {
+                let Some(target_id) = target else {
+                    return;
+                };
+                let Some(workbench_id) = self
+                    .app
+                    .active_custom_workbench()
+                    .map(|wb| wb.workbench_instance_id)
+                else {
+                    return;
+                };
+                match self.app.open_auxiliary_window(target_id) {
+                    AuxiliaryAction::OpenNew { target_id, .. }
+                    | AuxiliaryAction::FocusExisting { target_id } => {
+                        WindowManager::open_or_focus_auxiliary_window(
+                            self.window_id,
+                            workbench_id,
+                            target_id,
+                            cx,
+                        );
+                    }
+                    AuxiliaryAction::BudgetExceeded { max_open } => {
+                        let loc = self.ui_locale();
+                        let msg = match loc {
+                            iris_core::locale::UiLocale::ZhHans => {
+                                format!("辅助窗口已达上限（最多 {max_open} 个）")
+                            }
+                            iris_core::locale::UiLocale::En => {
+                                format!("Auxiliary window limit reached (max {max_open})")
+                            }
+                        };
+                        self.show_toast(msg, cx);
+                    }
+                    AuxiliaryAction::UnknownTarget | AuxiliaryAction::NoActiveWorkbench => {}
+                }
+            }
+            ViewAction::BrowseSource => {
+                let Some(it) = item else {
+                    return;
+                };
+                let (Some(pid), Some(sid)) = (it.source_plugin_id.clone(), it.source_id.clone())
+                else {
+                    return;
+                };
+                let inst_id = it
+                    .source_installation_id
+                    .clone()
+                    .unwrap_or_else(|| pid.clone());
+                let visit_id = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
+                    tab_label: it.item_name.clone(),
+                    provider_installation_id: inst_id,
+                    plugin_id: pid.clone(),
+                    source_id: sid.clone(),
+                    folder_id: None,
+                    query: None,
+                    filter: BTreeMap::new(),
+                    sort: None,
+                });
+                self.navigate_workbench_to(
+                    target.unwrap_or("catalog"),
+                    Some(visit_id),
+                    None,
+                    window,
+                    cx,
+                );
+                self.browse_plugin_source(&pid, &sid, None, None, None, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::OpenEntry => {
+                let Some(it) = item else {
+                    return;
+                };
+                let Some(key) = it.entry_key.clone() else {
+                    return;
+                };
+                let active_vid = self.app.catalog_visits().active_visit_id();
+                if it.is_folder {
+                    let (Some(pid), Some(sid)) =
+                        (it.source_plugin_id.clone(), it.source_id.clone())
+                    else {
+                        return;
+                    };
+                    let inst_id = key.provider_installation_id.clone();
+                    let next_vid = self.app.catalog_visits_mut().open_visit(NewCatalogVisit {
+                        tab_label: it.item_name.clone(),
+                        provider_installation_id: inst_id,
+                        plugin_id: pid.clone(),
+                        source_id: sid.clone(),
+                        folder_id: Some(key.entry_id.clone()),
+                        query: None,
+                        filter: BTreeMap::new(),
+                        sort: None,
+                    });
+                    let dest_page = self
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| wb.pages.current_page_id())
+                        .unwrap_or("catalog")
+                        .to_owned();
+                    self.navigate_workbench_to(&dest_page, Some(next_vid), None, window, cx);
+                    self.browse_plugin_source(&pid, &sid, Some(key.entry_id), None, None, cx);
+                } else {
+                    if let Some(vid) = active_vid {
+                        self.app.catalog_visits_mut().set_visit_focus(
+                            vid,
+                            Some(key.clone()),
+                            Some(key.clone()),
+                            Some(key.clone()),
+                        );
+                    }
+                    self.navigate_workbench_to(
+                        target.unwrap_or("detail"),
+                        active_vid,
+                        Some(key),
+                        window,
+                        cx,
+                    );
+                }
+                self.notify_ui(cx);
+            }
+            ViewAction::PlayEntry => {
+                let (key, plugin_id, source_id, title) = if let Some(it) = item
+                    && let Some(k) = it.entry_key.clone()
+                {
+                    let pid = it.source_plugin_id.clone().or_else(|| {
+                        self.app
+                            .catalog_visits()
+                            .active_visit()
+                            .map(|v| v.plugin_id.clone())
+                    });
+                    (
+                        Some(k.clone()),
+                        pid,
+                        Some(k.source_id),
+                        Some(it.item_name.clone()),
+                    )
+                } else {
+                    let selected_key = self
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| wb.pages.current.as_ref())
+                        .and_then(|p| p.selected_entry.clone())
+                        .or_else(|| {
+                            self.app
+                                .catalog_visits()
+                                .active_visit()
+                                .and_then(|v| v.selected_entry_id.clone())
+                        });
+                    let visit = self.app.catalog_visits().active_visit();
+                    let pid = visit.map(|v| v.plugin_id.clone());
+                    let title = selected_key
+                        .as_ref()
+                        .and_then(|k| visit.and_then(|v| v.find_entry(k)))
+                        .map(|e| e.entry.name.clone());
+                    let sid = selected_key.as_ref().map(|k| k.source_id.clone());
+                    (selected_key, pid, sid, title)
+                };
+                let (Some(key), Some(pid), Some(sid)) = (key, plugin_id, source_id) else {
+                    return;
+                };
+                match self
+                    .app
+                    .catalog_visits_mut()
+                    .begin_play_entry(key.clone(), Instant::now())
+                {
+                    PlayEntryGate::SuppressedDuplicate => return,
+                    PlayEntryGate::Submit { .. } => {}
+                }
+                if let Some(dest) = target {
+                    let active_vid = self.app.catalog_visits().active_visit_id();
+                    self.navigate_workbench_to(dest, active_vid, Some(key.clone()), window, cx);
+                }
+                self.resolve_plugin_entry(&pid, &sid, &key.entry_id, title, None, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::EntryActions => {
+                let Some(menu) = self.entry_menu(item) else {
+                    return;
+                };
+                self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
+                self.workbench_ui.entry_menu = Some(menu);
+                self.reconcile_input_focus(window, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::ChooseSubtitle => {
+                self.overlays.toggle_popover(PopoverKind::Subtitles);
+                self.reconcile_input_focus(window, cx);
+                self.notify_ui(cx);
+            }
+            ViewAction::TranslateTrack => {
+                self.open_subtitle_transfer_prompt(window, cx);
+            }
+            ViewAction::NavigateBack => {
+                self.navigate_workbench_back(window, cx);
+            }
+            ViewAction::NavigateTo => {
+                if let Some(dest) = target {
+                    let active_vid = self.app.catalog_visits().active_visit_id();
+                    let sel = self
+                        .app
+                        .active_custom_workbench()
+                        .and_then(|wb| wb.pages.current.as_ref())
+                        .and_then(|p| p.selected_entry.clone());
+                    self.navigate_workbench_to(dest, active_vid, sel, window, cx);
+                    self.notify_ui(cx);
+                }
+            }
+            ViewAction::SeekAbsolute => {}
+        }
+    }
+
+    fn entry_menu(&self, item: Option<&ItemBindContext>) -> Option<EntryMenu> {
+        let visit = self.app.catalog_visits().active_visit()?;
+        let key = match item {
+            Some(it) => it.entry_key.as_ref()?,
+            None => self
+                .app
+                .active_custom_workbench()?
+                .pages
+                .current
+                .as_ref()
+                .and_then(|p| p.selected_entry.as_ref())
+                .or(visit.selected_entry_id.as_ref())?,
+        };
+        self.entry_menu_for(key)
+    }
+
+    fn entry_menu_for(&self, key: &CatalogEntryKey) -> Option<EntryMenu> {
+        let wb = self.app.active_custom_workbench()?;
+        let visit = self.app.catalog_visits().active_visit()?;
+        let (installation, digest) = self.plugins().plugin_identity(&visit.plugin_id)?;
+        if key.provider_installation_id != installation
+            || visit.provider_installation_id != installation
+            || key.source_id != visit.source_id
+            || visit.error.is_some()
+        {
+            return None;
+        }
+        let entry = &visit.find_entry(key)?.entry;
+        if entry.actions.is_empty() {
+            return None;
+        }
+        Some(EntryMenu {
+            workbench_id: wb.workbench_instance_id,
+            visit_id: visit.visit_id,
+            plugin_id: visit.plugin_id.clone(),
+            digest,
+            key: key.clone(),
+            folder_id: visit.folder_id.clone(),
+            name: entry.name.clone(),
+            choices: entry.actions.clone(),
+            selected: None,
+        })
+    }
+
+    pub(in crate::ui) fn close_entry_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workbench_ui.entry_menu = None;
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn confirm_entry_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .workbench_ui
+            .entry_menu
+            .as_ref()
+            .is_some_and(|m| m.selected.is_some())
+        {
+            return;
+        }
+        let Some(menu) = self.workbench_ui.entry_menu.take() else {
+            return;
+        };
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+        let Some(action) = menu.confirmed_action(self.entry_menu_for(&menu.key)) else {
+            self.show_toast(
+                self.ui_locale().pick(
+                    "条目或可用操作已变化，请重新选择",
+                    "Entry or actions changed. Choose again.",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.invoke_plugin_source_entry_action(
+            &menu.plugin_id,
+            &menu.key.source_id,
+            menu.folder_id.clone(),
+            &menu.key.entry_id,
+            action,
+            window,
+            cx,
+        );
+    }
+
+    // Only a single declared viewport page gives the host an unambiguous
+    // destination. Activation and history navigation never start a load.
+    fn hidden_playback_page(&self) -> Option<&str> {
+        let wb = self.app.active_custom_workbench()?;
+        self.playback_view().kind()?;
+        let root = &wb.bundle.main_view.as_ref()?.root;
+        let mut pages = wb.pages.available_pages.iter().filter(|id| {
+            active_subtree_contains(root, Some(id), &|node| {
+                matches!(node, ViewNode::Viewport { .. })
+            })
+        });
+        let page = pages.next()?.as_str();
+        (pages.next().is_none() && wb.pages.current_page_id() != Some(page)).then_some(page)
+    }
+
+    fn show_workbench_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.hidden_playback_page().map(str::to_owned) {
+            self.navigate_workbench_to(&page, None, None, window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn reveal_local_workbench_media(&self, cx: &mut Context<Self>) {
+        let Some(wb) = self.app.active_custom_workbench() else {
+            return;
+        };
+        if !wb.bundle.derived_scope.has_viewport || wb.pages.available_pages.is_empty() {
+            return;
+        }
+        let instance = wb.workbench_instance_id;
+        let generation = self.playback().load_generation();
+        let handle = self.window_handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |shell, cx| {
+                    if shell.playback().load_generation() == generation
+                        && shell
+                            .app
+                            .active_custom_workbench()
+                            .is_some_and(|wb| wb.workbench_instance_id == instance)
+                    {
+                        shell.show_workbench_playback(window, cx);
+                    }
+                });
+            });
+        });
+    }
+
+    fn navigate_workbench_to(
+        &mut self,
+        dest: &str,
+        visit: Option<u64>,
+        selection: Option<CatalogEntryKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .app
+            .active_custom_workbench_mut()
+            .is_some_and(|wb| wb.pages.navigate_to(dest, visit, selection))
+        {
+            self.workbench_page_changed(window, cx);
+        }
+    }
+
+    fn workbench_page_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The activating button disappears with its page. Keep shortcuts on
+        // the live dispatch path and discard pointer state from the old page.
+        self.cancel_workbench_interactions(DialCancelReason::TargetReplaced, cx);
+        self.focus_surface(window, cx);
+    }
+
+    /// Pure presentation navigation Back (ZERO replayed `play_entry` / `translate_track` side effects).
+    pub(super) fn navigate_workbench_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restored = self
+            .app
+            .active_custom_workbench_mut()
+            .and_then(|wb| wb.pages.navigate_back());
+        self.restore_workbench_visit(restored, window, cx);
+    }
+
+    /// Pure presentation navigation Forward (ZERO replayed `play_entry` / `translate_track` side effects).
+    pub(super) fn navigate_workbench_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self
+            .app
+            .active_custom_workbench_mut()
+            .and_then(|wb| wb.pages.navigate_forward());
+        self.restore_workbench_visit(restored, window, cx);
+    }
+
+    fn restore_workbench_visit(
+        &mut self,
+        page: Option<iris_app::WorkbenchPageEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = page else {
+            return;
+        };
+        self.workbench_page_changed(window, cx);
+        if let Some(vid) = page.visit_id {
+            let visits = self.app.catalog_visits_mut();
+            visits.activate_visit(vid);
+            if let Some(sel) = page.selected_entry {
+                visits.set_visit_focus(vid, Some(sel.clone()), Some(sel.clone()), Some(sel));
+            }
+        }
+        self.notify_ui(cx);
+    }
+
+    /// Opens the host-owned trusted `"graphite"` subtitle transfer consent prompt.
+    pub(in crate::ui) fn open_subtitle_transfer_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let mut routes = Vec::new();
+        for (id, name, spec) in self.app.subtitle_translators() {
+            let Some((installation_id, digest)) = self.plugins().plugin_identity(id) else {
+                continue;
+            };
+            let mut offer = |destination| {
+                routes.push(TranslationRoute {
+                    plugin_id: id.to_owned(),
+                    name: name.to_owned(),
+                    installation_id: installation_id.to_owned(),
+                    digest,
+                    max_bytes: spec
+                        .max_payload_bytes
+                        .map_or(SUBTITLE_TRANSFER_MAX_BYTES, |n| n as usize)
+                        .min(SUBTITLE_TRANSFER_MAX_BYTES),
+                    mode: spec.mode,
+                    destination,
+                    disclosure: spec.disclosure.clone(),
+                })
+            };
+            match spec.mode {
+                SubtitleTransferMode::LocalOnly => offer(None),
+                SubtitleTransferMode::HostMediated => {
+                    for endpoint in &spec.endpoints {
+                        offer(Some(endpoint.clone()));
+                    }
+                }
+            }
+        }
+        if routes.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "未安装或未启用可用的字幕翻译插件",
+                    "No enabled subtitle translator plugin available",
+                ),
+                cx,
+            );
+            return;
+        };
+        let tracks = self.app.readable_subtitle_tracks();
+        let Some(selected) = tracks.iter().find(|t| t.track.selected).cloned() else {
+            self.show_toast(
+                loc.pick(
+                    "请先选择可读取的文本字幕轨道",
+                    "Select a readable text subtitle track first",
+                ),
+                cx,
+            );
+            return;
+        };
+        if !selected.track.external
+            || selected
+                .track
+                .external_path
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            self.show_toast(
+                loc.pick(
+                    "无法读取整轨字幕，请选择外部 WebVTT 或 SRT 文本字幕",
+                    "Full track unavailable. Select an external WebVTT or SRT track",
+                ),
+                cx,
+            );
+            return;
+        }
+        let track_label = super::strings::chrome::track_label(loc, &selected.track);
+        let source_lang =
+            (!selected.track.lang.trim().is_empty()).then(|| selected.track.lang.trim().to_owned());
+        let workbench_instance_id = self
+            .app
+            .active_custom_workbench()
+            .map(|wb| wb.workbench_instance_id);
+
+        let captured_generation = self.plugins().generation();
+        self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
+        self.pending_subtitle_transfer = Some(SubtitleTransferPromptState {
+            track: selected.track,
+            track_label,
+            track_revision: selected.content_revision,
+            generation: captured_generation,
+            source_lang,
+            target_lang: None,
+            selected: (routes.len() == 1).then_some(0),
+            routes,
+            workbench_instance_id,
+        });
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
+    fn subtitle_prompt_live(&self, prompt: &SubtitleTransferPromptState) -> bool {
+        let Some(route) = prompt.route() else {
+            return false;
+        };
+        self.plugins().generation().media == prompt.generation.media
+            && self
+                .app
+                .active_custom_workbench()
+                .map(|wb| wb.workbench_instance_id)
+                == prompt.workbench_instance_id
+            && self.plugins().plugin_identity(&route.plugin_id)
+                == Some((route.installation_id.as_str(), route.digest))
+            && self.app.subtitle_translators().iter().any(|(id, _, spec)| {
+                *id == route.plugin_id
+                    && spec.mode == route.mode
+                    && match &route.destination {
+                        Some(endpoint) => spec.endpoints.contains(endpoint),
+                        None => spec.mode == SubtitleTransferMode::LocalOnly,
+                    }
+            })
+            && self
+                .app
+                .readable_subtitle_tracks()
+                .iter()
+                .any(|t| t.track == prompt.track && t.content_revision == prompt.track_revision)
+    }
+
+    /// Approves the pending subtitle transfer prompt and submits a single-use translation request.
+    pub(in crate::ui) fn confirm_subtitle_transfer_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending_subtitle_transfer
+            .as_ref()
+            .is_some_and(SubtitleTransferPromptState::can_submit)
+        {
+            return;
+        }
+        let Some(prompt) = self.pending_subtitle_transfer.take() else {
+            return;
+        };
+        self.reconcile_input_focus(window, cx);
+        let loc = self.ui_locale();
+        self.notify_ui(cx);
+        if !self.subtitle_prompt_live(&prompt) {
+            self.show_toast(
+                loc.pick(
+                    "字幕或翻译提供者已变更，请重新确认",
+                    "Subtitle or translator changed. Confirm again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        // Do not reopen local files before consent or use a single mpv cue as a whole track.
+        let task = cx.background_executor().spawn(async move {
+            let content = read_subtitle_document(
+                prompt.track.external_path.as_deref()?,
+                prompt.route()?.max_bytes,
+            )?;
+            Some((prompt, content))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let Some((prompt, (format, source_text))) = loaded else {
+                    this.show_toast(
+                        loc.pick(
+                            "无法读取完整字幕，请检查格式和文件大小",
+                            "Cannot read the full subtitle. Check format and size.",
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                if !this.subtitle_prompt_live(&prompt) {
+                    this.show_toast(
+                        loc.pick(
+                            "字幕或翻译提供者已变更，已取消传输",
+                            "Subtitle or translator changed. Transfer cancelled.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                this.submit_subtitle_translation(prompt, format, source_text, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn submit_subtitle_translation(
+        &mut self,
+        prompt: SubtitleTransferPromptState,
+        format: SubtitleFormat,
+        source_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let (Some(route), Some(target_lang)) = (prompt.route(), prompt.target_lang) else {
+            return;
+        };
+        let params = BeginSubtitleTranslationParams {
+            plugin_id: route.plugin_id.clone(),
+            session_id: Id(0),
+            media_id: prompt.generation.media,
+            generation: prompt.generation,
+            track_id: prompt.track.id,
+            track_revision: prompt.track_revision,
+            source_lang: prompt.source_lang.clone(),
+            target_lang: target_lang.to_owned(),
+            format,
+            source_text,
+            approved_destination: route.destination.clone(),
+            workbench_instance_id: prompt.workbench_instance_id,
+        };
+        match self
+            .app
+            .request_subtitle_translation(params, Instant::now())
+        {
+            Ok(Some(_grant)) => {
+                self.show_toast(
+                    loc.pick(
+                        "已发起单次字幕翻译请求…",
+                        "Submitted single-use subtitle translation request…",
+                    ),
+                    cx,
+                );
+            }
+            Ok(None) => {
+                self.show_toast(
+                    loc.pick(
+                        "正在按需激活翻译插件并提交字幕…",
+                        "Activating translator plugin on demand…",
+                    ),
+                    cx,
+                );
+            }
+            Err(code) => {
+                let err_label = iris_app::i18n::error_code_label(loc, code);
+                let msg = match loc {
+                    iris_core::locale::UiLocale::ZhHans => {
+                        format!("字幕翻译请求被拒绝 · {err_label}")
+                    }
+                    iris_core::locale::UiLocale::En => {
+                        format!("Subtitle translation rejected · {err_label}")
+                    }
+                };
+                self.show_error_toast(msg, cx);
+            }
+        }
+        self.notify_ui(cx);
+    }
+
+    /// Cancels the pending subtitle transfer consent modal without sending any subtitle text.
+    pub(in crate::ui) fn cancel_subtitle_transfer_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_subtitle_transfer.take().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
+        }
+    }
+
+    /// Triggers the host `OpenFile` picker from a workbench fallback bar.
+    pub(super) fn trigger_workbench_open_local_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file(&OpenFile, window, cx);
+    }
+
+    /// Triggers exit from the custom workbench from a workbench fallback bar.
+    pub(super) fn trigger_workbench_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exit_custom_workbench_from_ui(WorkbenchExitReason::UserExit, window, cx);
+    }
+}
+
+fn read_subtitle_document(source: &str, limit: usize) -> Option<(SubtitleFormat, String)> {
+    use std::io::Read as _;
+    use std::path::Path;
+    let limit = limit.min(SUBTITLE_TRANSFER_MAX_BYTES);
+    let text = if let Some(text) = source.strip_prefix("memory://") {
+        if text.len() > limit {
+            return None;
+        }
+        text.to_owned()
+    } else {
+        let path = Path::new(source);
+        let ext = path.extension()?.to_str()?;
+        if !path.is_absolute()
+            || source.starts_with(r"\\")
+            || source.starts_with("//")
+            || !(ext.eq_ignore_ascii_case("vtt") || ext.eq_ignore_ascii_case("srt"))
+            || !path.is_file()
+        {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > limit as u64 {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(limit as u64 + 1).read_to_string(&mut text).ok()?;
+        if text.len() > limit {
+            return None;
+        }
+        text
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if text.contains('\0') || !trimmed.contains("-->") {
+        return None;
+    }
+    let format = if trimmed.starts_with("WEBVTT") {
+        SubtitleFormat::WebVtt
+    } else if trimmed.lines().next()?.trim().parse::<u32>().is_ok() {
+        SubtitleFormat::SubRip
+    } else {
+        return None;
+    };
+    Some((format, text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_api::FlowDirection;
+
+    #[test]
+    fn inactive_pages_cannot_receive_range_adjustments() {
+        let page = |id: &str| ViewNode::Canvas {
+            id: Some(id.into()),
+            size: [100., 100.],
+            background: None,
+            children: vec![ViewNode::Range {
+                id: format!("{id}-slider"),
+                bind: ViewBinding::PlaybackPosition,
+                action: ViewAction::SeekAbsolute,
+                step: 5.,
+                shape: iris_api::RangeShape::Bar {
+                    width: 80.,
+                    height: 12.,
+                    radius: None,
+                },
+                hit_width: None,
+                track: None,
+                fill: None,
+                label: None,
+            }],
+        };
+        let pages = ViewNode::Pages {
+            id: None,
+            start: "first".into(),
+            children: vec![page("first"), page("second")],
+        };
+        let first =
+            |node: &ViewNode| matches!(node, ViewNode::Range {id, ..} if id == "first-slider");
+        assert!(active_subtree_contains(&pages, None, &first));
+        assert!(!active_subtree_contains(&pages, Some("second"), &first));
+    }
+
+    #[test]
+    fn action_confirmation_is_bound_to_the_visible_row_and_exact_choices() {
+        let current = EntryMenu {
+            workbench_id: Id(4),
+            visit_id: 5,
+            plugin_id: "vendor.films".into(),
+            key: CatalogEntryKey::new("installation", "movies", "one"),
+            digest: [1; 32],
+            folder_id: None,
+            name: "Movie".into(),
+            choices: ["details", "save"]
+                .map(|value| iris_api::v2::source::EntryActionSpec {
+                    id: value.into(),
+                    label: value.into(),
+                    icon: None,
+                })
+                .into(),
+            selected: None,
+        };
+        assert!(current.confirmed_action(Some(current.clone())).is_none());
+        let chosen = EntryMenu {
+            selected: Some(1),
+            ..current.clone()
+        };
+        assert_eq!(chosen.confirmed_action(Some(current.clone())), Some("save"));
+        assert!(chosen.confirmed_action(None).is_none());
+        for changed in [
+            EntryMenu {
+                visit_id: 6,
+                ..current.clone()
+            },
+            EntryMenu {
+                workbench_id: Id(9),
+                ..current.clone()
+            },
+            EntryMenu {
+                digest: [2; 32],
+                ..current.clone()
+            },
+            EntryMenu {
+                key: CatalogEntryKey::new("other", "movies", "one"),
+                ..current.clone()
+            },
+            EntryMenu {
+                choices: current.choices.iter().rev().cloned().collect(),
+                ..current.clone()
+            },
+        ] {
+            assert!(chosen.confirmed_action(Some(changed)).is_none());
+        }
+    }
+
+    #[test]
+    fn subtitle_confirmation_needs_an_explicit_language_and_valid_route() {
+        let mut prompt = SubtitleTransferPromptState {
+            track: iris_core::player::Track {
+                id: 1,
+                kind: iris_core::player::TrackKind::Sub,
+                title: String::new(),
+                lang: "ja".into(),
+                codec: "srt".into(),
+                selected: true,
+                external: true,
+                external_path: None,
+                is_text_codec: true,
+            },
+            track_label: String::new(),
+            track_revision: 1,
+            generation: Default::default(),
+            source_lang: Some("ja".into()),
+            workbench_instance_id: Some(Id(1)),
+            target_lang: None,
+            selected: None,
+            routes: ["a", "b"]
+                .map(|id| TranslationRoute {
+                    plugin_id: id.into(),
+                    name: "Translate".into(),
+                    installation_id: format!("install-{id}"),
+                    digest: [1; 32],
+                    max_bytes: 1024,
+                    mode: SubtitleTransferMode::HostMediated,
+                    destination: Some(format!("https://{id}.example/translate")),
+                    disclosure: None,
+                })
+                .into(),
+        };
+        prompt.selected = Some(1);
+        assert!(!prompt.can_submit());
+        prompt.target_lang = Some("zh-Hans");
+        assert!(prompt.can_submit());
+        assert_eq!(
+            prompt.route().unwrap().destination.as_deref(),
+            Some("https://b.example/translate")
+        );
+        prompt.selected = None;
+        assert!(!prompt.can_submit());
+        prompt.selected = Some(2);
+        assert!(!prompt.can_submit());
+    }
+
+    #[test]
+    fn translation_requires_a_complete_bounded_document() {
+        let cue = "WEBVTT\n\n00:00:10.000 --> 00:00:17.000\nLine one\n";
+        let src = format!("memory://{cue}");
+        assert_eq!(
+            read_subtitle_document(&src, cue.len()),
+            Some((SubtitleFormat::WebVtt, cue.to_owned()))
+        );
+        assert!(read_subtitle_document(&src, cue.len() - 1).is_none());
+        for invalid in [
+            "memory://just the current cue",
+            "https://example.org/demo.srt",
+            "local.srt",
+            "memory://[Script Info]",
+        ] {
+            assert!(read_subtitle_document(invalid, 512).is_none());
+        }
+    }
+
+    #[test]
+    fn flow_compact_below_switches_strictly_below_threshold() {
+        assert_eq!(
+            layout::effective_flow_direction(FlowDirection::Row, Some(560.0), 560.0),
+            FlowDirection::Row
+        );
+        assert_eq!(
+            layout::effective_flow_direction(FlowDirection::Row, Some(560.0), 559.0),
+            FlowDirection::Column
+        );
+        assert_eq!(
+            layout::effective_flow_direction(FlowDirection::Row, Some(560.0), 561.0),
+            FlowDirection::Row
+        );
+        assert_eq!(
+            layout::effective_flow_direction(FlowDirection::Column, Some(560.0), 1200.0),
+            FlowDirection::Column
+        );
+    }
+
+    #[test]
+    fn canvas_transform_fits_centered_and_inverts_cleanly() {
+        let bounds = gpui::Bounds::new(
+            gpui::point(px(10.0), px(20.0)),
+            gpui::size(px(480.0), px(240.0)),
+        );
+        let tx = canvas::CanvasTransform::fit(bounds, [240.0, 240.0]);
+        assert!((tx.scale - 1.0).abs() < 1e-5);
+        assert!((tx.origin_x - 130.0).abs() < 1e-5);
+        assert!((tx.origin_y - 20.0).abs() < 1e-5);
+
+        let screen = tx.to_screen([120.0, 120.0]);
+        assert!((f32::from(screen.x) - 250.0).abs() < 1e-4);
+        assert!((f32::from(screen.y) - 140.0).abs() < 1e-4);
+
+        let back = tx.to_logical(screen).expect("invertible");
+        assert!((back[0] - 120.0).abs() < 1e-4);
+        assert!((back[1] - 120.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decor_clock_freezes_when_paused_and_advances_while_playing() {
+        let state = WorkbenchUiState::default();
+        let t0 = Instant::now();
+        assert_eq!(state.sample_effective_playback_secs(false, 1.0, t0), 0.0);
+        // First playing sample sets anchor without jumping.
+        let s0 = state.sample_effective_playback_secs(true, 1.0, t0);
+        assert_eq!(s0, 0.0);
+        let s1 = state.sample_effective_playback_secs(
+            true,
+            1.5,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        assert!((s1 - 0.15).abs() < 1e-4);
+        // Pausing freezes position cleanly.
+        let s2 = state.sample_effective_playback_secs(
+            false,
+            1.5,
+            t0 + std::time::Duration::from_millis(500),
+        );
+        assert!((s2 - 0.15).abs() < 1e-4);
+        // Resuming continues seamlessly without jumping across paused gap.
+        let s3 = state.sample_effective_playback_secs(
+            true,
+            1.0,
+            t0 + std::time::Duration::from_millis(900),
+        );
+        assert!((s3 - 0.15).abs() < 1e-4);
+    }
+
+    #[test]
+    fn grid_metrics_reflows_from_six_columns_at_1140_to_three_at_564() {
+        let wide = iris_api::GridMetrics::compute(1140.0, 180.0, 12.0, 3, 1);
+        assert_eq!(wide.columns, 6);
+        let narrow = iris_api::GridMetrics::compute(564.0, 180.0, 12.0, 3, 1);
+        assert_eq!(narrow.columns, 3);
+    }
+}

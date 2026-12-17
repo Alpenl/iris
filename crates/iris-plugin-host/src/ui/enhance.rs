@@ -18,18 +18,20 @@ use crate::{
         SelectionGrants, annotation_error_code, edit_to_store, error_code_to_annotation,
         page_to_api, transact_annotations,
     },
+    subtitle_transfer::SubtitleBindingContext,
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, GuestError, HostCommand, HostEvent, Id, Reply,
     enhance::{HeatRange, SkipRange},
     source::PlaybackSnapshot,
 };
+use iris_base::net::http_client::HttpCancel;
 use iris_core::{
     media_uri::MediaUri,
     store::{AnnotationError, AnnotationSnapshot, AnnotationTarget},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -41,18 +43,34 @@ enum WorkerPayload {
     Annotations(Option<AnnotationSnapshot>, Box<Event>),
 }
 
-struct QueuedReady {
+#[derive(Clone)]
+struct SubtitleDeliveryGuard {
+    track_id: i64,
+    track_revision: u64,
+    workbench_instance_id: Option<Id>,
+    grant_cancel: HttpCancel,
+}
+
+pub(super) struct QueuedReady {
     key: (String, String),
     job_id: Id,
     binding: Arc<Binding>,
     generation: Generation,
+    seek_tolerant: bool,
+    subtitle_guard: Option<SubtitleDeliveryGuard>,
     outcome: Result<BackgroundResult<WorkerPayload>, ErrorCode>,
+}
+
+impl QueuedReady {
+    pub(super) fn owner(&self) -> &str {
+        &self.key.0
+    }
 }
 
 pub(super) struct ReadyQueue {
     closed: bool,
     generation: Generation,
-    items: VecDeque<QueuedReady>,
+    pub(super) items: VecDeque<QueuedReady>,
 }
 
 impl ReadyQueue {
@@ -71,9 +89,11 @@ pub(super) struct EnhancementState {
     pub lut_owner: Option<String>,
     pub timeline: Option<TimelineLease>,
     pub bank: Option<Arc<Mutex<OverlayBank>>>,
+    pub pending_overlay_revocations: BTreeSet<String>,
     pub clock: OverlayClock,
     pub overlay_generation: Generation,
     pub selections: BTreeMap<String, SelectionGrants>,
+    pub pending_annotation_grants: BTreeMap<String, (Id, Vec<MediaUri>)>,
     pub ready: Arc<Mutex<ReadyQueue>>,
 }
 
@@ -88,9 +108,11 @@ impl EnhancementState {
             lut_owner: None,
             timeline: None,
             bank: None,
+            pending_overlay_revocations: BTreeSet::new(),
             clock: OverlayClock::default(),
             overlay_generation: generation,
             selections: BTreeMap::new(),
+            pending_annotation_grants: BTreeMap::new(),
             ready: Arc::new(Mutex::new(ReadyQueue {
                 closed: false,
                 generation,
@@ -116,11 +138,13 @@ impl EnhancementState {
 
     pub(super) fn reset_overlays(&mut self) {
         self.bank = None;
+        self.pending_overlay_revocations.clear();
         self.announced.clear();
     }
 
     pub(super) fn reset_for_media(&mut self, next_generation: Generation) {
         self.selections.clear();
+        self.pending_annotation_grants.clear();
         self.media_announced = None;
         self.overlay_generation = next_generation;
         self.reset_overlays();
@@ -146,8 +170,28 @@ impl WindowSession {
                 if !self.enhance.finish_job(&item.key, item.job_id) {
                     continue;
                 }
-                if !item.binding.is_live() || item.generation != current {
+                let gen_ok = if item.seek_tolerant {
+                    item.generation.media == current.media
+                        && item.generation.context == current.context
+                } else {
+                    item.generation == current
+                };
+                if !item.binding.is_live() || !gen_ok {
                     continue;
+                }
+                if let Some(guard) = &item.subtitle_guard {
+                    let rev_ok = self
+                        .subtitle_track_revisions
+                        .get(&guard.track_id)
+                        .copied()
+                        .unwrap_or(0)
+                        == guard.track_revision;
+                    let wb_ok = guard
+                        .workbench_instance_id
+                        .is_none_or(|wb| self.alive_workbenches.contains(&wb));
+                    if guard.grant_cancel.is_cancelled() || !rev_ok || !wb_ok {
+                        continue;
+                    }
                 }
                 let plugin_id = item.binding.installed.plugin_id.clone();
                 let owner = item.key.0;
@@ -212,6 +256,7 @@ impl WindowSession {
 
     pub fn commit_timeline(&mut self, lease: TimelineLease) {
         self.enhance.timeline = Some(lease);
+        self.sync_retained_dependencies();
     }
 
     pub fn timeline_ranges(&self) -> Option<(&[HeatRange], &[SkipRange])> {
@@ -224,11 +269,13 @@ impl WindowSession {
 
     pub fn commit_lut_owner(&mut self, owner: String) {
         self.enhance.lut_owner = Some(owner);
+        self.sync_retained_dependencies();
     }
 
     pub fn confirm_lut_cleared(&mut self, owner: &str) {
         if self.enhance.lut_owner.as_deref() == Some(owner) {
             self.enhance.lut_owner = None;
+            self.sync_retained_dependencies();
         }
     }
 
@@ -245,11 +292,34 @@ impl WindowSession {
     }
 
     /// Grants a bounded annotation selection over `uris` to `plugin` and sends `SelectionGranted`.
+    /// When `plugin` is `Dormant` or `Loading` and authorized for `Capability::Annotations`,
+    /// queues the media-scoped grant and wakes the plugin on demand so `SelectionGranted`
+    /// is delivered as soon as the plugin attaches.
     pub fn grant_annotations(&mut self, plugin: &str, uris: Vec<MediaUri>) -> Option<PollReport> {
-        let access = self.client.access(plugin).ok()?;
+        let Ok(access) = self.client.access(plugin) else {
+            let eligible = self.catalog.plugins.iter().any(|p| {
+                p.id == plugin
+                    && self.is_info_available(p)
+                    && p.has_capability(Capability::Annotations)
+            });
+            if !eligible || uris.is_empty() || u32::try_from(uris.len()).is_err() {
+                return None;
+            }
+            let current_media = self.generation().media;
+            self.enhance
+                .pending_annotation_grants
+                .insert(plugin.to_owned(), (current_media, uris));
+            let wake_res = self.client.activate_plugin(plugin, false);
+            if wake_res.is_err() {
+                self.enhance.pending_annotation_grants.remove(plugin);
+            }
+            self.sync_retained_dependencies();
+            return Some(Self::sent(Some(plugin), wake_res));
+        };
         if !access.capabilities.contains(&Capability::Annotations) {
             return None;
         }
+        self.enhance.pending_annotation_grants.remove(plugin);
         if let Some(binding) = self
             .client
             .catalog()
@@ -276,6 +346,7 @@ impl WindowSession {
         let selection = grants
             .approve(access.instance, access.generation.media, uris)
             .ok()?;
+        self.sync_retained_dependencies();
         Some(self.send_to(
             plugin,
             HostEvent::SelectionGranted {
@@ -284,6 +355,40 @@ impl WindowSession {
                 count,
             },
         ))
+    }
+
+    pub(super) fn flush_pending_annotation_grants(
+        &mut self,
+        current_media: Id,
+        report: &mut PollReport,
+    ) {
+        if self.enhance.pending_annotation_grants.is_empty() {
+            return;
+        }
+        let mut stale = Vec::new();
+        let mut ready_to_grant = Vec::new();
+        for (plugin_id, (media_gen, _)) in &self.enhance.pending_annotation_grants {
+            let eligible = self.catalog.plugins.iter().any(|p| {
+                p.id == *plugin_id
+                    && self.is_info_available(p)
+                    && p.has_capability(Capability::Annotations)
+            });
+            if *media_gen != current_media || !eligible {
+                stale.push(plugin_id.clone());
+            } else if self.is_ready(plugin_id) && self.client.access(plugin_id).is_ok() {
+                ready_to_grant.push(plugin_id.clone());
+            }
+        }
+        for plugin_id in stale {
+            self.enhance.pending_annotation_grants.remove(&plugin_id);
+        }
+        for plugin_id in ready_to_grant {
+            if let Some((_, uris)) = self.enhance.pending_annotation_grants.remove(&plugin_id)
+                && let Some(sub_report) = self.grant_annotations(&plugin_id, uris)
+            {
+                report.notices.extend(sub_report.notices);
+            }
+        }
     }
 
     /// Validates and executes/schedules an [`EnhancementRequest`], preserving all
@@ -295,7 +400,12 @@ impl WindowSession {
         position_ms: u64,
         annotation_target: impl FnOnce() -> Result<AnnotationTarget, AnnotationError>,
     ) -> EnhancementOutcome {
-        match self.try_execute_enhancement(&request, media_loaded, position_ms, annotation_target) {
+        let outcome = match self.try_execute_enhancement(
+            &request,
+            media_loaded,
+            position_ms,
+            annotation_target,
+        ) {
             Ok(Some(immediate)) => EnhancementOutcome::Immediate(immediate),
             Ok(None) => EnhancementOutcome::Queued,
             Err((_, true)) => EnhancementOutcome::Noop,
@@ -307,7 +417,9 @@ impl WindowSession {
                     report,
                 }
             }
-        }
+        };
+        self.sync_retained_dependencies();
+        outcome
     }
 
     fn annotation_error_reply(&self, request: &EnhancementRequest, code: ErrorCode) -> PollReport {
@@ -350,7 +462,17 @@ impl WindowSession {
         if !request.binding.is_live() || request.update.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        if request.update.generation != current_gen {
+        let is_translated_sub = matches!(
+            request.command(),
+            HostCommand::SubmitTranslatedSubtitle { .. }
+        );
+        let gen_ok = if is_translated_sub {
+            request.update.generation.media == current_gen.media
+                && request.update.generation.context == current_gen.context
+        } else {
+            request.update.generation == current_gen
+        };
+        if !gen_ok {
             return Err((ErrorCode::StaleHandle, false));
         }
         let access = self
@@ -521,12 +643,17 @@ impl WindowSession {
                     .data
                     .clone();
                 let track = track.clone();
+                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
                 self.submit_enhancement_job(
                     request,
                     access,
                     format!("overlay:{track}"),
                     move |access| {
-                        bank.lock().unwrap_or_else(PoisonError::into_inner).submit(
+                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+                        if revoke_first {
+                            guard.revoke(&access.owner);
+                        }
+                        guard.submit(
                             &access.owner,
                             media,
                             generation,
@@ -550,17 +677,17 @@ impl WindowSession {
                 check_overlay(media, generation)?;
                 let bank = self.ensure_overlay_bank(&access, position_ms);
                 let track = track.clone();
+                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
                 self.submit_enhancement_job(
                     request,
                     access,
                     format!("overlay:{track}"),
                     move |access| {
-                        bank.lock().unwrap_or_else(PoisonError::into_inner).clear(
-                            &access.owner,
-                            media,
-                            generation,
-                            &track,
-                        )?;
+                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+                        if revoke_first {
+                            guard.revoke(&access.owner);
+                        }
+                        guard.clear(&access.owner, media, generation, &track)?;
                         Ok(WorkerPayload::Overlay)
                     },
                 )
@@ -659,6 +786,102 @@ impl WindowSession {
                 )
                 .map(|()| None)
                 .map_err(|e| (e, false)),
+            HostCommand::SubmitTranslatedSubtitle {
+                request_id,
+                media,
+                generation,
+                label,
+                lang,
+                format,
+                subtitle_blob,
+            } => {
+                if !media_loaded {
+                    return Err((ErrorCode::BadState, false));
+                }
+                let blob = request
+                    .update
+                    .blobs
+                    .get(subtitle_blob)
+                    .ok_or((ErrorCode::StaleHandle, false))?
+                    .data
+                    .clone();
+                let registry = self
+                    .client
+                    .subtitle_transfers()
+                    .ok_or((ErrorCode::Cancelled, false))?;
+                let diagnostics = self.client.diagnostics_store();
+                let grant_meta = registry.get_grant(*request_id);
+                let (track_id, workbench_alive) = match grant_meta {
+                    Some(g) => (
+                        g.track_id,
+                        g.workbench_instance_id
+                            .is_none_or(|wb| self.alive_workbenches.contains(&wb)),
+                    ),
+                    None => (self.active_subtitle_track_id.unwrap_or(0), true),
+                };
+                let track_revision = self
+                    .subtitle_track_revisions
+                    .get(&track_id)
+                    .copied()
+                    .unwrap_or(0);
+                let ctx = SubtitleBindingContext {
+                    session_id: self.subtitle_session_id,
+                    media_id: current_gen.media,
+                    media_generation: current_gen.media,
+                    track_id,
+                    track_revision,
+                    installation_id: request.binding.installed.installation_id.clone(),
+                    content_digest: request.binding.installed.digest,
+                    workbench_alive,
+                };
+                let (grant, grant_cancel) = registry
+                    .verify_and_consume_submission_with_cancel(
+                        &request.binding.installed.plugin_id,
+                        *request_id,
+                        *media,
+                        *generation,
+                        *format,
+                        &blob.bytes,
+                        &ctx,
+                        diagnostics.as_ref(),
+                    )
+                    .map_err(|code| (code, false))?;
+                let delivery_guard = SubtitleDeliveryGuard {
+                    track_id: grant.track_id,
+                    track_revision: grant.track_revision,
+                    workbench_instance_id: grant.workbench_instance_id,
+                    grant_cancel: grant_cancel.clone(),
+                };
+                let (gen_val, fmt_val, blob_id, req_id) =
+                    (*generation, *format, *subtitle_blob, *request_id);
+                let (label_owned, lang_owned) = (label.clone(), lang.clone());
+                self.submit_enhancement_job_scoped(
+                    request,
+                    access,
+                    format!("translated-sub:{}", req_id.0),
+                    true,
+                    Some(delivery_guard),
+                    move |access| {
+                        let track = access.prepare_translated_subtitle_for(
+                            gen_val,
+                            &grant_cancel,
+                            AttachmentSpec {
+                                id: format!("translated-{}", req_id.0),
+                                label: label_owned,
+                                lang: Some(lang_owned),
+                                subtitle: Some(fmt_val),
+                                resource: iris_api::v2::enhance::EnhancementResource::Blob {
+                                    blob: blob_id,
+                                },
+                                inline_blob: Some(blob),
+                            },
+                        )?;
+                        Ok(WorkerPayload::Attachment(track))
+                    },
+                )
+                .map(|()| None)
+                .map_err(|e| (e, false))
+            }
             _ => Err((ErrorCode::BadState, false)),
         }
     }
@@ -747,6 +970,18 @@ impl WindowSession {
         key: String,
         work: impl FnOnce(WindowAccess) -> Result<WorkerPayload, ErrorCode> + Send + 'static,
     ) -> Result<(), ErrorCode> {
+        self.submit_enhancement_job_scoped(request, access, key, false, None, work)
+    }
+
+    fn submit_enhancement_job_scoped(
+        &mut self,
+        request: &EnhancementRequest,
+        access: WindowAccess,
+        key: String,
+        seek_tolerant: bool,
+        subtitle_guard: Option<SubtitleDeliveryGuard>,
+        work: impl FnOnce(WindowAccess) -> Result<WorkerPayload, ErrorCode> + Send + 'static,
+    ) -> Result<(), ErrorCode> {
         let key = (access.owner.clone(), key);
         if self.enhance.pending.len() >= 32 && !self.enhance.pending.contains_key(&key) {
             return Err(ErrorCode::Backpressure);
@@ -771,7 +1006,16 @@ impl WindowSession {
         access.background_with(work, move |outcome| {
             let should_wake = {
                 let mut guard = ready.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.closed || guard.generation != generation || !binding.is_live() {
+                let gen_ok = if seek_tolerant {
+                    guard.generation.media == generation.media
+                        && guard.generation.context == generation.context
+                } else {
+                    guard.generation == generation
+                };
+                let grant_cancelled = subtitle_guard
+                    .as_ref()
+                    .is_some_and(|g| g.grant_cancel.is_cancelled());
+                if guard.closed || !gen_ok || !binding.is_live() || grant_cancelled {
                     false
                 } else {
                     guard.items.push_back(QueuedReady {
@@ -779,6 +1023,8 @@ impl WindowSession {
                         job_id,
                         binding,
                         generation,
+                        seek_tolerant,
+                        subtitle_guard,
                         outcome,
                     });
                     true

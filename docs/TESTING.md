@@ -6,7 +6,7 @@
 brew install mpv                 # 开发用的 libmpv（GPL 构建，不能拿去分发）
 cargo build --release --features devtools  # 性能/控制测试专用，不能作为发行包
 cargo test --locked --workspace            # 单元、协议、默认启用纯 WAT ABI v2 契约与端到端回归
-python3 scripts/check-project.py           # 仓库约束：Python 单测、clippy.toml libmpv/Session 边界与禁止越权 allow、UI 无 target_os、分层依赖与零传递 gpui、模块零环棘轮、锁中毒与受管线程登记、devtools/test-support 门禁、SVG 图标、嵌入/示例插件与工具链同步校验
+python3 scripts/check-project.py           # 仓库约束：Python 单测、clippy.toml libmpv/Session 边界与禁止越权 allow、UI 无 target_os、分层依赖与零传递 gpui/gpui-macros/gpui_*、模块零环棘轮、锁中毒与受管线程登记、devtools/test-support 门禁、SVG 图标、嵌入/示例插件与工具链同步校验
 cargo deny --locked check         # RustSec、许可证、依赖选型和来源检查
 ```
 
@@ -14,7 +14,7 @@ libmpv 可通过 `MPV_LIB_DIR` 指定。Windows x64 MSVC 默认查找工作区 `
 
 发行工作流在编译作业运行 `package.py --prepare-only`。独立打包 runner 先运行 `--resume --finalize-unsigned`，完成校验后才向 `--resume --package-only` 提供适用的签名凭据。用同一输出目录和参数可继续已完成准备的打包任务。默认将许可和对应源码作为发行附件。本地流程可通过 `--mode local` 运行。
 
-更新 Rust 依赖时，`Release recipe policy` 在 `cargo deny` 之后调用打包流程的 `rust_notices`，逐个核对锁定依赖的许可文件。打标签前确认该检查通过。`alloc-stdlib 0.2.4` 的发布包缺少仓库根目录的许可证，打包时从同仓库的 `alloc-no-stdlib 2.0.4` 读取原文并核对固定摘要。缺失、内容变化或未经核对的新版本都不能沿用这份补充文件。
+更新 Rust 依赖时，`Release recipe policy` 在 `cargo deny` 之后调用打包流程的 `rust_notices`，逐个核对锁定依赖的许可文件（仅在 `Cargo.toml` 声明 SPDX 而无独立许可文件的上游 crate 须核验后登记于 `scripts/release/package.py` 的 `METADATA_LICENSE_CRATES`，如 GPUI 0.3.0 树中的 `accesskit*`/`objc2*`/`block2`/`dispatch2`）。打标签前确认该检查通过。`alloc-stdlib 0.2.4` 的发布包缺少仓库根目录的许可证，打包时从同仓库的 `alloc-no-stdlib 2.0.4` 读取原文并核对固定摘要。缺失、内容变化或未经核对的新版本都不能沿用这份补充文件。
 
 播放列表探测耗时可用 `RUST_LOG=iris_core::player::relay=debug` 查看；仅在探测完成（成功或失败）后输出，跳过探测时不输出。
 
@@ -137,7 +137,7 @@ python3 -B scripts/dev.py report --require-pipeline --require-detail --require-c
 | `pipeline` | 只在原生照片路径核对目标像素、快速反向翻页、同名替换、访问中断、隐私与多窗口行为。macOS 还检查隐藏期间换图和重新显示。要验证 mpv 回退，请另跑 `--mixed-media` 启用的 `mode` 长图场景。 |
 | `detail` | 将 4096 × 3072 测试图从适应窗口切到 1:1。核对中心单像素交替条纹和四处定位色块，避免把预览放大当成原图。 |
 | `culling` | 核对筛选、评分后自动前进、淘汰、撤销与重做。另一窗口取消淘汰后，原窗口不能撤销旧值。重启后再隐藏已淘汰并双向翻页，核对原图、评分、色标和时间标记，最后检查隐私模式。 |
-| `animation` | 用 GIF、APNG 和动态 WebP 确认实际帧、循环、暂停与恢复。切回静态 PNG 和 WebP 时保留过渡采样，要求加载后 1 秒内采到正确像素，保持一整段停留时间后再次核对。只允许原画面或已知加载遮罩出现在目标之前。 |
+| `animation` | 用 GIF、APNG 和动态 WebP 确认实际帧、循环、暂停与恢复。切换到原生静态 PNG、不透明 WebP、24 位 BMP，再切到带 V4 颜色头的 17408 × 272 BMP，要求 mpv 实际输出为 8192 × 128。首次播放和随后两轮都记录实际显示路径及过渡像素。每次截图同时记录从发送打开命令起的全程耗时 `open_ms` 和加载就绪后的耗时 `ms`，两者均计至截图完成。每张静态图要求加载后 1 秒内采到正确像素，保持一整段停留时间后再次核对。只允许原画面或已知加载遮罩出现在目标之前。 |
 | `gallery` | 用 2048 张测试卡核对解码任务数、重排、筛选和返回位置。首屏、滚轮移动、从大图返回、末页、翻页后返回、窗口变窄及回到开头时，逐张检查所有完整可见卡片的四个色块，连续两次正确才通过。`first_ms` 记录首屏缓存就绪时间，`first_pixels_ms` 包含两次窗口取样的开销。 |
 | `transfer` | 用独立原生接收进程核对复制的图片、文件和元数据。对筛选结果检查同名保护、撤销淘汰、部分失败和原件不变。详见下一节。 |
 | `previews` | 核对带方向和不同存储布局的 DNG、普通和透明 JPEG XL 的图像与尺寸，检查文件截断后能跳到下一张。 |
@@ -169,7 +169,7 @@ python3 -B scripts/dev.py test photo --desktop --matrix target/photo-cases
 python3 -B scripts/dev.py report --require-matrix
 ```
 
-生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
+生成与复核会检查素材和清单的一致性。实窗再核对 EXIF 八种方向、旋转与镜像、ICC、透明和半透明合成、灰度与 CMYK、巨幅长图、48 MP、特殊文件名，以及打开损坏或不存在的文件之后的画面和恢复。报告分别计数原生展示和 mpv 回退。单页 TIFF 的八个方向均要求原生展示，并核对旋转和镜像后的实际像素。Windows 还要求 40000 × 400 和 400 × 40000 的 PNG 均由原生路径展示。元数据损坏样本与无法解码的文件分开验证。若需要保留抽样截图，可直接运行 `scripts/test-photo-matrix.py --bin target/debug/iris --matrix target/photo-cases --screenshots target/photo-shots`。仅当截图无色彩标签且已确定显示器配置时，才为该脚本指定 `--display-profile`。
 
 在其他系统用 `generate --portable` 省略 HEIC 和带 ICC 的色块。区分大小写的卷会多测仅大小写不同的同名文件。报告标出实际图册范围，缺少的样本不算通过。翻页时间和细节时间见[测量方法](PERFORMANCE.md#照片翻页与原图细节)。
 
@@ -255,7 +255,7 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-
 
 - [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
 - 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
-- [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。
+- [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。macOS 上先连续发送 ⌘N、⌘W，不等待新窗口创建完成。在唯一剩余的窗口中执行上述检查，再用 ⌘W 关闭末窗，要求进程在 8 秒内正常退出。报告记录剩余窗口 ID 和退出结果。
 
 这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。
 
@@ -440,6 +440,70 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | #19 | 已完成 | `scripts/build-official-plugins.py` 锁定 `linux/amd64` 容器跨主机逐字节复现，CI 全平台执行逐字节归档比对与无宿主路径泄漏检查（见 `PLUGIN_V2_DECISIONS.md` §4.6） |
 
 ## 实测结果
+
+### GPUI 0.3.0 迁移回归（2026-12-14）
+
+在 `origin/gpui-0.3.0` 的 `6552d856` 上修订窗口管理、视频底层窗口和输入处理。以下结果对应本轮改动。
+
+- macOS arm64 的 `cargo test --locked -p iris --bin iris --features iris/devtools` 通过 277 项，含触摸缩放序列、无效距离和队列满时的增量处理。工作区全目标严格 Clippy、格式及仓库门禁通过。`block 0.1.6` 仍有上游未来不兼容警告。
+- macOS 实窗使用隔离配置与 devtools 调试构建。`--inline-focus` 连续 6 次均留下第 2 窗，官方 WebDAV 表单可继续交互，关闭末窗后正常退出。窗口交互脚本的两种关窗顺序和控件脚本的 32 组布局均通过。
+- 插件界面首轮在 960×640 等待控制栏几何超时，状态为可见但没有测量值。开启日志与截图记录后连续重跑两次，每轮 132 组主题、窗口外框和控制栏组合及恢复外观均通过，隐藏插件侧栏后 2 秒内重绘增量均为 0。首次超时原因未定位。官方插件包与源码摘要校验通过。
+- Windows x64 仅做 Rust 交叉检查。在临时副本中使用 MSVC 目标标准库，跳过应用资源及 mpv、ring 原生构建，BLAKE3 使用纯 Rust，运行 `cargo clippy --locked --target x86_64-pc-windows-msvc -p iris --all-targets --features iris/devtools --no-deps -- -D warnings` 通过。无效 HWND 测试仅编译检查。原生资源、着色器、链接和运行仍需 Windows CI 与实机验证。
+
+合入前按设备复核以下行为。
+
+1. Windows 播放中切换置顶、最小化、虚拟桌面及不同 DPI 的显示器。视频应始终紧贴主窗，主窗隐藏或销毁后桌面无残帧。挂接失败时只关闭失败的窗口，其他窗口仍可播放和使用插件。
+2. macOS 与 Windows 全屏静置后，确认 1 逻辑像素抖动不唤醒光标。达到唤醒阈值、跨屏离窗、打开模态界面或仅用键盘退出全屏时应恢复光标。重复切换后检查显隐正常。
+3. Windows 分别用触摸屏与精确式触控板在不同 DPI 下捏合照片。确认以手势中心缩放，单次手势不重复缩放，控件和弹层遮挡区域不会穿透。
+
+以上调试构建的结果不用于评估性能。GPUI 0.3.0 和 0.2.2 的发布构建仍待同机对照测量。
+
+### 插件生态与工作台契约验证（Issue #269 / API 0.0.3）
+
+本节记录 `gpui-0.3.0` 分支上 Issue #269 的实现、Linux 无头验证和 macOS 原生复审。关闭条件需要结合各平台实际验收结果判断。
+
+当前按 Issue 原文顺序维护[七项验收清单](plugin-workbench/12-acceptance.md)，时延、内存、唤醒和体积的测量方法与样本见 [GPUI 发布构建对照](plugin-workbench/13-gpui-performance.md)及[启动、输入与体积复测](plugin-workbench/14-performance-followup.md)。下面的模块表保留首次移植时各套件的覆盖情况，表内待跑项以清单中的后续记录为准。
+
+#### 按模块整理的历史测试
+
+| 测试主题 | 核心契约与验证套件 | Linux 无头自动化状态 | 原生平台 / 实机状态 |
+|---|---|---|---|
+| 1. API `0.0.3` 声明式工作台、本地化与规范校验一致 | `iris-api`（`workbench_view`、`i18n`、`svg`、`v2/{manifest,wire,source,enhance}`）、`iris-plugin-sdk`（`workbench_view` 构建器与 `examples/validate-manifest.rs`）、`iris-plugin-host`（单一复用 `iris-api` 校验器与 `check_archive_bytes_with_options`）、`iris --check-plugin-archive [--allow-official]`、`scripts/test_iris_plugin_cli.py`（`check`/`pack`/`preview`/`--template workbench` 与 `UNVERIFIED` 语义）、`scripts/build-official-plugins.py --check --output Resources/Plugins`、4 个新示例包（`example.amber-dial`、`example.amber-dial-marks`、`example.deep-cinema`、`example.subtitle-translator`） | 已实测通过（`iris-api` 38、`iris-plugin-sdk` 18、官方与示例包 13/13 归档校验通过、`test_iris_plugin_cli.py` 26/26） | 需 macOS / Windows CI 全量重跑 |
+| 2. 安全模式零插件运行与单实例 / Fail-Closed 保护 | `iris-core::safe_mode`（`StartupHealthStore` 2 次崩溃循环、零 PII、Fail-Closed 损坏保护）、`iris-plugin-host::tests::lifecycle_and_safe_mode`（零 `Hub`/`RuntimeEngine`/`IoPool`/`PluginCoordinator`/Wasm 断言、只读 `SafeModeInventory`、安全卸载与 `begin_host_annotation` 可用性）、`iris-app` 安全模式编排、`crates/iris/src/{main,instance,platform,ui/settings/plugins,ui/window_manager}.rs`（`--safe-mode`、Shift/弹窗/单实例冲突守卫、安全退出刷盘后重启与跨窗禁用同步） | 已合入并通过严格 Clippy / `check-project`；`iris-core`/`iris-plugin-host`/`iris-app`/`iris` 含 `libmpv`/GUI 的测试二进制待双平台 CI 链接执行 | 需 macOS (`NSAlert`/`CGEventSourceFlagsState`) 与 Windows (`MessageBoxW`/`GetAsyncKeyState`/命名管道互斥) 实机点验 |
+| 3. 按需懒激活、多插件零编译启动与 30s 待机安全回收 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（50 个启用 Wasm 插件静态发现零编译/实例化、多窗并发激活合并、依赖归零后 `STANDBY_TTL` 回收且保留 `Module` 缓存、活跃流与增强附件存在时绝不回收）、`iris-plugin-webdav`（20/20 单测含 `PublishSourceSummaries`） | 已合入并通过严格 Clippy；`iris-plugin-webdav` 20/20 实测通过，`iris-plugin-host` 单测待双平台 CI 链接执行 | 需 macOS / Windows CI 全量重跑 |
+| 4. 可归因故障隔离与 `PendingFirstUse` 更新提交边界 | `iris-plugin-host::tests::lifecycle_and_safe_mode`（版本+摘要 2 次可归因初始化失败持久化挂起、非可归因失败不计次、多窗共享失败计 1 次、更新候选 `PendingFirstUse` 1 次失败丢弃暂存数据并仅合规回滚、不覆写新确认数据、不复活已撤销权限）、`crates/iris/src/ui/settings/{plugins,plugin_diagnostics}.rs`（`RuntimeState` 透明展示、`FaultSuspended` 重试与生命周期遥测抽屉） | 已合入并通过严格 Clippy；`iris-plugin-host` 单测待双平台 CI 链接执行 | 需 macOS / Windows CI 全量重跑 |
+| 5. 宿主中介受限字幕翻译防火墙 | `iris-core`（`Track::is_readable_text_subtitle()` 排除位图字幕与有界 `sub-text` 观测）、`iris-plugin-host::tests::subtitle_transfer_e2e`（`SubtitleTranslate` 与原始网络能力互斥、`LocalOnly`/`HostMediated` 回环验证、固定公网 IP Server A 单次投递且 Server B 接收 0 字节、普通 seek 容忍、轨道修订变更/切集/撤销/重放/摘要变更均 0 交付、日志与诊断零明文）、`example.subtitle-translator`（5/5 单测）与 `crates/iris/src/ui/workbench_view/`（固定 `"graphite"` 授权弹窗与代次绑定） | 已合入并通过严格 Clippy；`iris-example-subtitle-translator` 5/5 实测通过，宿主端到端单测待双平台 CI 链接执行 | 需 macOS / Windows CI 与真实媒体字幕轨联调 |
+| 6. 每窗工作台隔离、多页虚拟化目录与播放状态所有权仲裁 | `iris-core::ownership`（`SessionOwnership` 同值手动接管与冲突仲裁）、`iris-app`（`plugins/{custom_workbench,catalog_visits}.rs`、`model/tests/wave3.rs`：窗口本地自定义工作台与基线隔离、`CatalogVisitManager` 10,000 项虚拟化/列重排焦点恢复/跨源 3 段键隔离/2 页失效游标重查/单飞 `play_entry` 与历史防重放、`ScopedPendingIntent` 与 `try_switch_preset_guarded`）、`crates/iris/src/assets.rs`（`ScopedAssetLease` 内容寻址 `plugin-assets/` 与严格 `theme-icons/{ver}` 防串读） | 已合入并通过严格 Clippy；无 `libmpv` 的 `iris-core`/`iris-app`/`iris` 单元与集成用例待双平台 CI 链接执行 | 需真实网络 WebDAV 大目录分页基准与实窗交互复验 |
+| 7. 工作台实窗渲染、AccessKit 无障碍接入与双平台闭环 | `crates/iris/src/ui/workbench_view/{mod,canvas,layout,auxiliary}.rs`（13 类 `ViewNode`、`ArcSpec`/`Bar` 0-seek 拖动预览与单次提交、`DecorClock` SVG 旋转、`Viewport` 隐藏不卸载、`AuxiliaryWorkbenchWindow` 焦点与 `Esc` 关闭、组件槽独立摘要资产、固定 `"graphite"` 可信模态框含自动化冲突仲裁及 GPUI 0.3.0 AccessKit `Role`/`on_a11y_action`） | `cargo check -p iris --features devtools --tests` 零新增错误/零新增警告（仅余 Linux 既有的 59 条 macOS/Windows 平台接口 `cfg` 缺失与 2 条既有警告） | 待 macOS / Windows CI 与实体机验收 |
+
+#### Linux 无头自动化最终验证汇总（整合与审计加固后）
+
+- **10 个 Linux 可链接工作区 crate 单元测试（`cargo test --locked --offline --workspace --exclude iris --exclude iris-mpv --exclude iris-core --exclude iris-plugin-host --exclude iris-app`）**：**170 通过 / 0 失败 / 0 忽略**——`iris-api` (38)、`iris-base` (50)、`iris-updater` (23)、`iris-plugin-webdav` (20)、`iris-plugin-sdk` (18)、`iris-example-amber-dial-marks` (5)、`iris-example-subtitle-translator` (5)、`iris-example-watch-stats` (5)、`iris-plugin-guides` (3)、`iris-example-virtual-audio` (3)。
+- **13 个非 GUI 工作区 crate 全目标严格 Clippy（`cargo clippy --locked --offline --workspace --exclude iris --exclude iris-mpv --all-targets --features iris-plugin-host/test-support,iris-app/devtools -- -D warnings`）**：**通过（0 警告）**（含 `iris-core`、`iris-plugin-host` 与 `iris-app` 的全部测试目标）。
+- **代码格式（`cargo fmt --all -- --check`）**：**通过**。
+- **官方与示例插件包确定性构建与规范校验**：`scripts/build-official-plugins.py --check --output Resources/Plugins` **通过**（`source_sha256: 6b10dcddc6563fafdc93b951850d733dbdbd3bcfb3d671077926a8d397e62415`）；`scripts/build-example-plugins.py` 构建全部 11 个示例包，全部 **13 个 `.irisplugin` 归档**（11 示例 + 2 官方）经 `scripts/iris-plugin.py check` 统一 Rust 校验器 **100% VERIFIED**。
+- **仓库静态门禁与 Python 离线单测（Python 3.12 运行 `scripts/check-project.py`）**：全部静态架构/安全门禁（分层 DAG、模块零环、`iris-app` 零传递 `gpui*`、`iris-api` 仅 `serde`、UI 无 `target_os`、锁中毒与 22 类 `ThreadRole` 登记、`bounded_json` 一致性、图标双向校验、官方包确定性与工具链同步）**100% 通过**；**26 / 27 个 Python 套件（399 项测试，1 跳过）通过**（含 `test_package.py` 108、`test_plugin_ui_harness.py` 39、`test_dev.py` 32、`test_iris_plugin_cli.py` 26、`test_macos_workflow.py` 5 等）；仅 `scripts/test_dev_disk.py` 因本机 Ubuntu 22.04 预装 `git 2.34` 不支持 `git worktree list --porcelain -z`（需 git ≥ 2.36）而报错，非代码回归。
+
+#### macOS 复审与原生验证（2026-12-15）
+
+基于 `d19a4b68` 和本轮修正，在 macOS 上使用独立临时配置与开发构建复测。
+
+`cargo test --locked --workspace --no-fail-fast` 通过 1,349 项，失败 0 项，默认跳过 20 项。含 `iris/devtools` 的全工作区全目标严格 Clippy、`cargo fmt --all -- --check` 和 `python3 -B scripts/check-project.py` 均通过。下列官方和示例插件集成测试单独运行。
+
+- **进程与配置保护**。分别让普通模式和安全模式先占用配置目录，再以两种模式启动第二个进程。第二个普通进程返回失败并提示占用，安全模式进程退出且不转发请求。首个窗口保持可用，退出后同一配置可重新打开。
+- **真实插件**。`scripts/test-plugin-v2-official.py` 通过 4 项，`scripts/test-plugin-v2-examples.py --debug` 通过 1 项。官方 Wasm 产物一致性检查通过。
+- **原生交互**。`scripts/test-window-interactions.py` 默认套件和 `--inline-focus` 通过，覆盖 WebDAV 表单焦点、工具栏显式启动、五组尺寸与按钮点击、窗口切换和关闭。
+- **工作台与外观**。`scripts/plugin-ui-harness.py` 通过 132 组界面组合，隐藏面板后 2 秒内新增绘制为 0。另用真实 GPUI 窗口验证首次进入琥珀唱盘需要确认，两次请求歌词辅助窗仅打开一扇，切换深海影院后该窗关闭，重返唱盘后再次打开并退出恢复单窗。
+- **自动化回归**。新增或修正了损坏包阻断与审核修复、多窗按需激活、工作台确认失效、整轨字幕读取边界、旧会话与旧轨道拒绝、回环目标限制及单次授权重放测试。回环测试使用合成字幕和测试服，未访问外部翻译服务。
+
+#### 复测范围与待验收项
+
+- 在 Checks 手动启用 `photo_desktop` 后，具备图形设备的两端还会跑 [工作台实窗验收](plugin-workbench/15-platform-verification.md#8-可重复的实窗验收)。结果在 `iris-photo-*` 工件的 `workbench-desktop.json`，图形设备缺失时只记录环境。不能把无头测试计作实窗通过。
+- 照片实窗测试对动画记录首次观测到目标帧的 `frame_ms`，用末帧到下一轮首帧的观测间隔校验停留时长，避免两次截图耗时不同造成误差。截图前后须为同一帧，像素、暂停和静态图首显继续用截图完成时的 `ms` 和 `open_ms` 验证。
+- 真实播放进度环可用 `python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-dial <example.amber-dial.irisplugin>` 单独复测。使用带 devtools 的构建和打包后的示例。脚本检查命中、预览、提交、键盘与取消后的延迟松手。
+- 官方 WebDAV 的回环测试同时覆盖一万条目录和超限拒绝。使用内嵌官方包，显式运行默认忽略的集成测试，命令见[七项验收清单](plugin-workbench/12-acceptance.md)。
+- 在带 devtools 的构建上用同一脚本的 `--plugin-lifecycle <example.watch-stats.irisplugin>` 测照片、菜单、50 个无关插件和安全模式重启。用 `--workbench-video <example.deep-cinema.irisplugin>` 在无遮挡的测试桌面检查宽窄窗口中的视频像素。`--workbench-dial` 也可传入 `example.amber-dial-marks.irisplugin` 验证章节刻度增强。基础版还会检查同一画布的两个进度环。Windows 通过 UI Automation 验证切换媒体后旧控件失效、新控件能设置绝对进度。实窗回归会切换焦点和全屏，应在独立测试桌面执行。
+- [双平台实测与剩余项目](plugin-workbench/15-platform-verification.md)区分 Windows 桌面、原生恢复、双屏移动、回环 WebDAV 和仍需设备配合的验收。
 
 ### 对抗式代码审查回归（Windows x64）
 

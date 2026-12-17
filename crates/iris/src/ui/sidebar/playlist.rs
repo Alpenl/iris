@@ -13,10 +13,10 @@ use gpui::{
 };
 use iris_app::UiLocale;
 use iris_app::sidebar_pages::{
-    NUMBER_GRID_COLUMNS, NUMBER_GRID_SEGMENT, PlaylistPage, PlaylistRow, PlaylistTarget,
+    NUMBER_GRID_COLUMNS, PlaylistSection, PlaylistTarget, PlaylistView, PlaylistVirtualRow,
     episode_number, plugin_action_buttons,
 };
-use iris_core::catalog::{PlayQueue, QueueItem};
+use iris_core::catalog::PlayQueue;
 use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
 use iris_core::store::QueueStoreError;
@@ -50,9 +50,9 @@ pub(in crate::ui) const fn playlist_row_height(compact_header: bool) -> f32 {
 /// and Episode number grid cells).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum PlaylistFocusTarget {
-    /// Entry in `page.queue` by its `PlayQueue` index.
+    /// Entry in the play queue by its `PlayQueue` index.
     Queue(usize),
-    /// Entry in `page.source_rows` by its source index (Upcoming list row or Number Grid cell).
+    /// Entry in the active source list by its source index (Upcoming list row or Number Grid cell).
     Source(usize),
 }
 
@@ -67,44 +67,25 @@ pub(in crate::ui) enum PlaylistNavKey {
     End,
 }
 
-/// Source-row index span navigable via keyboard on the 播放列表 page:
-/// all entries when rendering as an episode number grid, otherwise upcoming entries after `anchor`.
-fn navigable_source_range(page: &PlaylistPage) -> Range<usize> {
-    let total = page.source_rows.len();
-    if page.number_grid {
-        0..total
-    } else {
-        let base = page.anchor.map_or(0, |a| a + 1).min(total);
-        base..total
-    }
-}
-
-/// Clamps / validates `current` against `page`, dropping stale targets.
+/// Clamps / validates `current` against `view`, dropping stale targets.
 pub(in crate::ui) fn clamp_playlist_focus(
-    page: &PlaylistPage,
+    view: &PlaylistView<'_>,
     current: Option<PlaylistFocusTarget>,
 ) -> Option<PlaylistFocusTarget> {
     match current? {
         PlaylistFocusTarget::Queue(qix) => {
-            if page.queue.iter().any(|(ix, _)| *ix == qix) {
+            if view.queue_item_by_index(qix).is_some() {
                 Some(PlaylistFocusTarget::Queue(qix))
             } else {
-                page.queue
-                    .iter()
-                    .find(|(ix, _)| *ix >= qix)
-                    .or_else(|| page.queue.last())
-                    .map(|(ix, _)| PlaylistFocusTarget::Queue(*ix))
+                view.next_queue_index_at_or_after(qix)
+                    .or_else(|| view.last_queue_index())
+                    .map(PlaylistFocusTarget::Queue)
             }
         }
         PlaylistFocusTarget::Source(six) => {
-            let range = navigable_source_range(page);
-            if range.is_empty() {
-                None
-            } else {
-                Some(PlaylistFocusTarget::Source(
-                    six.clamp(range.start, range.end - 1),
-                ))
-            }
+            let range = view.navigable_source_range();
+            (!range.is_empty())
+                .then(|| PlaylistFocusTarget::Source(six.clamp(range.start, range.end - 1)))
         }
     }
 }
@@ -113,43 +94,42 @@ pub(in crate::ui) fn clamp_playlist_focus(
 /// 播放列表 page: keeps a valid prior focus, otherwise focuses the active grid cell,
 /// first queue item, or first upcoming source row.
 pub(in crate::ui) fn initial_playlist_focus(
-    page: &PlaylistPage,
+    view: &PlaylistView<'_>,
     prior: Option<PlaylistFocusTarget>,
 ) -> Option<PlaylistFocusTarget> {
-    if let Some(valid) = clamp_playlist_focus(page, prior) {
+    if let Some(valid) = clamp_playlist_focus(view, prior) {
         return Some(valid);
     }
-    if page.number_grid
-        && let Some(anchor) = page.anchor
-        && anchor < page.source_rows.len()
+    if view.number_grid()
+        && let Some(anchor) = view.anchor()
+        && anchor < view.source_len()
     {
         return Some(PlaylistFocusTarget::Source(anchor));
     }
-    if let Some((qix, _)) = page.queue.first() {
-        return Some(PlaylistFocusTarget::Queue(*qix));
+    if let Some(qix) = view.first_queue_index() {
+        return Some(PlaylistFocusTarget::Queue(qix));
     }
-    let range = navigable_source_range(page);
+    let range = view.navigable_source_range();
     (!range.is_empty()).then_some(PlaylistFocusTarget::Source(range.start))
 }
 
 /// Steps keyboard focus across Queue rows, Upcoming source rows, and 6-column Episode Number Grid cells.
 pub(in crate::ui) fn step_playlist_focus(
-    page: &PlaylistPage,
+    view: &PlaylistView<'_>,
     current: Option<PlaylistFocusTarget>,
     key: PlaylistNavKey,
 ) -> Option<PlaylistFocusTarget> {
-    let q = &page.queue;
-    let src = navigable_source_range(page);
+    let src = view.navigable_source_range();
     let first_target = || -> Option<PlaylistFocusTarget> {
-        q.first()
-            .map(|(ix, _)| PlaylistFocusTarget::Queue(*ix))
+        view.first_queue_index()
+            .map(PlaylistFocusTarget::Queue)
             .or_else(|| (!src.is_empty()).then_some(PlaylistFocusTarget::Source(src.start)))
     };
     let last_target = || -> Option<PlaylistFocusTarget> {
         if !src.is_empty() {
             Some(PlaylistFocusTarget::Source(src.end - 1))
         } else {
-            q.last().map(|(ix, _)| PlaylistFocusTarget::Queue(*ix))
+            view.last_queue_index().map(PlaylistFocusTarget::Queue)
         }
     };
 
@@ -159,7 +139,7 @@ pub(in crate::ui) fn step_playlist_focus(
         _ => {}
     }
 
-    let Some(cur) = clamp_playlist_focus(page, current) else {
+    let Some(cur) = clamp_playlist_focus(view, current) else {
         return match key {
             PlaylistNavKey::Up | PlaylistNavKey::Left => last_target(),
             PlaylistNavKey::Down | PlaylistNavKey::Right => first_target(),
@@ -169,31 +149,33 @@ pub(in crate::ui) fn step_playlist_focus(
 
     match cur {
         PlaylistFocusTarget::Queue(qix) => {
-            let pos = q.iter().position(|(ix, _)| *ix == qix)?;
+            let pos = view.queue_display_pos(qix)?;
             match key {
                 PlaylistNavKey::Down => {
-                    if let Some((next_q, _)) = q.get(pos + 1) {
-                        Some(PlaylistFocusTarget::Queue(*next_q))
+                    if let Some((next_q, _)) = view.queue_entry(pos + 1) {
+                        Some(PlaylistFocusTarget::Queue(next_q))
                     } else if !src.is_empty() {
                         Some(PlaylistFocusTarget::Source(src.start))
                     } else {
-                        Some(PlaylistFocusTarget::Queue(q[0].0))
+                        view.first_queue_index().map(PlaylistFocusTarget::Queue)
                     }
                 }
                 PlaylistNavKey::Up => {
-                    if pos > 0 {
-                        Some(PlaylistFocusTarget::Queue(q[pos - 1].0))
+                    if let Some(prev_pos) = pos.checked_sub(1)
+                        && let Some((prev_q, _)) = view.queue_entry(prev_pos)
+                    {
+                        Some(PlaylistFocusTarget::Queue(prev_q))
                     } else if !src.is_empty() {
                         Some(PlaylistFocusTarget::Source(src.end - 1))
                     } else {
-                        Some(PlaylistFocusTarget::Queue(q[q.len() - 1].0))
+                        view.last_queue_index().map(PlaylistFocusTarget::Queue)
                     }
                 }
                 PlaylistNavKey::Left | PlaylistNavKey::Right => Some(cur),
                 PlaylistNavKey::Home | PlaylistNavKey::End => unreachable!(),
             }
         }
-        PlaylistFocusTarget::Source(six) if !page.number_grid => match key {
+        PlaylistFocusTarget::Source(six) if !view.number_grid() => match key {
             PlaylistNavKey::Down => {
                 if six + 1 < src.end {
                     Some(PlaylistFocusTarget::Source(six + 1))
@@ -204,8 +186,8 @@ pub(in crate::ui) fn step_playlist_focus(
             PlaylistNavKey::Up => {
                 if six > src.start {
                     Some(PlaylistFocusTarget::Source(six - 1))
-                } else if let Some((last_q, _)) = q.last() {
-                    Some(PlaylistFocusTarget::Queue(*last_q))
+                } else if let Some(last_q) = view.last_queue_index() {
+                    Some(PlaylistFocusTarget::Queue(last_q))
                 } else {
                     Some(PlaylistFocusTarget::Source(src.end - 1))
                 }
@@ -227,8 +209,8 @@ pub(in crate::ui) fn step_playlist_focus(
                 PlaylistNavKey::Left => {
                     if six > 0 {
                         Some(PlaylistFocusTarget::Source(six - 1))
-                    } else if let Some((last_q, _)) = q.last() {
-                        Some(PlaylistFocusTarget::Queue(*last_q))
+                    } else if let Some(last_q) = view.last_queue_index() {
+                        Some(PlaylistFocusTarget::Queue(last_q))
                     } else {
                         Some(PlaylistFocusTarget::Source(total - 1))
                     }
@@ -241,8 +223,8 @@ pub(in crate::ui) fn step_playlist_focus(
                         let last_row = (total - 1) / cols;
                         if cur_row < last_row {
                             Some(PlaylistFocusTarget::Source(total - 1))
-                        } else if let Some((first_q, _)) = q.first() {
-                            Some(PlaylistFocusTarget::Queue(*first_q))
+                        } else if let Some(first_q) = view.first_queue_index() {
+                            Some(PlaylistFocusTarget::Queue(first_q))
                         } else {
                             let col = six % cols;
                             Some(PlaylistFocusTarget::Source(col.min(total - 1)))
@@ -252,8 +234,8 @@ pub(in crate::ui) fn step_playlist_focus(
                 PlaylistNavKey::Up => {
                     if six >= cols {
                         Some(PlaylistFocusTarget::Source(six - cols))
-                    } else if let Some((last_q, _)) = q.last() {
-                        Some(PlaylistFocusTarget::Queue(*last_q))
+                    } else if let Some(last_q) = view.last_queue_index() {
+                        Some(PlaylistFocusTarget::Queue(last_q))
                     } else {
                         let col = six % cols;
                         let last_row_start = ((total - 1) / cols) * cols;
@@ -266,108 +248,6 @@ pub(in crate::ui) fn step_playlist_focus(
             }
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    NowPlaying,
-    Queue,
-    Upcoming,
-    Played,
-}
-
-#[derive(Clone)]
-enum Row {
-    Section(Section, usize),
-    NowPlaying(String),
-    Queue(usize, QueueItem),
-    Source(usize, PlaylistRow),
-    /// Number-grid label for the cells `start..end` (1-based episode span).
-    GridLabel(usize, usize),
-    /// Number-grid row: source indices `start..end`.
-    Grid(usize, usize),
-    PlayedQueue(QueueItem),
-    Empty(&'static str),
-}
-
-/// Flattens the page into rows; 已播放 lists its contents only when expanded.
-fn flatten(
-    page: &PlaylistPage,
-    now_title: Option<String>,
-    played_expanded: bool,
-    loc: UiLocale,
-) -> Vec<Row> {
-    let mut rows = Vec::new();
-    if let Some(title) = now_title {
-        rows.push(Row::Section(Section::NowPlaying, 0));
-        rows.push(Row::NowPlaying(title));
-    }
-    rows.push(Row::Section(Section::Queue, page.queue.len()));
-    if page.queue.is_empty() {
-        rows.push(Row::Empty(loc.pick(
-            "队列为空 · 右键条目选择「加入队列」",
-            "Queue is empty · right-click an item to queue it",
-        )));
-    }
-    rows.extend(page.queue.iter().cloned().map(|(ix, q)| Row::Queue(ix, q)));
-
-    if page.number_grid {
-        rows.push(Row::Section(Section::Upcoming, page.source_rows.len()));
-        let total = page.source_rows.len();
-        let mut seg = 0;
-        while seg < total {
-            let seg_end = (seg + NUMBER_GRID_SEGMENT).min(total);
-            rows.push(Row::GridLabel(seg + 1, seg_end));
-            let mut start = seg;
-            while start < seg_end {
-                let end = (start + NUMBER_GRID_COLUMNS).min(seg_end);
-                rows.push(Row::Grid(start, end));
-                start = end;
-            }
-            seg = seg_end;
-        }
-    } else {
-        let upcoming = page.upcoming();
-        let base = page.anchor.map_or(0, |a| a + 1);
-        if !upcoming.is_empty() {
-            rows.push(Row::Section(Section::Upcoming, upcoming.len()));
-            rows.extend(
-                upcoming
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(i, r)| Row::Source(base + i, r)),
-            );
-        }
-    }
-
-    let played_source = if page.number_grid {
-        &[][..]
-    } else {
-        page.played_source()
-    };
-    let played_count = played_source.len() + page.played_queue.len();
-    if played_count > 0 {
-        rows.push(Row::Section(Section::Played, played_count));
-        if played_expanded {
-            rows.extend(
-                page.played_queue
-                    .iter()
-                    .rev()
-                    .cloned()
-                    .map(Row::PlayedQueue),
-            );
-            rows.extend(
-                played_source
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .rev()
-                    .map(|(i, r)| Row::Source(i, r)),
-            );
-        }
-    }
-    rows
 }
 
 fn mode_phrase(loc: UiLocale, mode: OnEof) -> &'static str {
@@ -387,22 +267,15 @@ impl WindowShell {
         target: PlaylistFocusTarget,
         strategy: gpui::ScrollStrategy,
     ) {
-        let page = self.app.playlist_page();
-        let now = self.playback_view().current_media_uri().is_some();
-        let rows = flatten(
-            &page,
-            now.then(String::new),
-            self.catalog_ui.played_expanded,
-            self.ui_locale(),
-        );
-        let row_pos = rows.iter().position(|r| match (target, r) {
-            (PlaylistFocusTarget::Queue(qix), Row::Queue(q, _)) => *q == qix,
-            (PlaylistFocusTarget::Source(six), Row::Source(s, _)) => *s == six,
-            (PlaylistFocusTarget::Source(six), Row::Grid(start, end)) => {
-                (*start..*end).contains(&six)
+        let view = self.app.playlist_view();
+        let has_now = self.playback_view().current_title().is_some()
+            || self.playback_view().current_media_uri().is_some();
+        let row_pos = match target {
+            PlaylistFocusTarget::Queue(qix) => view.flat_row_index_for_queue(qix, has_now),
+            PlaylistFocusTarget::Source(six) => {
+                view.flat_row_index_for_source(six, has_now, self.catalog_ui.played_expanded)
             }
-            _ => false,
-        });
+        };
         if let Some(row) = row_pos {
             self.catalog_ui.queue_scroll.scroll_to_item(row, strategy);
         }
@@ -455,25 +328,25 @@ pub(super) fn render_playlist_page(
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let row_h = playlist_row_height(compact_header);
-    let page = m.app.playlist_page();
-    let now_title = m
+    let view = m.app.playlist_view();
+    let now_title: Option<SharedString> = m
         .playback_view()
         .current_title()
-        .map(str::to_owned)
+        .map(|s| SharedString::from(s.to_owned()))
         .or_else(|| {
             m.playback_view()
                 .current_media_uri()
-                .map(|u| u.display_name())
+                .map(|u| SharedString::from(u.display_name()))
         });
-    let rows = Rc::new(flatten(&page, now_title, m.catalog_ui.played_expanded, loc));
-    let row_count = rows.len();
+    let has_now_playing = now_title.is_some();
+    let row_count = view.virtual_row_count(has_now_playing, m.catalog_ui.played_expanded);
 
-    let header_title = page
-        .source_title
-        .clone()
+    let header_title = view
+        .source_title()
+        .map(str::to_owned)
         .unwrap_or_else(|| loc.pick("播放列表", "Playlist").to_owned());
     let mode = mode_phrase(loc, m.app.effective_playback_mode());
-    let subtitle = match page.position() {
+    let subtitle = match view.position() {
         Some((n, total)) => match loc {
             UiLocale::ZhHans => format!("第 {n} / {total} · {mode}"),
             UiLocale::En => format!("{n} of {total} · {mode}"),
@@ -481,12 +354,11 @@ pub(super) fn render_playlist_page(
         None => mode.to_owned(),
     };
     let commands = m.plugins().commands();
-    let actions = page
-        .action_plugin
-        .as_deref()
+    let actions = view
+        .action_plugin()
         .map(|pid| plugin_action_buttons(&commands, pid))
         .unwrap_or_default();
-    let action_pid = page.action_plugin.clone().unwrap_or_default();
+    let action_pid = view.action_plugin().unwrap_or_default().to_owned();
     let queue_warning = m.queue_save_warning();
 
     let header_px = if compact_header { 10. } else { 12. };
@@ -545,8 +417,7 @@ pub(super) fn render_playlist_page(
             )
         });
 
-    let page = Rc::new(page);
-    let queue_scroll = m.catalog_ui.queue_scroll.clone();
+    let queue_scroll = &m.catalog_ui.queue_scroll;
     let dragging_scroll = m
         .chrome
         .scrub
@@ -555,7 +426,7 @@ pub(super) fn render_playlist_page(
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
         "playlist-vscroll",
-        &queue_scroll,
+        queue_scroll,
         dragging_scroll,
         scrollbar_right_inset,
         t,
@@ -572,10 +443,23 @@ pub(super) fn render_playlist_page(
         cx.processor(
             move |win: &mut IrisWindow, range: Range<usize>, _window, cx| {
                 let model = win.model.clone();
+                let m = model.read(cx);
+                let view = m.app.playlist_view();
+                let played_expanded = m.catalog_ui.played_expanded;
+                let t = ThemeTokens::of(cx);
                 range
                     .filter_map(|ix| {
-                        let row = rows.get(ix)?.clone();
-                        Some(render_row(&model, ix, row, &page, row_h, cx))
+                        let vrow = view.virtual_row_at(ix, has_now_playing, played_expanded)?;
+                        Some(render_row(
+                            &model,
+                            m,
+                            &view,
+                            ix,
+                            vrow,
+                            now_title.as_ref(),
+                            row_h,
+                            t,
+                        ))
                     })
                     .collect::<Vec<_>>()
             },
@@ -661,17 +545,18 @@ fn queue_row_matches(queue: &PlayQueue, index: usize, expected: &MediaUri) -> bo
     queue.get(index).is_some_and(|item| &item.uri == expected)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     model: &Entity<WindowShell>,
+    m: &WindowShell,
+    view: &PlaylistView<'_>,
     ix: usize,
-    row: Row,
-    page: &PlaylistPage,
+    row: PlaylistVirtualRow,
+    now_title: Option<&SharedString>,
     row_h: f32,
-    cx: &mut Context<IrisWindow>,
+    t: ThemeTokens,
 ) -> AnyElement {
-    let m = model.read(cx);
     let loc = m.ui_locale();
-    let t = ThemeTokens::of(cx);
     let kb_focus = m
         .catalog_ui
         .sidebar_kb_active
@@ -679,12 +564,12 @@ fn render_row(
         .flatten();
     let cell_h = (row_h - 6.).max(20.);
     match row {
-        Row::Section(section, count) => {
+        PlaylistVirtualRow::Section(section, count) => {
             let label = match section {
-                Section::NowPlaying => loc.pick("正在播放", "Now Playing"),
-                Section::Queue => loc.pick("你排的队列", "Your Queue"),
-                Section::Upcoming => loc.pick("接下来 · 来自来源", "Up Next · From Source"),
-                Section::Played => loc.pick("已播放", "Played"),
+                PlaylistSection::NowPlaying => loc.pick("正在播放", "Now Playing"),
+                PlaylistSection::Queue => loc.pick("你排的队列", "Your Queue"),
+                PlaylistSection::Upcoming => loc.pick("接下来 · 来自来源", "Up Next · From Source"),
+                PlaylistSection::Played => loc.pick("已播放", "Played"),
             };
             let expanded = m.catalog_ui.played_expanded;
             let mut d = base_row(("pl-sec", ix), row_h)
@@ -695,17 +580,17 @@ fn render_row(
                 }))
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
-                .when(section == Section::Played, |d| {
+                .when(section == PlaylistSection::Played, |d| {
                     d.child(if expanded { "▾" } else { "▸" })
                 })
                 .child(ellipsis_text(label).flex_1())
-                .when(count > 0 && section != Section::NowPlaying, |d| {
+                .when(count > 0 && section != PlaylistSection::NowPlaying, |d| {
                     d.child(count.to_string())
                 });
-            if section == Section::Queue {
-                d = d.child(queue_tools(model, ix, t, cx));
+            if section == PlaylistSection::Queue {
+                d = d.child(queue_tools(model, m, ix, t));
             }
-            if section == Section::Played {
+            if section == PlaylistSection::Played {
                 d = d
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.text))
@@ -716,24 +601,27 @@ fn render_row(
             }
             d.into_any_element()
         }
-        Row::NowPlaying(title) => base_row(("pl-now", ix), row_h)
+        PlaylistVirtualRow::NowPlaying => base_row(("pl-now", ix), row_h)
             .mx(px(4.))
             .rounded(t.radius_sm)
             .bg(t.selected)
             .child(icon(Icon::Play, IconSize::Sm, t.accent, t))
             .child(
-                ellipsis_text(title)
+                ellipsis_text(now_title.cloned().unwrap_or_default())
                     .flex_1()
                     .text_size(t.text_sm)
                     .text_color(t.text),
             )
             .into_any_element(),
-        Row::Queue(qix, item) => {
+        PlaylistVirtualRow::Queue { queue_index: qix } => {
+            let Some(item) = view.queue_item_by_index(qix) else {
+                return div().into_any_element();
+            };
             let kb_focused = kb_focus == Some(PlaylistFocusTarget::Queue(qix));
-            let uri = Rc::new(item.uri);
+            let uri = Rc::new(item.uri.clone());
             let menu_uri = uri.clone();
             let remove_uri = uri.clone();
-            let title = SharedString::from(item.title);
+            let title = SharedString::from(item.title.clone());
             let kind = item.kind;
             let row = base_row(media_row_id("pl-q", &uri), row_h)
                 .mx(px(4.))
@@ -798,11 +686,14 @@ fn render_row(
             }))
             .into_any_element()
         }
-        Row::Source(six, r) => {
+        PlaylistVirtualRow::Source { source_index: six } => {
+            let Some(r) = view.source_row(six) else {
+                return div().into_any_element();
+            };
             let played = r.watched;
             let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
             let title = r.title.clone();
-            let target = r.target.clone();
+            let target = r.target;
             base_row(("pl-src", ix), row_h)
                 .mx(px(4.))
                 .rounded(t.radius_sm)
@@ -828,15 +719,15 @@ fn render_row(
                 }))
                 .into_any_element()
         }
-        Row::GridLabel(from, to) => base_row(("pl-grid-label", ix), row_h)
+        PlaylistVirtualRow::GridLabel { from, to } => base_row(("pl-grid-label", ix), row_h)
             .text_size(t.text_xs)
             .text_color(t.text_faint)
             .child(format!("{from}–{to}"))
             .into_any_element(),
-        Row::Grid(start, end) => {
+        PlaylistVirtualRow::Grid { start, end } => {
             let cells = (start..end).filter_map(|six| {
-                let r = page.source_rows.get(six)?.clone();
-                let current = page.anchor == Some(six);
+                let r = view.source_row(six)?;
+                let current = view.anchor() == Some(six);
                 let watched = r.watched;
                 let partial_ratio = (!current)
                     .then_some(r.watched_ratio)
@@ -846,7 +737,7 @@ fn render_row(
                 let label: SharedString = episode_number(&r.title)
                     .map_or_else(|| (six + 1).to_string(), |n| n.to_string())
                     .into();
-                let title = r.title.clone();
+                let title = r.title;
                 let target = r.target;
                 Some(
                     div()
@@ -904,7 +795,10 @@ fn render_row(
                 .children((0..pad).map(|_| div().flex_1()))
                 .into_any_element()
         }
-        Row::PlayedQueue(item) => {
+        PlaylistVirtualRow::PlayedQueue { played_index } => {
+            let Some(item) = view.played_queue_item(played_index) else {
+                return div().into_any_element();
+            };
             let uri = item.uri.clone();
             let title = item.title.clone();
             base_row(("pl-played-q", ix), row_h)
@@ -913,7 +807,7 @@ fn render_row(
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover))
                 .child(
-                    ellipsis_text(item.title)
+                    ellipsis_text(item.title.clone())
                         .flex_1()
                         .text_size(t.text_sm)
                         .text_color(t.text_faint),
@@ -925,22 +819,22 @@ fn render_row(
                 }))
                 .into_any_element()
         }
-        Row::Empty(text) => base_row(("pl-empty", ix), row_h)
+        PlaylistVirtualRow::EmptyQueue => base_row(("pl-empty", ix), row_h)
             .text_size(t.text_xs)
             .text_color(t.text_faint)
-            .child(ellipsis_text(text).flex_1())
+            .child(
+                ellipsis_text(loc.pick(
+                    "队列为空 · 右键条目选择「加入队列」",
+                    "Queue is empty · right-click an item to queue it",
+                ))
+                .flex_1(),
+            )
             .into_any_element(),
     }
 }
 
 /// Add / import / export / clear tools on the 你排的队列 section row.
-fn queue_tools(
-    model: &Entity<WindowShell>,
-    ix: usize,
-    t: ThemeTokens,
-    cx: &Context<IrisWindow>,
-) -> Div {
-    let m = model.read(cx);
+fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: ThemeTokens) -> Div {
     let loc = m.ui_locale();
     let has_items = !m.catalog().queue().is_empty();
     let confirm_clear = m.is_confirming("clear-queue");
@@ -1016,6 +910,133 @@ fn queue_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_core::catalog::QueueItem;
+
+    struct TestPlaylistRig {
+        dir: std::path::PathBuf,
+        catalog: iris_app::CatalogController,
+        plugins: iris_app::PluginController,
+    }
+
+    impl Drop for TestPlaylistRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestPlaylistRig {
+        fn new(
+            tag: &str,
+            source_titles: &[&str],
+            anchor_idx: Option<usize>,
+            queue_names: &[&str],
+        ) -> (Self, Option<MediaUri>) {
+            use iris_core::bookmarks::LocationStore;
+            use iris_core::catalog::{LocalDirectory, SidebarMode};
+            use iris_core::library::{Entry, Kind, SortBy, SortOrder};
+            use iris_core::store::Store;
+            use iris_core::vault::CredentialVault;
+            use iris_plugin_host::PluginHost;
+            use std::time::Instant;
+
+            let dir = std::env::temp_dir().join(format!(
+                "iris-playlist-ui-test-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let now = Instant::now();
+            let host = PluginHost::open_in(&data_dir, CredentialVault::in_memory(), &[], true)
+                .expect("open test PluginHost");
+            let (plugins, _wake_rx) =
+                iris_app::PluginController::open_window(host, &[], "graphite", now);
+            let mut catalog = iris_app::CatalogController::with_stores(
+                LocationStore::load_from(&data_dir.join("locations.json")),
+                Store::default(),
+                SidebarMode::Playlist,
+                SortBy::Name,
+                SortOrder::Asc,
+                now,
+            );
+            let entries: Vec<Entry> = source_titles
+                .iter()
+                .enumerate()
+                .map(|(i, title)| Entry {
+                    path: dir.join(format!("{i:04}-{title}.mp4")),
+                    name: (*title).to_owned(),
+                    kind: Kind::Video,
+                    size: 0,
+                    modified_secs: 0,
+                })
+                .collect();
+            let current = anchor_idx
+                .and_then(|ix| entries.get(ix))
+                .map(|e| MediaUri::Local(e.path.clone()));
+            if !entries.is_empty() {
+                catalog.set_local_directory(
+                    LocalDirectory {
+                        folder: Some(dir.clone()),
+                        entries,
+                        subfolders: Vec::new(),
+                    },
+                    &plugins,
+                    current.as_ref(),
+                    current.as_ref().and_then(MediaUri::as_local_path),
+                );
+            }
+            for name in queue_names {
+                assert!(catalog.push_queue_item(QueueItem::new(
+                    MediaUri::HttpUrl(format!("https://x/{name}")),
+                    *name,
+                    Kind::Video,
+                )));
+            }
+            (
+                Self {
+                    dir,
+                    catalog,
+                    plugins,
+                },
+                current,
+            )
+        }
+
+        fn view(&self, current: Option<&MediaUri>) -> PlaylistView<'_> {
+            PlaylistView::new(&self.catalog, &self.plugins, current)
+        }
+    }
+
+    fn virtual_rows(
+        view: &PlaylistView<'_>,
+        has_now: bool,
+        played_expanded: bool,
+    ) -> Vec<PlaylistVirtualRow> {
+        (0..view.virtual_row_count(has_now, played_expanded))
+            .map(|ix| {
+                view.virtual_row_at(ix, has_now, played_expanded)
+                    .expect("row within virtual_row_count")
+            })
+            .collect()
+    }
+
+    fn kinds(rows: &[PlaylistVirtualRow]) -> Vec<&'static str> {
+        rows.iter()
+            .map(|r| match r {
+                PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, _) => "sec-now",
+                PlaylistVirtualRow::Section(PlaylistSection::Queue, _) => "sec-queue",
+                PlaylistVirtualRow::Section(PlaylistSection::Upcoming, _) => "sec-next",
+                PlaylistVirtualRow::Section(PlaylistSection::Played, _) => "sec-played",
+                PlaylistVirtualRow::NowPlaying => "now",
+                PlaylistVirtualRow::Queue { .. } => "q",
+                PlaylistVirtualRow::Source { .. } => "src",
+                PlaylistVirtualRow::GridLabel { .. } => "grid-label",
+                PlaylistVirtualRow::Grid { .. } => "grid",
+                PlaylistVirtualRow::PlayedQueue { .. } => "played-q",
+                PlaylistVirtualRow::EmptyQueue => "empty",
+            })
+            .collect()
+    }
 
     #[test]
     fn queue_row_rejects_a_replacement_at_the_same_index() {
@@ -1039,59 +1060,11 @@ mod tests {
         assert!(queue_row_matches(&queue, 0, &first));
     }
 
-    fn row(title: &str) -> PlaylistRow {
-        PlaylistRow {
-            title: title.into(),
-            target: PlaylistTarget::PluginEntry {
-                plugin_id: "p".into(),
-                entry: iris_api::v2::source::PlaylistEntry {
-                    source_id: "s".into(),
-                    entry_id: title.into(),
-                    title: title.into(),
-                    kind: None,
-                    duration: None,
-                    subtitle: None,
-                },
-            },
-            watched_ratio: None,
-            watched: false,
-        }
-    }
-
-    fn kinds(rows: &[Row]) -> Vec<&'static str> {
-        rows.iter()
-            .map(|r| match r {
-                Row::Section(Section::NowPlaying, _) => "sec-now",
-                Row::Section(Section::Queue, _) => "sec-queue",
-                Row::Section(Section::Upcoming, _) => "sec-next",
-                Row::Section(Section::Played, _) => "sec-played",
-                Row::NowPlaying(_) => "now",
-                Row::Queue(..) => "q",
-                Row::Source(..) => "src",
-                Row::GridLabel(..) => "grid-label",
-                Row::Grid(..) => "grid",
-                Row::PlayedQueue(_) => "played-q",
-                Row::Empty(_) => "empty",
-            })
-            .collect()
-    }
-
     #[test]
     fn sections_follow_the_contract_order_and_played_stays_collapsed() {
-        let page = PlaylistPage {
-            source_rows: vec![row("a"), row("b"), row("c")],
-            anchor: Some(1),
-            queue: vec![(
-                0,
-                QueueItem::new(
-                    MediaUri::HttpUrl("https://x/1".into()),
-                    "q1",
-                    iris_core::library::Kind::Video,
-                ),
-            )],
-            ..Default::default()
-        };
-        let rows = flatten(&page, Some("b".into()), false, UiLocale::ZhHans);
+        let (rig, cur) = TestPlaylistRig::new("sections", &["a", "b", "c"], Some(1), &["q1"]);
+        let view = rig.view(cur.as_ref());
+        let rows = virtual_rows(&view, true, false);
         assert_eq!(
             kinds(&rows),
             [
@@ -1104,24 +1077,22 @@ mod tests {
                 "sec-played"
             ]
         );
-        let rows = flatten(&page, Some("b".into()), true, UiLocale::ZhHans);
+        let rows = virtual_rows(&view, true, true);
         assert_eq!(kinds(&rows).last(), Some(&"src"));
     }
 
     #[test]
     fn long_episode_lists_become_six_column_grids_segmented_by_thirty() {
         let titles: Vec<String> = (1..=40).map(|n| format!("第{n}集")).collect();
-        let page = PlaylistPage {
-            source_rows: titles.iter().map(|t| row(t)).collect(),
-            anchor: Some(3),
-            number_grid: true,
-            ..Default::default()
-        };
-        let rows = flatten(&page, None, false, UiLocale::ZhHans);
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (rig, cur) = TestPlaylistRig::new("grid", &refs, Some(3), &[]);
+        let view = rig.view(cur.as_ref());
+        assert!(view.number_grid());
+        let rows = virtual_rows(&view, false, false);
         let grid: Vec<(usize, usize)> = rows
             .iter()
             .filter_map(|r| match r {
-                Row::Grid(s, e) => Some((*s, *e)),
+                PlaylistVirtualRow::Grid { start, end } => Some((*start, *end)),
                 _ => None,
             })
             .collect();
@@ -1133,7 +1104,7 @@ mod tests {
         let labels: Vec<(usize, usize)> = rows
             .iter()
             .filter_map(|r| match r {
-                Row::GridLabel(a, b) => Some((*a, *b)),
+                PlaylistVirtualRow::GridLabel { from, to } => Some((*from, *to)),
                 _ => None,
             })
             .collect();
@@ -1143,70 +1114,57 @@ mod tests {
 
     #[test]
     fn keyboard_navigation_covers_queue_upcoming_source_rows_and_episode_grid() {
-        let q_item = |name: &str| {
-            QueueItem::new(
-                MediaUri::HttpUrl(format!("https://x/{name}")),
-                name,
-                iris_core::library::Kind::Video,
-            )
-        };
-
         // 1. Standard list mode: Queue rows + Upcoming source rows (after anchor).
-        let list_page = PlaylistPage {
-            queue: vec![(0, q_item("q1")), (1, q_item("q2"))],
-            source_rows: vec![row("ep1"), row("ep2"), row("ep3"), row("ep4")],
-            anchor: Some(1),
-            number_grid: false,
-            ..Default::default()
-        };
+        let (list_rig, list_cur) = TestPlaylistRig::new(
+            "kb-list",
+            &["ep1", "ep2", "ep3", "ep4"],
+            Some(1),
+            &["q1", "q2"],
+        );
+        let list_view = list_rig.view(list_cur.as_ref());
         assert_eq!(
-            initial_playlist_focus(&list_page, None),
+            initial_playlist_focus(&list_view, None),
             Some(PlaylistFocusTarget::Queue(0))
         );
-        let mut cur = initial_playlist_focus(&list_page, None);
-        cur = step_playlist_focus(&list_page, cur, PlaylistNavKey::Down);
+        let mut cur = initial_playlist_focus(&list_view, None);
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down);
         assert_eq!(cur, Some(PlaylistFocusTarget::Queue(1)));
-        cur = step_playlist_focus(&list_page, cur, PlaylistNavKey::Down);
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down);
         assert_eq!(cur, Some(PlaylistFocusTarget::Source(2)));
-        cur = step_playlist_focus(&list_page, cur, PlaylistNavKey::Down);
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down);
         assert_eq!(cur, Some(PlaylistFocusTarget::Source(3)));
-        cur = step_playlist_focus(&list_page, cur, PlaylistNavKey::Down);
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Down);
         assert_eq!(cur, Some(PlaylistFocusTarget::Queue(0)));
-        cur = step_playlist_focus(&list_page, cur, PlaylistNavKey::Up);
+        cur = step_playlist_focus(&list_view, cur, PlaylistNavKey::Up);
         assert_eq!(cur, Some(PlaylistFocusTarget::Source(3)));
         assert_eq!(
-            step_playlist_focus(&list_page, cur, PlaylistNavKey::Home),
+            step_playlist_focus(&list_view, cur, PlaylistNavKey::Home),
             Some(PlaylistFocusTarget::Queue(0))
         );
         assert_eq!(
-            step_playlist_focus(&list_page, cur, PlaylistNavKey::End),
+            step_playlist_focus(&list_view, cur, PlaylistNavKey::End),
             Some(PlaylistFocusTarget::Source(3))
         );
         // Clamping snaps stale pre-anchor indices to the first upcoming row, and drops focus when empty.
         assert_eq!(
-            clamp_playlist_focus(&list_page, Some(PlaylistFocusTarget::Source(0))),
+            clamp_playlist_focus(&list_view, Some(PlaylistFocusTarget::Source(0))),
             Some(PlaylistFocusTarget::Source(2))
         );
+        let (empty_rig, _) = TestPlaylistRig::new("kb-empty", &[], None, &[]);
         assert_eq!(
-            clamp_playlist_focus(
-                &PlaylistPage::default(),
-                Some(PlaylistFocusTarget::Queue(0))
-            ),
+            clamp_playlist_focus(&empty_rig.view(None), Some(PlaylistFocusTarget::Queue(0))),
             None
         );
 
         // 2. Number grid mode (40 episodes, 6 columns: 30 + 10; last row has 4 cells 36..40).
         let titles: Vec<String> = (1..=40).map(|n| format!("第{n}集")).collect();
-        let grid_page = PlaylistPage {
-            queue: vec![(0, q_item("q1"))],
-            source_rows: titles.iter().map(|t| row(t)).collect(),
-            anchor: Some(3),
-            number_grid: true,
-            ..Default::default()
-        };
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut grid_rig, grid_cur) = TestPlaylistRig::new("kb-grid", &refs, Some(3), &["q1"]);
+        let grid_view = grid_rig.view(grid_cur.as_ref());
+        assert!(grid_view.number_grid());
         assert_eq!(
             step_playlist_focus(
-                &grid_page,
+                &grid_view,
                 Some(PlaylistFocusTarget::Queue(0)),
                 PlaylistNavKey::Down
             ),
@@ -1214,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             step_playlist_focus(
-                &grid_page,
+                &grid_view,
                 Some(PlaylistFocusTarget::Source(0)),
                 PlaylistNavKey::Right
             ),
@@ -1222,7 +1180,7 @@ mod tests {
         );
         assert_eq!(
             step_playlist_focus(
-                &grid_page,
+                &grid_view,
                 Some(PlaylistFocusTarget::Source(5)),
                 PlaylistNavKey::Right
             ),
@@ -1231,7 +1189,7 @@ mod tests {
         // With queue present, Left from cell 0 and Right from last cell wrap through Queue(0).
         assert_eq!(
             step_playlist_focus(
-                &grid_page,
+                &grid_view,
                 Some(PlaylistFocusTarget::Source(0)),
                 PlaylistNavKey::Left
             ),
@@ -1239,17 +1197,58 @@ mod tests {
         );
         assert_eq!(
             step_playlist_focus(
-                &grid_page,
+                &grid_view,
                 Some(PlaylistFocusTarget::Source(39)),
                 PlaylistNavKey::Right
             ),
             Some(PlaylistFocusTarget::Queue(0))
         );
+        assert_eq!(
+            step_playlist_focus(
+                &grid_view,
+                Some(PlaylistFocusTarget::Source(0)),
+                PlaylistNavKey::Down
+            ),
+            Some(PlaylistFocusTarget::Source(6))
+        );
+        // Column 4 in penultimate row (34) clamps to last available cell (39) in partial final row.
+        assert_eq!(
+            step_playlist_focus(
+                &grid_view,
+                Some(PlaylistFocusTarget::Source(34)),
+                PlaylistNavKey::Down
+            ),
+            Some(PlaylistFocusTarget::Source(39))
+        );
+        // Down from final row wraps back to Queue(0).
+        assert_eq!(
+            step_playlist_focus(
+                &grid_view,
+                Some(PlaylistFocusTarget::Source(39)),
+                PlaylistNavKey::Down
+            ),
+            Some(PlaylistFocusTarget::Queue(0))
+        );
+        // Up from top grid row moves back into Queue(0).
+        assert_eq!(
+            step_playlist_focus(
+                &grid_view,
+                Some(PlaylistFocusTarget::Source(2)),
+                PlaylistNavKey::Up
+            ),
+            Some(PlaylistFocusTarget::Queue(0))
+        );
+        assert_eq!(
+            step_playlist_focus(
+                &grid_view,
+                Some(PlaylistFocusTarget::Source(7)),
+                PlaylistNavKey::Up
+            ),
+            Some(PlaylistFocusTarget::Source(1))
+        );
         // Without queue, Left/Right wrap directly across grid endpoints.
-        let grid_only = PlaylistPage {
-            queue: Vec::new(),
-            ..grid_page.clone()
-        };
+        grid_rig.catalog.clear_queue();
+        let grid_only = grid_rig.view(grid_cur.as_ref());
         assert_eq!(
             step_playlist_focus(
                 &grid_only,
@@ -1265,49 +1264,6 @@ mod tests {
                 PlaylistNavKey::Right
             ),
             Some(PlaylistFocusTarget::Source(0))
-        );
-        assert_eq!(
-            step_playlist_focus(
-                &grid_page,
-                Some(PlaylistFocusTarget::Source(0)),
-                PlaylistNavKey::Down
-            ),
-            Some(PlaylistFocusTarget::Source(6))
-        );
-        // Column 4 in penultimate row (34) clamps to last available cell (39) in partial final row.
-        assert_eq!(
-            step_playlist_focus(
-                &grid_page,
-                Some(PlaylistFocusTarget::Source(34)),
-                PlaylistNavKey::Down
-            ),
-            Some(PlaylistFocusTarget::Source(39))
-        );
-        // Down from final row wraps back to Queue(0).
-        assert_eq!(
-            step_playlist_focus(
-                &grid_page,
-                Some(PlaylistFocusTarget::Source(39)),
-                PlaylistNavKey::Down
-            ),
-            Some(PlaylistFocusTarget::Queue(0))
-        );
-        // Up from top grid row moves back into Queue(0).
-        assert_eq!(
-            step_playlist_focus(
-                &grid_page,
-                Some(PlaylistFocusTarget::Source(2)),
-                PlaylistNavKey::Up
-            ),
-            Some(PlaylistFocusTarget::Queue(0))
-        );
-        assert_eq!(
-            step_playlist_focus(
-                &grid_page,
-                Some(PlaylistFocusTarget::Source(7)),
-                PlaylistNavKey::Up
-            ),
-            Some(PlaylistFocusTarget::Source(1))
         );
     }
 

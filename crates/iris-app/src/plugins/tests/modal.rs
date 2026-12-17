@@ -11,6 +11,7 @@ fn submit(rig: &mut AppRig, action: Option<&str>, value: &str) -> bool {
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             action.map(str::to_owned),
             |_, _| BTreeMap::from([("host".into(), value.into())]),
@@ -43,8 +44,20 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
         None,
         &wat,
     );
-    let mut rig = AppRig::new("modal-receipts", vec![(pid.into(), "open_mdl".into())]);
-    rig.install_zip(pid, &package);
+    let mut rig = AppRig::new("modal-receipts");
+    rig.install_zip_dormant(pid, &package);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        pid,
+        "open_mdl",
+        Instant::now(),
+    );
     wait_until("active modal", || {
         rig.poll(Instant::now());
         rig.ctrl.active_modal().is_some()
@@ -72,4 +85,85 @@ fn repeated_modal_reply_releases_submission_but_another_plugin_does_not() {
     rig.install_zip("demo.other", &other);
     assert!(rig.ctrl.modal().is_submitting(pid, "connect"));
     assert!(!submit(&mut rig, None, "pending"));
+}
+
+#[test]
+fn modal_update_precedes_show_toast_while_toast_only_reply_stays_inline() {
+    use super::PluginSideEffect;
+
+    let pid = "demo.modal_toast";
+    let open = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect"}}]}"#;
+    let update_and_toast = r#"{"ok":[{"command":"open_modal","modal":{"id":"connect","title":"Connect","status":{"text":"Updated"}}},{"command":"show_toast","message":"toast_reason"}]}"#;
+    let toast_only = r#"{"ok":[{"command":"show_toast","message":"bad_input"}]}"#;
+    let wat = build_routed_wat(
+        &[
+            (b"open_mdl", open),
+            (b"upd_tost", update_and_toast),
+            (b"err_only", toast_only),
+        ],
+        r#"{"ok":[]}"#,
+    );
+    let package = package_zip(
+        pid,
+        &[Capability::UiModal, Capability::Notifications],
+        &[CommandSpec {
+            id: "open_mdl".into(),
+            title: "Open".into(),
+            subtitle: None,
+            shortcut_hint: None,
+            context_menu: false,
+        }],
+        &[],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("modal-toast-order");
+    rig.install_zip_dormant(pid, &package);
+    let _ = rig.ctrl.invoke_command(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        pid,
+        "open_mdl",
+        Instant::now(),
+    );
+    wait_until("active modal", || {
+        rig.poll(Instant::now());
+        rig.ctrl.active_modal().is_some()
+    });
+
+    // 1. Reply with BOTH updated OpenModal AND ShowToast: modal updates first, so ShowToast
+    //    is emitted as a normal toast rather than hijacked as an inline submission error.
+    assert!(submit(&mut rig, None, "upd_tost"));
+    let mut saw_toast = false;
+    wait_until("modal updated and toast emitted", || {
+        let out = rig.poll(Instant::now());
+        saw_toast |= out.effects.iter().any(|e| {
+            matches!(
+                e,
+                PluginSideEffect::ShowToast { message, is_error: false } if message == "toast_reason"
+            )
+        });
+        saw_toast && !rig.ctrl.modal().is_submitting(pid, "connect")
+    });
+    let modal = rig.ctrl.active_modal().unwrap().1;
+    assert_eq!(rig.ctrl.modal().status(modal).unwrap().text, "Updated");
+    assert_eq!(rig.ctrl.modal().error(), None);
+
+    // 2. Reply with ONLY ShowToast while submitting: routed inline to the active modal error.
+    assert!(submit(&mut rig, None, "err_only"));
+    let mut leaked_toast = false;
+    wait_until("toast-only reply becomes inline modal error", || {
+        let out = rig.poll(Instant::now());
+        leaked_toast |= out.effects.iter().any(
+            |e| matches!(e, PluginSideEffect::ShowToast { message, .. } if message == "bad_input"),
+        );
+        !rig.ctrl.modal().is_submitting(pid, "connect")
+    });
+    assert!(!leaked_toast);
+    assert_eq!(rig.ctrl.modal().error(), Some("bad_input"));
 }

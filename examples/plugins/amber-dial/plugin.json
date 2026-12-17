@@ -1,0 +1,37 @@
+{
+  "id": "example.amber-dial",
+  "name": "琥珀唱盘",
+  "version": "0.1.0",
+  "api_version": "0.0.3",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "纯声明式圆形唱盘工作台：270° 弧形进度拖动、宿主时钟驱动的唱片纹理旋转、圆形播放按钮与独立歌词辅助窗；不执行 Guest 代码。",
+  "entry": null,
+  "permissions": [],
+  "workbench": {
+    "view": "assets/player.json",
+    "window": {
+      "frame": "frameless",
+      "initial_size": [680, 360]
+    },
+    "icons": {
+      "play": "assets/play.svg"
+    },
+    "auxiliary": [
+      {
+        "id": "lyrics",
+        "view": "assets/lyrics.json",
+        "initial_size": [560, 160]
+      }
+    ]
+  },
+  "locales": {
+    "default_locale": "zh-Hans",
+    "files": {
+      "zh-Hans": "assets/locales/zh-Hans.json",
+      "en": "assets/locales/en.json",
+      "ja": "assets/locales/ja.json"
+    }
+  }
+}

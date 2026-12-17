@@ -327,7 +327,7 @@ mod tests {
     use iris_core::player::{Command, PlaybackState};
     use iris_core::store::Store;
     use iris_core::vault::CredentialVault;
-    use iris_plugin_host::{Installed, PluginHost, PluginInfo, PluginStatus};
+    use iris_plugin_host::{Installed, PluginHost, PluginInfo, PluginStatus, RuntimeState};
 
     use super::{AppModel, sorted_installed_plugin_ids};
     use crate::catalog::CatalogController;
@@ -387,37 +387,55 @@ mod tests {
                 id: "z.theme".into(),
                 enabled: true,
                 status: PluginStatus::Ready,
+                runtime_state: RuntimeState::DeclarativeApplied,
+                runtime_auto_paused: false,
                 installed: Some(fake_installed("z.theme")),
                 manifest: None,
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             },
             PluginInfo {
                 id: "broken.record".into(),
                 enabled: true,
                 status: PluginStatus::Failed(iris_api::v2::ErrorCode::InvalidArgument),
+                runtime_state: RuntimeState::SecurityBlocked {
+                    code: iris_api::v2::ErrorCode::InvalidArgument,
+                },
+                runtime_auto_paused: false,
                 installed: None,
                 manifest: None,
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             },
             PluginInfo {
                 id: "a.theme".into(),
                 enabled: false,
                 status: PluginStatus::Disabled,
+                runtime_state: RuntimeState::Disabled,
+                runtime_auto_paused: false,
                 installed: Some(fake_installed("a.theme")),
                 manifest: None,
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             },
             PluginInfo {
                 id: "z.theme".into(),
                 enabled: true,
                 status: PluginStatus::Ready,
+                runtime_state: RuntimeState::DeclarativeApplied,
+                runtime_auto_paused: false,
                 installed: Some(fake_installed("z.theme")),
                 manifest: None,
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             },
         ];
         assert_eq!(
@@ -446,25 +464,26 @@ mod tests {
         std::fs::create_dir_all(&store_dir).expect("create store dir");
         std::fs::write(
             dev_dir.join("plugin.json"),
-            r##"{
-  "id": "example.debug-theme",
-  "name": "Debug Theme",
-  "version": "0.0.15",
-  "protocol": 2,
-  "abi": 2,
-  "api_version": "0.0.2",
-  "entry": null,
-  "permissions": ["ui_theme"],
-  "theme": {
-    "name": "Debug Theme",
-    "mode": "dark",
-    "window_bg": "#161310",
-    "text": "#F4EEE5",
-    "accent": "#E7AB55",
-    "danger": "#F87171",
-    "dock_bg": "#1E1813EB"
-  }
-}"##,
+            serde_json::to_vec(&serde_json::json!({
+              "id": "example.debug-theme",
+              "name": "Debug Theme",
+              "version": "0.0.15",
+              "protocol": 2,
+              "abi": 2,
+              "api_version": iris_api::PLUGIN_API_VERSION,
+              "entry": null,
+              "permissions": ["ui_theme"],
+              "theme": {
+                "name": "Debug Theme",
+                "mode": "dark",
+                "window_bg": "#161310",
+                "text": "#F4EEE5",
+                "accent": "#E7AB55",
+                "danger": "#F87171",
+                "dock_bg": "#1E1813EB"
+              }
+            }))
+            .unwrap(),
         )
         .expect("write dev theme manifest");
 
@@ -473,8 +492,7 @@ mod tests {
             StartupWorkbench::from_paths(dir.0.join("settings.conf"), dir.0.join("keymap.json"));
         let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false)
             .expect("open isolated plugin host");
-        let (plugins, _wake) =
-            PluginController::open_window(host, &[], "graphite", Vec::new(), now);
+        let (plugins, _wake) = PluginController::open_window(host, &[], "graphite", now);
         let catalog = CatalogController::with_stores(
             LocationStore::load_from(&dir.0.join("locations.json")),
             Store::load_from_dir(&store_dir),

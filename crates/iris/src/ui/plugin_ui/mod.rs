@@ -12,9 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, Image, ImageFormat, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement,
-    Styled, Svg, Window, canvas, div, prelude::FluentBuilder, px, svg,
+    AnyElement, App, Context, DevicePixels, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled, Svg,
+    SvgRenderer, SvgSize, Window, canvas, div, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{PluginModal, RemoteResource, SidebarPanel, StatusBadge};
 
@@ -86,6 +86,8 @@ pub(super) struct InlineSvgRequest {
     pub(super) normalized_svg: String,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) raster_w: u32,
+    pub(super) raster_h: u32,
 }
 
 pub(super) enum InlineSvgLookup {
@@ -387,64 +389,51 @@ impl InlineSvgCache {
     }
 }
 
-/// Precomputed Q23 reciprocal table `ceil(255 * 2^23 / a)` for bit-exact division-free
-/// unpremultiplication matching `((c * 255 + a / 2) / a).min(255)` for all `c in 0..=255`,
-/// `a in 1..=254`.
-const UNPREMUL_RECIP_Q23: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut a = 1usize;
-    while a < 255 {
-        table[a] = (255u32 << 23).div_ceil(a as u32);
-        a += 1;
-    }
-    table
-};
-
-#[inline]
-fn unpremul_channel(c: u8, a: u8, recip_q23: u32) -> u8 {
-    ((u32::from(c.min(a)) * recip_q23 + (1 << 22)) >> 23) as u8
-}
-
-fn premul_rgba_to_straight_bgra(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len());
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let px = if a == 255 {
-            [b, g, r, 255]
-        } else if a == 0 {
-            [0, 0, 0, 0]
-        } else {
-            let recip = UNPREMUL_RECIP_Q23[usize::from(a)];
-            [
-                unpremul_channel(b, a, recip),
-                unpremul_channel(g, a, recip),
-                unpremul_channel(r, a, recip),
-                a,
-            ]
-        };
-        out.extend_from_slice(&px);
-    }
-    out
-}
-
-fn convert_svg_render_image_to_bgra(raw: &RenderImage) -> Option<(Arc<RenderImage>, usize)> {
-    if raw.frame_count() == 0 {
+fn validate_inline_svg_image(img: Arc<RenderImage>) -> Option<(Arc<RenderImage>, usize)> {
+    if img.frame_count() == 0 {
         return None;
     }
-    let sz = raw.size(0);
+    let sz = img.size(0);
     let w = u32::try_from(sz.width.0).ok()?;
     let h = u32::try_from(sz.height.0).ok()?;
     if w == 0 || h == 0 || w > MAX_INLINE_SVG_RASTER_DIM || h > MAX_INLINE_SVG_RASTER_DIM {
         return None;
     }
-    let bytes = raw.as_bytes(0)?;
+    let bytes = img.as_bytes(0)?;
     let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     if bytes.len() != expected_len {
         return None;
     }
-    let bgra = premul_rgba_to_straight_bgra(bytes);
-    let buf = image::RgbaImage::from_raw(w, h, bgra)?;
-    let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
     Some((img, expected_len))
+}
+
+fn rasterize_inline_svg(
+    svg_renderer: &SvgRenderer,
+    normalized_svg: &str,
+    raster_w: u32,
+    raster_h: u32,
+) -> Option<(Arc<RenderImage>, usize)> {
+    if raster_w == 0
+        || raster_h == 0
+        || raster_w > MAX_INLINE_SVG_RASTER_DIM
+        || raster_h > MAX_INLINE_SVG_RASTER_DIM
+    {
+        return None;
+    }
+    let w = i32::try_from(raster_w).ok()?;
+    let h = i32::try_from(raster_h).ok()?;
+    let parsed = svg_renderer.parse_svg(normalized_svg.as_bytes()).ok()?;
+    // Rasterize via `SvgSize::ExactSize` instead of `Image::to_image_data` (which
+    // applies `SMOOTH_SVG_SCALE_FACTOR` = 2x on top of our HiDPI-scaled target box).
+    // GPUI 0.3.0 `SvgRenderer::render_parsed` converts premultiplied RGBA to straight
+    // BGRA internally, so no host-side channel swap is performed here.
+    let img = svg_renderer
+        .render_parsed(
+            &parsed,
+            SvgSize::ExactSize(gpui::size(DevicePixels(w), DevicePixels(h))),
+        )
+        .ok()?;
+    validate_inline_svg_image(img)
 }
 
 /// Scale-aware maximum label width for a plugin status badge (`110px` compact / `136px` regular)
@@ -569,14 +558,12 @@ impl WindowShell {
         };
         let svg_renderer = cx.svg_renderer();
         let normalized_svg = req.normalized_svg;
+        let (raster_w, raster_h) = (req.raster_w, req.raster_h);
         cx.spawn(async move |this, cx| {
             let decoded = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = Image::from_bytes(ImageFormat::Svg, normalized_svg.into_bytes())
-                        .to_image_data(svg_renderer)
-                        .ok()?;
-                    convert_svg_render_image_to_bgra(&raw)
+                    rasterize_inline_svg(&svg_renderer, &normalized_svg, raster_w, raster_h)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1466,14 +1453,14 @@ pub(in crate::ui) fn render_plugin_modal(
 mod tests {
     use std::sync::Arc;
 
-    use gpui::RenderImage;
+    use gpui::{DevicePixels, RenderImage, SvgRenderer};
     use image::{Frame, RgbaImage};
 
     use super::{
         InlineSvgCache, InlineSvgLookup, MAX_INLINE_SVG_GLOBAL, MAX_INLINE_SVG_PER_PLUGIN,
-        MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES, premul_rgba_to_straight_bgra,
-        resolve_modal_dimensions, status_badge_label_max_w, visible_status_badge_limit,
-        visible_toolbar_limit,
+        MAX_INLINE_SVG_RASTER_DIM, MAX_INLINE_SVG_TOTAL_BYTES, MAX_VISIBLE_STATUS_BADGES,
+        rasterize_inline_svg, resolve_modal_dimensions, status_badge_label_max_w,
+        validate_inline_svg_image, visible_status_badge_limit, visible_toolbar_limit,
     };
 
     fn dummy_img(w: u32, h: u32) -> Arc<RenderImage> {
@@ -1631,22 +1618,37 @@ mod tests {
     }
 
     #[test]
-    fn premul_rgba_to_straight_bgra_swaps_channels_and_unpremultiplies_alpha() {
-        assert_eq!(
-            premul_rgba_to_straight_bgra(&[0, 0, 0, 0, 200, 100, 50, 255, 64, 32, 0, 128]),
-            vec![0, 0, 0, 0, 50, 100, 200, 255, 0, 64, 128, 128]
+    fn inline_svg_rasterizer_outputs_exact_size_bgra_and_enforces_dimension_caps() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let red_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2" viewBox="0 0 4 2"><rect width="4" height="2" fill="#FF0000"/></svg>"##;
+        let (img, byte_len) =
+            rasterize_inline_svg(&renderer, red_svg, 4, 2).expect("valid red svg");
+        assert_eq!(byte_len, 4 * 2 * 4);
+        assert_eq!(img.size(0), gpui::size(DevicePixels(4), DevicePixels(2)));
+        assert_eq!(&img.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+
+        let semi_red_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2" viewBox="0 0 2 2"><rect width="2" height="2" fill="#FF0000" fill-opacity="0.5"/></svg>"##;
+        let (semi_img, _) = rasterize_inline_svg(&renderer, semi_red_svg, 2, 2)
+            .expect("valid semi-transparent svg");
+        let px0 = &semi_img.as_bytes(0).unwrap()[..4];
+        assert_eq!((px0[0], px0[1]), (0, 0));
+        assert!(
+            px0[2] >= 250,
+            "expected unpremultiplied red in BGRA[2], got {px0:?}"
         );
-        // Exhaustively verify Q23 reciprocal table matches exact integer rounding for every
-        // (channel, alpha) pair across 0..=255 × 1..=254.
-        for a in 1u8..=254 {
-            let alpha = u32::from(a);
-            let recip = super::UNPREMUL_RECIP_Q23[usize::from(a)];
-            for c in 0u8..=255 {
-                let expected = ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
-                let got = super::unpremul_channel(c, a, recip);
-                assert_eq!(got, expected, "mismatch at c={c}, a={a}");
-            }
-        }
+        assert!(
+            (120..=136).contains(&px0[3]),
+            "expected ~50% alpha in BGRA[3], got {px0:?}"
+        );
+
+        assert!(rasterize_inline_svg(&renderer, red_svg, 0, 2).is_none());
+        assert!(rasterize_inline_svg(&renderer, red_svg, 4, 0).is_none());
+        assert!(
+            rasterize_inline_svg(&renderer, red_svg, MAX_INLINE_SVG_RASTER_DIM + 1, 2).is_none()
+        );
+        let empty_img = Arc::new(RenderImage::new(Vec::<Frame>::new()));
+        assert!(validate_inline_svg_image(empty_img).is_none());
+        assert!(validate_inline_svg_image(dummy_img(MAX_INLINE_SVG_RASTER_DIM + 1, 1)).is_none());
     }
 
     #[test]

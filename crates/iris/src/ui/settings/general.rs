@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::logging;
@@ -16,7 +16,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
-    section_label, tab_strip_item, vstack,
+    section_label, vstack,
 };
 use super::super::state::GeneralView;
 use super::super::strings::settings as s_str;
@@ -44,29 +44,6 @@ impl WindowShell {
         }
         self.notify_ui(cx);
     }
-}
-
-fn render_view_tabs(
-    model: &Entity<WindowShell>,
-    current: GeneralView,
-    loc: UiLocale,
-    t: ThemeTokens,
-    cx: &App,
-) -> Div {
-    super::sub_view_strip_container(t).children(VIEWS.into_iter().map(|view| {
-        tab_strip_item(
-            ("general-view", view as usize),
-            s_str::general_view_label(loc, view),
-            None,
-            view == current,
-            t,
-            cx,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(model_listener(model, move |this, _, w, cx| {
-            this.show_general_view(view, w, cx);
-        }))
-    }))
 }
 
 fn language_section(
@@ -320,7 +297,14 @@ fn data_section(
     )
     .on_click(model_listener(model, |this, _, _, cx| {
         if this.confirm_destructive("clear-progress", cx) {
-            let n = this.app.clear_progress();
+            let n = match this.app.clear_progress() {
+                Ok(n) => n,
+                Err(err) => {
+                    log::warn!("clearing playback progress failed: {err}");
+                    this.show_toast(s_str::clear_progress_failed(this.ui_locale()), cx);
+                    return;
+                }
+            };
             if n > 0 {
                 let wid = this.window_id;
                 cx.defer(move |cx| {
@@ -426,6 +410,17 @@ pub(super) fn settings_general(
 
     vstack(14.)
         .w_full()
-        .child(render_view_tabs(model, view, loc, t, cx))
+        .child(super::render_sub_view_tabs(
+            model,
+            "general-view",
+            &VIEWS,
+            view,
+            |v| v as usize,
+            |v| s_str::general_view_label(loc, v),
+            |_| None,
+            WindowShell::show_general_view,
+            t,
+            cx,
+        ))
         .child(page)
 }

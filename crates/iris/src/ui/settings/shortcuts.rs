@@ -33,6 +33,10 @@ fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str
 }
 
 impl WindowShell {
+    fn shortcut_save_failed(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(s_ws::shortcut_save_failed(self.ui_locale()), cx);
+    }
+
     fn stop_recording_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlays.recording_shortcut = None;
         self.reconcile_input_focus(window, cx);
@@ -105,6 +109,7 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.show_error_toast(warn, cx);
             }
+            ShortcutRecordOutcome::SaveFailed => self.shortcut_save_failed(cx),
             ShortcutRecordOutcome::Bound { display, changes } => {
                 let loc = self.ui_locale();
                 self.stop_recording_shortcut(w, cx);
@@ -219,7 +224,10 @@ fn scheme_header(
             }
             this.stop_recording_shortcut(w, cx);
             this.overlays.shortcut_conflict = None;
-            let wb = this.app.workbench_mut().reset_all_shortcuts();
+            let Some(wb) = this.app.workbench_mut().reset_all_shortcuts() else {
+                this.shortcut_save_failed(cx);
+                return;
+            };
             this.apply_workbench_changes(wb, Some(w), cx);
             let cur = this.ui_locale();
             this.show_toast(s_ws::reset_all_shortcuts_toast(cur), cx);
@@ -297,7 +305,10 @@ fn scheme_header(
         |this, scheme, w, cx| {
             this.stop_recording_shortcut(w, cx);
             this.overlays.shortcut_conflict = None;
-            let wb = this.app.workbench_mut().set_keymap_scheme(scheme);
+            let Some(wb) = this.app.workbench_mut().set_keymap_scheme(scheme) else {
+                this.shortcut_save_failed(cx);
+                return;
+            };
             this.apply_workbench_changes(wb, Some(w), cx);
             let cur = this.ui_locale();
             let name = super::super::strings::actions::keymap_scheme_label(cur, scheme);
@@ -350,7 +361,10 @@ fn recording_banner(
                         model_listener(model, move |this, _, w, cx| {
                             this.stop_recording_shortcut(w, cx);
                             this.overlays.shortcut_conflict = None;
-                            let wb = this.app.workbench_mut().unbind_shortcut(&rec_id);
+                            let Some(wb) = this.app.workbench_mut().unbind_shortcut(&rec_id) else {
+                                this.shortcut_save_failed(cx);
+                                return;
+                            };
                             this.apply_workbench_changes(wb, Some(w), cx);
                             let cur = this.ui_locale();
                             this.show_toast(s_ws::unbound_shortcut_toast(cur), cx);
@@ -419,6 +433,8 @@ fn conflict_banner(
                                         s_ws::overrode_shortcut_toast(cur, &disp_for_override),
                                         cx,
                                     );
+                                } else {
+                                    this.shortcut_save_failed(cx);
                                 }
                             },
                         )),
@@ -972,7 +988,11 @@ fn render_shortcut_recorder_row(
                                 {
                                     this.stop_recording_shortcut(w, cx);
                                 }
-                                let wb = this.app.workbench_mut().unbind_shortcut(&id_unbind);
+                                let Some(wb) = this.app.workbench_mut().unbind_shortcut(&id_unbind)
+                                else {
+                                    this.shortcut_save_failed(cx);
+                                    return;
+                                };
                                 this.apply_workbench_changes(wb, Some(w), cx);
                             }))
                             .child(s_ws::unbind_btn(loc)),
@@ -987,7 +1007,12 @@ fn render_shortcut_recorder_row(
                                 {
                                     this.stop_recording_shortcut(w, cx);
                                 }
-                                let wb = this.app.workbench_mut().reset_shortcut_binding(&id_reset);
+                                let Some(wb) =
+                                    this.app.workbench_mut().reset_shortcut_binding(&id_reset)
+                                else {
+                                    this.shortcut_save_failed(cx);
+                                    return;
+                                };
                                 this.apply_workbench_changes(wb, Some(w), cx);
                             }),
                         ),
@@ -1048,11 +1073,11 @@ fn render_shortcut_recorder_row(
                             {
                                 this.stop_recording_shortcut(w, cx);
                             } else {
-                                this.begin_overlay_focus(w);
+                                this.begin_overlay_focus(w, cx);
                                 this.overlays.shortcut_conflict = None;
                                 this.overlays.recording_shortcut =
                                     Some((id_rec.clone(), context_pred.clone()));
-                                this.text_inputs.recorder_focus.focus(w);
+                                this.text_inputs.recorder_focus.focus(w, cx);
                             }
                             this.notify_ui(cx);
                         }))

@@ -1,6 +1,10 @@
 //! Lightweight zero-overhead builders for declarative plugin UI (`PluginModal`,
 //! `SidebarPanel`, `SidebarSection`, `StatusBadge`, `Widget`, and common commands).
 
+pub use crate::workbench_view::{
+    DecorRegionBuilder, ScopedSubtitleTransferBuilder, clear_workbench_region,
+    execute_scoped_subtitle_transfer, set_workbench_region, submit_translated_subtitle,
+};
 use iris_api::{
     ButtonSpec, Color, FieldCondition, ModalAction, ModalStatus, OverlayNode, PluginModal,
     RemoteResource, SelectOption, SidebarPanel, SidebarSection, StatusBadge, TextAlign,
@@ -393,6 +397,263 @@ impl OverlayBuilder {
     }
 }
 
+macro_rules! impl_common_widget_methods {
+    () => {
+        pub fn label(self, text: impl Into<String>, muted: bool, mono: bool) -> Self {
+            self.widget(Widget::Label {
+                text: text.into(),
+                muted,
+                mono,
+                color: None,
+                size: None,
+                bold: false,
+                visible_when: None,
+            })
+        }
+
+        pub fn stat(
+            self,
+            label: impl Into<String>,
+            value: impl Into<String>,
+            accent: bool,
+        ) -> Self {
+            self.widget(Widget::Stat {
+                label: label.into(),
+                value: value.into(),
+                accent,
+                color: None,
+            })
+        }
+
+        pub fn progress(self, label: impl Into<String>, ratio: f32) -> Self {
+            self.widget(Widget::Progress {
+                label: label.into(),
+                ratio,
+                color: None,
+                value_text: None,
+                height: None,
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn slider(
+            self,
+            id: impl Into<String>,
+            label: impl Into<String>,
+            value: f64,
+            min: f64,
+            max: f64,
+            step: f64,
+            unit: Option<String>,
+            action_id: impl Into<String>,
+        ) -> Self {
+            self.widget(Widget::Slider {
+                id: id.into(),
+                label: label.into(),
+                value,
+                min,
+                max,
+                step,
+                unit,
+                action_id: action_id.into(),
+            })
+        }
+
+        pub fn button(
+            self,
+            label: impl Into<String>,
+            action_id: impl Into<String>,
+            icon: Option<String>,
+            accent: bool,
+        ) -> Self {
+            self.widget(Widget::Button {
+                label: label.into(),
+                action_id: action_id.into(),
+                icon,
+                accent,
+                color: None,
+                disabled: false,
+                tooltip: None,
+            })
+        }
+
+        pub fn button_group(self, buttons: Vec<ButtonSpec>) -> Self {
+            self.widget(Widget::ButtonGroup { buttons })
+        }
+
+        pub fn toggle(
+            self,
+            id: impl Into<String>,
+            label: impl Into<String>,
+            checked: bool,
+            action_id: Option<String>,
+        ) -> Self {
+            self.widget(Widget::Toggle {
+                id: id.into(),
+                label: label.into(),
+                checked,
+                action_id,
+                visible_when: None,
+            })
+        }
+
+        pub fn select(
+            self,
+            id: impl Into<String>,
+            label: Option<String>,
+            selected: impl Into<String>,
+            options: Vec<SelectOption>,
+            action_id: Option<String>,
+        ) -> Self {
+            self.widget(Widget::Select {
+                id: id.into(),
+                label,
+                selected: selected.into(),
+                options,
+                action_id,
+                visible_when: None,
+            })
+        }
+
+        pub fn list_item(
+            self,
+            id: impl Into<String>,
+            title: impl Into<String>,
+            subtitle: Option<String>,
+            badge: Option<String>,
+            active: bool,
+            action_id: impl Into<String>,
+        ) -> Self {
+            self.list_item_with_thumbnail(id, title, subtitle, badge, active, action_id, None)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn list_item_with_thumbnail(
+            self,
+            id: impl Into<String>,
+            title: impl Into<String>,
+            subtitle: Option<String>,
+            badge: Option<String>,
+            active: bool,
+            action_id: impl Into<String>,
+            thumbnail: Option<RemoteResource>,
+        ) -> Self {
+            self.widget(Widget::ListItem {
+                id: id.into(),
+                title: title.into(),
+                subtitle,
+                badge,
+                active,
+                action_id: action_id.into(),
+                thumbnail,
+                badge_color: None,
+                secondary_action: None,
+            })
+        }
+
+        pub fn pixel_grid(
+            self,
+            label: impl Into<String>,
+            rows: Vec<String>,
+            copy_text: Option<String>,
+            caption: Option<String>,
+        ) -> Self {
+            self.widget(Widget::PixelGrid {
+                label: label.into(),
+                rows,
+                copy_text,
+                caption,
+            })
+        }
+
+        pub fn link(
+            self,
+            label: impl Into<String>,
+            url: impl Into<String>,
+            button_text: Option<String>,
+        ) -> Self {
+            self.widget(Widget::Link {
+                label: label.into(),
+                url: url.into(),
+                button_text,
+            })
+        }
+
+        pub fn row(self, children: Vec<Widget>, gap: Option<f32>, wrap: bool) -> Self {
+            self.widget(Widget::Row {
+                children,
+                gap,
+                wrap,
+                visible_when: None,
+            })
+        }
+
+        pub fn column(self, children: Vec<Widget>, gap: Option<f32>) -> Self {
+            self.widget(Widget::Column {
+                children,
+                gap,
+                visible_when: None,
+            })
+        }
+
+        pub fn card(self, title: Option<String>, children: Vec<Widget>, accent: bool) -> Self {
+            self.widget(Widget::Card {
+                title,
+                children,
+                bg: None,
+                border: None,
+                accent,
+                visible_when: None,
+            })
+        }
+
+        pub fn badge(
+            self,
+            text: impl Into<String>,
+            color: Option<Color>,
+            bg: Option<Color>,
+        ) -> Self {
+            self.widget(Widget::Badge {
+                text: text.into(),
+                color,
+                bg,
+                icon: None,
+                action_id: None,
+            })
+        }
+
+        pub fn image_remote(self, remote: RemoteResource, caption: Option<String>) -> Self {
+            self.widget(Widget::Image {
+                remote: Some(remote),
+                svg: None,
+                width: None,
+                height: None,
+                aspect_ratio: None,
+                radius: None,
+                caption,
+                action_id: None,
+            })
+        }
+
+        pub fn image_svg(self, svg: impl Into<String>, caption: Option<String>) -> Self {
+            self.widget(Widget::Image {
+                remote: None,
+                svg: Some(svg.into()),
+                width: None,
+                height: None,
+                aspect_ratio: None,
+                radius: None,
+                caption,
+                action_id: None,
+            })
+        }
+
+        pub fn divider(self) -> Self {
+            self.widget(Widget::Divider)
+        }
+    };
+}
+
 /// Builder for a declarative [`PluginModal`].
 pub struct ModalBuilder {
     modal: PluginModal,
@@ -477,17 +738,7 @@ impl ModalBuilder {
         self
     }
 
-    pub fn label(self, text: impl Into<String>, muted: bool, mono: bool) -> Self {
-        self.widget(Widget::Label {
-            text: text.into(),
-            muted,
-            mono,
-            color: None,
-            size: None,
-            bold: false,
-            visible_when: None,
-        })
-    }
+    impl_common_widget_methods!();
 
     pub fn label_when(
         self,
@@ -505,71 +756,6 @@ impl ModalBuilder {
             bold: false,
             visible_when: Some(condition),
         })
-    }
-
-    pub fn stat(self, label: impl Into<String>, value: impl Into<String>, accent: bool) -> Self {
-        self.widget(Widget::Stat {
-            label: label.into(),
-            value: value.into(),
-            accent,
-            color: None,
-        })
-    }
-
-    pub fn progress(self, label: impl Into<String>, ratio: f32) -> Self {
-        self.widget(Widget::Progress {
-            label: label.into(),
-            ratio,
-            color: None,
-            value_text: None,
-            height: None,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn slider(
-        self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        value: f64,
-        min: f64,
-        max: f64,
-        step: f64,
-        unit: Option<String>,
-        action_id: impl Into<String>,
-    ) -> Self {
-        self.widget(Widget::Slider {
-            id: id.into(),
-            label: label.into(),
-            value,
-            min,
-            max,
-            step,
-            unit,
-            action_id: action_id.into(),
-        })
-    }
-
-    pub fn button(
-        self,
-        label: impl Into<String>,
-        action_id: impl Into<String>,
-        icon: Option<String>,
-        accent: bool,
-    ) -> Self {
-        self.widget(Widget::Button {
-            label: label.into(),
-            action_id: action_id.into(),
-            icon,
-            accent,
-            color: None,
-            disabled: false,
-            tooltip: None,
-        })
-    }
-
-    pub fn button_group(self, buttons: Vec<ButtonSpec>) -> Self {
-        self.widget(Widget::ButtonGroup { buttons })
     }
 
     pub fn input(
@@ -644,22 +830,6 @@ impl ModalBuilder {
         })
     }
 
-    pub fn toggle(
-        self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        checked: bool,
-        action_id: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Toggle {
-            id: id.into(),
-            label: label.into(),
-            checked,
-            action_id,
-            visible_when: None,
-        })
-    }
-
     pub fn toggle_when(
         self,
         id: impl Into<String>,
@@ -674,24 +844,6 @@ impl ModalBuilder {
             checked,
             action_id,
             visible_when: Some(condition),
-        })
-    }
-
-    pub fn select(
-        self,
-        id: impl Into<String>,
-        label: Option<String>,
-        selected: impl Into<String>,
-        options: Vec<SelectOption>,
-        action_id: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Select {
-            id: id.into(),
-            label,
-            selected: selected.into(),
-            options,
-            action_id,
-            visible_when: None,
         })
     }
 
@@ -733,87 +885,6 @@ impl ModalBuilder {
         self.select(id, label, selected, options, action_id)
     }
 
-    pub fn list_item(
-        self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        subtitle: Option<String>,
-        badge: Option<String>,
-        active: bool,
-        action_id: impl Into<String>,
-    ) -> Self {
-        self.list_item_with_thumbnail(id, title, subtitle, badge, active, action_id, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn list_item_with_thumbnail(
-        self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        subtitle: Option<String>,
-        badge: Option<String>,
-        active: bool,
-        action_id: impl Into<String>,
-        thumbnail: Option<RemoteResource>,
-    ) -> Self {
-        self.widget(Widget::ListItem {
-            id: id.into(),
-            title: title.into(),
-            subtitle,
-            badge,
-            active,
-            action_id: action_id.into(),
-            thumbnail,
-            badge_color: None,
-            secondary_action: None,
-        })
-    }
-
-    pub fn pixel_grid(
-        self,
-        label: impl Into<String>,
-        rows: Vec<String>,
-        copy_text: Option<String>,
-        caption: Option<String>,
-    ) -> Self {
-        self.widget(Widget::PixelGrid {
-            label: label.into(),
-            rows,
-            copy_text,
-            caption,
-        })
-    }
-
-    pub fn link(
-        self,
-        label: impl Into<String>,
-        url: impl Into<String>,
-        button_text: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Link {
-            label: label.into(),
-            url: url.into(),
-            button_text,
-        })
-    }
-
-    pub fn row(self, children: Vec<Widget>, gap: Option<f32>, wrap: bool) -> Self {
-        self.widget(Widget::Row {
-            children,
-            gap,
-            wrap,
-            visible_when: None,
-        })
-    }
-
-    pub fn column(self, children: Vec<Widget>, gap: Option<f32>) -> Self {
-        self.widget(Widget::Column {
-            children,
-            gap,
-            visible_when: None,
-        })
-    }
-
     pub fn column_when(
         self,
         children: Vec<Widget>,
@@ -825,57 +896,6 @@ impl ModalBuilder {
             gap,
             visible_when: Some(condition),
         })
-    }
-
-    pub fn card(self, title: Option<String>, children: Vec<Widget>, accent: bool) -> Self {
-        self.widget(Widget::Card {
-            title,
-            children,
-            bg: None,
-            border: None,
-            accent,
-            visible_when: None,
-        })
-    }
-
-    pub fn badge(self, text: impl Into<String>, color: Option<Color>, bg: Option<Color>) -> Self {
-        self.widget(Widget::Badge {
-            text: text.into(),
-            color,
-            bg,
-            icon: None,
-            action_id: None,
-        })
-    }
-
-    pub fn image_remote(self, remote: RemoteResource, caption: Option<String>) -> Self {
-        self.widget(Widget::Image {
-            remote: Some(remote),
-            svg: None,
-            width: None,
-            height: None,
-            aspect_ratio: None,
-            radius: None,
-            caption,
-            action_id: None,
-        })
-    }
-
-    pub fn image_svg(self, svg: impl Into<String>, caption: Option<String>) -> Self {
-        self.widget(Widget::Image {
-            remote: None,
-            svg: Some(svg.into()),
-            width: None,
-            height: None,
-            aspect_ratio: None,
-            radius: None,
-            caption,
-            action_id: None,
-        })
-    }
-
-    pub fn divider(self) -> Self {
-        self.widget(Widget::Divider)
     }
 
     pub fn build(self) -> PluginModal {
@@ -921,82 +941,7 @@ impl SectionBuilder {
         self
     }
 
-    pub fn label(self, text: impl Into<String>, muted: bool, mono: bool) -> Self {
-        self.widget(Widget::Label {
-            text: text.into(),
-            muted,
-            mono,
-            color: None,
-            size: None,
-            bold: false,
-            visible_when: None,
-        })
-    }
-
-    pub fn stat(self, label: impl Into<String>, value: impl Into<String>, accent: bool) -> Self {
-        self.widget(Widget::Stat {
-            label: label.into(),
-            value: value.into(),
-            accent,
-            color: None,
-        })
-    }
-
-    pub fn progress(self, label: impl Into<String>, ratio: f32) -> Self {
-        self.widget(Widget::Progress {
-            label: label.into(),
-            ratio,
-            color: None,
-            value_text: None,
-            height: None,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn slider(
-        self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        value: f64,
-        min: f64,
-        max: f64,
-        step: f64,
-        unit: Option<String>,
-        action_id: impl Into<String>,
-    ) -> Self {
-        self.widget(Widget::Slider {
-            id: id.into(),
-            label: label.into(),
-            value,
-            min,
-            max,
-            step,
-            unit,
-            action_id: action_id.into(),
-        })
-    }
-
-    pub fn button(
-        self,
-        label: impl Into<String>,
-        action_id: impl Into<String>,
-        icon: Option<String>,
-        accent: bool,
-    ) -> Self {
-        self.widget(Widget::Button {
-            label: label.into(),
-            action_id: action_id.into(),
-            icon,
-            accent,
-            color: None,
-            disabled: false,
-            tooltip: None,
-        })
-    }
-
-    pub fn button_group(self, buttons: Vec<ButtonSpec>) -> Self {
-        self.widget(Widget::ButtonGroup { buttons })
-    }
+    impl_common_widget_methods!();
 
     pub fn input(
         self,
@@ -1015,172 +960,6 @@ impl SectionBuilder {
             action_id,
             visible_when: None,
         })
-    }
-
-    pub fn toggle(
-        self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        checked: bool,
-        action_id: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Toggle {
-            id: id.into(),
-            label: label.into(),
-            checked,
-            action_id,
-            visible_when: None,
-        })
-    }
-
-    pub fn select(
-        self,
-        id: impl Into<String>,
-        label: Option<String>,
-        selected: impl Into<String>,
-        options: Vec<SelectOption>,
-        action_id: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Select {
-            id: id.into(),
-            label,
-            selected: selected.into(),
-            options,
-            action_id,
-            visible_when: None,
-        })
-    }
-
-    pub fn list_item(
-        self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        subtitle: Option<String>,
-        badge: Option<String>,
-        active: bool,
-        action_id: impl Into<String>,
-    ) -> Self {
-        self.list_item_with_thumbnail(id, title, subtitle, badge, active, action_id, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn list_item_with_thumbnail(
-        self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        subtitle: Option<String>,
-        badge: Option<String>,
-        active: bool,
-        action_id: impl Into<String>,
-        thumbnail: Option<RemoteResource>,
-    ) -> Self {
-        self.widget(Widget::ListItem {
-            id: id.into(),
-            title: title.into(),
-            subtitle,
-            badge,
-            active,
-            action_id: action_id.into(),
-            thumbnail,
-            badge_color: None,
-            secondary_action: None,
-        })
-    }
-
-    pub fn pixel_grid(
-        self,
-        label: impl Into<String>,
-        rows: Vec<String>,
-        copy_text: Option<String>,
-        caption: Option<String>,
-    ) -> Self {
-        self.widget(Widget::PixelGrid {
-            label: label.into(),
-            rows,
-            copy_text,
-            caption,
-        })
-    }
-
-    pub fn link(
-        self,
-        label: impl Into<String>,
-        url: impl Into<String>,
-        button_text: Option<String>,
-    ) -> Self {
-        self.widget(Widget::Link {
-            label: label.into(),
-            url: url.into(),
-            button_text,
-        })
-    }
-
-    pub fn row(self, children: Vec<Widget>, gap: Option<f32>, wrap: bool) -> Self {
-        self.widget(Widget::Row {
-            children,
-            gap,
-            wrap,
-            visible_when: None,
-        })
-    }
-
-    pub fn column(self, children: Vec<Widget>, gap: Option<f32>) -> Self {
-        self.widget(Widget::Column {
-            children,
-            gap,
-            visible_when: None,
-        })
-    }
-
-    pub fn card(self, title: Option<String>, children: Vec<Widget>, accent: bool) -> Self {
-        self.widget(Widget::Card {
-            title,
-            children,
-            bg: None,
-            border: None,
-            accent,
-            visible_when: None,
-        })
-    }
-
-    pub fn badge(self, text: impl Into<String>, color: Option<Color>, bg: Option<Color>) -> Self {
-        self.widget(Widget::Badge {
-            text: text.into(),
-            color,
-            bg,
-            icon: None,
-            action_id: None,
-        })
-    }
-
-    pub fn image_remote(self, remote: RemoteResource, caption: Option<String>) -> Self {
-        self.widget(Widget::Image {
-            remote: Some(remote),
-            svg: None,
-            width: None,
-            height: None,
-            aspect_ratio: None,
-            radius: None,
-            caption,
-            action_id: None,
-        })
-    }
-
-    pub fn image_svg(self, svg: impl Into<String>, caption: Option<String>) -> Self {
-        self.widget(Widget::Image {
-            remote: None,
-            svg: Some(svg.into()),
-            width: None,
-            height: None,
-            aspect_ratio: None,
-            radius: None,
-            caption,
-            action_id: None,
-        })
-    }
-
-    pub fn divider(self) -> Self {
-        self.widget(Widget::Divider)
     }
 
     pub fn build(self) -> SidebarSection {
@@ -1415,6 +1194,8 @@ pub mod playback {
     pub fn focus_sidebar(open: Option<bool>, mode: Option<SidebarTab>) -> HostCommand {
         HostCommand::FocusSidebar { open, mode }
     }
+
+    pub use crate::workbench_view::{execute_scoped_subtitle_transfer, submit_translated_subtitle};
 
     pub fn copy_to_clipboard(text: impl Into<String>) -> HostCommand {
         HostCommand::CopyToClipboard { text: text.into() }

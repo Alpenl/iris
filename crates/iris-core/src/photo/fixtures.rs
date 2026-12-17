@@ -149,6 +149,42 @@ fn atom(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     [&((8 + data.len()) as u32).to_be_bytes()[..], kind, data].concat()
 }
 
+#[test]
+fn skip_stream_probe_only_for_local_still_avif_with_primary_av1_and_dimensions() {
+    use crate::photo::{PhotoBackground, probe_for_open};
+    let dir = crate::test_util::TestDir::new("still-avif");
+    let path = dir.join("input.avif");
+    let skips_probe = |p: Photo| {
+        p.mpv_options(PhotoBackground::Dark)
+            .contains(&("demuxer-lavf-probe-info", "no".into()))
+    };
+    let mut props = atom(b"ispe", &[0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 16, 224]);
+    props.extend(atom(b"av1C", &[0x81, 12, 12, 0]));
+    for (brand, primary, indices, expected) in [
+        (b"avif\0\0\0\0avif", 1, [1, 2], true),
+        (b"heic\0\0\0\0heic", 1, [1, 2], false),
+        (b"avis\0\0\0\0avif", 1, [1, 2], false),
+        (b"avif\0\0\0\0avis", 1, [1, 2], false),
+        (b"avif\0\0\0\0msf1", 1, [1, 2], false),
+        (b"avif\0\0\0\0avif", 2, [1, 2], false),
+        (b"avif\0\0\0\0avif", 1, [1, 0], false),
+        (b"avif\0\0\0\0avif", 1, [0, 2], false),
+    ] {
+        let mut iprp = atom(b"ipco", &props);
+        let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2];
+        ipma.extend(indices);
+        iprp.extend(atom(b"ipma", &ipma));
+        let mut meta = vec![0; 4];
+        meta.extend(atom(b"pitm", &[0, 0, 0, 0, 0, primary]));
+        meta.extend(atom(b"iprp", &iprp));
+        let mut bytes = atom(b"ftyp", brand);
+        bytes.extend(atom(b"meta", &meta));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(skips_probe(probe_for_open(&path).unwrap()), expected);
+        assert!(!skips_probe(probe_bytes(&bytes, Some("remote.avif"))));
+    }
+}
+
 fn heif_image(idat: bool) -> Vec<u8> {
     let mut f = atom(b"ftyp", b"mif1\0\0\0\0mif1");
     let mut item = b"\0\0\0\x06Exif\0\0".to_vec();
@@ -795,4 +831,169 @@ fn exif_unusable_ratios_and_saturated_iso_do_not_invent_settings() {
         .exif;
         assert_eq!(exif.and_then(|e| e.iso), value);
     }
+}
+
+#[test]
+fn probe_capture_time_with_buf_matches_full_probe_skips_icc_and_reuses_scratch() {
+    use super::{ProbeGoal, probe_capture_time, probe_capture_time_with_buf, run_probe_with_goal};
+    use crate::test_util::TestDir;
+    use iris_base::rt::CancelToken;
+
+    // Build a valid TIFF EXIF payload containing Camera Model (IFD0) + DateTimeOriginal,
+    // OffsetTimeOriginal, and SubSecTimeOriginal (SubIFD).
+    let build_exif_tiff = |dt: &[u8; 20], offset: &[u8; 7], subsec: &[u8; 4]| -> Vec<u8> {
+        let mut t = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes()); // IFD0 at 8
+        t.extend(2u16.to_le_bytes()); // 2 entries in IFD0
+        t.extend(entry(0x0110, 2, 4, u32::from_le_bytes(*b"CAM\0")));
+        let sub_ifd = 8 + 2 + 2 * 12 + 4; // 38
+        t.extend(entry(0x8769, 4, 1, sub_ifd));
+        t.extend(0u32.to_le_bytes());
+        assert_eq!(t.len(), sub_ifd as usize);
+
+        t.extend(3u16.to_le_bytes()); // 3 entries in SubIFD
+        let data_off = sub_ifd + 2 + 3 * 12 + 4; // 80
+        let dt_off = data_off;
+        let zone_off = dt_off + 20;
+        t.extend(entry(0x9003, 2, 20, dt_off));
+        t.extend(entry(0x9011, 2, 7, zone_off));
+        t.extend(entry(0x9291, 2, 4, u32::from_le_bytes(*subsec)));
+        t.extend(0u32.to_le_bytes());
+        assert_eq!(t.len(), data_off as usize);
+        t.extend_from_slice(dt);
+        t.extend_from_slice(offset);
+        t
+    };
+
+    let tiff = build_exif_tiff(b"2024:06:15 10:20:30\0", b"+02:00\0", b"123\0");
+    let full_ct = run_probe(
+        &mut std::io::Cursor::new(&tiff),
+        detect_photo_format(&tiff, None).unwrap(),
+    )
+    .capture_time
+    .expect("full probe capture time");
+
+    let dir = TestDir::new("photo-capture-time-fast");
+
+    // 1. JPEG with XMP APP1 preceding EXIF APP1 + APP2 ICC.
+    let mut jpeg = vec![0xFF, 0xD8];
+    let xmp = b"http://ns.adobe.com/xap/1.0/\0<xmp/>";
+    jpeg.extend([0xFF, 0xE1]);
+    jpeg.extend(((xmp.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(xmp);
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    jpeg.extend([0xFF, 0xE1]);
+    jpeg.extend(((app1.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&app1);
+    jpeg.extend([0xFF, 0xDA, 0xFF, 0xD9]);
+    let jpeg_path = dir.join("sample.jpg");
+    std::fs::write(&jpeg_path, &jpeg).unwrap();
+
+    // 2. PNG with large invalid iCCP chunk BEFORE eXIf — CaptureTimeOnly skips iCCP completely.
+    let png_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend([0u8; 4]);
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(
+        &mut png,
+        b"IHDR",
+        &[0, 0, 0, 16, 0, 0, 0, 16, 8, 2, 0, 0, 0],
+    );
+    let mut bad_iccp = b"bad\0\0".to_vec();
+    bad_iccp.resize(2048, 0xFF);
+    png_chunk(&mut png, b"iCCP", &bad_iccp);
+    png_chunk(&mut png, b"eXIf", &tiff);
+    png_chunk(&mut png, b"IEND", &[]);
+    let png_path = dir.join("sample.png");
+    std::fs::write(&png_path, &png).unwrap();
+
+    // 3. WebP with >32 KiB VP8 payload BEFORE tail EXIF (exercises LocalSparse multi-range seek).
+    let webp_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(kind);
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            out.push(0);
+        }
+    };
+    let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+    webp_chunk(&mut webp, b"VP8X", &[0x08, 0, 0, 0, 63, 0, 0, 31, 0, 0]);
+    webp_chunk(&mut webp, b"VP8 ", &vec![0u8; 64 * 1024]);
+    webp_chunk(&mut webp, b"EXIF", &app1);
+    let riff_size = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    let webp_path = dir.join("sample.webp");
+    std::fs::write(&webp_path, &webp).unwrap();
+
+    // 4. Raw TIFF.
+    let tiff_path = dir.join("sample.tif");
+    std::fs::write(&tiff_path, &tiff).unwrap();
+
+    // 5. HEIF with `iprp` + `mdat` EXIF beyond 32 KiB.
+    let mut heif = atom(b"ftyp", b"mif1\0\0\0\0mif1");
+    let mut heif_exif = b"\0\0\0\x06Exif\0\0".to_vec();
+    heif_exif.extend_from_slice(&tiff);
+    let mut mdat_body = vec![0u8; 48 * 1024];
+    let exif_offset_in_mdat = 40 * 1024usize;
+    mdat_body[exif_offset_in_mdat..exif_offset_in_mdat + heif_exif.len()]
+        .copy_from_slice(&heif_exif);
+    let exif_abs_off = heif.len() + 8 + exif_offset_in_mdat;
+    heif.extend(atom(b"mdat", &mdat_body));
+    let mut meta = vec![0u8; 4];
+    meta.extend(atom(b"pitm", &[0, 0, 0, 0, 0, 1]));
+    let mut iinf = vec![0, 0, 0, 0, 0, 1];
+    let mut infe = vec![2, 0, 0, 0, 0, 2, 0, 0];
+    infe.extend_from_slice(b"Exif\0");
+    iinf.extend(atom(b"infe", &infe));
+    meta.extend(atom(b"iinf", &iinf));
+    let mut iref = vec![0u8; 4];
+    iref.extend(atom(b"cdsc", &[0, 2, 0, 1, 0, 1]));
+    meta.extend(atom(b"iref", &iref));
+    let mut loc = vec![1, 0, 0, 0, 0x44, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 1];
+    loc.extend((exif_abs_off as u32).to_be_bytes());
+    loc.extend((heif_exif.len() as u32).to_be_bytes());
+    meta.extend(atom(b"iloc", &loc));
+    heif.extend(atom(b"meta", &meta));
+    let heif_path = dir.join("sample.heic");
+    std::fs::write(&heif_path, &heif).unwrap();
+
+    // 6. GIF has no EXIF -> None.
+    let gif_path = dir.join("sample.gif");
+    std::fs::write(&gif_path, b"GIF89a\x10\0\x08\0").unwrap();
+
+    let cancel = CancelToken::new();
+    let mut scratch = Vec::with_capacity(32 * 1024);
+    let initial_ptr = scratch.as_ptr();
+    let initial_cap = scratch.capacity();
+
+    for path in [&jpeg_path, &png_path, &webp_path, &tiff_path, &heif_path] {
+        let (ct, ver) =
+            probe_capture_time_with_buf(path, &cancel, &mut scratch, true).expect("capture time");
+        assert_eq!(ct, full_ct, "mismatch for {}", path.display());
+        let (ct2, ver2) = probe_capture_time(path, &cancel).expect("probe_capture_time");
+        assert_eq!(
+            (ct, ver),
+            (ct2, ver2),
+            "parity mismatch for {}",
+            path.display()
+        );
+        assert_eq!(scratch.as_ptr(), initial_ptr, "scratch reallocated");
+        assert_eq!(scratch.capacity(), initial_cap, "scratch grew unexpectedly");
+    }
+    assert!(probe_capture_time_with_buf(&gif_path, &cancel, &mut scratch, true).is_none());
+
+    // Verify CaptureTimeOnly skips non-date Header fields (colour/size/exif summary).
+    let png_fast = run_probe_with_goal(
+        &mut std::io::Cursor::new(&png),
+        detect_photo_format(&png, None).unwrap(),
+        ProbeGoal::CaptureTimeOnly,
+    );
+    assert_eq!(png_fast.capture_time, Some(full_ct));
+    assert!(png_fast.size.is_none());
+    assert!(png_fast.colour.is_none());
+    assert!(png_fast.exif.is_none());
 }

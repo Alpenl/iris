@@ -201,6 +201,8 @@ fn source_banner(
 ) -> Div {
     let m = model.read(cx);
     let loc = m.ui_locale();
+    // The LoadMore row already shows progress. Keep the header height stable.
+    let loading_folder = ps.loading && !m.plugins().has_pending_pagination();
     let exclusive = m.app.exclusive_sidebar_plugin().is_some();
     let has_panel = m
         .plugins()
@@ -310,7 +312,7 @@ fn source_banner(
 
     let mut tools = hstack(4.).flex_none();
     if standalone {
-        let (dot_col, status_label) = if ps.loading {
+        let (dot_col, status_label) = if loading_folder {
             (t.accent, loc.pick("连接中…", "Connecting…"))
         } else if let Some(err) = ps.error.as_ref() {
             let lbl = match err.kind {
@@ -673,7 +675,7 @@ fn source_banner(
         .when(has_source_filters, |d| {
             d.child(render_source_filters(model, cx))
         })
-        .when(ps.loading && has_rows, |d| {
+        .when(loading_folder && has_rows, |d| {
             d.child(
                 div()
                     .text_size(t.text_sm)
@@ -1383,7 +1385,7 @@ pub(super) fn render_sidebar_files(
     let favorites_loading = filter == MediaFilter::FavoritesOnly
         && m.catalog().favorite_items().is_empty()
         && favorite_count > 0;
-    let dir_scroll = m.catalog_ui.dir_scroll.clone();
+    let dir_scroll = &m.catalog_ui.dir_scroll;
     let has_source_filters = !m.plugins().source_filters().is_empty();
     let hide_dividers = m.hide_shell_dividers();
 
@@ -1439,7 +1441,7 @@ pub(super) fn render_sidebar_files(
     let weak_scroll = model.downgrade();
     let scrollbar = interactive_scrollbar(
         "files-vscroll",
-        &dir_scroll,
+        dir_scroll,
         dragging_scroll,
         scrollbar_right_inset,
         t,

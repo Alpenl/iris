@@ -1,30 +1,68 @@
 //! Content-addressed packages plus a single atomic installation record. Grant
 //! confirmation is supplied by trusted host interaction, never by a guest form.
 mod dev;
+mod faults;
 mod github;
 mod review;
+mod safe_mode;
+mod summaries;
 pub(crate) use super::crypto::{random_identity, valid_identity};
 use super::{
+    diagnostics::PluginLifecycleTelemetry,
     github::GithubSourceRecord,
     json_error,
     ledger::{Ledger, Resource},
-    package::{PACKAGE_LIMIT, Package, Provenance},
+    package::{PACKAGE_LIMIT, Package, PackageAssetMap, Provenance, ValidatedWorkbenchBundle},
 };
 pub(crate) use dev::DevReloadDecision;
+pub use faults::{FaultIsolationRecord, FaultVersionRecord};
+pub(crate) use faults::{
+    FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, UPDATE_CANDIDATE_FAILURE_THRESHOLD,
+};
 pub(crate) use github::GithubUpgradeDecision;
-use iris_api::v2::{Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration};
+use iris_api::v2::{
+    Capability, ErrorCode, MESSAGE_LIMIT, Manifest, NetworkDeclaration, SubtitleTransferSpec,
+};
 use iris_core::bounded_json::decode;
 pub(crate) use review::Review;
+pub use safe_mode::{SafeModeInventory, SafeModePluginRecord};
+pub(crate) use safe_mode::{read_safe_mode_inventory_in, safe_mode_uninstall_in};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+pub(crate) use summaries::SourceSummaryStore;
 
 const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Update verification state for an installed plugin package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCommitState {
+    #[default]
+    Confirmed,
+    PendingFirstUse,
+}
+
+/// Last known-good package metadata retained until an in-place Wasm update
+/// succeeds its first activation (`UpdateCommitState::Confirmed`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviousGoodRecord {
+    pub digest: [u8; 32],
+    pub(crate) object: String,
+    pub grants: BTreeSet<Capability>,
+    pub network: NetworkDeclaration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<Box<GithubSourceRecord>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +74,13 @@ pub struct Installed {
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<Box<GithubSourceRecord>>,
+    #[serde(default)]
+    pub commit_state: UpdateCommitState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_good: Option<Box<PreviousGoodRecord>>,
 }
 
 impl Installed {
@@ -47,6 +91,7 @@ impl Installed {
             && self.object == other.object
             && self.grants == other.grants
             && self.network == other.network
+            && self.subtitle_transfer == other.subtitle_transfer
     }
 }
 
@@ -92,6 +137,7 @@ pub(crate) struct Approval {
     pub digest: [u8; 32],
     pub grants: BTreeSet<Capability>,
     pub network: NetworkDeclaration,
+    pub subtitle_transfer: Option<SubtitleTransferSpec>,
     pub previous: Option<(String, [u8; 32])>,
 }
 
@@ -101,10 +147,18 @@ pub(crate) struct Installer {
     ledger: Ledger,
     bundled: BTreeMap<String, [u8; 32]>,
 }
+pub(crate) struct PackageMetadata {
+    pub manifest: Arc<Manifest>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
+    pub assets: PackageAssetMap,
+}
+
 pub(crate) struct InstallationEntry {
     pub plugin_id: String,
     pub record: Result<Installed, ErrorCode>,
-    pub manifest: Option<std::sync::Arc<Manifest>>,
+    pub manifest: Option<Arc<Manifest>>,
+    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
+    pub assets: Option<PackageAssetMap>,
 }
 impl Installer {
     pub(crate) fn new(root: PathBuf, ledger: Ledger) -> Self {
@@ -135,6 +189,23 @@ impl Installer {
     ) -> Result<Installed, ErrorCode> {
         self.install_from(
             bytes,
+            approval,
+            Provenance::Bundled(&self.bundled),
+            None,
+            None,
+            |_| Err(ErrorCode::StaleHandle),
+        )
+    }
+
+    pub(crate) fn install_bundled_package(
+        &mut self,
+        bytes: &[u8],
+        package: Package,
+        approval: Approval,
+    ) -> Result<Installed, ErrorCode> {
+        self.install_package(
+            bytes,
+            package,
             approval,
             Provenance::Bundled(&self.bundled),
             None,
@@ -236,12 +307,20 @@ impl Installer {
             }
         } else {
             remove_data(&marker.installation_id)?;
+            let _ = FaultStore::new(&self.root).remove_installation(&marker.installation_id);
             if archived.is_some() {
                 std::fs::remove_file(&archived_path).map_err(|_| ErrorCode::IoError)?;
             }
         }
         // A previous interrupted removal may already have removed the object.
-        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(current.object))
+        if let Err(error) = std::fs::remove_file(self.root.join("objects").join(&current.object))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ErrorCode::IoError);
+        }
+        if let Some(prev) = &current.previous_good
+            && prev.object != current.object
+            && let Err(error) = std::fs::remove_file(self.root.join("objects").join(&prev.object))
             && error.kind() != std::io::ErrorKind::NotFound
         {
             return Err(ErrorCode::IoError);
@@ -269,6 +348,31 @@ impl Installer {
             .ledger
             .reserve("package-installer", &[(Resource::HostBytes, scratch)])?;
         let package = Package::from_zip(bytes, provenance)?;
+        self.install_package(
+            bytes,
+            package,
+            approval,
+            provenance,
+            github,
+            expected,
+            remove_data,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_package(
+        &self,
+        bytes: &[u8],
+        package: Package,
+        approval: Approval,
+        provenance: Provenance<'_>,
+        github: Option<GithubSourceRecord>,
+        expected: Option<InstallationState>,
+        remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
+    ) -> Result<Installed, ErrorCode> {
+        if github.as_ref().is_some_and(|gh| !gh.validate()) {
+            return Err(ErrorCode::InvalidArgument);
+        }
         if github.is_some() && self.is_bundled(&package.manifest.id) {
             return Err(ErrorCode::Denied);
         }
@@ -334,6 +438,29 @@ impl Installer {
                 return Err(ErrorCode::IoError);
             }
         }
+        let has_wasm = package.wasm().is_some();
+        let (commit_state, previous_good) = match &state.current {
+            Some(prior)
+                if has_wasm
+                    && prior.installation_id == installation_id
+                    && prior.digest != package.digest =>
+            {
+                let retained = if prior.commit_state == UpdateCommitState::Confirmed {
+                    Some(Box::new(PreviousGoodRecord {
+                        digest: prior.digest,
+                        object: prior.object.clone(),
+                        grants: prior.grants.clone(),
+                        network: prior.network.clone(),
+                        subtitle_transfer: prior.subtitle_transfer.clone(),
+                        github: prior.github.clone(),
+                    }))
+                } else {
+                    prior.previous_good.clone()
+                };
+                (UpdateCommitState::PendingFirstUse, retained)
+            }
+            _ => (UpdateCommitState::Confirmed, None),
+        };
         let record = Installed {
             plugin_id: package.manifest.id,
             installation_id,
@@ -341,7 +468,10 @@ impl Installer {
             object,
             grants: approval.grants,
             network: approval.network,
+            subtitle_transfer: approval.subtitle_transfer,
             github: github.map(Box::new),
+            commit_state,
+            previous_good,
         };
         let json = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
         if json.len() > MESSAGE_LIMIT {
@@ -394,10 +524,195 @@ impl Installer {
         }
         if let Some(prior) = &state.current
             && prior.object != record.object
+            && record.previous_good.as_ref().map(|p| p.object.as_str())
+                != Some(prior.object.as_str())
         {
             let _ = std::fs::remove_file(objects.join(&prior.object));
         }
         Ok(record)
+    }
+
+    /// Promotes a `PendingFirstUse` update to `Confirmed` after its first
+    /// successful Wasm initialization and removes the retired `previous_good` archive.
+    pub(crate) fn confirm_update(&self, expected: &Installed) -> Result<Installed, ErrorCode> {
+        let _lock = iris_core::fs_util::lock_file_with_timeout(
+            &self.root.join("install.lock"),
+            INSTALL_LOCK_TIMEOUT,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+        let mut current = self
+            .record(&expected.plugin_id)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !current.same_security_binding(expected) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if current.commit_state == UpdateCommitState::Confirmed {
+            return Ok(current);
+        }
+        let retired = current.previous_good.take();
+        current.commit_state = UpdateCommitState::Confirmed;
+        let json = serde_json::to_vec(&current).map_err(|_| ErrorCode::Internal)?;
+        if json.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        iris_core::fs_util::atomic_write_private(
+            &self
+                .root
+                .join("installed")
+                .join(format!("{}.json", current.plugin_id)),
+            &json,
+        )
+        .map_err(|_| ErrorCode::IoError)?;
+        if let Some(prev) = retired
+            && prev.object != current.object
+        {
+            let _ = std::fs::remove_file(self.root.join("objects").join(prev.object));
+        }
+        Ok(current)
+    }
+
+    /// Reverts a failed `PendingFirstUse` update candidate back to `previous_good`
+    /// ONLY if the previous package still exists, validates cleanly, is API-compatible,
+    /// and never resurrects revoked permissions. Returns `Ok(None)` when rollback is
+    /// unavailable or unsafe.
+    pub(crate) fn rollback_failed_update(
+        &self,
+        expected: &Installed,
+    ) -> Result<Option<Installed>, ErrorCode> {
+        let _lock = iris_core::fs_util::lock_file_with_timeout(
+            &self.root.join("install.lock"),
+            INSTALL_LOCK_TIMEOUT,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })?;
+        let current = self
+            .record(&expected.plugin_id)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !current.same_security_binding(expected) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        if current.commit_state != UpdateCommitState::PendingFirstUse {
+            return Ok(None);
+        }
+        let Some(prev) = current.previous_good.as_deref() else {
+            return Ok(None);
+        };
+        let expected_obj = format!(
+            "{}-{}.irisplugin",
+            current.installation_id,
+            hex(&prev.digest)
+        );
+        if prev.object != expected_obj {
+            return Ok(None);
+        }
+        let objects = self.root.join("objects");
+        let prev_path = objects.join(&prev.object);
+        let provenance = if current.plugin_id.to_ascii_lowercase().starts_with("iris.") {
+            Provenance::Bundled(&self.bundled)
+        } else {
+            Provenance::User
+        };
+        let Ok(prev_pkg) = Package::read_zip(&prev_path, provenance) else {
+            return Ok(None);
+        };
+        if prev_pkg.digest != prev.digest
+            || prev_pkg.manifest.id != current.plugin_id
+            || !prev_pkg
+                .manifest
+                .check_api_compatibility(iris_api::PLUGIN_API_VERSION)
+                .is_compatible()
+        {
+            return Ok(None);
+        }
+        match FaultStore::new(&self.root).version_state(
+            &current.installation_id,
+            Some(&prev_pkg.manifest.version),
+            prev.digest,
+        ) {
+            Ok(Some(entry)) if entry.suspended => return Ok(None),
+            Ok(_) => {}
+            Err(_) => return Ok(None),
+        }
+        // Never resurrect permissions that were revoked or dropped in the current installation.
+        let safe_grants: BTreeSet<Capability> = prev
+            .grants
+            .intersection(&current.grants)
+            .copied()
+            .filter(|cap| prev_pkg.manifest.permissions.contains(cap))
+            .collect();
+        // Never resurrect network destinations, ports, schemes, public access, or TCP targets
+        // that were narrowed or revoked in `current.network`.
+        if safe_grants.iter().any(|cap| {
+            matches!(
+                cap,
+                Capability::NetHttp | Capability::NetWs | Capability::NetTcp
+            )
+        }) && !network_is_subset(&prev.network, &current.network)
+        {
+            return Ok(None);
+        }
+        if (safe_grants.contains(&Capability::SubtitleTranslate)
+            || prev.subtitle_transfer.is_some())
+            && !crate::url_resolver::subtitle_transfer_is_subset(
+                prev.subtitle_transfer.as_ref(),
+                current.subtitle_transfer.as_ref(),
+            )
+        {
+            return Ok(None);
+        }
+        if validate_approval_parts(
+            &prev_pkg.manifest,
+            &safe_grants,
+            &prev.network,
+            &prev.subtitle_transfer,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let restored = Installed {
+            plugin_id: current.plugin_id.clone(),
+            installation_id: current.installation_id.clone(),
+            digest: prev.digest,
+            object: prev.object.clone(),
+            grants: safe_grants,
+            network: prev.network.clone(),
+            subtitle_transfer: prev.subtitle_transfer.clone(),
+            github: prev.github.clone(),
+            commit_state: UpdateCommitState::Confirmed,
+            previous_good: None,
+        };
+        let json = serde_json::to_vec(&restored).map_err(|_| ErrorCode::Internal)?;
+        if json.len() > MESSAGE_LIMIT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        iris_core::fs_util::atomic_write_private(
+            &self
+                .root
+                .join("installed")
+                .join(format!("{}.json", restored.plugin_id)),
+            &json,
+        )
+        .map_err(|_| ErrorCode::IoError)?;
+        if current.object != restored.object {
+            let _ = std::fs::remove_file(objects.join(&current.object));
+        }
+        Ok(Some(restored))
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn record(&self, id: &str) -> Result<Option<Installed>, ErrorCode> {
@@ -424,10 +739,28 @@ impl Installer {
                     record.installation_id,
                     hex(&record.digest)
                 )
+            || record.previous_good.as_ref().is_some_and(|prev| {
+                prev.object
+                    != format!(
+                        "{}-{}.irisplugin",
+                        record.installation_id,
+                        hex(&prev.digest)
+                    )
+                    || prev
+                        .github
+                        .as_ref()
+                        .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+                    || prev.subtitle_transfer.as_ref().is_some_and(|st| {
+                        crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
+                    })
+            })
             || record
                 .github
                 .as_ref()
                 .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+            || record.subtitle_transfer.as_ref().is_some_and(|st| {
+                crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
+            })
         {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -465,6 +798,7 @@ impl Installer {
                 digest: current.digest,
                 grants: current.grants,
                 network: current.network,
+                subtitle_transfer: current.subtitle_transfer,
                 previous: None,
             },
         )?;
@@ -480,7 +814,12 @@ impl Installer {
         bundled_bytes: &[u8],
         manifest: &Manifest,
     ) -> Result<(), ErrorCode> {
-        validate_approval_parts(manifest, &record.grants, &record.network)?;
+        validate_approval_parts(
+            manifest,
+            &record.grants,
+            &record.network,
+            &record.subtitle_transfer,
+        )?;
         let path = self.root.join("objects").join(&record.object);
         let file = iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
             .map_err(|_| ErrorCode::IoError)?;
@@ -499,13 +838,15 @@ impl Installer {
 
     /// Managed installation records only. One damaged record is reported on its
     /// own row and never interpreted as authorization to execute a package.
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> Result<Vec<InstallationEntry>, ErrorCode> {
-        self.entries_with_verified(&BTreeMap::new())
+        self.entries_with_verified(&BTreeMap::new(), None)
     }
 
     pub(crate) fn entries_with_verified(
         &self,
-        verified: &BTreeMap<String, (Installed, std::sync::Arc<Manifest>)>,
+        verified: &BTreeMap<String, (Installed, PackageMetadata)>,
+        telemetry: Option<&PluginLifecycleTelemetry>,
     ) -> Result<Vec<InstallationEntry>, ErrorCode> {
         let entries = match std::fs::read_dir(self.root.join("installed")) {
             Ok(entries) => entries,
@@ -536,24 +877,41 @@ impl Installer {
                 let record = self
                     .record(&plugin_id)
                     .and_then(|record| record.ok_or(ErrorCode::StaleHandle));
-                let manifest = record.as_ref().ok().and_then(|r| {
-                    if let Some((verified_record, manifest)) = verified.get(&plugin_id)
+                let meta = record.as_ref().ok().and_then(|r| {
+                    if let Some((verified_record, meta)) = verified.get(&plugin_id)
                         && verified_record == r
                     {
-                        return Some(manifest.clone());
+                        return Some(PackageMetadata {
+                            manifest: meta.manifest.clone(),
+                            workbench: meta.workbench.clone(),
+                            assets: meta.assets.clone(),
+                        });
                     }
-                    self.read_manifest(r).map(std::sync::Arc::new)
+                    self.read_package_meta(r, telemetry)
                 });
+                let (manifest, workbench, assets) = match meta {
+                    Some(m) => (Some(m.manifest), m.workbench, Some(m.assets)),
+                    None => (None, None, None),
+                };
                 InstallationEntry {
                     plugin_id,
                     record,
                     manifest,
+                    workbench,
+                    assets,
                 }
             })
             .collect())
     }
 
-    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
+    pub(crate) fn read_package_meta(
+        &self,
+        record: &Installed,
+        telemetry: Option<&PluginLifecycleTelemetry>,
+    ) -> Option<PackageMetadata> {
+        if let Some(telemetry) = telemetry {
+            telemetry.inc_manifest_reads();
+        }
         let path = self.root.join("objects").join(&record.object);
         let file =
             iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
@@ -566,8 +924,20 @@ impl Installer {
             Provenance::User
         };
         let package = Package::from_zip(&bytes, provenance).ok()?;
-        (package.digest == record.digest && package.manifest.id == record.plugin_id)
-            .then_some(package.manifest)
+        if package.digest != record.digest || package.manifest.id != record.plugin_id {
+            return None;
+        }
+        let assets = package.assets();
+        Some(PackageMetadata {
+            manifest: Arc::new(package.manifest),
+            workbench: package.workbench,
+            assets,
+        })
+    }
+
+    pub(crate) fn read_manifest(&self, record: &Installed) -> Option<Manifest> {
+        self.read_package_meta(record, None)
+            .map(|meta| (*meta.manifest).clone())
     }
 
     pub(crate) fn read_prior_permissions(
@@ -585,20 +955,120 @@ impl Installer {
 }
 
 fn validate_approval(manifest: &Manifest, approval: &Approval) -> Result<(), ErrorCode> {
-    validate_approval_parts(manifest, &approval.grants, &approval.network)
+    validate_approval_parts(
+        manifest,
+        &approval.grants,
+        &approval.network,
+        &approval.subtitle_transfer,
+    )
 }
 
 fn validate_approval_parts(
     manifest: &Manifest,
     grants: &BTreeSet<Capability>,
     network: &NetworkDeclaration,
+    subtitle_transfer: &Option<SubtitleTransferSpec>,
 ) -> Result<(), ErrorCode> {
-    if grants.iter().any(|cap| !manifest.permissions.contains(cap)) || *network != manifest.network
+    let expected_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
+        manifest.subtitle_transfer.as_ref(),
+    )?;
+    if grants.iter().any(|cap| !manifest.permissions.contains(cap))
+        || *network != manifest.network
+        || *subtitle_transfer != expected_transfer
+        || (grants.contains(&Capability::SubtitleTranslate) && subtitle_transfer.is_none())
     {
         return Err(ErrorCode::Denied);
     }
     Ok(())
 }
+
+fn host_rule_covers(superset: &str, subset: &str) -> bool {
+    if superset == subset {
+        return true;
+    }
+    if let Some(sup_base) = superset.strip_prefix("*.") {
+        if let Some(sub_base) = subset.strip_prefix("*.") {
+            sub_base == sup_base || crate::url_resolver::matches_host(superset, sub_base)
+        } else {
+            crate::url_resolver::matches_host(superset, subset)
+        }
+    } else {
+        false
+    }
+}
+
+fn is_public_rule_host(host: &str) -> bool {
+    let base = host.strip_prefix("*.").unwrap_or(host);
+    if let Ok(ip) = base.parse::<std::net::IpAddr>() {
+        return iris_base::net::http_client::address_kind(ip)
+            == iris_base::net::http_client::AddressKind::Public;
+    }
+    let d = base.trim_end_matches('.').to_ascii_lowercase();
+    !d.is_empty()
+        && d != "localhost"
+        && !d.ends_with(".localhost")
+        && !d.ends_with(".local")
+        && !d.ends_with(".internal")
+        && d.contains('.')
+}
+
+/// Returns `true` iff every destination/scheme/port/public/TCP target permitted by `prev`
+/// is also permitted by `current` (so rolling back never widens network authority).
+pub(crate) fn network_is_subset(prev: &NetworkDeclaration, current: &NetworkDeclaration) -> bool {
+    let mut prev = prev.clone();
+    let mut current = current.clone();
+    if crate::url_resolver::validate_declaration(&mut prev).is_err()
+        || crate::url_resolver::validate_declaration(&mut current).is_err()
+    {
+        return false;
+    }
+    if prev.net_public {
+        if !current.net_public {
+            return false;
+        }
+        if prev
+            .public_ports
+            .iter()
+            .any(|p| !matches!(p, 80 | 443) && !current.public_ports.contains(p))
+        {
+            return false;
+        }
+    }
+    for prev_rule in &prev.net_hosts {
+        let public_host = is_public_rule_host(&prev_rule.host);
+        for scheme in &prev_rule.schemes {
+            for &port in &prev_rule.ports {
+                let covered_by_public = current.net_public
+                    && public_host
+                    && (matches!(port, 80 | 443) || current.public_ports.contains(&port));
+                let covered_by_host = current.net_hosts.iter().any(|cur_rule| {
+                    host_rule_covers(&cur_rule.host, &prev_rule.host)
+                        && cur_rule.schemes.contains(scheme)
+                        && cur_rule.ports.contains(&port)
+                });
+                if !covered_by_public && !covered_by_host {
+                    return false;
+                }
+            }
+        }
+    }
+    for prev_rule in &prev.tcp_targets {
+        for scheme in &prev_rule.schemes {
+            for &port in &prev_rule.ports {
+                let covered = current.tcp_targets.iter().any(|cur_rule| {
+                    cur_rule.host == prev_rule.host
+                        && cur_rule.schemes.contains(scheme)
+                        && cur_rule.ports.contains(&port)
+                });
+                if !covered {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

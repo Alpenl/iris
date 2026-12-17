@@ -115,6 +115,19 @@ class RenderMatrix(unittest.TestCase):
         self.assertIn("manifest", fixtures)
         self.assertEqual(len(fixtures), 72)
 
+    def test_windows_tiff_matrix_requires_native_pixels(self):
+        row = self.rows["valid/exif/o6.tiff"]
+        with patch.dict(row, native=False, source=None, output=None), self.assertRaisesRegex(ValueError, "TIFF fallback"):
+            self.ui["verify_observations"](self.data, "windows")
+
+    def test_windows_requires_native_panorama_pixels(self):
+        with self.assertRaisesRegex(ValueError, "panorama fallback"):
+            self.ui["verify_observations"](self.data, "windows")
+        for name, size, output in [("tall", [400, 40000], [10, 1024]), ("wide", [40000, 400], [1024, 10])]:
+            self.rows[f"valid/large/{name}.png"].update(native=True, source=size, output=output)
+        self.rows["valid/channels/cmyk.jpg"]["reference"] = None
+        self.ui["verify_observations"](self.data, "windows")
+
     def test_incomplete_evidence_and_substituted_frames_fail(self):
         for row, changes in [
             (self.data, dict(rejected=[])),

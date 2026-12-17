@@ -33,6 +33,7 @@ class ContinuityTests(unittest.TestCase):
         self.enterContext(patch.object(mac.time, "time", return_value=1735689600))  # 2025-01-01 UTC
         self.run_tool = self.enterContext(patch.object(mac.subprocess, "run", side_effect=self.tool))
         self.output = {
+            "list-keychains": b'    "/tmp/login keychain-db"\n    "/tmp/second.keychain-db"\n',
             "find-certificate": PEM,
             "find-identity": f'Matching identities\n  1) {SHA1.upper()} "Iris"\n'.encode(),
             "x509": NAMES + DATES,
@@ -44,6 +45,7 @@ class ContinuityTests(unittest.TestCase):
         self.keychain = None
         self.extract_dir = None
         self.operations = []
+        self.search_lists = []
 
     def tool(self, argv, *, input, env, **kwargs):
         tool, op, *args = argv
@@ -65,6 +67,11 @@ class ContinuityTests(unittest.TestCase):
         elif op == "set-key-partition-list":
             self.assertEqual(args, ["-S", "apple-tool:,apple:,codesign:", "-s", "-k",
                                     self.keychain_password, str(self.keychain)])
+        elif op == "list-keychains":
+            self.assertEqual(args[:2], ["-d", "user"])
+            if len(args) > 2:
+                self.assertEqual(args[2], "-s")
+                self.search_lists.append(args[3:])
         elif op == "x509":
             self.assertEqual(tool, "/usr/bin/openssl")
             self.assertEqual(input, DER)
@@ -111,12 +118,21 @@ class ContinuityTests(unittest.TestCase):
         with identity.signer() as (sha1, path):
             self.assertEqual((sha1, path), (SHA1, self.keychain))
             self.assertTrue(path.exists())
+            self.assertEqual(self.search_lists, [["/tmp/login keychain-db", "/tmp/second.keychain-db", str(path)]])
         self.assertFalse(path.parent.exists())
         self.assertEqual(self.operations, ["create-keychain", "import", "find-certificate", "x509",
-                                           "find-identity", "set-key-partition-list", "delete-keychain"])
+                                           "find-identity", "set-key-partition-list", "list-keychains",
+                                           "list-keychains", "delete-keychain"])
         with self.assertRaises(RuntimeError):
             with identity.signer():
                 self.fail("identity was reused")
+
+    def test_unexpected_search_list_is_never_overwritten(self):
+        self.output["list-keychains"] += b'warning: unexpected keychain\n'
+        with self.assertRaisesRegex(RuntimeError, "search list"), self.take().signer():
+            self.fail("unexpected search list accepted")
+        self.assertEqual(self.search_lists, [])
+        self.assertEqual(self.operations[-1], "delete-keychain")
 
     def test_rejects_invalid_certificate_and_identity_before_yielding(self):
         for op, output in [
@@ -138,7 +154,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertNotIn("set-key-partition-list", self.operations)
 
     def test_tool_failures_and_signing_exception_clean_up(self):
-        for op in ("create-keychain", "import", "set-key-partition-list", "delete-keychain"):
+        for op in ("create-keychain", "import", "set-key-partition-list", "list-keychains", "delete-keychain"):
             with self.subTest(operation=op):
                 self.failing_op = op
                 with self.assertRaises(RuntimeError) as raised, self.take().signer():

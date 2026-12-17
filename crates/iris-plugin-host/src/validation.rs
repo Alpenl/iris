@@ -2,7 +2,9 @@
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
 use std::collections::BTreeSet;
-pub(crate) use ui::{overlay, overlay_with_limit, theme, widgets, widgets_in_sections};
+pub(crate) use ui::{
+    overlay, overlay_with_limit, theme, validate_safe_svg, widgets, widgets_in_sections,
+};
 
 fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
@@ -82,6 +84,9 @@ pub(crate) fn manifest(manifest: &iris_api::v2::Manifest) -> Result<(), ErrorCod
         preset(value)?;
     }
     super::url_resolver::validate_declaration(&mut manifest.network.clone())?;
+    if let Some(spec) = &manifest.subtitle_transfer {
+        super::url_resolver::canonicalize_subtitle_transfer_spec(spec)?;
+    }
     for pattern in &manifest.url_patterns {
         if !super::url_resolver::valid_pattern(pattern) {
             return Err(ErrorCode::InvalidArgument);
@@ -576,6 +581,65 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
                 Ok(())
             }
         }
+        SetWorkbenchRegion {
+            region_id, nodes, ..
+        } => {
+            identifier(region_id)?;
+            iris_api::validate_decor_nodes(nodes).map_err(|_| ErrorCode::InvalidArgument)
+        }
+        PublishSourceSummaries {
+            source_id,
+            folder_id,
+            entries,
+        } => {
+            identifier(source_id)?;
+            if let Some(folder_id) = folder_id {
+                text(folder_id, 4096)?;
+            }
+            iris_api::v2::SourceEntrySummary::validate_all(entries)
+                .map_err(|_| ErrorCode::InvalidArgument)
+        }
+        ExecuteScopedSubtitleTransfer {
+            request_id,
+            transfer_id,
+            endpoint,
+            content_type,
+            headers,
+            ..
+        } => {
+            if request_id.0 == 0 || transfer_id.0 == 0 || endpoint.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            single_line(endpoint, 2048)?;
+            if let Some(ct) = content_type {
+                single_line(ct, 128)?;
+                if ct.trim().is_empty() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            super::url_resolver::validate_headers(headers)
+        }
+        SubmitTranslatedSubtitle {
+            request_id,
+            label,
+            lang,
+            ..
+        } => {
+            if request_id.0 == 0 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            single_line(label, 256)?;
+            if label.trim().is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if lang.is_empty()
+                || lang.len() > 48
+                || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
         Log { message, .. } => single_line(message, 512),
         // These commands carry simple flags or opaque capabilities; consuming
         // services check instance/session ownership and current generation.
@@ -618,66 +682,10 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
 
 pub(crate) fn preset(preset: &iris_api::PresetSpec) -> Result<(), ErrorCode> {
     single_line(&preset.name, 64)?;
-    if preset.name.trim().is_empty() {
-        return Err(ErrorCode::InvalidArgument);
-    }
     if let Some(desc) = &preset.description {
         single_line(desc, 160)?;
     }
-    if let Some(icon) = &preset.icon {
-        identifier(icon)?;
-        if icon.len() > 64 {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
-    if let Some(source_id) = &preset.open_source_id {
-        identifier(source_id)?;
-        if source_id.len() > 128 {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
-    if let Some(layout) = &preset.layout {
-        if let Some(iris_api::PresetThemeSpec::Builtin(id)) = &layout.theme
-            && !iris_api::BUILTIN_THEME_IDS.contains(&id.as_str())
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        if let Some(width) = layout.directory_width {
-            finite(f64::from(width), 160., 640.)?;
-        }
-        if let Some([w, h]) = layout.window_size {
-            finite(f64::from(w), 480., 7680.)?;
-            finite(f64::from(h), 300., 4320.)?;
-        }
-    }
-    if let Some(pb) = &preset.playback {
-        if let Some(speed) = pb.speed {
-            finite(speed, 0.25, 4.0)?;
-        }
-        if let Some(step) = pb.seek_step {
-            finite(step, 1.0, 60.0)?;
-        }
-        if let Some(scale) = pb.sub_scale {
-            finite(scale, 0.5, 2.5)?;
-        }
-        if let Some(pos) = pb.sub_pos
-            && !(0..=100).contains(&pos)
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        if let Some(border) = pb.sub_border_size {
-            finite(border, 0.0, 6.0)?;
-        }
-        if let Some(shadow) = pb.sub_shadow_offset {
-            finite(shadow, 0.0, 4.0)?;
-        }
-        if let Some(opacity) = pb.sub_back_opacity
-            && opacity > 100
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-    }
-    Ok(())
+    iris_api::validate_preset_spec(preset).map_err(|_| ErrorCode::InvalidArgument)
 }
 
 fn validate_status_badge(badge: &iris_api::StatusBadge) -> Result<(), ErrorCode> {
@@ -1164,17 +1172,15 @@ mod tests {
         );
 
         // 3. Manifest validates SourceProviderSpec.short_name (including bidi control chars).
-        let mut m: Manifest = serde_json::from_str(
-            r#"{
-                "id": "vendor.dav",
-                "name": "WebDAV",
-                "version": "1.0.0",
-                "api_version": "0.0.2",
-                "protocol": 2,
-                "abi": 2,
-                "entry": "plugin.wasm"
-            }"#,
-        )
+        let mut m: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "vendor.dav",
+            "name": "WebDAV",
+            "version": "1.0.0",
+            "api_version": iris_api::PLUGIN_API_VERSION,
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm"
+        }))
         .unwrap();
         m.commands.push(CommandSpec {
             id: "add_server".into(),
@@ -1197,5 +1203,81 @@ mod tests {
         assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
         m.source_provider.as_mut().unwrap().short_name = Some("   ".into());
         assert_eq!(manifest(&m), Err(ErrorCode::InvalidArgument));
+    }
+
+    #[test]
+    fn manifest_rejects_non_public_traversal_malformed_and_colliding_subtitle_transfer_urls() {
+        let make_manifest = |endpoints: &[&str]| -> iris_api::v2::Manifest {
+            serde_json::from_value(serde_json::json!({
+                "id": "vendor.sub",
+                "name": "Subtitle Translator",
+                "version": "1.0.0",
+                "api_version": iris_api::PLUGIN_API_VERSION,
+                "protocol": 2,
+                "abi": 2,
+                "entry": null,
+                "permissions": ["subtitle_translate"],
+                "subtitle_transfer": {
+                    "mode": "host_mediated",
+                    "endpoints": endpoints,
+                    "disclosure": "Test"
+                }
+            }))
+            .unwrap()
+        };
+
+        // Valid public HTTPS endpoints succeed.
+        assert_eq!(
+            manifest(&make_manifest(&[
+                "https://translate.example.com/v1/sub",
+                "https://[2606:4700:4700::1111]:8443/v1/sub",
+                "https://93.184.216.34/v1/sub",
+            ])),
+            Ok(())
+        );
+
+        // Non-public, loopback, RFC1918, local/internal/single-label, numeric TLD,
+        // percent-encoded traversal, raw dot segments, malformed IPv6, and bad DNS labels fail.
+        for bad in [
+            "https://127.0.0.1/v1",
+            "https://127.0.0.1:8443/v1",
+            "https://[::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://localhost/v1",
+            "https://api.localhost/v1",
+            "https://10.0.0.1/v1",
+            "https://192.168.1.10/v1",
+            "https://172.16.0.1/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://printer.local/v1",
+            "https://svc.internal/v1",
+            "https://intranet/v1",
+            "https://foo.123/v1",
+            "https://foo.0x10/v1",
+            "https://translate.example.com/v1/%2e%2e/admin",
+            "https://translate.example.com/v1/%2E%2E/admin",
+            "https://translate.example.com/v1/%2fadmin",
+            "https://translate.example.com/v1/%5cadmin",
+            "https://translate.example.com/v1/../admin",
+            "https://translate.example.com/v1/./admin",
+            "https://[::::]/v1",
+            "https://---.example.com/v1",
+            "http://translate.example.com/v1",
+        ] {
+            assert!(
+                manifest(&make_manifest(&[bad])).is_err(),
+                "manifest validation must reject invalid subtitle_transfer endpoint: {bad}"
+            );
+        }
+
+        // Endpoints that collide after stripping default :443 / case folding must be rejected.
+        assert!(
+            manifest(&make_manifest(&[
+                "https://translate.example.com:443/v1/sub",
+                "https://TRANSLATE.EXAMPLE.COM/v1/sub",
+            ]))
+            .is_err(),
+            "colliding canonical endpoints must be rejected"
+        );
     }
 }

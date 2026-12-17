@@ -93,9 +93,9 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     fn request_redraw(&self);
 
-    /// Keep GPUI's cover while a native photo is being replaced by the
-    /// first committed mpv buffer on a separately composed surface.
-    fn awaiting_photo_present(&self) -> bool {
+    /// Keep GPUI's cover until this load's first mpv photo buffer has
+    /// reached the separately composed surface.
+    fn awaiting_photo_present(&self, _generation: u64) -> bool {
         false
     }
 
@@ -128,8 +128,8 @@ type PlatformVideoSurface = windows::WinVideoSurface;
 pub(crate) struct VideoSurface(PlatformVideoSurface);
 
 impl VideoSurface {
-    pub(crate) fn awaiting_photo_present(&self) -> bool {
-        self.0.awaiting_photo_present()
+    pub(crate) fn awaiting_photo_present(&self, generation: u64) -> bool {
+        self.0.awaiting_photo_present(generation)
     }
 
     pub(crate) fn request_redraw(&self) {

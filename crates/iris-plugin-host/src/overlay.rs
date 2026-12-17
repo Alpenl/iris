@@ -83,6 +83,9 @@ impl OverlayBank {
     pub(crate) fn is_empty(&self) -> bool {
         self.tracks.is_empty()
     }
+    pub(crate) fn active_owners(&self) -> BTreeSet<String> {
+        self.tracks.keys().map(|(owner, _)| owner.clone()).collect()
+    }
     /// A changed media/seek clears old submissions. Clock motion moves the
     /// window every 15 seconds; retained overlapping cues keep their identity.
     pub(crate) fn advance(

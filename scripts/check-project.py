@@ -38,14 +38,9 @@ def _require(condition: bool, message: str):
 # Dependencies with no released fix, and the exact (code, message) warnings
 # each one may report. A new package or a new warning still fails the gate.
 KNOWN_FUTURE_INCOMPATIBILITIES = {
-    # GPUI 0.2.2 pulls in stacksafe-macro 0.1.4. Its proc-macro-error2
-    # dependency has no released fix for rust-lang/rust#127909.
-    "proc-macro-error2@2.0.1": [
-        ("E0365", "extern crate `proc_macro` is private and cannot be re-exported"),
-    ],
-    # macOS only: GPUI 0.2.2 pulls in block 0.1.6 directly and through cocoa,
-    # core-video and metal. It is the crate's last release (superseded by
-    # block2), and its `_NSConcreteStackBlock` static has an uninhabited type,
+    # macOS only: Iris still depends on block 0.1.6 directly (snapshot.rs) and
+    # through cocoa. It is the crate's last release (superseded by block2), and
+    # its `_NSConcreteStackBlock` static has an uninhabited type,
     # rust-lang/rust#74840.
     "block@0.1.6": [
         ("", "static of uninhabited type"),
@@ -660,8 +655,16 @@ IRIS_APP_TREE_ARGS = [
 ]
 
 
+# Official GPUI workspace crates: `gpui`, `gpui-macros`, and `gpui_*` split crates.
+FORBIDDEN_GPUI_TREE_RE = re.compile(r"(?:^|\s)(gpui(?:_[A-Za-z0-9_]+|-macros)?)\s+v[0-9]")
+
+
+def is_forbidden_gpui_crate(name: str) -> bool:
+    return name == "gpui" or name == "gpui-macros" or name.startswith("gpui_")
+
+
 def check_no_transitive_gpui(tree_output: str):
-    """Reject GPUI and show the offending branch, including build and dev edges."""
+    """Reject GPUI and its split crates, showing the offending branch including build/dev edges."""
     path: list[str] = []
     for line in tree_output.splitlines():
         # Both Cargo charsets use four columns per level. Headers belong to
@@ -678,9 +681,13 @@ def check_no_transitive_gpui(tree_output: str):
         path[depth:] = [package]
 
         # Keep the actual ban independent of the indentation used for diagnostics.
-        if re.search(r"(?:^|\s)gpui\s+v[0-9]", line):
-            detail = " -> ".join(path) if package == "gpui" else line.strip()
-            raise AssertionError(f"iris-app transitive dependency graph must never contain `gpui`: {detail}")
+        match = FORBIDDEN_GPUI_TREE_RE.search(line)
+        if match:
+            matched_pkg = match.group(1)
+            detail = " -> ".join(path) if package == matched_pkg else line.strip()
+            raise AssertionError(
+                f"iris-app transitive dependency graph must never contain `{matched_pkg}`: {detail}"
+            )
 
 
 CONTROL_CRATES = ("iris", "iris-core", "iris-app")
@@ -1163,8 +1170,13 @@ def main():
                 )
             else:
                 _require(
-                    bool(plugin_data.get("theme") or plugin_data.get("preset")),
-                    f"{manifest_path}: missing declarative theme or preset",
+                    bool(
+                        plugin_data.get("theme")
+                        or plugin_data.get("preset")
+                        or plugin_data.get("workbench")
+                        or plugin_data.get("component_slots")
+                    ),
+                    f"{manifest_path}: missing declarative theme, preset, workbench, or component_slots",
                 )
                 _require("chrome" not in plugin_data, f"{manifest_path}: retired 'chrome' field is forbidden")
 
@@ -1229,6 +1241,8 @@ def main():
             "iris-plugin-webdav",
             "iris-example-watch-stats",
             "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1251,7 +1265,14 @@ def main():
             f"Plugin interface crate versions differ: iris-api={pkgs['iris-api']['version']}, "
             f"iris-plugin-sdk={pkgs['iris-plugin-sdk']['version']}, PLUGIN_API_VERSION={plugin_api_version}",
         )
-        for name in ("iris-plugin-guides", "iris-plugin-webdav", "iris-example-watch-stats", "iris-example-virtual-audio"):
+        for name in (
+            "iris-plugin-guides",
+            "iris-plugin-webdav",
+            "iris-example-watch-stats",
+            "iris-example-virtual-audio",
+            "iris-example-amber-dial-marks",
+            "iris-example-subtitle-translator",
+        ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))
             _require(
@@ -1309,6 +1330,7 @@ def main():
 
         forbidden_headless = {
             "gpui",
+            "gpui-macros",
             "cocoa",
             "objc",
             "objc2",
@@ -1318,29 +1340,33 @@ def main():
             "image",
             "iris-plugin-sdk",
         }
+
+        def forbidden_in(deps: set[str], extra: set[str]) -> set[str]:
+            return (deps & (forbidden_headless | extra)) | {d for d in deps if is_forbidden_gpui_crate(d)}
+
         base_deps = {d["name"] for d in pkgs["iris-base"]["dependencies"]}
-        forbidden_base = forbidden_headless | {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv"}
-        _require(not (base_deps & forbidden_base), f"iris-base must stay domain-free, found {base_deps & forbidden_base}")
+        bad_base = forbidden_in(base_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv"})
+        _require(not bad_base, f"iris-base must stay domain-free, found {bad_base}")
 
         core_deps = {d["name"] for d in pkgs["iris-core"]["dependencies"]}
-        forbidden_core = forbidden_headless | {"iris-plugin-host", "iris-app", "iris", "iris-api", "wasmtime"}
-        _require(not (core_deps & forbidden_core), f"iris-core must stay headless and plugin-free, found {core_deps & forbidden_core}")
+        bad_core = forbidden_in(core_deps, {"iris-plugin-host", "iris-app", "iris", "iris-api", "wasmtime"})
+        _require(not bad_core, f"iris-core must stay headless and plugin-free, found {bad_core}")
 
         host_deps = {d["name"] for d in pkgs["iris-plugin-host"]["dependencies"]}
-        forbidden_host = forbidden_headless | {"iris-app", "iris", "iris-mpv", "iris-updater"}
-        _require(not (host_deps & forbidden_host), f"iris-plugin-host must stay headless and mpv-free, found {host_deps & forbidden_host}")
+        bad_host = forbidden_in(host_deps, {"iris-app", "iris", "iris-mpv", "iris-updater"})
+        _require(not bad_host, f"iris-plugin-host must stay headless and mpv-free, found {bad_host}")
 
         updater_deps = {d["name"] for d in pkgs["iris-updater"]["dependencies"]}
-        forbidden_updater = forbidden_headless | {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"}
+        bad_updater = forbidden_in(updater_deps, {"iris-core", "iris-plugin-host", "iris-app", "iris", "iris-api", "iris-mpv", "wasmtime"})
         _require(
-            not (updater_deps & forbidden_updater),
-            f"iris-updater must stay headless, core-free, and plugin-free, found {updater_deps & forbidden_updater}",
+            not bad_updater,
+            f"iris-updater must stay headless, core-free, and plugin-free, found {bad_updater}",
         )
         _require("iris-updater" not in core_deps, "iris-core must not depend on iris-updater")
 
         app_deps = {d["name"] for d in pkgs["iris-app"]["dependencies"]}
-        forbidden_app = forbidden_headless | {"iris-mpv", "iris"}
-        _require(not (app_deps & forbidden_app), f"iris-app must stay headless and mpv-free, found {app_deps & forbidden_app}")
+        bad_app = forbidden_in(app_deps, {"iris-mpv", "iris"})
+        _require(not bad_app, f"iris-app must stay headless and mpv-free, found {bad_app}")
 
         crates_on_disk = {
             p.name for p in (ROOT / "crates").iterdir() if p.is_dir() and (p / "Cargo.toml").is_file()

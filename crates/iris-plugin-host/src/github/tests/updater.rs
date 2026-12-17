@@ -9,7 +9,7 @@ fn malformed_archive() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("plugin.json", zip::write::SimpleFileOptions::default())
         .unwrap();
-    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.2","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
+    zip.write_all(br#"{"id":"test.example","name":"test","version":"2.0.0","api_version":"0.0.3","protocol":2,"abi":2,"entry":"plugin.wasm"}"#)
         .unwrap();
     zip.start_file("plugin.wasm", zip::write::SimpleFileOptions::default())
         .unwrap();

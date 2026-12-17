@@ -252,7 +252,18 @@ fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> 
         Capability::Annotations => Some(AuditCapabilityGroup::AnnotationsWrite),
         Capability::UiTheme => Some(AuditCapabilityGroup::UiTheme),
         Capability::MediaSource => Some(AuditCapabilityGroup::MediaSource),
-        _ => None,
+        Capability::ReadState
+        | Capability::UrlResolver
+        | Capability::MediaEnhance
+        | Capability::Secrets
+        | Capability::Notifications
+        | Capability::UiSidebar
+        | Capability::UiStatus
+        | Capability::UiOverlay
+        | Capability::UiToolbar
+        | Capability::UiModal
+        | Capability::ReadChapters
+        | Capability::SubtitleTranslate => None,
     }
 }
 
@@ -332,7 +343,13 @@ impl PluginController {
     /// Triggers an asynchronous HTTPS fetch of the read-only community plugin & theme directory
     /// on the existing `PluginUpdaterHandle` worker thread (zero new OS threads).
     pub fn refresh_plugin_directory(&mut self) -> bool {
-        if !self.github.handle.is_enabled() {
+        if self.safe_mode
+            || !self
+                .github
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_enabled())
+        {
             self.directory.loading = false;
             self.directory.last_error = Some(
                 self.locale
@@ -344,7 +361,11 @@ impl PluginController {
             );
             return false;
         }
-        let started = self.github.handle.start_registry_fetch();
+        let started = self
+            .github
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.start_registry_fetch());
         if started {
             self.directory.loading = true;
             self.directory.last_error = None;
@@ -411,6 +432,7 @@ mod tests {
     use iris_api::v2::{Capability, Manifest};
     use iris_plugin_host::{
         Installed, PluginInfo, PluginRegistry, PluginStatus, RegistryEntry, RegistryKind,
+        RuntimeState,
     };
 
     use super::{
@@ -501,7 +523,7 @@ mod tests {
         let host = PluginHost::open_in(&dir, CredentialVault::in_memory(), &[], false)
             .expect("open plugin host");
         let (mut ctrl, _wake) =
-            super::PluginController::open_window(host, &[], "graphite", Vec::new(), Instant::now());
+            super::PluginController::open_window(host, &[], "graphite", Instant::now());
         ctrl.set_locale(super::UiLocale::En);
         ctrl.directory.registry = Some(PluginRegistry {
             schema_version: 1,
@@ -560,10 +582,16 @@ mod tests {
                 id: id.into(),
                 enabled: true,
                 status: PluginStatus::Ready,
+                runtime_state: RuntimeState::Running {
+                    reasons: Vec::new(),
+                },
+                runtime_auto_paused: false,
                 installed: Some(installed),
                 manifest: Some(Arc::new(manifest)),
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             }
         };
 
@@ -640,10 +668,20 @@ mod tests {
                 id: id.into(),
                 enabled,
                 status: PluginStatus::Ready,
+                runtime_state: if enabled {
+                    RuntimeState::Running {
+                        reasons: Vec::new(),
+                    }
+                } else {
+                    RuntimeState::Disabled
+                },
+                runtime_auto_paused: false,
                 installed: Some(installed),
                 manifest: Some(Arc::new(manifest)),
+                workbench: None,
                 binding: None,
                 sources: None,
+                source_summaries: Default::default(),
             }
         };
 

@@ -12,7 +12,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Font, InteractiveElement, IntoElement, KeyContext,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, Rgba, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
-    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point,
     prelude::FluentBuilder, px, size,
 };
 
@@ -227,12 +227,21 @@ fn slot_mut(shell: &mut WindowShell, slot: ActiveSlot) -> Option<&mut TextInputS
     }
 }
 
+fn slot_focus_handle(shell: &WindowShell, slot: ActiveSlot) -> &FocusHandle {
+    match slot {
+        ActiveSlot::Search => &shell.text_inputs.search_focus,
+        ActiveSlot::Palette => &shell.text_inputs.palette_focus,
+        ActiveSlot::Form => &shell.text_inputs.form_focus,
+    }
+}
+
 fn focus_form_field(
     shell: &mut WindowShell,
     key: String,
     seed: Option<&str>,
     secret: bool,
     window: &mut Window,
+    cx: &mut App,
 ) {
     shell.overlays.recording_shortcut = None;
     let ti = &mut shell.text_inputs;
@@ -244,7 +253,7 @@ fn focus_form_field(
         state.mark_secret();
     }
     ti.active_form_key = Some(key);
-    ti.form_focus.focus(window);
+    ti.form_focus.focus(window, cx);
 }
 
 fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
@@ -291,10 +300,16 @@ fn supports_clear_button(kind: &TextFieldKind) -> bool {
     }
 }
 
-fn exec_select_all(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+fn exec_select_all(
+    shell: &mut WindowShell,
+    slot: ActiveSlot,
+    w: &Window,
+    cx: &mut Context<WindowShell>,
+) {
     if let Some(i) = slot_mut(shell, slot) {
         i.select_all();
     }
+    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
     shell.notify_ui(cx);
 }
 
@@ -314,21 +329,28 @@ fn exec_copy(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowS
     }
 }
 
-fn exec_cut(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+fn exec_cut(shell: &mut WindowShell, slot: ActiveSlot, w: &Window, cx: &mut Context<WindowShell>) {
     if let Some(state) = clipboard_slot(shell, slot)
         && let Some(text) = state.clipboard_text(false)
     {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         state.backspace();
+        w.notify_text_input_changed(slot_focus_handle(shell, slot));
         on_slot_edited(shell, slot, cx);
     }
 }
 
-fn exec_paste(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
+fn exec_paste(
+    shell: &mut WindowShell,
+    slot: ActiveSlot,
+    w: &Window,
+    cx: &mut Context<WindowShell>,
+) {
     if let Some(state) = clipboard_slot(shell, slot)
         && let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
     {
         state.insert_paste(&clip);
+        w.notify_text_input_changed(slot_focus_handle(shell, slot));
         on_slot_edited(shell, slot, cx);
     }
 }
@@ -534,9 +556,9 @@ pub(in crate::ui) fn render_text_field(
                     ));
                 }
                 if let Some(ph) = &placeholder_line {
-                    let _ = ph.paint(origin, line_height, w, cx);
+                    let _ = ph.paint(origin, line_height, TextAlign::Left, None, w, cx);
                 } else if !is_empty {
-                    let _ = content_line.paint(origin, line_height, w, cx);
+                    let _ = content_line.paint(origin, line_height, TextAlign::Left, None, w, cx);
                 }
                 if focused && sel_display.is_empty() {
                     w.paint_quad(fill(
@@ -558,7 +580,7 @@ pub(in crate::ui) fn render_text_field(
             let drag_painted = painted.clone();
             let drag_target_move = drag_target.clone();
             let drag_target_up = drag_target;
-            w.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+            w.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if !phase.capture() {
                     return;
                 }
@@ -578,13 +600,15 @@ pub(in crate::ui) fn render_text_field(
                         let prev_sel = state.selected_range.clone();
                         let prev_rev = state.selection_reversed;
                         state.set_cursor_from_display(display_idx, true);
+                        let sel_changed = state.selected_range != prev_sel
+                            || state.selection_reversed != prev_rev;
                         let outside_x = ev.position.x < drag_painted.bounds.origin.x
                             || ev.position.x
                                 > drag_painted.bounds.origin.x + drag_painted.bounds.size.width;
-                        if state.selected_range != prev_sel
-                            || state.selection_reversed != prev_rev
-                            || outside_x
-                        {
+                        if sel_changed {
+                            window.notify_text_selection_changed(slot_focus_handle(this, slot_id));
+                        }
+                        if sel_changed || outside_x {
                             this.notify_ui(cx);
                         }
                     }
@@ -647,21 +671,24 @@ pub(in crate::ui) fn render_text_field(
                 match &kind_clear {
                     TextFieldKind::Search => {
                         this.text_inputs.search_input.clear();
-                        this.text_inputs.search_focus.focus(w);
+                        this.text_inputs.search_focus.focus(w, cx);
+                        w.notify_text_input_changed(&this.text_inputs.search_focus);
                         this.clear_directory_search(cx);
                     }
                     TextFieldKind::Palette => {
                         this.text_inputs.palette_input.clear();
-                        this.text_inputs.palette_focus.focus(w);
+                        this.text_inputs.palette_focus.focus(w, cx);
+                        w.notify_text_input_changed(&this.text_inputs.palette_focus);
                         on_slot_edited(this, ActiveSlot::Palette, cx);
                     }
                     TextFieldKind::Form {
                         key, seed, secret, ..
                     } => {
-                        focus_form_field(this, key.clone(), seed.as_deref(), *secret, w);
+                        focus_form_field(this, key.clone(), seed.as_deref(), *secret, w, cx);
                         if let Some(state) = this.text_inputs.form_fields.get_mut(key) {
                             state.clear();
                         }
+                        w.notify_text_input_changed(&this.text_inputs.form_focus);
                         on_slot_edited(this, ActiveSlot::Form, cx);
                     }
                 }
@@ -709,17 +736,17 @@ pub(in crate::ui) fn render_text_field(
             let slot = match &kind_click {
                 TextFieldKind::Search => {
                     this.catalog_ui.dir_focus_index = None;
-                    this.text_inputs.search_focus.focus(w);
+                    this.text_inputs.search_focus.focus(w, cx);
                     ActiveSlot::Search
                 }
                 TextFieldKind::Palette => {
-                    this.text_inputs.palette_focus.focus(w);
+                    this.text_inputs.palette_focus.focus(w, cx);
                     ActiveSlot::Palette
                 }
                 TextFieldKind::Form {
                     key, seed, secret, ..
                 } => {
-                    focus_form_field(this, key.clone(), seed.as_deref(), *secret, w);
+                    focus_form_field(this, key.clone(), seed.as_deref(), *secret, w, cx);
                     ActiveSlot::Form
                 }
             };
@@ -745,6 +772,7 @@ pub(in crate::ui) fn render_text_field(
                     this.text_inputs.dragging_slot = None;
                 }
             }
+            w.notify_text_selection_changed(slot_focus_handle(this, slot));
             if dismiss_menu {
                 this.reconcile_input_focus(w, cx);
                 this.reconcile_dock_hover(w, cx);
@@ -772,22 +800,22 @@ pub(in crate::ui) fn render_text_field(
         el = el
             .track_focus(&focus_handle)
             .key_context(kc)
-            .on_action(model_listener(model, move |this, _: &OsCut, _, cx| {
-                exec_cut(this, slot_id, cx);
+            .on_action(model_listener(model, move |this, _: &OsCut, w, cx| {
+                exec_cut(this, slot_id, w, cx);
                 cx.stop_propagation();
             }))
             .on_action(model_listener(model, move |this, _: &OsCopy, _, cx| {
                 exec_copy(this, slot_id, cx);
                 cx.stop_propagation();
             }))
-            .on_action(model_listener(model, move |this, _: &OsPaste, _, cx| {
-                exec_paste(this, slot_id, cx);
+            .on_action(model_listener(model, move |this, _: &OsPaste, w, cx| {
+                exec_paste(this, slot_id, w, cx);
                 cx.stop_propagation();
             }))
             .on_action(model_listener(
                 model,
-                move |this, _: &OsSelectAll, _, cx| {
-                    exec_select_all(this, slot_id, cx);
+                move |this, _: &OsSelectAll, w, cx| {
+                    exec_select_all(this, slot_id, w, cx);
                     cx.stop_propagation();
                 },
             ))
@@ -823,7 +851,7 @@ fn handle_text_field_key(
         return;
     }
     let ime_marked = slot_ref(shell, slot).is_some_and(|s| s.marked_range.is_some());
-    if ime_marked {
+    if ime_marked || ev.prefer_character_input {
         return;
     }
     let mods = ev.keystroke.modifiers;
@@ -834,11 +862,12 @@ fn handle_text_field_key(
         // The preview root navigates its own examples, outside the workspace.
         return;
     }
+    let secondary = mods.secondary(cx);
     let edit = match key {
-        "a" | "c" | "x" if mods.secondary() && !mods.alt && !mods.shift => Some(key),
-        "v" if mods.secondary() && !mods.alt => Some("v"),
-        "z" if mods.secondary() && !mods.alt && !mods.shift => Some("undo"),
-        "z" if mods.secondary() && !mods.alt && mods.shift => Some("redo"),
+        "a" | "c" | "x" if secondary && !mods.alt && !mods.shift => Some(key),
+        "v" if secondary && !mods.alt => Some("v"),
+        "z" if secondary && !mods.alt && !mods.shift => Some("undo"),
+        "z" if secondary && !mods.alt && mods.shift => Some("redo"),
         "y" if !IS_MACOS && mods.control && !mods.alt && !mods.platform && !mods.shift => {
             Some("redo")
         }
@@ -855,17 +884,19 @@ fn handle_text_field_key(
     };
     if let Some(edit) = edit {
         match edit {
-            "a" => exec_select_all(shell, slot, cx),
+            "a" => exec_select_all(shell, slot, w, cx),
             "c" => exec_copy(shell, slot, cx),
-            "x" => exec_cut(shell, slot, cx),
-            "v" => exec_paste(shell, slot, cx),
+            "x" => exec_cut(shell, slot, w, cx),
+            "v" => exec_paste(shell, slot, w, cx),
             "undo" => {
                 if slot_mut(shell, slot).is_some_and(TextInputState::undo) {
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
                     on_slot_edited(shell, slot, cx);
                 }
             }
             "redo" => {
                 if slot_mut(shell, slot).is_some_and(TextInputState::redo) {
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
                     on_slot_edited(shell, slot, cx);
                 }
             }
@@ -889,6 +920,7 @@ fn handle_text_field_key(
                     } else {
                         i.move_word_left(mods.shift);
                     }
+                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
                     shell.notify_ui(cx);
                 }
                 true
@@ -900,6 +932,7 @@ fn handle_text_field_key(
                     } else {
                         i.move_word_right(mods.shift);
                     }
+                    w.notify_text_selection_changed(slot_focus_handle(shell, slot));
                     shell.notify_ui(cx);
                 }
                 true
@@ -911,6 +944,7 @@ fn handle_text_field_key(
                     } else {
                         i.delete_word_back();
                     }
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
                     on_slot_edited(shell, slot, cx);
                 }
                 true
@@ -918,6 +952,7 @@ fn handle_text_field_key(
             "delete" if word_mod => {
                 if let Some(i) = slot_mut(shell, slot) {
                     i.delete_word_forward();
+                    w.notify_text_input_changed(slot_focus_handle(shell, slot));
                     on_slot_edited(shell, slot, cx);
                 }
                 true
@@ -946,7 +981,7 @@ fn handle_text_field_key(
                 } => cb(shell, w, cx),
                 TextFieldKind::Form { on_enter: None, .. } => {
                     shell.text_inputs.active_form_key = None;
-                    shell.focus_surface(w);
+                    shell.focus_surface(w, cx);
                     shell.notify_ui(cx);
                 }
             }
@@ -978,6 +1013,7 @@ fn handle_text_field_key(
                 } else {
                     i.delete_forward();
                 }
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
                 on_slot_edited(shell, slot, cx);
             }
             cx.stop_propagation();
@@ -990,6 +1026,7 @@ fn handle_text_field_key(
                     "home" => i.move_home(mods.shift),
                     _ => i.move_end(mods.shift),
                 }
+                w.notify_text_selection_changed(slot_focus_handle(shell, slot));
                 shell.notify_ui(cx);
             }
             cx.stop_propagation();
@@ -1018,7 +1055,7 @@ impl WindowShell {
         match kind {
             TextFieldKind::Form { key, .. } => self.is_form_key_visible(key),
             TextFieldKind::Search => self.search_visible(),
-            TextFieldKind::Palette => self.overlays.palette_open && !self.has_host_consent(),
+            TextFieldKind::Palette => self.overlays.palette_open && !self.has_trusted_modal(),
         }
     }
 
@@ -1027,11 +1064,11 @@ impl WindowShell {
         if let Some(preview) = &self.control_preview {
             return preview.field_visible(key);
         }
-        let modal_visible = self.has_host_consent() || self.has_floating_plugin_modal();
+        let modal_visible = self.has_trusted_modal() || self.has_floating_plugin_modal();
         if key.starts_with("modal:") {
             let blocked_by_overlay =
                 self.is_active_plugin_modal_inline() && self.overlays.has_menu_or_modal();
-            !self.has_host_consent()
+            !self.has_trusted_modal()
                 && !blocked_by_overlay
                 && self.plugins().active_modal().is_some_and(|(pid, modal)| {
                     self.text_inputs.is_current_modal(pid, modal)
@@ -1213,5 +1250,9 @@ impl EntityInputHandler for WindowShell {
             return Some(state.offset_to_utf16(content_idx));
         }
         Some(state.offset_to_utf16(state.text().len()))
+    }
+
+    fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
+        active_slot(self, w).is_some()
     }
 }

@@ -406,7 +406,7 @@ pub(super) fn package_zip(
         "version": "0.1.0",
         "protocol": 2,
         "abi": 2,
-        "api_version": "0.0.2",
+        "api_version": iris_api::PLUGIN_API_VERSION,
         "entry": "plugin.wasm",
         "permissions": perms,
         "commands": commands,
@@ -445,6 +445,13 @@ pub(super) fn install_and_ready(
     window
         .approve_review(review_id.unwrap(), grants, false)
         .unwrap();
+    wait_until(Duration::from_secs(10), "static plugin discovery", || {
+        let _ = window.poll();
+        window.list().iter().any(|p| p.id == id && p.enabled)
+    });
+    window
+        .activate_plugin(id)
+        .expect("activate playback provider");
     wait_until(Duration::from_secs(10), "plugin ready", || {
         let live_ready = window.is_ready(id);
         let _ = window.poll();

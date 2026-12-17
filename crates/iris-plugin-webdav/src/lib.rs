@@ -141,9 +141,7 @@ impl WebDav {
         let read: StoreRead = completed(value)?;
         self.servers = config::decode_servers(read.store_value.as_deref())?;
         self.loaded = true;
-        Ok(vec![HostCommand::SetSources {
-            sources: modal::source_descriptors(&self.servers),
-        }])
+        Ok(modal::source_commands(&self.servers))
     }
     fn window(
         &mut self,

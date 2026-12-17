@@ -320,6 +320,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let mut parts = line.splitn(2, ' ');
+        let disposable_profile =
+            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         let (cmd, arg) = (
             parts.next().unwrap_or(""),
             parts.next().unwrap_or("").trim(),
@@ -329,9 +331,9 @@ impl WindowShell {
                 let state = self.preview_command(arg, window, cx);
                 eprintln!("[iris/control] preview {state}");
             }
-            // GPUI's public keystroke dispatch covers key-down only. Exercise
-            // our release handler directly, without synthesizing OS input.
-            "key-up" => match gpui::Keystroke::parse(arg) {
+            // Exercise our release handler directly without synthesizing OS input
+            // (avoiding re-entrant `window.dispatch_event` while `WindowShell` is borrowed).
+            "key-up" => match gpui::Keystroke::parse_with_os(arg, cx.platform_info().os) {
                 Ok(keystroke) => {
                     self.handle_root_key_up(&gpui::KeyUpEvent { keystroke }, window, cx);
                     eprintln!("[iris/control] key-up ok");
@@ -353,6 +355,10 @@ impl WindowShell {
                     platform::window_visibility(window)
                 );
             }
+            "close-window" => {
+                self.close_window(window, cx);
+                eprintln!("[iris/control] close-window ok");
+            }
             "snap" => {
                 platform::snapshot_window(window, Path::new(arg), |path, result| match result {
                     Ok(()) => eprintln!("[iris/control] snap {} ok", path.display()),
@@ -370,7 +376,7 @@ impl WindowShell {
             "scroll-info-end" => {
                 if self.overlays.info_open {
                     let scroll = &self.overlays.info_scroll;
-                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+                    scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
                     self.notify_ui(cx);
                 }
                 eprintln!("[iris/control] scroll-info-end {}", self.overlays.info_open);
@@ -800,6 +806,100 @@ impl WindowShell {
                 self.apply_plugin_outcome(out, Some(window), cx);
                 let consumed = !self.plugins().modal().focus_pending();
                 eprintln!("[iris/control] refresh-plugin-modal {consumed}");
+            }
+            "safe-disable-plugin" if disposable_profile() && self.app.is_safe_mode() => {
+                let installed = self
+                    .app
+                    .safe_mode_inventory()
+                    .plugins
+                    .iter()
+                    .any(|p| p.plugin_id == arg);
+                let ok = installed && self.app.safe_mode_disable_plugin(arg).is_ok();
+                eprintln!("[iris/control] safe-disable-plugin {ok}");
+            }
+            "plugin-photo-trigger" if disposable_profile() => {
+                // Exercise the same session-scoped opt-in as the settings chip.
+                let session = self.plugins().window();
+                let ok = session
+                    .list()
+                    .iter()
+                    .find(|info| info.id == arg && info.allows_media_trigger())
+                    .and_then(|info| info.installed.as_ref())
+                    .is_some_and(|installed| {
+                        session
+                            .set_media_trigger(
+                                arg,
+                                &installed.installation_id,
+                                installed.digest,
+                                Some(iris_api::MediaKind::Photo),
+                            )
+                            .is_ok()
+                    });
+                eprintln!("[iris/control] plugin-photo-trigger {ok}");
+            }
+            "plugin-lifecycle" => {
+                let counts = self.app.plugin_lifecycle_telemetry();
+                let reason = self.app.launch_mode().safe_mode_reason();
+                eprintln!(
+                    "[iris/control] plugin-lifecycle {reason:?} {} {} {} {} {} {} {}",
+                    counts.safe_mode_active,
+                    counts.discovered_count,
+                    counts.wasm_compiles,
+                    counts.wasm_instantiations,
+                    counts.guest_entry_calls,
+                    counts.active_control_instances,
+                    counts.standby_instances,
+                );
+            }
+            "workbench-dial" => {
+                let wb = self.app.active_custom_workbench();
+                let preview = wb
+                    .and_then(|wb| wb.dial.dragging())
+                    .map_or(-1.0, |d| d.preview_ratio);
+                let [x, y, r, start, sweep] = wb
+                    .and_then(|_| self.workbench_ui.arc_geometry.get())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[iris/control] workbench-dial {} {preview} {x} {y} {r} {start} {sweep}",
+                    self.workbench_ui.seek_dispatches
+                );
+            }
+            "workbench" => {
+                // Route through the real modal and action checks. The harness must
+                // approve a new installation using a separate interactive key event.
+                match arg.split_once(' ') {
+                    Some(("open", id)) if !self.has_active_modal() => {
+                        self.open_custom_workbench_from_ui(id, window, cx);
+                    }
+                    Some(("aux", target)) => {
+                        if let Some(wb) = self.app.active_custom_workbench() {
+                            self.execute_workbench_action(
+                                wb.workbench_instance_id,
+                                iris_api::ViewAction::OpenAuxiliary,
+                                Some(target),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    None if arg == "exit" => {
+                        self.dispatch_action_id("exit_custom_workbench", window, cx);
+                    }
+                    _ => {}
+                }
+                let active = self
+                    .app
+                    .active_custom_workbench()
+                    .map_or("-", |wb| wb.plugin_id.as_str());
+                let consent = self.pending_workbench_consent.is_some();
+                let windows = cx.windows().len();
+                eprintln!("[iris/control] workbench {active} {consent} {windows}");
+            }
+            "plugin-start" => {
+                // Exercise the same explicit per-window activation as plugin details.
+                let result = self.app.activate_plugin(arg.trim());
+                eprintln!("[iris/control] plugin-start {}", result.is_ok());
             }
             "plugin_dev_open" => {
                 if arg.is_empty() {

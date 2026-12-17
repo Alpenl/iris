@@ -401,15 +401,34 @@ fn is_forbidden_char(ch: char) -> bool {
     (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) || is_bidi_control(ch)
 }
 
-fn is_forbidden_export_char(ch: char) -> bool {
+pub(crate) fn is_forbidden_export_char(ch: char) -> bool {
     ch.is_control() || is_bidi_control(ch)
 }
 
-fn sanitize_title(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_TITLE_BYTES));
+pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if !bytes.is_empty()
+        && bytes.len() <= max_bytes
+        && bytes[0] != b' '
+        && *bytes.last().unwrap() != b' '
+    {
+        let mut prev_space = false;
+        let mut clean_ascii = true;
+        for &b in bytes {
+            if !(0x20..0x7f).contains(&b) || (b == b' ' && prev_space) {
+                clean_ascii = false;
+                break;
+            }
+            prev_space = b == b' ';
+        }
+        if clean_ascii {
+            return Some(raw.to_owned());
+        }
+    }
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
     let mut pending_space = false;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_control(ch) {
+        if is_forbidden_export_char(ch) {
             if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
                 pending_space = true;
             }
@@ -422,7 +441,7 @@ fn sanitize_title(raw: &str) -> Option<String> {
             continue;
         }
         let extra = usize::from(pending_space) + ch.len_utf8();
-        if out.len() + extra > MAX_TITLE_BYTES {
+        if out.len() + extra > max_bytes {
             break;
         }
         if pending_space {
@@ -432,6 +451,10 @@ fn sanitize_title(raw: &str) -> Option<String> {
         out.push(ch);
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    sanitize_single_line_title(raw, MAX_TITLE_BYTES)
 }
 
 #[cfg(test)]

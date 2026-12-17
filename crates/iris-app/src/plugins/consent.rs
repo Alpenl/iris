@@ -166,23 +166,31 @@ impl HostConsentState {
     pub fn on_installed(
         &mut self,
         plugin_id: &str,
+        digest: [u8; 32],
+        display_name: &str,
         has_active_modal: bool,
         modal: &mut PluginModalState,
         locale: iris_core::locale::UiLocale,
     ) -> PluginBatchOutcome {
-        if let Some(old) = self.review.take() {
-            self.consent_busy.remove(&old.id);
-        }
-        self.review_created = None;
         let mut out = PluginBatchOutcome::default();
-        out.domain.consent_changed = true;
-        if !self.has_active() && has_active_modal {
-            modal.mark_focus_pending();
-            out.domain.modal_changed = true;
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.manifest.id == plugin_id && r.digest == digest)
+        {
+            if let Some(old) = self.review.take() {
+                self.consent_busy.remove(&old.id);
+            }
+            self.review_created = None;
+            out.domain.consent_changed = true;
+            if !self.has_active() && has_active_modal {
+                modal.mark_focus_pending();
+                out.domain.modal_changed = true;
+            }
         }
         let msg = match locale {
-            iris_core::locale::UiLocale::ZhHans => format!("已安装 {plugin_id}"),
-            iris_core::locale::UiLocale::En => format!("Installed {plugin_id}"),
+            iris_core::locale::UiLocale::ZhHans => format!("已安装 {display_name}"),
+            iris_core::locale::UiLocale::En => format!("Installed {display_name}"),
         };
         out.push_toast(msg, false);
         out

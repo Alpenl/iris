@@ -121,6 +121,25 @@ impl AspectMode {
     }
 }
 
+/// Maximum UTF-8 byte length retained for live observed `sub-text` cues (4 KiB),
+/// preventing oversized styled ASS blobs from flooding state updates.
+pub const MAX_SUB_TEXT_BYTES: usize = 4 * 1024;
+
+/// Normalizes and bounds an observed mpv `sub-text` cue to at most
+/// [`MAX_SUB_TEXT_BYTES`] UTF-8 bytes on a valid character boundary.
+pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_SUB_TEXT_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let end = trimmed.floor_char_boundary(MAX_SUB_TEXT_BYTES);
+    let bounded = trimmed[..end].trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {
     Audio,
@@ -136,6 +155,17 @@ pub struct Track {
     pub codec: String,
     pub selected: bool,
     pub external: bool,
+    pub external_path: Option<String>,
+    pub is_text_codec: bool,
+}
+
+impl Track {
+    /// Returns whether this track is a text-based subtitle track whose cues can
+    /// be read as text (excluding audio and bitmap/image subtitle codecs such as
+    /// PGS, VobSub, DVD, DVB, and XSUB).
+    pub fn is_readable_text_subtitle(&self) -> bool {
+        self.kind == TrackKind::Sub && self.is_text_codec
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +306,7 @@ pub enum SessionEvent {
     SecondarySubtitleTrack(String),
     SubDelay(f64),
     SubPos(i64),
+    SubTextChanged(Option<String>),
     Ended(bool),
     Audio(String),
     AudioDelay(f64),
@@ -324,6 +355,7 @@ pub struct PlaybackState {
     pub secondary_sub: String,
     pub sub_delay: f64,
     pub sub_pos: i64,
+    pub current_sub_text: Option<String>,
     pub ended: bool,
     pub audio: String,
     pub audio_delay: f64,
@@ -370,6 +402,7 @@ impl Default for PlaybackState {
             secondary_sub: String::new(),
             sub_delay: 0.,
             sub_pos: DEFAULT_SUB_POS,
+            current_sub_text: None,
             ended: false,
             audio: String::new(),
             audio_delay: 0.,

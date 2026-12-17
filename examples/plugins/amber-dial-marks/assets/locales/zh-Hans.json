@@ -1,0 +1,8 @@
+{
+  "messages": {
+    "dial.play": "播放 / 暂停",
+    "dial.seek": "拖动弧形进度条定位",
+    "lyrics.open": "打开歌词窗",
+    "lyrics.title": "歌词"
+  }
+}

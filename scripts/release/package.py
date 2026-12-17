@@ -83,16 +83,19 @@ def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
 # rather than hardcoding brittle crate versions.
 METADATA_LICENSE_CRATES = frozenset("""
-block convert_case cranelift-assembler-x64 cranelift-assembler-x64-meta
-cranelift-bitset cranelift-isle cranelift-srcgen dtor dtor-proc-macro
-dwrote gloo-timers hexf-parse leak leaky-cow lyon
-lyon_algorithms lyon_geom lyon_path lyon_tessellation mac malloc_buf
-naga pathfinder_geometry pathfinder_simd profiling profiling-procmacros
-pulley-interpreter pulley-macros r-efi seahash simd_helpers
-stacksafe stacksafe-macro svg_fmt taffy wasmtime-internal-component-util
-wasmtime-internal-core wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
-wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu winapi-x86_64-pc-windows-gnu
-zune-inflate
+accesskit accesskit_consumer accesskit_macos accesskit_windows block block2
+cranelift-assembler-x64 cranelift-assembler-x64-meta cranelift-bitset
+cranelift-isle cranelift-srcgen dispatch2 dwrote lyon_geom lyon_path
+malloc_buf objc-sys objc2 objc2-app-kit objc2-core-data
+objc2-core-foundation objc2-core-graphics objc2-core-image objc2-core-text
+objc2-core-video objc2-encode objc2-io-surface objc2-metal objc2-quartz-core
+objc2-security objc2-uniform-type-identifiers objc2-user-notifications
+pathfinder_geometry pathfinder_simd profiling profiling-procmacros
+pulley-interpreter pulley-macros r-efi seahash simd_helpers svg_fmt taffy
+wasmtime-internal-component-util wasmtime-internal-core
+wasmtime-internal-jit-debug wasmtime-internal-jit-icache-coherence
+wasmtime-internal-versioned-export-macros winapi-i686-pc-windows-gnu
+winapi-x86_64-pc-windows-gnu zune-inflate
 """.split())
 
 # alloc-stdlib 0.2.4 omits the workspace license from its published subdirectory.
@@ -311,7 +314,8 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
     # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
-    system.update({"bcryptprimitives", "icuuc", "mscms"})
+    # GPUI's AccessKit backend calls UiaReturnRawElementProvider from UIAutomationCore.dll.
+    system.update({"bcryptprimitives", "icuuc", "mscms", "uiautomationcore"})
     queue = [executable]
     seen = set()
     graph = {}
@@ -446,6 +450,11 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
             run(["install_name_tool", "-delete_rpath", rpath, binary])
         rpath_target = "@executable_path/../Frameworks" if root_source is None and binary == executable else "@loader_path"
         run(["install_name_tool", "-add_rpath", rpath_target, binary])
+    if root_source is None:
+        # Drop the build-machine debug map from the staged app before signing.
+        # Keep local function names for Iris's panic backtraces and leave both
+        # the unsigned build checkpoint and the pinned media dylibs untouched.
+        run(["strip", "-S", executable])
     return graph
 
 

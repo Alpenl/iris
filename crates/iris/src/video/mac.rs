@@ -1,7 +1,8 @@
 //! macOS video surface: mpv renders (render API, OpenGL) into a CAOpenGLLayer
 //! hosted by an NSView that sits *below* GPUI's view inside the window's
-//! content view. GPUI's Metal layer is non-opaque and clears to transparent,
-//! so anything GPUI doesn't paint shows the video, and GPUI can draw on top.
+//! content view. GPUI's Metal layer runs with `WindowBackgroundAppearance::Transparent`
+//! (non-opaque, clearing to alpha 0 while `NSWindow` keeps `sRGB(0, 0, 0, 0.0001)` for
+//! native window shadows), so anything GPUI doesn't paint shows the video underneath.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};

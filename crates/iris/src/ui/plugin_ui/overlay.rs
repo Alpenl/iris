@@ -2,9 +2,10 @@
 //! (`Box`, `Line`, `Grid`, `Crosshair`, `Text`, `Bars`, `Polyline`, `Circle`, `Button`).
 
 use gpui::{
-    AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, Pixels, Point, Rgba, SharedString, StatefulInteractiveElement,
-    Styled, canvas, div, point, prelude::FluentBuilder, px, relative,
+    AnyElement, App, Div, Entity, FontWeight, InteractiveElement, IntoElement, LineCap, LineJoin,
+    MouseButton, ParentElement, PathBuilder, PathStyle, Pixels, Point, Rgba, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, Window, canvas, div, point,
+    prelude::FluentBuilder, px, relative,
 };
 use iris_api::{Color, OverlayNode, TextAlign};
 
@@ -14,25 +15,45 @@ use super::super::views::model_listener;
 use super::custom_plugin_icon;
 use crate::theme::{ThemeFonts, ThemeTokens, parse_hex_rgba};
 
-pub(in crate::ui) fn resolve_overlay_color(color: &Color, opacity: f32, t: ThemeTokens) -> Rgba {
-    let mut c = match color {
-        Color::White => t.text,
-        Color::Muted => t.text_muted,
-        Color::Dim => t.text_dim,
-        Color::Dark => t.window_bg,
-        Color::Accent => t.accent,
-        Color::Hex(hex) => parse_hex_rgba(hex).unwrap_or(t.accent),
-    };
+/// Resolves a plugin [`Color`] against host [`ThemeTokens`] or `#RRGGBB[AA]`.
+pub(in crate::ui) fn resolve_plugin_color(
+    color: Option<&Color>,
+    fallback: Rgba,
+    t: ThemeTokens,
+) -> Rgba {
+    match color {
+        Some(Color::White) => t.text,
+        Some(Color::Muted) => t.text_muted,
+        Some(Color::Dim) => t.text_dim,
+        Some(Color::Dark) => t.window_bg,
+        Some(Color::Accent) => t.accent,
+        Some(Color::Hex(hex)) => parse_hex_rgba(hex).unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+/// Resolves a plugin [`Color`] scaled by `opacity` (`0.0..=1.0`, falling back to `default_opacity` if non-finite).
+pub(in crate::ui) fn resolve_plugin_color_alpha(
+    color: &Color,
+    opacity: f32,
+    default_opacity: f32,
+    t: ThemeTokens,
+) -> Rgba {
+    let mut c = resolve_plugin_color(Some(color), t.accent, t);
     let op = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {
-        0.6
+        default_opacity
     };
     c.a = (c.a * op).clamp(0.0, 1.0);
     c
 }
 
-fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
+pub(in crate::ui) fn resolve_overlay_color(color: &Color, opacity: f32, t: ThemeTokens) -> Rgba {
+    resolve_plugin_color_alpha(color, opacity, 0.6, t)
+}
+
+pub(in crate::ui) fn finite_clamp(value: f32, min: f32, max: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
     } else {
@@ -405,6 +426,112 @@ fn dedup_screen_points(raw: impl Iterator<Item = Point<Pixels>>) -> Vec<Point<Pi
     out
 }
 
+/// Paints a stroked line segment between `p1` and `p2`.
+pub(in crate::ui) fn paint_segment_path(
+    window: &mut Window,
+    p1: Point<Pixels>,
+    p2: Point<Pixels>,
+    width: f32,
+    color: Rgba,
+    cap: LineCap,
+) {
+    if (p2.x - p1.x).abs() < px(0.05) && (p2.y - p1.y).abs() < px(0.05) {
+        return;
+    }
+    let mut builder = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width.max(0.5),
+        line_cap: cap,
+        line_join: LineJoin::Round,
+        miter_limit: 4.0,
+    }));
+    builder.move_to(p1);
+    builder.line_to(p2);
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Paints an optionally filled and/or stroked polyline path across `points`.
+pub(in crate::ui) fn paint_polyline_path(
+    window: &mut Window,
+    points: &[Point<Pixels>],
+    fill: Option<Rgba>,
+    stroke: Option<(Rgba, f32, LineCap)>,
+    closed: bool,
+) {
+    let Some((&first, rest)) = points.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
+    }
+    if let Some(fc) = fill.filter(|c| c.a > 0.)
+        && points.len() >= 3
+    {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(first);
+        for &p in rest {
+            builder.line_to(p);
+        }
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, fc);
+        }
+    }
+    if let Some((sc, width, cap)) = stroke.filter(|(c, _, _)| c.a > 0.) {
+        let mut builder = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: width.max(0.5),
+            line_cap: cap,
+            line_join: LineJoin::Round,
+            miter_limit: 4.0,
+        }));
+        builder.move_to(first);
+        for &p in rest {
+            builder.line_to(p);
+        }
+        if closed {
+            builder.close();
+        }
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, sc);
+        }
+    }
+}
+
+/// Paints an optionally filled and/or stroked circle at `center` with pixel `radius`.
+pub(in crate::ui) fn paint_circle_path(
+    window: &mut Window,
+    center: Point<Pixels>,
+    radius: f32,
+    fill: Option<Rgba>,
+    stroke: Option<(Rgba, f32)>,
+) {
+    if !radius.is_finite() || radius < 0.25 {
+        return;
+    }
+    let rad_px = px(radius);
+    let build_circle = |mut builder: PathBuilder| -> Option<gpui::Path> {
+        let p_right = point(center.x + rad_px, center.y);
+        let p_left = point(center.x - rad_px, center.y);
+        let radii = point(rad_px, rad_px);
+        builder.move_to(p_right);
+        builder.arc_to(radii, px(0.), false, true, p_left);
+        builder.arc_to(radii, px(0.), false, true, p_right);
+        builder.close();
+        builder.build().ok()
+    };
+    if let Some(fc) = fill.filter(|c| c.a > 0.)
+        && let Some(path) = build_circle(PathBuilder::fill())
+    {
+        window.paint_path(path, fc);
+    }
+    if let Some((sc, width)) = stroke.filter(|(c, _)| c.a > 0.)
+        && let Some(path) = build_circle(PathBuilder::stroke(px(width.max(0.5))))
+    {
+        window.paint_path(path, sc);
+    }
+}
+
 fn polyline_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
     let OverlayNode::Polyline {
         ref points,
@@ -447,51 +574,19 @@ fn polyline_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
                         bounds.origin.y + bounds.size.height * ny,
                     )
                 }));
-                if screen_pts.len() < 2 {
-                    return;
-                }
-                if let Some(fc) = fill_col.filter(|c| c.a > 0.)
-                    && screen_pts.len() >= 3
-                {
-                    let mut builder = PathBuilder::fill();
-                    builder.move_to(screen_pts[0]);
-                    for &p in &screen_pts[1..] {
-                        builder.line_to(p);
-                    }
-                    builder.close();
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, fc);
-                    }
-                }
-                if stroke_col.a > 0. {
-                    let mut builder = PathBuilder::stroke(px(lw));
-                    builder.move_to(screen_pts[0]);
-                    for &p in &screen_pts[1..] {
-                        builder.line_to(p);
-                    }
-                    if closed {
-                        builder.close();
-                    }
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, stroke_col);
-                    }
-                }
+                paint_polyline_path(
+                    window,
+                    &screen_pts,
+                    fill_col,
+                    Some((stroke_col, lw, LineCap::Butt)),
+                    closed,
+                );
             },
         )
         .absolute()
         .inset_0()
         .into_any_element(),
     )
-}
-
-fn add_circle_path(builder: &mut PathBuilder, center: Point<Pixels>, radius: Pixels) {
-    let p_right = point(center.x + radius, center.y);
-    let p_left = point(center.x - radius, center.y);
-    let radii = point(radius, radius);
-    builder.move_to(p_right);
-    builder.arc_to(radii, px(0.), false, true, p_left);
-    builder.arc_to(radii, px(0.), false, true, p_right);
-    builder.close();
 }
 
 fn circle_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
@@ -536,28 +631,18 @@ fn circle_node(node: &OverlayNode, t: ThemeTokens) -> Option<AnyElement> {
                     return;
                 }
                 let min_dim = bounds.size.width.min(bounds.size.height);
-                let rad_px = min_dim * r_n;
-                if rad_px < px(0.25) {
-                    return;
-                }
+                let rad_px = f32::from(min_dim * r_n);
                 let center = point(
                     bounds.origin.x + bounds.size.width * cx_n,
                     bounds.origin.y + bounds.size.height * cy_n,
                 );
-                if let Some(fc) = fill_col.filter(|c| c.a > 0.) {
-                    let mut builder = PathBuilder::fill();
-                    add_circle_path(&mut builder, center, rad_px);
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, fc);
-                    }
-                }
-                if let Some(bc) = border_col.filter(|c| c.a > 0.) {
-                    let mut builder = PathBuilder::stroke(px(bw));
-                    add_circle_path(&mut builder, center, rad_px);
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, bc);
-                    }
-                }
+                paint_circle_path(
+                    window,
+                    center,
+                    rad_px,
+                    fill_col,
+                    border_col.map(|bc| (bc, bw)),
+                );
             },
         )
         .absolute()

@@ -130,6 +130,8 @@ pub struct Settings {
     pub window_frame: WindowFrame,
     /// Bottom playback dock form (`standard`, `floating`).
     pub dock_style: DockStyle,
+    /// Show frame-step (-1f/+1f) and idle A-B loop buttons directly on the playback dock.
+    pub dock_precision_controls: bool,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
     pub fit_window_to_video: FitWindowToVideoPreference,
     /// Viewport anchor position for transient OSD and toast banners.
@@ -211,6 +213,7 @@ impl Default for Settings {
             theme_id: DEFAULT_THEME_ID.into(),
             window_frame: WindowFrame::Standard,
             dock_style: DockStyle::Standard,
+            dock_precision_controls: false,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             osd_anchor: OsdAnchor::TopCenter,
             audio_device: DEFAULT_AUDIO_DEVICE.into(),
@@ -627,6 +630,7 @@ const FIELDS: &[Field] = &[
     field!(theme_id: text or DEFAULT_THEME_ID),
     field!(window_frame: enum),
     field!(dock_style: enum),
+    field!(dock_precision_controls: bool),
     field!(fit_window_to_video: enum),
     field!(osd_anchor: enum),
     field!(audio_device: text or DEFAULT_AUDIO_DEVICE),
@@ -755,6 +759,7 @@ mod tests {
             theme_id: "oled".into(),
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Floating,
+            dock_precision_controls: true,
             fit_window_to_video: FitWindowToVideoPreference::On,
             osd_anchor: OsdAnchor::BottomCenter,
             audio_device: "coreaudio/BuiltInSpeakerDevice".into(),
@@ -799,6 +804,7 @@ mod tests {
         assert_eq!(clamped.theme_id, "graphite");
         assert_eq!(clamped.window_frame, WindowFrame::Standard);
         assert_eq!(clamped.dock_style, DockStyle::Standard);
+        assert!(!clamped.dock_precision_controls);
         assert_eq!(clamped.fit_window_to_video, FitWindowToVideoPreference::Off);
         assert_eq!(clamped.osd_anchor, OsdAnchor::TopCenter);
         assert_eq!(clamped.audio_device, "auto");
@@ -900,7 +906,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\nfit_window_to_video = off\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );

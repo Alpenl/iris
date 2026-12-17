@@ -3,7 +3,7 @@
 use super::{
     actor::{Executor, Operation, TaskContext},
     auth::{AuthExecutor, BrowserOpen},
-    diagnostics::DiagnosticsStore,
+    diagnostics::{DiagnosticsStore, PluginLifecycleTelemetry},
     engine::RuntimeEngine,
     files::{ArtifactCleaner, CleanerQueue, FileExecutor, FileSetup},
     instance::Blob,
@@ -26,16 +26,25 @@ pub(crate) struct Resources {
     pub io: IoPool,
     pub ledger: Ledger,
     pub diagnostics: DiagnosticsStore,
+    pub telemetry: Arc<PluginLifecycleTelemetry>,
     pub(crate) cleaner: ArtifactCleaner,
 }
 
 impl Resources {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new() -> Result<Self, ErrorCode> {
+        Self::with_telemetry(Arc::new(PluginLifecycleTelemetry::default()))
+    }
+
+    pub(crate) fn with_telemetry(
+        telemetry: Arc<PluginLifecycleTelemetry>,
+    ) -> Result<Self, ErrorCode> {
         Ok(Self {
-            engine: RuntimeEngine::new()?,
+            engine: RuntimeEngine::with_telemetry(telemetry.clone())?,
             io: IoPool::new()?,
             ledger: Ledger::default(),
             diagnostics: DiagnosticsStore::default(),
+            telemetry,
             cleaner: ArtifactCleaner::new(),
         })
     }

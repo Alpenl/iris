@@ -154,7 +154,7 @@ crates/
 │  # 插件接口与官方插件
 ├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.0.2，仅依赖 serde）
 ├── iris-plugin-sdk/       Wasm 插件开发 SDK（源码 0.0.2，发布前使用本地路径）
-├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.0）
+├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.1）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
 ├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.2）

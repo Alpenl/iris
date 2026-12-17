@@ -8,15 +8,18 @@ use anyhow::Result;
 use iris_mpv::{Format, Mpv};
 
 use crate::library::Kind;
+use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
 use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
 use super::scoped::ScopedPlayback;
-use super::{MonitorLutFilter, Session};
+use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
 mod pump;
 mod references;
+#[cfg(test)]
+pub(in crate::player) use pump::HLS_PROBE_TEST_LOCK;
 pub(super) use pump::{EventPump, active_playlist_entry_id, spawn_event_pump};
 use pump::{HOOK_LOAD, HOOK_PRELOADED, prop};
 
@@ -180,6 +183,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::AUDIO_DELAY, "audio-delay", Format::Double),
         (prop::SUB_POS, "sub-pos", Format::Int),
         (prop::SEEKABLE, "seekable", Format::Flag),
+        (prop::SUB_TEXT, "sub-text", Format::Str),
     ] {
         mpv.observe_property(id, name, format)?;
     }
@@ -296,7 +300,8 @@ impl Session {
     pub(super) fn reset_backend_for_load(&mut self) -> Result<()> {
         self.mpv.command_async(&["set", "ab-loop-b", "no"])?;
         self.mpv.command_async(&["set", "ab-loop-a", "no"])?;
-        self.transform(0., [0., 0.])?;
+        // A replacement must not reconfigure the outgoing photo's filters.
+        self.set_mpv_transform(0., [0., 0.])?;
         Self::log_mpv_err(
             "reset video-rotate",
             self.mpv.command_async(&["set", "video-rotate", "0"]),
@@ -341,6 +346,65 @@ impl Session {
         if self.is_native_photo() {
             return Ok(());
         }
+        let previous = self.visual.photo_resolution;
+        let detail = zoom > 0.;
+        if detail != matches!(previous, PhotoResolution::Detail)
+            && self.kind() == Some(Kind::Photo)
+            && let Some(edge) = self.machine.photo_meta().map(|photo| photo.mpv_fit_side())
+            && edge < MAX_SIDE
+        {
+            let (w, h) = self.machine.state.video_size;
+            self.visual.photo_resolution = if detail {
+                PhotoResolution::Detail
+            } else if self.machine.state.loaded && w.max(h) > i64::from(edge) {
+                PhotoResolution::Refitting {
+                    detail_edge: w.max(h),
+                    zoom,
+                    pan,
+                }
+            } else {
+                PhotoResolution::Fit
+            };
+            if self.machine.state.loaded
+                && let Err(err) = self.apply_vf_filters()
+            {
+                self.visual.photo_resolution = previous;
+                return Err(err);
+            }
+        }
+        if let PhotoResolution::Refitting {
+            zoom: target_zoom,
+            pan: target_pan,
+            ..
+        } = &mut self.visual.photo_resolution
+        {
+            *target_zoom = zoom;
+            *target_pan = pan;
+            return Ok(());
+        }
+        self.set_mpv_transform(zoom, pan)?;
+        Ok(())
+    }
+
+    pub(super) fn finish_photo_refit(&mut self) {
+        // VIDEO_RECONFIG can still report the previous output. Wait for
+        // a smaller valid surface. The two dimension events arrive separately.
+        let (w, h) = self.machine.state.video_size;
+        if let PhotoResolution::Refitting {
+            detail_edge,
+            zoom,
+            pan,
+        } = self.visual.photo_resolution
+            && w > 0
+            && h > 0
+            && w.max(h) < detail_edge
+        {
+            self.visual.photo_resolution = PhotoResolution::Fit;
+            Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
+        }
+    }
+
+    fn set_mpv_transform(&self, zoom: f64, pan: [f64; 2]) -> iris_mpv::Result<()> {
         self.mpv.set_property_f64_async("video-zoom", zoom)?;
         self.mpv.set_property_f64_async("video-pan-x", pan[0])?;
         self.mpv.set_property_f64_async("video-pan-y", pan[1])?;
@@ -493,7 +557,8 @@ impl Session {
 
     pub(super) fn apply_restored_photo_vf_if_needed(&self) {
         if self.kind() == Some(Kind::Photo)
-            && (self.machine.state.hflip
+            && (matches!(self.visual.photo_resolution, PhotoResolution::Detail)
+                || self.machine.state.hflip
                 || self.machine.state.vflip
                 || self.enhancements.monitor_lut.is_some()
                 || (self.uses_filter_orientation() && self.visual.extra_rotate != 0))
@@ -517,6 +582,11 @@ impl Session {
                 self.machine.state.hflip,
                 self.machine.state.vflip,
                 filter_rot,
+                if matches!(self.visual.photo_resolution, PhotoResolution::Detail) {
+                    MAX_SIDE
+                } else {
+                    meta.mpv_fit_side()
+                },
             )
             .unwrap_or_default()
         } else {
@@ -783,6 +853,45 @@ mod tests {
     use crate::library::Kind;
     use crate::player::machine::{MediaIdentity, OpeningTransport};
     use crate::player::{Command, MonitorLutFilter, Session};
+
+    #[test]
+    fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
+        use crate::player::{PhotoResolution, SessionEvent};
+
+        let mut session = Session::new_headless(true).unwrap();
+        let from = (8000, 6000);
+        session.machine.state.video_size = from;
+        let pending = PhotoResolution::Refitting {
+            detail_edge: from.0,
+            zoom: 0.,
+            pan: [0.; 2],
+        };
+        session.visual.photo_resolution = pending;
+        session.transform(-0.5, [0.; 2]).unwrap();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { zoom: -0.5, .. }
+        ));
+        session.apply(&SessionEvent::Reconfigured);
+        session.apply(&SessionEvent::Height(0));
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
+        session.apply(&SessionEvent::Height(1774));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.visual.photo_resolution = pending;
+        session.prepare_enhancements_for_load();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+    }
 
     struct StubMonitorLut(PathBuf);
 

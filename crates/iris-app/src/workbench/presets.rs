@@ -193,15 +193,15 @@ impl WorkbenchController {
             return Ok(None);
         }
         let binding_id = format!("preset:{id}");
-        let had_binding = self.keymap.is_overridden(&binding_id);
-        self.keymap.reset_binding(&binding_id);
+        let binding_removed =
+            self.keymap.is_overridden(&binding_id) && self.keymap.reset_binding(&binding_id);
         let was_active = self.settings.active_preset == id;
         Ok(Some(PresetDeleteStep {
             deleted_id: id.to_owned(),
             was_active,
             changes: WorkbenchDomainChanges {
                 changed: true,
-                keymap_changed: had_binding,
+                keymap_changed: binding_removed,
                 ..WorkbenchDomainChanges::empty()
             },
         }))

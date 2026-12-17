@@ -33,8 +33,9 @@ use crate::video::PhotoPlane;
 #[derive(Default)]
 pub(super) struct Requests {
     planes: Arc<[PhotoPlane]>,
-    // An empty request after native content is a handoff, not proof that a
-    // fresh swapchain buffer is on screen. The Arc identifies this transition.
+    // Consecutive mpv stills both have empty planes. The load generation
+    // identifies each request, the Arc rejects superseded worker replies.
+    mpv_generation: Option<u64>,
     pub(super) awaiting_present: bool,
     // No ownership of a failed decode. A different image can immediately try again.
     failed: Vec<Weak<()>>,
@@ -72,13 +73,26 @@ impl Requests {
         let next = if accepted { requested } else { &[] };
         let changed = self.planes.as_ref() != next;
         if changed {
-            self.awaiting_present = accepted && next.is_empty();
+            self.mpv_generation = None;
+            self.awaiting_present = false;
             self.planes = Arc::from(next);
             if !next.is_empty() {
                 self.failed.clear();
             }
         }
         (accepted, changed)
+    }
+
+    // Called when mpv has a decoded photo. Direct opens and transitions
+    // from native or mpv content need the same first-buffer confirmation.
+    pub(super) fn request_mpv(&mut self, generation: u64) -> bool {
+        if self.mpv_generation == Some(generation) {
+            return false;
+        }
+        self.planes = Arc::from([]);
+        self.mpv_generation = Some(generation);
+        self.awaiting_present = true;
+        true
     }
 
     pub(super) fn presented(&mut self, request: &Arc<[PhotoPlane]>) {
@@ -97,6 +111,7 @@ impl Requests {
             .map(|plane| Arc::downgrade(&plane.pixels.source_id))
             .collect();
         self.planes = Arc::default();
+        self.mpv_generation = None;
         self.awaiting_present = false;
         true
     }
@@ -301,6 +316,9 @@ impl Renderer {
         if self.photos.as_ref().is_some_and(|s| {
             s.request.ptr_eq(&request) && s.rect == layout.rect && s.scale == layout.scale
         }) {
+            // Re-attach the DComp visual if a prior zero-area frame detached it.
+            // SAFETY: Only this render worker owns the DComp visual tree.
+            unsafe { self.attach_visual(true)? };
             return Ok(());
         }
         let (ox, oy, viewport) =
@@ -382,6 +400,7 @@ impl Renderer {
             self.visual.SetOffsetX2(ox)?;
             self.visual.SetOffsetY2(oy)?;
             self.visual.AddVisual(&group, false, None)?;
+            self.attach_visual(false)?;
             self.comp.Commit()?;
         }
         Ok(())
@@ -503,6 +522,22 @@ mod tests {
     }
 
     #[test]
+    fn photo_direct_and_consecutive_mpv_loads_require_distinct_presentations() {
+        let mut requests = Requests::default();
+        assert!(requests.request_mpv(1));
+        let prior = requests.planes.clone();
+        assert!(!requests.request_mpv(1));
+        assert!(requests.awaiting_present);
+        assert!(requests.request_mpv(2));
+        requests.presented(&prior);
+        assert!(requests.awaiting_present);
+        let current = requests.planes.clone();
+        requests.presented(&current);
+        assert!(!requests.request_mpv(2));
+        assert!(!requests.awaiting_present);
+    }
+
+    #[test]
     fn photo_failure_only_rejects_the_current_request_and_preserves_video_fallback() {
         use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
         let path = std::env::temp_dir().join(format!("iris-dcomp-{}.png", std::process::id()));
@@ -559,6 +594,7 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert_eq!(requests.update(&[]), (true, true));
         assert!(requests.planes.is_empty());
+        assert!(requests.request_mpv(1));
         let prior = requests.planes.clone();
         assert!(requests.awaiting_present);
         assert_eq!(requests.update(&[]), (true, false));
@@ -566,6 +602,7 @@ mod tests {
         assert_eq!(requests.update(single), (true, true));
         assert!(!requests.awaiting_present);
         assert_eq!(requests.update(&[]), (true, true));
+        assert!(requests.request_mpv(2));
         requests.presented(&prior);
         assert!(requests.awaiting_present);
         let current = requests.planes.clone();

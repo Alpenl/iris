@@ -1,7 +1,7 @@
 //! Keyboard focus lent to blocking overlays. OverlayState remains the sole source
 //! of which surface is open and which one Esc dismisses.
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -26,6 +26,12 @@ pub(super) struct OverlayFocus {
 impl OverlayFocus {
     pub(super) fn active(&self) -> bool {
         self.origin.is_some()
+    }
+
+    fn needs_capture(&self, blocking: bool, trusted: bool, overlay_focused: bool) -> bool {
+        // A trusted prompt can arrive over a settings or plugin field while
+        // the outer overlay already owns the original focus target.
+        blocking && (!self.active() || (trusted && !overlay_focused))
     }
 
     fn capture(&mut self, inputs: &mut TextInputBuffers, search: bool, form: bool) {
@@ -86,7 +92,7 @@ impl FocusTarget {
 impl WindowShell {
     // Called before assigning a new dialog's field key. Ordinary menus do not
     // assign a field, so reconcile_input_focus can do this at their open sites.
-    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window) {
+    pub(super) fn begin_overlay_focus(&mut self, window: &mut Window, cx: &mut App) {
         let ti = &mut self.text_inputs;
         self.overlays.focus.capture(
             &mut ti.buffers,
@@ -94,7 +100,7 @@ impl WindowShell {
             ti.form_focus.is_focused(window),
         );
         ti.reset_text_interaction();
-        ti.overlay_focus.focus(window);
+        ti.overlay_focus.focus(window, cx);
     }
 
     pub(super) fn search_visible(&self) -> bool {
@@ -105,11 +111,11 @@ impl WindowShell {
             && !self.has_blocking_overlay()
     }
 
-    pub(super) fn focus_surface(&self, window: &mut Window) {
+    pub(super) fn focus_surface(&self, window: &mut Window, cx: &mut App) {
         if self.has_blocking_overlay() {
-            self.text_inputs.overlay_focus.focus(window);
+            self.text_inputs.overlay_focus.focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -119,8 +125,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let blocking = self.has_blocking_overlay();
-        if blocking && !self.overlays.focus.active() {
-            self.begin_overlay_focus(window);
+        let trusted = self.has_trusted_modal();
+        if self.overlays.focus.needs_capture(
+            blocking,
+            trusted,
+            self.text_inputs.overlay_focus.is_focused(window),
+        ) {
+            self.begin_overlay_focus(window, cx);
         }
         let ti = &self.text_inputs;
         let form_focused = ti.form_focus.is_focused(window);
@@ -141,7 +152,7 @@ impl WindowShell {
             || palette_closed
             || form_focused
             || (recorder_focused && !recording);
-        let covering_form = self.has_host_consent() || self.overlays.dialog.is_some() || recording;
+        let covering_form = trusted || self.overlays.dialog.is_some() || recording;
         let focused_field = if form_focused {
             ti.active_form_key.as_deref()
         } else {
@@ -160,12 +171,12 @@ impl WindowShell {
                     self.is_form_key_visible(key)
                 })
             }) {
-                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window),
+                Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
                     self.text_inputs.active_form_key = Some(key);
-                    self.text_inputs.form_focus.focus(window);
+                    self.text_inputs.form_focus.focus(window, cx);
                 }
-                _ => self.focus_surface(window),
+                _ => self.focus_surface(window, cx),
             }
             dirty = true;
         }
@@ -403,6 +414,61 @@ mod tests {
         assert_eq!(
             FocusTarget::Form(field.into()).validated(&inputs, true, |_| true),
             FocusTarget::Viewport
+        );
+    }
+
+    #[test]
+    fn trusted_workbench_modal_keeps_covered_settings_field_parked_until_dismissed() {
+        let mut overlays = OverlayState {
+            settings_open: true,
+            ..Default::default()
+        };
+        let mut inputs = TextInputBuffers::default();
+        // 1. Settings opens (establishing `origin`), then user focuses Global Search.
+        overlays.focus.capture(&mut inputs, false, false);
+        let field = settings_keys::GLOBAL_SEARCH;
+        inputs
+            .form_fields
+            .insert(field.into(), TextInputState::with_text("query"));
+        inputs.active_form_key = Some(field.into());
+
+        // 2. The workbench can reconcile focus before any plugin focus sync.
+        // Capture the search field once, before visibility checks clear its key.
+        let has_trusted_modal = true;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        assert!(!overlays.focus.needs_capture(blocking, false, false));
+        assert!(
+            overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, false)
+        );
+        overlays.focus.capture(&mut inputs, false, true);
+        assert!(inputs.active_form_key.is_none());
+        assert!(
+            !overlays
+                .focus
+                .needs_capture(blocking, has_trusted_modal, true)
+        );
+        let covering_form = has_trusted_modal || overlays.dialog.is_some();
+        assert_eq!(
+            overlays.focus.release(blocking, covering_form, true, None),
+            None
+        );
+        assert!(overlays.focus.active());
+
+        // 3. Once the trusted workbench modal closes, focus returns cleanly to Settings search.
+        let has_trusted_modal = false;
+        let blocking = overlays.has_menu_or_modal() || has_trusted_modal;
+        let covering_form = has_trusted_modal || overlays.dialog.is_some();
+        let target = overlays
+            .focus
+            .release(blocking, covering_form, true, None)
+            .expect("restores covered settings field");
+        assert_eq!(
+            target.validated(&inputs, false, |key| {
+                !has_trusted_modal && overlays.is_settings_form_key_visible(key, true)
+            }),
+            FocusTarget::Form(field.into())
         );
     }
 }

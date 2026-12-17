@@ -20,7 +20,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, KeyContext, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::locale::UiLocale;
 use iris_core::settings::path as settings_path;
@@ -30,7 +31,7 @@ use super::kit::form::chip_button;
 use super::kit::list_row::select_row;
 use super::kit::modal::{ModalCallback, ModalShellSpec, modal_shell};
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
-use super::kit::{badge_pill, hbetween, hstack, surface_card, vstack};
+use super::kit::{badge_pill, hbetween, hstack, surface_card, tab_strip_item, vstack};
 use super::nav::ListCursor;
 use super::state::{SettingsSubView, SettingsTab, ShortcutFilter, settings_keys};
 use super::strings::settings::{self as s_str, SettingsSearchEntry};
@@ -70,7 +71,7 @@ pub(in crate::ui) fn step_settings_tab(current: SettingsTab, delta: isize) -> Se
 }
 
 /// Shared container frame for top-level sub-page tab strips inside Settings tabs.
-pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
+fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
     hstack(2.)
         .w_full()
         .p(px(2.))
@@ -78,6 +79,53 @@ pub(super) fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
         .border_1()
         .border_color(t.line)
         .bg(t.window_bg)
+}
+
+/// Shared top-level sub-page tab strip for Settings tabs (`General`, `Appearance`,
+/// `Playback`, `Tracks`, `Plugins`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_sub_view_tabs<V: Copy + Eq + 'static>(
+    model: &Entity<WindowShell>,
+    id_prefix: &'static str,
+    views: &[V],
+    current: V,
+    mut view_ix: impl FnMut(V) -> usize,
+    mut label: impl FnMut(V) -> &'static str,
+    mut badge: impl FnMut(V) -> Option<SharedString>,
+    on_select: fn(&mut WindowShell, V, &mut Window, &mut Context<WindowShell>),
+    t: ThemeTokens,
+    cx: &App,
+) -> gpui::Div {
+    sub_view_strip_container(t).children(views.iter().copied().map(|view| {
+        let text = label(view);
+        tab_strip_item(
+            (id_prefix, view_ix(view)),
+            text,
+            badge(view),
+            view == current,
+            t,
+            cx,
+        )
+        .role(Role::Tab)
+        .aria_label(text)
+        .aria_selected(view == current)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, w, cx| {
+            on_select(this, view, w, cx);
+        }))
+    }))
+}
+
+/// Click/toggle listener that applies a [`iris_app::WorkbenchDomainChanges`] mutation
+/// against the latest shell state (even if rapid clicks arrive before repaint).
+pub(super) fn wb_listener<E: 'static>(
+    model: &Entity<WindowShell>,
+    mutate: impl Fn(&mut WindowShell) -> iris_app::WorkbenchDomainChanges + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    model_listener(model, move |this, _, _, cx| {
+        let wb = mutate(this);
+        this.apply_workbench_changes(wb, None, cx);
+    })
 }
 
 fn settings_entry_matches(entry: &SettingsSearchEntry, tokens: &[String]) -> bool {

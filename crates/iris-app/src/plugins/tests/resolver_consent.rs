@@ -102,7 +102,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
         &wat,
     );
 
-    let mut rig = AppRig::new("url-resolver", Vec::new());
+    let mut rig = AppRig::new("url-resolver");
     rig.install_zip("demo.resa", &zip_a);
     rig.install_zip("demo.resb", &zip_b);
 
@@ -113,6 +113,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://video.example/watch/1",
         "auto",
@@ -127,6 +128,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://user:secret@video.example/watch/1",
         "demo.resa",
@@ -141,6 +143,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://cdn.example/raw.mp4",
         "direct",
@@ -162,6 +165,7 @@ fn url_resolver_validates_inputs_ambiguity_and_enforces_private_identity() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "https://video.example/watch/42",
         "demo.resa",
@@ -219,7 +223,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
         &wat,
     );
 
-    let mut rig = AppRig::new("enhance-consent", Vec::new());
+    let mut rig = AppRig::new("enhance-consent");
 
     // Non-`.irisplugin` extension rejected immediately.
     let bad_ext = rig.ctrl.review_package_path(rig.dir.0.join("bad.zip"));
@@ -243,6 +247,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         t0 + REVIEW_EXPIRY,
     );
@@ -258,6 +263,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.enhance",
         "set_time",
@@ -280,6 +286,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "demo.enhance",
         "set_time",
@@ -330,6 +337,7 @@ fn consent_expiry_and_timeline_enhancement_failure_and_revocation_chains() {
             store: &mut rig.store,
             settings: &rig.settings,
             active_source: &mut rig.active_source,
+            ownership: None,
         },
         "iris.guides",
         false,
@@ -441,7 +449,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
         &guide_wat,
     );
 
-    let mut rig = AppRig::new("reset-opaque-escape", Vec::new());
+    let mut rig = AppRig::new("reset-opaque-escape");
     rig.install_zip("demo.opaque", &opaque_zip);
     rig.install_zip("demo.guide", &guide_zip);
 
@@ -452,6 +460,7 @@ fn reset_appearance_clears_overlays_and_disables_opaque_cover_while_keeping_beni
                 store: &mut rig.store,
                 settings: &rig.settings,
                 active_source: &mut rig.active_source,
+                ownership: None,
             },
             pid,
             cmd,
@@ -605,4 +614,89 @@ fn p2_state_changed_dedup_source_ownership_and_fresh_stream_variants() {
         prefer_fresh_stream_variants(Vec::new(), stale.clone()),
         stale
     );
+}
+
+#[test]
+fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
+    use iris_core::locale::UiLocale;
+    use iris_plugin_host::ReviewSummary;
+
+    use crate::plugins::consent::HostConsentState;
+    use crate::plugins::modal::PluginModalState;
+
+    let mut rig = AppRig::new("consent-digest-match");
+    let pkg_b = package_zip(
+        "demo.review_b",
+        &[],
+        &[],
+        &[],
+        None,
+        &build_routed_wat(&[], r#"{"ok":[]}"#),
+    );
+    let pkg_path = rig.dir.0.join("demo.review_b.irisplugin");
+    std::fs::write(&pkg_path, &pkg_b).unwrap();
+    let _ = rig.ctrl.review_package_path(pkg_path);
+    wait_until("review_b opens", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    let review_b: std::sync::Arc<ReviewSummary> =
+        std::sync::Arc::clone(rig.ctrl.review_summary().unwrap());
+    let expected_digest = review_b.digest;
+    let mut wrong_digest = expected_digest;
+    wrong_digest[0] ^= 0xFF;
+
+    let mut consent = HostConsentState {
+        review: Some(review_b.clone()),
+        review_created: Some(Instant::now()),
+        ..Default::default()
+    };
+    consent.consent_busy.insert(review_b.id);
+    let mut modal = PluginModalState::default();
+
+    // 1. Sibling plugin finishes installing -> must NOT clear review_b.
+    let out_other = consent.on_installed(
+        "demo.other_a",
+        expected_digest,
+        "Plugin A",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(!out_other.domain.consent_changed);
+    assert!(consent.review.is_some());
+    assert!(consent.review_created.is_some());
+    assert!(consent.is_busy(review_b.id));
+    assert!(out_other.effects.iter().any(|e| matches!(
+        e,
+        PluginSideEffect::ShowToast { message, is_error: false } if message == "Installed Plugin A"
+    )));
+
+    // 2. Same plugin_id with a different digest -> must NOT clear review_b.
+    let out_wrong_digest = consent.on_installed(
+        "demo.review_b",
+        wrong_digest,
+        "Plugin B Old",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(!out_wrong_digest.domain.consent_changed);
+    assert!(consent.review.is_some());
+    assert!(consent.review_created.is_some());
+    assert!(consent.is_busy(review_b.id));
+
+    // 3. Matching (plugin_id, digest) clears review_b, review_created, and consent_busy.
+    let out_match = consent.on_installed(
+        "demo.review_b",
+        expected_digest,
+        "Plugin B",
+        false,
+        &mut modal,
+        UiLocale::En,
+    );
+    assert!(out_match.domain.consent_changed);
+    assert!(consent.review.is_none());
+    assert!(consent.review_created.is_none());
+    assert!(!consent.is_busy(review_b.id));
 }

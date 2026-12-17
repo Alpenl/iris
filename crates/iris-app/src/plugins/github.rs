@@ -62,8 +62,9 @@ pub struct PluginGithubMirror {
     pub directory_last_error: Option<String>,
 }
 
+#[derive(Default)]
 pub(super) struct GithubPluginOrchestrator {
-    pub handle: Arc<PluginUpdaterHandle>,
+    pub handle: Option<Arc<PluginUpdaterHandle>>,
     pub installing_spec: Option<String>,
     pub installing_parsed: Option<GithubPluginSpec>,
     pub checking_updates: bool,
@@ -75,24 +76,12 @@ pub(super) struct GithubPluginOrchestrator {
     fetching_review: BTreeMap<String, EscalatedGithubUpgrade>,
 }
 
-impl Default for GithubPluginOrchestrator {
-    fn default() -> Self {
-        Self {
-            handle: Arc::new(PluginUpdaterHandle::disabled()),
-            installing_spec: None,
-            installing_parsed: None,
-            checking_updates: false,
-            last_auto_check: None,
-            deferred_idle: BTreeMap::new(),
-            in_flight_upgrade_meta: BTreeMap::new(),
-            blocked_auto_updates: BTreeSet::new(),
-            escalated: BTreeMap::new(),
-            fetching_review: BTreeMap::new(),
-        }
-    }
-}
-
 impl PluginController {
+    /// Returns the attached GitHub plugin updater handle (`None` in Safe Mode).
+    pub fn github_updater_handle(&self) -> Option<&Arc<PluginUpdaterHandle>> {
+        self.github.handle.as_ref()
+    }
+
     /// Activates the live GitHub plugin installer & auto-updater bound to this window's waker.
     pub fn enable_github_updater(&mut self) {
         self.enable_github_updater_with_config(PluginUpdaterConfig::default());
@@ -100,10 +89,18 @@ impl PluginController {
 
     /// Activates the GitHub plugin installer & auto-updater with custom endpoints (for loopback E2E tests).
     pub fn enable_github_updater_with_config(&mut self, config: PluginUpdaterConfig) {
-        if self.owns_github_updater {
-            self.github.handle.shutdown();
+        if self.safe_mode {
+            return;
         }
-        self.github.handle = Arc::new(PluginUpdaterHandle::new(config, self.window.waker()));
+        if self.owns_github_updater
+            && let Some(prev) = self.github.handle.take()
+        {
+            prev.shutdown();
+        }
+        self.github.handle = Some(Arc::new(PluginUpdaterHandle::new(
+            config,
+            self.window.waker(),
+        )));
         self.owns_github_updater = true;
     }
 
@@ -186,7 +183,10 @@ impl PluginController {
     /// Returns `true` when `raw_spec` matches an install currently fetching or queued.
     pub fn is_github_spec_installing(&self, raw_spec: &str) -> bool {
         parse_github_plugin_spec(raw_spec).is_ok_and(|spec| {
-            self.github.handle.is_install_in_flight(&spec)
+            self.github
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_install_in_flight(&spec))
                 || self
                     .github
                     .installing_parsed
@@ -216,9 +216,33 @@ impl PluginController {
         &mut self,
         raw_spec: &str,
     ) -> Result<PluginBatchOutcome, String> {
+        if self.safe_mode {
+            return Err(self
+                .locale
+                .pick(
+                    "安全模式下无法安装或下载插件",
+                    "Plugin installation is disabled in Safe Mode",
+                )
+                .to_owned());
+        }
+        if self.github.installing_spec.is_some() {
+            return Err(self
+                .locale
+                .pick(
+                    "已有 GitHub 插件正在下载或等待审核，请稍候",
+                    "Another GitHub plugin download or review is already in progress",
+                )
+                .to_owned());
+        }
+        let Some(handle) = self.github.handle.as_ref() else {
+            return Err(self
+                .locale
+                .pick("插件更新服务未启用", "Plugin updater service is disabled")
+                .to_owned());
+        };
         let spec = parse_github_plugin_spec(raw_spec)?;
         let label = spec.display_spec();
-        self.github.handle.start_install(spec.clone())?;
+        handle.start_install(spec.clone())?;
         self.github.installing_spec = Some(label.clone());
         self.github.installing_parsed = Some(spec);
         let mut out = PluginBatchOutcome {
@@ -243,7 +267,15 @@ impl PluginController {
         only_plugin: Option<&str>,
         now: Instant,
     ) -> (bool, usize) {
-        if !self.github.handle.is_enabled() {
+        if self.safe_mode {
+            return (false, 0);
+        }
+        if !self
+            .github
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_enabled())
+        {
             return (false, 0);
         }
         if !manual
@@ -293,7 +325,11 @@ impl PluginController {
             return (false, 0);
         }
 
-        let started = self.github.handle.start_update_check(manual, targets);
+        let started = self
+            .github
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.start_update_check(manual, targets));
         if started {
             self.github.checking_updates = true;
             if !manual {
@@ -350,7 +386,18 @@ impl PluginController {
             );
             return out;
         };
-        match self.github.handle.start_review_fetch(
+        let Some(handle) = self.github.handle.as_ref() else {
+            self.github.escalated.insert(plugin_id.to_owned(), entry);
+            out.push_toast(
+                self.locale.pick(
+                    "插件更新服务未启用，无法打开权限审核",
+                    "Plugin updater service is disabled; unable to open upgrade review",
+                ),
+                true,
+            );
+            return out;
+        };
+        match handle.start_review_fetch(
             plugin_id.to_owned(),
             version.clone(),
             meta.download_url,
@@ -475,6 +522,10 @@ impl PluginController {
             .collect();
         for pid in ready_ids {
             if let Some(staged) = self.github.deferred_idle.remove(&pid) {
+                if self.window.list().iter().all(|info| info.id != pid) {
+                    self.clear_plugin_github_state(&pid);
+                    continue;
+                }
                 self.github.in_flight_upgrade_meta.insert(
                     pid.clone(),
                     PendingGithubReviewMeta {
@@ -517,7 +568,17 @@ impl PluginController {
         active_plugins_elsewhere: Option<&BTreeSet<String>>,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        let events = self.github.handle.drain_events(32);
+        if self.safe_mode {
+            return out;
+        }
+        let Some(events) = self
+            .github
+            .handle
+            .as_ref()
+            .map(|handle| handle.drain_events(32))
+        else {
+            return out;
+        };
         if events.is_empty() {
             return out;
         }
@@ -569,6 +630,10 @@ impl PluginController {
                     source,
                     manual,
                 } => {
+                    if self.window.list().iter().all(|info| info.id != plugin_id) {
+                        self.clear_plugin_github_state(&plugin_id);
+                        continue;
+                    }
                     if !manual
                         && (self.github.blocked_auto_updates.contains(&plugin_id)
                             || self.window.list().iter().any(|info| {
@@ -718,7 +783,7 @@ mod tests {
             let host =
                 PluginHost::open_in(&root, CredentialVault::in_memory(), &[], false).unwrap();
             let (mut ctrl, _wake) =
-                PluginController::open_window(host, &[], "graphite", Vec::new(), Instant::now());
+                PluginController::open_window(host, &[], "graphite", Instant::now());
             let source = GithubSourceRecord {
                 owner: "Owner".into(),
                 repo: "Repo".into(),

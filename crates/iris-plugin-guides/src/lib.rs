@@ -46,14 +46,16 @@ impl Guides {
                 .route(
                     window,
                     generation,
-                    |state, _, _| {
-                        // The host has already revoked old scoped operations. Do not
-                        // call close in the new scope using an old scope's handles.
-                        for pending in state.ops.clear_revoked() {
-                            if let Pending::Write { value, .. } = pending
-                                && state.desired.is_none()
-                            {
-                                state.desired = Some(value);
+                    |state, old, next| {
+                        // Control storage tasks survive media/seek-only advances; the host
+                        // revokes them only when the window context generation changes.
+                        if old.context != next.context {
+                            for pending in state.ops.clear_revoked() {
+                                if let Pending::Write { value, .. } = pending
+                                    && state.desired.is_none()
+                                {
+                                    state.desired = Some(value);
+                                }
                             }
                         }
                     },

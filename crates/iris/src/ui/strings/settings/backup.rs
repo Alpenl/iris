@@ -4,58 +4,21 @@
 use iris_core::backup::{BackupError, BackupSelection, BackupSummary};
 use iris_core::locale::UiLocale;
 
-pub(in crate::ui) const fn backup_section_title(loc: UiLocale) -> &'static str {
-    loc.pick("配置备份与还原", "Config Backup & Restore")
-}
-
-pub(in crate::ui) const fn backup_section_hint(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "选择要导出或还原的项目。备份不含凭据、插件密钥和观看历史。",
-        "Choose what to export or restore. Backups exclude credentials, plugin secrets and watch history.",
-    )
-}
-
-pub(in crate::ui) const fn settings_label(loc: UiLocale) -> &'static str {
-    loc.pick("设置", "Settings")
-}
-
-pub(in crate::ui) const fn keymap_label(loc: UiLocale) -> &'static str {
-    loc.pick("快捷键", "Shortcuts")
-}
-
-pub(in crate::ui) const fn bookmarks_label(loc: UiLocale) -> &'static str {
-    loc.pick("常驻书签", "Pinned bookmarks")
-}
-
-pub(in crate::ui) const fn presets_label(loc: UiLocale) -> &'static str {
-    loc.pick("自定义预设", "Custom presets")
-}
-
-pub(in crate::ui) const fn keep_one_section(loc: UiLocale) -> &'static str {
-    loc.pick("请至少选择一项", "Select at least one section")
-}
-
-pub(in crate::ui) const fn presets_protected(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "预设未能完整读取，已保护原文件。取消勾选“自定义预设”可处理其他项目。",
-        "Iris couldn't load all presets and has protected the original file. Uncheck Custom presets to use the remaining sections.",
-    )
-}
-
-pub(in crate::ui) const fn export_file_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导出备份文件", "Export Backup")
-}
-
-pub(in crate::ui) const fn import_file_btn(loc: UiLocale) -> &'static str {
-    loc.pick("导入备份文件", "Import Backup")
-}
-
-pub(in crate::ui) const fn copy_bundle_btn(loc: UiLocale) -> &'static str {
-    loc.pick("复制备份 JSON", "Copy Backup JSON")
-}
-
-pub(in crate::ui) const fn import_clipboard_btn(loc: UiLocale) -> &'static str {
-    loc.pick("从剪贴板还原", "Restore Clipboard")
+l10n! {
+    pub(in crate::ui), {
+        backup_section_title => ("配置备份与还原", "Config Backup & Restore");
+        backup_section_hint => ("选择要导出或还原的项目。备份不含凭据、插件密钥和观看历史。", "Choose what to export or restore. Backups exclude credentials, plugin secrets and watch history.");
+        settings_label => ("设置", "Settings");
+        keymap_label => ("快捷键", "Shortcuts");
+        bookmarks_label => ("常驻书签", "Pinned bookmarks");
+        presets_label => ("自定义预设", "Custom presets");
+        keep_one_section => ("请至少选择一项", "Select at least one section");
+        presets_protected => ("预设未能完整读取，已保护原文件。取消勾选“自定义预设”可处理其他项目。", "Iris couldn't load all presets and has protected the original file. Uncheck Custom presets to use the remaining sections.");
+        export_file_btn => ("导出备份文件", "Export Backup");
+        import_file_btn => ("导入备份文件", "Import Backup");
+        copy_bundle_btn => ("复制备份 JSON", "Copy Backup JSON");
+        import_clipboard_btn => ("从剪贴板还原", "Restore Clipboard");
+    }
 }
 
 pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSelection) -> String {
@@ -75,23 +38,13 @@ pub(in crate::ui) fn confirm_restore_warning(loc: UiLocale, selection: BackupSel
     }
 }
 
-pub(in crate::ui) const fn import_dialog_prompt(loc: UiLocale) -> &'static str {
-    loc.pick(
-        "选择 Iris 配置备份文件 (.json)",
-        "Select Iris Config Backup (.json)",
-    )
-}
-
-pub(in crate::ui) const fn exported_file_toast(loc: UiLocale) -> &'static str {
-    loc.pick("已导出配置备份文件", "Configuration backup exported")
-}
-
-pub(in crate::ui) const fn read_backup_file_failed(loc: UiLocale) -> &'static str {
-    loc.pick("读取备份文件失败", "Failed to read backup file")
-}
-
-pub(in crate::ui) const fn write_backup_file_failed(loc: UiLocale) -> &'static str {
-    loc.pick("保存备份文件失败", "Failed to save backup file")
+l10n! {
+    pub(in crate::ui), {
+        import_dialog_prompt => ("选择 Iris 配置备份文件 (.json)", "Select Iris Config Backup (.json)");
+        exported_file_toast => ("已导出配置备份文件", "Configuration backup exported");
+        read_backup_file_failed => ("读取备份文件失败", "Failed to read backup file");
+        write_backup_file_failed => ("保存备份文件失败", "Failed to save backup file");
+    }
 }
 
 pub(in crate::ui) fn restored_summary_toast(loc: UiLocale, summary: &BackupSummary) -> String {

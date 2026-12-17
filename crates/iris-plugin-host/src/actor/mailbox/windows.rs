@@ -1,8 +1,11 @@
-use super::{Mailbox, Message, WindowContext};
+use super::{DetachedBlob, Mailbox, Message, WindowContext};
+use crate::instance::Blob;
 use crate::ledger::Resource;
 use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
@@ -180,6 +183,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
+            seek_tolerant: false,
             request_cancel: None,
             generation,
             window: Some(window),
@@ -217,6 +221,7 @@ impl Mailbox {
             {
                 return Err(ErrorCode::StaleHandle);
             }
+            let media_changed = generation.media != old.media;
             let context_changed = generation.context != old.context;
             scope.generation = generation;
             scope.ready = false;
@@ -226,7 +231,10 @@ impl Mailbox {
             } else {
                 None
             };
-            state.events.retain(|m| m.window() != Some(window));
+            state.events.retain(|m| {
+                m.window() != Some(window)
+                    || (!media_changed && !context_changed && m.is_seek_tolerant())
+            });
             state.completions.retain(|m| {
                 m.window() != Some(window) || (!context_changed && m.is_context_scoped())
             });
@@ -334,6 +342,7 @@ impl Mailbox {
 
     /// Trusted internal path for host callers (`runtime::Control`) that already
     /// filtered and serialized a typed `HostEvent` and computed `user_initiated`.
+    #[cfg(test)]
     pub(crate) fn send_window_trusted(
         &self,
         window: Id,
@@ -341,6 +350,28 @@ impl Mailbox {
         bytes: Vec<u8>,
         request_cancel: Option<HttpCancel>,
         user_initiated: bool,
+    ) -> Result<(), ErrorCode> {
+        self.send_window_trusted_with_attachment(
+            window,
+            generation,
+            bytes,
+            request_cancel,
+            user_initiated,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_window_trusted_with_attachment(
+        &self,
+        window: Id,
+        generation: Generation,
+        bytes: Vec<u8>,
+        request_cancel: Option<HttpCancel>,
+        user_initiated: bool,
+        seek_tolerant: bool,
+        attachment: Option<(Id, DetachedBlob)>,
     ) -> Result<(), ErrorCode> {
         if request_cancel
             .as_ref()
@@ -360,7 +391,13 @@ impl Mailbox {
             return Err(ErrorCode::Cancelled);
         }
         let scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
-        if scope.generation != generation {
+        let gen_ok = if seek_tolerant {
+            scope.generation.media == generation.media
+                && scope.generation.context == generation.context
+        } else {
+            scope.generation == generation
+        };
+        if !gen_ok {
             return Err(ErrorCode::StaleHandle);
         }
         if !scope.ready || state.events.len() >= 32 {
@@ -370,15 +407,26 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated,
+            seek_tolerant,
             request_cancel,
             generation,
             window: Some(window),
             read: None,
-            attachment: None,
+            attachment,
             _memory: memory,
         });
         self.changed.notify_one();
         Ok(())
+    }
+
+    pub(crate) fn pending_work_count(&self) -> usize {
+        let state = self.lock();
+        state.events.len()
+            + state.completions.len()
+            + state.closed.len()
+            + state.reads.len()
+            + self.outstanding.load(Ordering::Acquire)
+            + usize::from(self.in_callback.load(Ordering::Acquire))
     }
 }
 
@@ -396,7 +444,11 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
             | HostCommand::CloseModal { .. }
             | HostCommand::SetTheme { .. }
             | HostCommand::SetPreset { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
             | HostCommand::SetSources { .. }
+            | HostCommand::PublishSourceSummaries { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
             | HostCommand::Log { .. }
     )
 }
@@ -412,16 +464,47 @@ impl super::super::Actor {
             .open_window_with_trusted_event(window, generation, bytes)
     }
 
-    pub(crate) fn send_window_trusted(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_window_trusted_with_blob(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
         request_cancel: Option<HttpCancel>,
         user_initiated: bool,
+        seek_tolerant: bool,
+        attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
-        self.shared
-            .send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
+        let detached = match attachment {
+            Some((id, blob)) => Some((
+                id,
+                DetachedBlob::reserve(&self.shared.ledger, &self.shared.owner, blob)?,
+            )),
+            None => None,
+        };
+        self.shared.send_window_trusted_with_attachment(
+            window,
+            generation,
+            bytes,
+            request_cancel,
+            user_initiated,
+            seek_tolerant,
+            detached,
+        )
+    }
+
+    pub(crate) fn pending_work_count(&self) -> usize {
+        // Read `in_callback` (Acquire) before locking `updates` so a callback
+        // finishing after `push_update` cannot hide an unpolled update.
+        let mailbox = self.shared.pending_work_count();
+        let updates = self
+            .updates
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len();
+        mailbox + updates
     }
 }
 

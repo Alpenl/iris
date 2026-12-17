@@ -32,17 +32,19 @@ LAYOUTS = {
     "motion.webp": ("RR", "GR", "GR", "GB", "RR"),
     "still.png": ("MM", "MM"),
     "still.webp": ("YY", "YY"),
+    "still.bmp": ("GG", "GG"),
+    "panorama.bmp": ("BB", "BB"),
 }
 PAUSE_MS = max(HOLDS) + 200
 # The mpv load event precedes presentation. Track any outgoing surface until
 # the first new pixels, then require another matching still after a full hold.
-OUTGOING = {"still.png": "RR", "still.webp": "MM"}
+OUTGOING = {"still.png": "RR", "still.webp": "MM", "still.bmp": "YY", "panorama.bmp": "GG"}
 PRESENTATION_LIMIT_MS = 1000
 # The first transition exercises a cold swap chain. Repeat with a populated
 # buffer so a previous still cannot stand in for the next native scene.
-# Leave yellow in mpv after each round. Accidentally revealing it during
+# Leave blue in mpv after each round. Accidentally revealing it during
 # the next red → magenta handoff must fail, even on the third iteration.
-HANDOFF = ("motion.webp", "still.png", "still.webp")
+HANDOFF = ("motion.webp", *STILLS)
 REPEATS = 2
 
 
@@ -121,6 +123,7 @@ def verify_observations(data):
 def verify_samples(samples):
     for name, rows in samples.items():
         layouts = LAYOUTS[name]
+        expected_native = name != "panorama.bmp"
         if not isinstance(rows, list) or not 2 <= len(rows) <= 64:
             raise ValueError(f"missing or excessive captures for {name}")
         if name in MOTION:
@@ -129,12 +132,26 @@ def verify_samples(samples):
             sequence = (0,) * len(rows)
             layouts = (None,) * (len(rows) - 2) + layouts
         previous = -1
+        load_ms = None
+        fields = {"frame", "paused", "ms", "open_ms", "rgb", "native"}
+        if name in MOTION:
+            fields.add("frame_ms")
         for row, index, layout in zip(rows, sequence, layouts, strict=True):
-            if (not isinstance(row, dict) or set(row) != {"frame", "paused", "ms", "rgb"}
+            if (not isinstance(row, dict) or set(row) != fields
+                    or row["native"] is not expected_native
                     or type(row["frame"]) is not int or row["frame"] != index
                     or row["paused"] is not (index == 2)
-                    or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000):
+                    or type(row["ms"]) is not int or not previous < row["ms"] <= 60_000
+                    or type(row["open_ms"]) is not int or row["open_ms"] < row["ms"]):
                 raise ValueError(f"wrong playback state for {name}")
+            if name in MOTION and (type(row["frame_ms"]) is not int
+                                   or not max(previous, 0) <= row["frame_ms"] <= row["ms"]):
+                raise ValueError(f"invalid frame observation time for {name}")
+            # Both clocks end on the same screenshot. Allow millisecond rounding.
+            if load_ms is None:
+                load_ms = row["open_ms"] - row["ms"]
+            elif abs(row["open_ms"] - row["ms"] - load_ms) > 1:
+                raise ValueError(f"inconsistent open time for {name}")
             previous = row["ms"]
             if layout is None:
                 verify_outgoing(row["rgb"], name)
@@ -145,8 +162,10 @@ def verify_samples(samples):
             raise ValueError(f"late still after media load for {name}")
         if rows[start + 1]["ms"] - rows[start]["ms"] < PAUSE_MS:
             raise ValueError(f"insufficient observation of stationary pixels for {name}")
-        if name in MOTION and rows[-1]["ms"] - rows[-2]["ms"] < HOLDS[-1] // 2:
-            raise ValueError(f"did not observe the last frame's delay for {name}")
+        if name in MOTION:
+            held = rows[-1]["frame_ms"] - rows[-2]["frame_ms"]
+            if held < HOLDS[-1] // 2:
+                raise ValueError(f"did not observe the last frame's delay for {name} ({held} ms)")
 
 
 def foreground_transitions(s, path, rows):
@@ -200,14 +219,19 @@ def foreground_transitions(s, path, rows):
 
 def observe(s, path, foreground):
     animated = path.name in MOTION
-    first = PIPELINE["opened"](s, path, native=True if animated else None)
+    previous = interaction(s)["photo_generation"]
+    opened = time.monotonic()
+    s.send(f"open {path}")
+    first = PIPELINE["at"](s, path, after=previous, native=True if animated else None)
     generation = first["photo_generation"]
+    native = first["photo_native"]
     start = time.monotonic()
     shots = []
 
     def state():
         current = interaction(s)
         check(current["photo_generation"] == generation and current["media_ready"], "media changed during sample")
+        check(current["photo_native"] is native, f"display backend changed for {path.name}")
         check(current["photo_animated"] is animated, f"wrong animation detection for {path.name}")
         return current["photo_animation_frame"], current["photo_animation_paused"]
 
@@ -217,6 +241,10 @@ def observe(s, path, foreground):
 
     def capture(ordinal, paused=False):
         reach(ordinal, paused)
+        # Time the frame transition before the compositor wait and screenshot.
+        # Subtracting screenshot completion times includes the difference in
+        # readback latency and can make a full last frame look too short.
+        observed = time.monotonic()
         # The DComp and Core Animation commits are asynchronous. Anchor the
         # screenshot between two observations of the same displayed frame.
         if animated:
@@ -230,12 +258,17 @@ def observe(s, path, foreground):
         destination.unlink(missing_ok=True)
         started = time.monotonic()
         check(s.snap(destination), "could not capture animation window")
-        elapsed = round((time.monotonic() - start) * 1000)
-        duration = round((time.monotonic() - started) * 1000)
+        captured = time.monotonic()
+        elapsed = round((captured - start) * 1000)
+        duration = round((captured - started) * 1000)
         after = state()
         check(after == (frame, frozen),
               f"{path.name} advanced from {(frame, frozen)} to {after} during {duration} ms capture")
-        shots.append((destination, rect, width, dict(frame=frame, paused=frozen, ms=elapsed)))
+        row = dict(frame=frame, paused=frozen, ms=elapsed,
+                   open_ms=round((captured - opened) * 1000), native=native)
+        if animated:
+            row["frame_ms"] = round((observed - start) * 1000)
+        shots.append((destination, rect, width, row))
 
     def read_pixels(shot):
         screenshot, (x, y, w, h), width, row = shot
@@ -262,15 +295,17 @@ def observe(s, path, foreground):
     else:
         # The session can be ready while GPUI's most recent scene is still
         # the loading cover. Require this generation's exposed scene first.
+        backend = "native" if native else "mpv"
         wait(lambda: interaction(s)["photo_viewport_scene"], lambda v: v == [generation, True],
-             f"exposed scene for {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
+             f"exposed scene for {path.name} ({backend}, generation {generation})", timeout=PRESENTATION_LIMIT_MS / 1000)
+        print(f"{path.name} {backend} scene exposed at +{round((time.monotonic() - start) * 1000)} ms", flush=True)
         samples = []
 
         def presented():
             capture(0)
             row = read_pixels(shots[-1])
             samples.append(row)
-            print(f"{path.name} at +{row['ms']} ms after load, pixels {row['rgb']}", flush=True)
+            print(f"{path.name} at +{row['open_ms']} ms from open, +{row['ms']} ms after load, pixels {row['rgb']}", flush=True)
             try:
                 verify_pixels(row["rgb"], LAYOUTS[path.name][0], path.name)
             except ValueError:
@@ -279,6 +314,9 @@ def observe(s, path, foreground):
             return True
 
         wait(presented, bool, f"visible {path.name}", timeout=PRESENTATION_LIMIT_MS / 1000)
+        if path.name == "panorama.bmp":
+            size = tuple(s.get_prop(f"video-out-params/{axis}") for axis in ("w", "h"))
+            check(size == ("8192", "128"), f"unexpected mpv panorama output {size}")
         time.sleep(PAUSE_MS / 1000)
         capture(0)
         return [*samples, read_pixels(shots[-1])]

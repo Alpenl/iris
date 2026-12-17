@@ -797,7 +797,10 @@ pub(in crate::ui) struct ThumbCache {
     // One screen at the current grid density, not the size of the catalog.
     visible_capacity: usize,
     next_job: u64,
+    /// Monotonic LRU access counter (bumped on cache hits & inserts).
     tick: u64,
+    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
+    images_rev: u64,
 }
 
 struct ThumbDecode {
@@ -814,6 +817,10 @@ impl ThumbCache {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn workload(&self) -> (usize, usize, u64) {
         (self.inflight.len(), self.needed.len(), self.next_job)
+    }
+
+    pub(super) fn image_revision(&self) -> u64 {
+        self.images_rev
     }
 
     pub(super) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
@@ -843,7 +850,10 @@ impl ThumbCache {
 
     pub(super) fn clear(&mut self) {
         self.tick = self.tick.wrapping_add(1);
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
         self.enqueue_window(Vec::new());
     }
 
@@ -893,12 +903,14 @@ impl ThumbCache {
             return false;
         };
         self.trim_to(self.visible_capacity.saturating_sub(1));
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
         self.entries.insert(path, (self.tick, img));
+        self.images_rev = self.images_rev.wrapping_add(1);
         true
     }
 
     fn trim_to(&mut self, limit: usize) {
+        let mut evicted = false;
         while self.entries.len() > limit
             && let Some(oldest) = self
                 .entries
@@ -907,6 +919,10 @@ impl ThumbCache {
                 .map(|(path, _)| path.clone())
         {
             self.entries.remove(&oldest);
+            evicted = true;
+        }
+        if evicted {
+            self.images_rev = self.images_rev.wrapping_add(1);
         }
     }
 }
@@ -923,7 +939,10 @@ pub(in crate::ui) struct VideoPreviewUiState {
     hover_images: HashMap<u32, (u64, Arc<RenderImage>)>,
     hover_latest: Option<Arc<RenderImage>>,
     thumb_images: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
+    /// Monotonic LRU access counter (bumped on cache hits & inserts).
     tick: u64,
+    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
+    images_rev: u64,
 }
 
 /// Paths found while rendering can cross a history clear before the next frame,
@@ -956,6 +975,10 @@ impl VideoPreviewUiState {
         self.hover_images
             .iter()
             .find_map(|(bucket, (_, img))| (img.id == id).then_some(*bucket))
+    }
+
+    pub(super) fn image_revision(&self) -> u64 {
+        self.images_rev
     }
 
     pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
@@ -1014,8 +1037,11 @@ impl VideoPreviewUiState {
         if self.hover_path.as_deref() != Some(path) {
             self.tick = self.tick.wrapping_add(1);
             self.hover_path = Some(path.to_path_buf());
-            self.hover_images.clear();
-            self.hover_latest = None;
+            if !self.hover_images.is_empty() || self.hover_latest.is_some() {
+                self.hover_images.clear();
+                self.hover_latest = None;
+                self.images_rev = self.images_rev.wrapping_add(1);
+            }
         }
         if let Some((stamp, img)) = self.hover_images.get_mut(&bucket_sec) {
             self.tick = self.tick.wrapping_add(1);
@@ -1030,8 +1056,11 @@ impl VideoPreviewUiState {
     pub(in crate::ui) fn clear_hover(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         self.hover_path = None;
-        self.hover_images.clear();
-        self.hover_latest = None;
+        if !self.hover_images.is_empty() || self.hover_latest.is_some() {
+            self.hover_images.clear();
+            self.hover_latest = None;
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
         if let Some(svc) = &self.service {
             svc.clear_hover_cache();
         }
@@ -1042,9 +1071,15 @@ impl VideoPreviewUiState {
         self.tick = self.tick.wrapping_add(1);
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.hover_path = None;
-        self.hover_images.clear();
-        self.hover_latest = None;
-        self.thumb_images.clear();
+        if !self.hover_images.is_empty()
+            || self.hover_latest.is_some()
+            || !self.thumb_images.is_empty()
+        {
+            self.hover_images.clear();
+            self.hover_latest = None;
+            self.thumb_images.clear();
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
         if let Some(svc) = &self.service {
             svc.clear_all();
         }
@@ -1113,6 +1148,7 @@ impl VideoPreviewUiState {
         }
         self.hover_latest = Some(Arc::clone(&img));
         self.hover_images.insert(bucket_sec, (stamp, img));
+        self.images_rev = self.images_rev.wrapping_add(1);
     }
 
     pub(in crate::ui) fn insert_thumb_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
@@ -1129,6 +1165,7 @@ impl VideoPreviewUiState {
             self.thumb_images.remove(&oldest);
         }
         self.thumb_images.insert(path, (stamp, img));
+        self.images_rev = self.images_rev.wrapping_add(1);
     }
 
     pub(in crate::ui) fn shutdown(&mut self) {
@@ -1140,9 +1177,10 @@ impl VideoPreviewUiState {
     }
 }
 
-/// The renderer needs an image handle for the last frame even after the decoder
-/// caches evict it. Keep one per ID in this window, including shared fallback
-/// images. Replaying a retired ID or dropping it twice is unsafe on GPUI 0.2.2.
+/// Tracks the set of live `RenderImage` IDs presented by this window across its
+/// decoder caches so each evicted image calls `Window::drop_image` once per window
+/// (GPUI 0.3.0's `WindowImageAtlasCache` defers atlas removal until neither the
+/// rendered frame nor the next frame references the image).
 #[derive(Default)]
 pub(super) struct PresentedImages {
     ticks: (u64, u64, u64),
@@ -1161,7 +1199,11 @@ impl PresentedImages {
         photos: &ThumbCache,
         svgs: &super::plugin_ui::InlineSvgCache,
     ) -> Vec<Arc<RenderImage>> {
-        let ticks = (video.tick, photos.tick, svgs.image_revision());
+        let ticks = (
+            video.image_revision(),
+            photos.image_revision(),
+            svgs.image_revision(),
+        );
         if self.ticks == ticks {
             return Vec::new();
         }
@@ -1480,5 +1522,52 @@ mod tests {
             &["rm-src:", "demo", ":", "s1"],
             now + Duration::from_secs(4)
         ));
+    }
+
+    #[test]
+    fn cache_lru_hits_do_not_bump_image_revision_or_trigger_presented_images_rebuild() {
+        let mut presented = super::PresentedImages::default();
+        let mut video = VideoPreviewUiState::default();
+        let mut photos = ThumbCache::default();
+        let svgs = super::super::plugin_ui::InlineSvgCache::default();
+
+        // Populate one photo thumbnail and one video hover frame.
+        let photo_path = PathBuf::from("photo-0.jpg");
+        photos.enqueue_window(vec![photo_path.clone()]);
+        let (job_id, job_path) = photos.pop_next_batch().pop().unwrap();
+        let photo_img =
+            crate::platform::render_image_from_bgra(1, 1, vec![10, 20, 30, 255]).unwrap();
+        assert!(photos.finish(job_id, job_path, Some(Arc::clone(&photo_img))));
+
+        let video_path = PathBuf::from("clip.mp4");
+        assert!(video.prepare_hover_request(&video_path, 2).is_none());
+        let hover_img =
+            crate::platform::render_image_from_bgra(1, 1, vec![40, 50, 60, 255]).unwrap();
+        video.insert_hover_image(2, Arc::clone(&hover_img));
+
+        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+        let rev_before = (video.image_revision(), photos.image_revision());
+        let tick_before = (video.tick, photos.tick);
+
+        // Repeated LRU cache hits must update LRU ticks without bumping images_rev.
+        photos.enqueue_window(vec![photo_path.clone()]);
+        assert!(video.prepare_hover_request(&video_path, 2).is_some());
+        assert!(video.tick > tick_before.0);
+        assert!(photos.tick > tick_before.1);
+        assert_eq!(
+            (video.image_revision(), photos.image_revision()),
+            rev_before
+        );
+        assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
+
+        // Real mutations (clear/evict) DO bump images_rev and retire evicted images.
+        photos.clear();
+        video.clear_hover();
+        assert!(photos.image_revision() > rev_before.1);
+        assert!(video.image_revision() > rev_before.0);
+        let retired = presented.take_retired(&video, &photos, &svgs);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().any(|img| img.id == photo_img.id));
+        assert!(retired.iter().any(|img| img.id == hover_img.id));
     }
 }

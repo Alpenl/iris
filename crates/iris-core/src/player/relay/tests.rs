@@ -194,6 +194,9 @@ fn silent_mp3() -> Vec<u8> {
 
 #[test]
 fn release_scoped_preserves_direct_http_transport_and_pending_subtitles() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|_| {
         (
             "200 OK",
@@ -274,6 +277,9 @@ fn release_scoped_preserves_direct_http_transport_and_pending_subtitles() {
 
 #[test]
 fn authenticated_hls_plays_through_native_session() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|path| {
         match path {
         "/start" => ("302 Found", "Location: /hls/master.m3u8\r\n".into(), Vec::new()),
@@ -830,6 +836,9 @@ fn media_route_rejects_whitespace_prefixed_adaptive_manifests_while_key_route_al
 
 #[test]
 fn hls_hook_contract_pins_mpv_version_restores_reference_policy_and_keeps_segments_readable() {
+    let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let origin = Fixture::new(|path| match path {
         "/hls/index.m3u8" => (
             "200 OK",

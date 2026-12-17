@@ -275,7 +275,7 @@ impl WindowShell {
             (
                 f32::from(b.origin.y),
                 f32::from(b.size.height),
-                f32::from(st.base_handle.max_offset().height),
+                f32::from(st.base_handle.max_offset().y),
                 st.base_handle.offset().x,
             )
         };
@@ -445,14 +445,9 @@ impl WindowShell {
             return;
         };
         self.catalog_ui.dir_focus_index = Some(next);
-        let strategy = if next == 0 {
-            ScrollStrategy::Top
-        } else if next + 1 == len || delta > 0 {
-            ScrollStrategy::Bottom
-        } else {
-            ScrollStrategy::Top
-        };
-        self.catalog_ui.dir_scroll.scroll_to_item(next, strategy);
+        self.catalog_ui
+            .dir_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 
@@ -500,7 +495,7 @@ impl WindowShell {
     pub(in crate::ui) fn sidebar_grid_nav_active(&self) -> bool {
         self.sidebar_kb_nav_active()
             && self.app.sidebar_mode() == SidebarMode::Playlist
-            && self.app.playlist_page().number_grid
+            && self.app.playlist_view().number_grid()
     }
 
     pub(in crate::ui) fn activate_sidebar_kb_nav(&mut self) {
@@ -528,8 +523,10 @@ impl WindowShell {
                 }
             }
             SidebarMode::Playlist => {
-                let page = self.app.playlist_page();
-                let next = initial_playlist_focus(&page, self.catalog_ui.playlist_focus);
+                let next = {
+                    let view = self.app.playlist_view();
+                    initial_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                };
                 self.catalog_ui.playlist_focus = next;
                 if let Some(target) = next {
                     self.scroll_playlist_to_target(target, ScrollStrategy::Center);
@@ -586,19 +583,15 @@ impl WindowShell {
     }
 
     fn move_playlist_focus(&mut self, nav_key: PlaylistNavKey, cx: &mut Context<Self>) {
-        let page = self.app.playlist_page();
-        let Some(next) = step_playlist_focus(&page, self.catalog_ui.playlist_focus, nav_key) else {
+        let Some(next) = ({
+            let view = self.app.playlist_view();
+            step_playlist_focus(&view, self.catalog_ui.playlist_focus, nav_key)
+        }) else {
             self.catalog_ui.playlist_focus = None;
             return;
         };
         self.catalog_ui.playlist_focus = Some(next);
-        let strategy = match nav_key {
-            PlaylistNavKey::Home | PlaylistNavKey::Up | PlaylistNavKey::Left => ScrollStrategy::Top,
-            PlaylistNavKey::End | PlaylistNavKey::Down | PlaylistNavKey::Right => {
-                ScrollStrategy::Bottom
-            }
-        };
-        self.scroll_playlist_to_target(next, strategy);
+        self.scroll_playlist_to_target(next, ScrollStrategy::Nearest);
         self.notify_ui(cx);
     }
 
@@ -664,7 +657,7 @@ impl WindowShell {
             }
             SidebarMode::Browse => false,
             SidebarMode::Playlist => {
-                let page = self.app.playlist_page();
+                let number_grid = self.app.playlist_view().number_grid();
                 match key {
                     "up" => {
                         self.move_playlist_focus(PlaylistNavKey::Up, cx);
@@ -674,11 +667,11 @@ impl WindowShell {
                         self.move_playlist_focus(PlaylistNavKey::Down, cx);
                         true
                     }
-                    "left" if page.number_grid => {
+                    "left" if number_grid => {
                         self.move_playlist_focus(PlaylistNavKey::Left, cx);
                         true
                     }
-                    "right" if page.number_grid => {
+                    "right" if number_grid => {
                         self.move_playlist_focus(PlaylistNavKey::Right, cx);
                         true
                     }
@@ -691,32 +684,42 @@ impl WindowShell {
                         true
                     }
                     "enter" => {
-                        let target = clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
-                            .or_else(|| initial_playlist_focus(&page, None));
-                        match target {
-                            Some(PlaylistFocusTarget::Queue(qix)) => {
-                                self.play_queue_row(qix, cx);
-                            }
-                            Some(PlaylistFocusTarget::Source(six)) => {
-                                if let Some(row) = page.source_rows.get(six).cloned() {
-                                    self.open_playlist_target(row.target, row.title, cx);
+                        let action = {
+                            let view = self.app.playlist_view();
+                            let target =
+                                clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                                    .or_else(|| initial_playlist_focus(&view, None));
+                            match target {
+                                Some(PlaylistFocusTarget::Queue(qix)) => Some(Ok(qix)),
+                                Some(PlaylistFocusTarget::Source(six)) => {
+                                    view.source_row(six).map(Err)
                                 }
+                                None => None,
                             }
+                        };
+                        match action {
+                            Some(Ok(qix)) => self.play_queue_row(qix, cx),
+                            Some(Err(row)) => self.open_playlist_target(row.target, row.title, cx),
                             None => {}
                         }
                         true
                     }
                     "backspace" | "delete" => {
-                        if let Some(PlaylistFocusTarget::Queue(qix)) =
-                            clamp_playlist_focus(&page, self.catalog_ui.playlist_focus)
-                        {
+                        let target = {
+                            let view = self.app.playlist_view();
+                            clamp_playlist_focus(&view, self.catalog_ui.playlist_focus)
+                        };
+                        if let Some(PlaylistFocusTarget::Queue(qix)) = target {
                             self.app.remove_queue_at(qix);
-                            let next_page = self.app.playlist_page();
-                            self.catalog_ui.playlist_focus = clamp_playlist_focus(
-                                &next_page,
-                                Some(PlaylistFocusTarget::Queue(qix)),
-                            )
-                            .or_else(|| initial_playlist_focus(&next_page, None));
+                            let next = {
+                                let next_view = self.app.playlist_view();
+                                clamp_playlist_focus(
+                                    &next_view,
+                                    Some(PlaylistFocusTarget::Queue(qix)),
+                                )
+                                .or_else(|| initial_playlist_focus(&next_view, None))
+                            };
+                            self.catalog_ui.playlist_focus = next;
                             self.broadcast_queue_changed_now(Some(window), cx);
                             self.notify_ui(cx);
                         }

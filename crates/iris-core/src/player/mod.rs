@@ -40,9 +40,9 @@ pub use enhance::ExternalTrack;
 pub use inspect::PlaybackSnapshotInput;
 pub use machine::coalesce_updates;
 pub use model::{
-    AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MediaStats, PlaybackState,
-    PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS, SessionEvent,
-    SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
+    AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
+    PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
+    SessionEvent, SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
@@ -104,12 +104,35 @@ impl PluginEnhancements {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum PhotoResolution {
+    #[default]
+    Fit,
+    Detail,
+    // Apply the latest requested view only when mpv has replaced the
+    // detail buffer. Otherwise it downscales the old full image first.
+    Refitting {
+        detail_edge: i64,
+        zoom: f64,
+        pan: [f64; 2],
+    },
+}
+
 /// Visual orientation and subtitle safe-area state for the active viewport.
 #[derive(Default)]
 struct VisualTransform {
     extra_rotate: u16,
     source_rotation: u16,
     subtitle_inset: f64,
+    photo_resolution: PhotoResolution,
+}
+
+impl VisualTransform {
+    fn reset_media(&mut self) {
+        self.extra_rotate = 0;
+        self.source_rotation = 0;
+        self.photo_resolution = PhotoResolution::Fit;
+    }
 }
 
 pub struct Session {
@@ -273,7 +296,8 @@ impl Session {
     pub fn stop(&mut self) -> Result<()> {
         if self.is_native_photo() {
             self.machine.transition_to_idle(false);
-            self.visual.extra_rotate = 0;
+            self.enhancements.timeline_owner = None;
+            self.visual.reset_media();
             return Ok(());
         }
         let ended_now = self.machine.state.ended
@@ -317,8 +341,7 @@ impl Session {
         self.event_pump.set_relay(Default::default());
         self.event_pump.set_scoped(scoped::empty_scoped());
         self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.visual.reset_media();
         Ok(())
     }
 
@@ -346,8 +369,7 @@ impl Session {
         }
         self.enhancements.tracks.loading();
         self.enhancements.timeline_owner = None;
-        self.visual.extra_rotate = 0;
-        self.visual.source_rotation = 0;
+        self.visual.reset_media();
     }
 
     fn snapshot_failed_enhancements(&mut self) -> FailedEnhancements {
@@ -381,8 +403,8 @@ impl Session {
                 if !self.is_native_photo() && self.kind().is_some() {
                     self.stop()?;
                 }
-                self.visual.extra_rotate = 0;
-                self.visual.source_rotation = 0;
+                self.enhancements.timeline_owner = None;
+                self.visual.reset_media();
                 self.machine.show_native_photo(
                     MediaIdentity {
                         uri: MediaUri::Local(path.clone()).to_uri_string(),

@@ -409,7 +409,7 @@ fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
 fn wait_for_terminal_state(rx: &mut UnboundedReceiver<UpdaterEvent>) -> UpdaterState {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Ok(UpdaterEvent::StateChanged(state)) = rx.try_recv()
+        if let Ok(UpdaterEvent::StateChanged { state, .. }) = rx.try_recv()
             && !matches!(
                 state,
                 UpdaterState::Checking { .. } | UpdaterState::Downloading { .. }
@@ -588,7 +588,7 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     let run = |config: UpdaterConfig| {
         wait_for_app_updater_idle();
         let (handle, mut rx) = UpdaterHandle::new(config);
-        assert!(handle.start_check(true, true));
+        assert!(handle.start_check(true, true).is_some());
         let state = wait_for_terminal_state(&mut rx);
         wait_for_app_updater_idle();
         state
@@ -814,8 +814,6 @@ impl WindowsSwapFixture {
         }
         let staged = super::StagedUpdate {
             version: "1.0.0".into(),
-            tag: "v1.0.0".into(),
-            html_url: String::new(),
             kind: if inno {
                 TargetAssetKind::WindowsSetupExe
             } else {
@@ -823,6 +821,7 @@ impl WindowsSwapFixture {
             },
             staging_dir: stage,
             payload_path: payload,
+            payload_sha256: "0".repeat(64),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
         };
@@ -838,6 +837,7 @@ impl WindowsSwapFixture {
 
     fn run(&self, mode: &str, pid: u32) -> std::process::Output {
         super::apply::windows_swap_command(mode, &self.app, &self.relaunch, &self.staged, pid, 3)
+            .unwrap()
             .output()
             .unwrap()
     }
@@ -1050,7 +1050,7 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     use std::os::windows::fs::OpenOptionsExt;
 
     // 1. Happy path: dir_delta with a nested subdirectory and delete-list entry inside it.
-    let fixture = WindowsSwapFixture::new(false);
+    let mut fixture = WindowsSwapFixture::new(false);
     std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/old-crate")).unwrap();
     std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/keep-crate")).unwrap();
     std::fs::write(fixture.app.join("iris.exe"), "old-exe").unwrap();
@@ -1101,9 +1101,10 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
         "new-license",
     )
     .unwrap();
+    fixture.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
     std::fs::write(
         fixture.staged.staging_dir.join("delete-list.txt"),
-        "compliance/rust-licenses/old-crate/LICENSE\nunins000.exe\n",
+        "compliance/rust-licenses/old-crate/LICENSE\n",
     )
     .unwrap();
 
@@ -1151,9 +1152,35 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     assert!(!fixture.staged.staging_dir.exists());
     fixture.assert_restarted(true);
 
+    // A leftover list must be ignored if this update has no deletions.
+    let empty = WindowsSwapFixture::new(false);
+    std::fs::write(
+        empty.staged.staging_dir.join("delete-list.txt"),
+        "keep.dll\n",
+    )
+    .unwrap();
+    std::fs::write(empty.app.join("keep.dll"), "keep").unwrap();
+    std::fs::write(empty.staged.payload_path.join("iris.exe"), "new").unwrap();
+    assert!(empty.run("dir_delta", 999_999_999).status.success());
+    assert!(empty.app.join("keep.dll").is_file());
+
+    // A different list after handoff must abort before any file is swapped.
+    let mut changed = WindowsSwapFixture::new(false);
+    changed.staged.deleted_rel_paths = vec!["old.dll".into()];
+    std::fs::write(changed.app.join("new.dll"), "keep").unwrap();
+    std::fs::write(
+        changed.staged.staging_dir.join("delete-list.txt"),
+        "new.dll\n",
+    )
+    .unwrap();
+    std::fs::write(changed.staged.payload_path.join("iris.exe"), "new").unwrap();
+    assert!(!changed.run("dir_delta", 999_999_999).status.success());
+    assert!(changed.app.join("new.dll").is_file());
+    assert!(!changed.app.join("iris.exe").exists());
+
     // 2. Rollback path: lock target iris.exe exclusively so Apply-TreeFast moves `compliance/`
     // atomically first and then fails on `iris.exe`; both `dst` and staged `src` must roll back.
-    let rb = WindowsSwapFixture::new(false);
+    let mut rb = WindowsSwapFixture::new(false);
     std::fs::create_dir_all(rb.app.join("compliance/rust-licenses/old-crate")).unwrap();
     std::fs::write(rb.app.join("iris.exe"), "old-exe").unwrap();
     std::fs::write(
@@ -1175,6 +1202,7 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
         "new-license",
     )
     .unwrap();
+    rb.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
     std::fs::write(
         rb.staged.staging_dir.join("delete-list.txt"),
         "compliance/rust-licenses/old-crate/LICENSE\n",
@@ -1338,7 +1366,7 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
         manifest_keys: Vec::new(),
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg);
-    assert!(handle.start_check(true, false));
+    let job1 = handle.start_check(true, false).expect("job 1 started");
     // Wait until the worker has connected so the AppUpdater thread slot is actively occupied.
     accepted_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1346,24 +1374,25 @@ fn cancelled_updater_job_never_clobbers_newer_job_slot_or_sticks_on_would_block(
     // Drain the initial Checking event from job 1.
     assert!(matches!(
         rx.try_recv(),
-        Ok(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true
-        }))
+        Ok(UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::Checking { manual: true },
+        }) if job_id == job1
     ));
 
     // Cancel job 1 and immediately try to start job 2 while the singleton thread slot may
-    // still be winding down (`WouldBlock`): if `start_check` returns `false`, it must NOT emit
+    // still be winding down (`WouldBlock`): if `start_check` returns `None`, it must NOT emit
     // a spurious `Checking` event that wedges the UI.
     handle.shutdown();
-    let started_second = handle.start_check(true, false);
-    if !started_second {
+    if let Some(job2) = handle.start_check(true, false) {
+        assert!(job2 > job1);
+        handle.shutdown();
+    } else {
         assert!(!handle.is_busy());
         assert!(
             rx.try_recv().is_err(),
             "WouldBlock must not leave Checking stuck in channel"
         );
-    } else {
-        handle.shutdown();
     }
     let _ = release_tx.send(());
     let _ = server.join();
@@ -1766,7 +1795,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         manifest_keys: vec![public_key(&key)],
     };
     let (handle, mut rx) = UpdaterHandle::new(cfg.clone());
-    assert!(handle.start_check(true, true));
+    assert!(handle.start_check(true, true).is_some());
     let state = wait_for_terminal_state(&mut rx);
     match state {
         UpdaterState::ReadyToRestart { staged, .. } => {
@@ -1802,7 +1831,7 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
     let mut cfg_fallback = cfg;
     cfg_fallback.updates_root = Some(updates_fallback);
     let (handle2, mut rx2) = UpdaterHandle::new(cfg_fallback);
-    assert!(handle2.start_check(true, true));
+    assert!(handle2.start_check(true, true).is_some());
     let state2 = wait_for_terminal_state(&mut rx2);
     match state2 {
         UpdaterState::ReadyToRestart { staged, .. } => {
@@ -2028,7 +2057,8 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
     };
     let marker = serde_json::json!({
         "version": info.version, "kind": TargetAssetKind::MacAppZip, "used_delta": true,
-        "sha256": delta.target_tree_sha256, "payload_rel": "extracted/Iris.app"
+        "sha256": delta.target_tree_sha256, "payload_sha256": delta.target_tree_sha256,
+        "payload_rel": "extracted/Iris.app"
     });
     std::fs::write(
         stage.join("ready.json"),
@@ -2518,7 +2548,7 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
 }
 
 #[test]
-fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_missing() {
+fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
     use super::apply::download_and_stage_delta_update;
     use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
     use iris_base::rt::CancelToken;
@@ -2530,10 +2560,11 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
     std::fs::create_dir_all(&payload_dir).unwrap();
     std::fs::write(payload_dir.join("iris.exe"), b"MZ-test").unwrap();
 
-    let tree_sha = "a".repeat(64);
+    let tree_sha = super::delta::compute_dir_canonical_tree_sha256(&payload_dir).unwrap();
     let ready_json = serde_json::json!({
         "version": "0.0.18",
         "sha256": tree_sha,
+        "payload_sha256": tree_sha,
         "kind": "windows_dir_delta",
         "payload_rel": "extracted/Iris",
         "used_delta": true,
@@ -2544,8 +2575,8 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
         serde_json::to_vec_pretty(&ready_json).unwrap(),
     )
     .unwrap();
-    // Write a stale/truncated delete-list.txt; cache hit must rewrite it from marker.deleted_rel_paths.
-    std::fs::write(stage_dir.join("delete-list.txt"), "").unwrap();
+    let list = stage_dir.join("delete-list.txt");
+    std::fs::write(&list, "obsolete.dll\nsub/old.txt\n").unwrap();
 
     let info = ReleaseUpdateInfo {
         version: "0.0.18".into(),
@@ -2593,6 +2624,45 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
         "obsolete.dll\nsub/old.txt\n"
     );
 
+    assert!(staged.verify_for_handoff().is_ok());
+    for changed in [
+        "",
+        "obsolete.dll\n",
+        "obsolete.dll\nsub/new.txt\n",
+        "obsolete.dll\nsub/old.txt\nextra.dll\n",
+    ] {
+        std::fs::write(&list, changed).unwrap();
+        assert!(staged.verify_for_handoff().is_err(), "{changed:?}");
+    }
+    // A stale file is never a deletion source when the marker specifies no removals.
+    let mut empty = staged.clone();
+    empty.deleted_rel_paths.clear();
+    assert!(empty.verify_for_handoff().is_ok());
+
+    // The helper must get its length and digest from the staged transaction,
+    // even though the file now contains an extra entry.
+    for (update, expected) in [(&staged, "obsolete.dll\nsub/old.txt\n"), (&empty, "")] {
+        let cmd = super::apply::windows_swap_command(
+            "dir_delta",
+            &dir.join("app"),
+            &dir.join("app/iris.exe"),
+            update,
+            0,
+            1,
+        )
+        .unwrap();
+        let env: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(env["IRIS_UPD_DELETE_BYTES"], expected.len().to_string());
+        let hash = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
+        assert_eq!(
+            env["IRIS_UPD_DELETE_SHA256"],
+            super::delta::hex_encode(hash.as_ref())
+        );
+    }
+
     // Removing delete-list.txt invalidates the cache hit (so download is attempted and fails on unreachable URL).
     std::fs::remove_file(stage_dir.join("delete-list.txt")).unwrap();
     assert!(
@@ -2608,4 +2678,183 @@ fn windows_dir_delta_cache_hit_rewrites_corrupt_delete_list_and_rebuilds_when_mi
         )
         .is_err()
     );
+}
+
+#[test]
+fn preflight_rejects_case_colliding_entries_and_case_insensitive_symlink_chains() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TestDir::new("case-collision-and-chain");
+
+    // 1. Mixed-case symlink chain escape: L1 -> ../.., L2 -> l1/../victim.txt.
+    let chain_zip = dir.join("case-chain.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&chain_zip).unwrap());
+        w.add_symlink("Iris.app/a/L1", "../..", SimpleFileOptions::default())
+            .unwrap();
+        w.add_symlink(
+            "Iris.app/a/L2",
+            "l1/../victim.txt",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&chain_zip, true).is_err());
+    assert!(extract_zip_pure_rust(&chain_zip, &dir.join("out-chain")).is_err());
+
+    // 2. Case-colliding file entries (Iris/iris.exe + Iris/IRIS.EXE).
+    let collide_zip = dir.join("case-collide.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&collide_zip).unwrap());
+        w.start_file("Iris/iris.exe", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"MZ1").unwrap();
+        w.start_file("Iris/IRIS.EXE", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"MZ2").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&collide_zip, false).is_err());
+    assert!(extract_zip_pure_rust(&collide_zip, &dir.join("out-collide")).is_err());
+
+    // 3. Case-colliding symlink ancestor (Iris.app/a/L1 symlink + Iris.app/a/l1/payload).
+    let anc_zip = dir.join("case-anc.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&anc_zip).unwrap());
+        w.add_symlink("Iris.app/a/L1", "..", SimpleFileOptions::default())
+            .unwrap();
+        w.start_file("Iris.app/a/l1/payload.txt", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"hi").unwrap();
+        w.finish().unwrap();
+    }
+    assert!(preflight_zip_entries(&anc_zip, true).is_err());
+}
+
+#[test]
+fn zip_path_validation_rejects_trailing_dot_space_and_colon_uninstaller_bypass() {
+    for bad in [
+        "unins000.exe.",
+        "unins000.exe ",
+        "unins000.exe::$DATA",
+        "Iris/unins000.exe.",
+        "Iris/sub /file.dll",
+        "Iris/sub./file.dll",
+        "C:iris.exe",
+    ] {
+        assert!(
+            super::validate_relative_zip_path(bad).is_err(),
+            "expected unsafe ZIP path to fail: {bad:?}"
+        );
+        assert!(
+            super::delta::sanitize_delete_rel_path(bad).is_none(),
+            "expected unsafe delete path to fail: {bad:?}"
+        );
+    }
+    // Leading dotfiles and normal relative paths remain valid.
+    assert!(super::validate_relative_zip_path("Iris.app/Contents/.hidden").is_ok());
+    assert!(super::delta::sanitize_delete_rel_path("sub/old.dll").is_some());
+    assert!(super::delta::sanitize_delete_rel_path("sub/old.dll\nother.dll").is_none());
+    assert!(super::delta::sanitize_delete_rel_path("unins000.exe").is_none());
+}
+
+#[test]
+fn macos_zip_staging_uses_pure_rust_extractor_and_ignores_lfh_path_divergence() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = TestDir::new("lfh-cd-split");
+    let zip_path = dir.join("lfh-split.zip");
+    let cd_name = "Iris.app/aaaa.txt";
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        w.start_file(cd_name, SimpleFileOptions::default()).unwrap();
+        w.write_all(b"payload").unwrap();
+        w.finish().unwrap();
+    }
+    // Mutate ONLY the Local File Header filename (offset 30) to a traversal path of identical length,
+    // leaving the Central Directory filename intact — ditto extracts the LFH traversal, whereas
+    // pure-Rust extraction extracts strictly to the validated CD path.
+    let mut raw = std::fs::read(&zip_path).unwrap();
+    assert_eq!(&raw[0..4], b"PK\x03\x04");
+    let lfh_name_len = u16::from_le_bytes([raw[26], raw[27]]) as usize;
+    assert_eq!(lfh_name_len, cd_name.len());
+    assert_eq!(&raw[30..30 + lfh_name_len], cd_name.as_bytes());
+    let evil_lfh = b"../pwned_lfh.txt!";
+    assert_eq!(evil_lfh.len(), lfh_name_len);
+    raw[30..30 + lfh_name_len].copy_from_slice(evil_lfh);
+    std::fs::write(&zip_path, &raw).unwrap();
+
+    let extract_dir = dir.join("extract");
+    std::fs::create_dir_all(&extract_dir).unwrap();
+    extract_zip_pure_rust(&zip_path, &extract_dir).unwrap();
+    assert!(
+        !dir.join("pwned_lfh.txt!").exists(),
+        "LFH-renamed traversal path must never be written"
+    );
+    assert_eq!(
+        std::fs::read(extract_dir.join(cd_name)).unwrap(),
+        b"payload"
+    );
+}
+
+#[test]
+fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent() {
+    let cfg = UpdaterConfig {
+        current_version: "0.0.4".into(),
+        latest_json_url: String::new(),
+        github_api_latest_url: String::new(),
+        updates_root: None,
+        install_target: InstallTargetKind::Unsupported {
+            reason: "test".into(),
+        },
+        platform_target: None,
+        allow_loopback_http: false,
+        manifest_keys: Vec::new(),
+    };
+    let (handle, mut rx) = UpdaterHandle::new(cfg);
+
+    // 1. WouldBlock returns None, releases busy slot, and emits nothing.
+    let would_block = handle.start_job_with_spawner(
+        UpdaterState::Checking { manual: true },
+        super::UpdaterErrorKind::SpawnCheckThread,
+        None,
+        true,
+        |_, _, _| unreachable!(),
+        |_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy")),
+    );
+    assert_eq!(would_block, None);
+    assert!(!handle.is_busy());
+    assert!(rx.try_recv().is_err());
+
+    // 2. Non-WouldBlock OS spawn error returns Some(job_id), releases busy slot, and emits
+    //    a matching StateChanged { job_id, state: Error { SpawnCheckThread, .. } } so callers
+    //    fencing on job_id never swallow the spawn failure.
+    let failed_job = handle
+        .start_job_with_spawner(
+            UpdaterState::Checking { manual: true },
+            super::UpdaterErrorKind::SpawnCheckThread,
+            None,
+            true,
+            |_, _, _| unreachable!(),
+            |_| Err(std::io::Error::other("os thread exhaustion")),
+        )
+        .expect("non-WouldBlock spawn failure must return assigned job_id");
+    assert!(!handle.is_busy());
+    let event = rx.try_recv().expect("spawn failure event emitted");
+    assert!(matches!(
+        event,
+        UpdaterEvent::StateChanged {
+            job_id,
+            state: UpdaterState::Error {
+                kind: super::UpdaterErrorKind::SpawnCheckThread,
+                ref message,
+                retry_info: None,
+                manual: true,
+            },
+        } if job_id == failed_job && message.contains("os thread exhaustion")
+    ));
+    assert!(rx.try_recv().is_err());
 }

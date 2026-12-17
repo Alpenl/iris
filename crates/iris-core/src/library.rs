@@ -79,27 +79,51 @@ pub fn media_extensions() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
+#[inline]
+fn kind_of_ext_bytes(ext: &[u8]) -> Option<Kind> {
+    let len = ext.len();
+    if !(2..=4).contains(&len) {
+        return None;
+    }
+    let mut lower = [0u8; 4];
+    for (dst, &b) in lower[..len].iter_mut().zip(ext) {
+        if !b.is_ascii() {
+            return None;
+        }
+        *dst = b.to_ascii_lowercase();
+    }
+    match &lower[..len] {
+        b"mp4" | b"m4v" | b"mkv" | b"mov" | b"webm" | b"avi" | b"ts" | b"m2ts" | b"flv"
+        | b"wmv" | b"mpg" | b"mpeg" => Some(Kind::Video),
+        b"jpg" | b"jpeg" | b"png" | b"apng" | b"webp" | b"gif" | b"heic" | b"heif" | b"avif"
+        | b"tif" | b"tiff" | b"bmp" | b"dng" | b"cr2" | b"nef" | b"arw" | b"jxl" => {
+            Some(Kind::Photo)
+        }
+        b"mp3" | b"flac" | b"wav" | b"m4a" | b"aac" | b"ogg" | b"opus" | b"alac" | b"aiff"
+        | b"wma" => Some(Kind::Audio),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn kind_of_name_bytes(name: &[u8]) -> Option<Kind> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    if dot == 0 {
+        return None;
+    }
+    kind_of_ext_bytes(&name[dot + 1..])
+}
+
 pub fn is_subtitle(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| SUBTITLE_EXT.iter().any(|k| e.eq_ignore_ascii_case(k)))
+        .is_some_and(|e| e.len() == 3 && SUBTITLE_EXT.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
 pub fn kind_of(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?;
-    if VIDEO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
-        Some(Kind::Video)
-    } else if PHOTO_EXT
-        .iter()
-        .chain(LOCAL_PREVIEW_EXT)
-        .any(|k| ext.eq_ignore_ascii_case(k))
-    {
-        Some(Kind::Photo)
-    } else if AUDIO_EXT.iter().any(|k| ext.eq_ignore_ascii_case(k)) {
-        Some(Kind::Audio)
-    } else {
-        None
-    }
+    kind_of_ext_bytes(ext.as_bytes())
 }
 
 /// Stream classification uses only the URL path. A playlist title, query
@@ -436,95 +460,342 @@ fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
     }
 }
 
-fn scan_dir_with_mode(dir: &Path, slow_share: bool) -> ScanResult {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return ScanResult::default();
+#[cfg(target_os = "macos")]
+fn join_dir_entry_path(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + name.len());
+    path.push(dir);
+    path.push(name);
+    path
+}
+
+/// Batched macOS local directory scan using `getattrlistbulk(2)` to fetch entry names,
+/// object types, mtime, and file sizes in ~64 KiB batches instead of one `lstat` syscall
+/// per file. Returns `None` on open/syscall failure or unsupported filesystems so the
+/// caller falls back transparently to `std::fs::read_dir`.
+#[cfg(target_os = "macos")]
+fn scan_dir_macos_bulk(dir: &Path) -> Option<ScanResult> {
+    use std::ffi::{CString, OsStr};
+    use std::io;
+    use std::mem::size_of;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    // `<sys/attr.h>` & `<sys/vnode.h>` constants not re-exported by `libc`.
+    const ATTR_CMN_ERROR: libc::attrgroup_t = 0x2000_0000;
+    const VREG: u32 = 1;
+    const VDIR: u32 = 2;
+    const VLNK: u32 = 5;
+    const BUF_U64S: usize = 64 * 1024 / size_of::<u64>();
+    const _: () = assert!(size_of::<libc::timespec>() == 16);
+    const _: () = assert!(size_of::<libc::off_t>() == 8);
+
+    #[inline]
+    fn read_u32(slice: &[u8], off: &mut usize) -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let bytes: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
+        *off = end;
+        Some(u32::from_ne_bytes(bytes))
+    }
+
+    #[inline]
+    fn read_i32(slice: &[u8], off: &mut usize) -> Option<i32> {
+        let end = off.checked_add(4)?;
+        let bytes: [u8; 4] = slice.get(*off..end)?.try_into().ok()?;
+        *off = end;
+        Some(i32::from_ne_bytes(bytes))
+    }
+
+    #[inline]
+    fn read_i64(slice: &[u8], off: &mut usize) -> Option<i64> {
+        let end = off.checked_add(8)?;
+        let bytes: [u8; 8] = slice.get(*off..end)?.try_into().ok()?;
+        *off = end;
+        Some(i64::from_ne_bytes(bytes))
+    }
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path string.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
     };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened directory descriptor owned exclusively by this scope.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut attrlist = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_ERROR
+            | libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_MODTIME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+
+    // 8-byte aligned 64 KiB buffer (`getattrlistbulk` aligns each entry record to 8 bytes).
+    let mut raw_words = vec![0u64; BUF_U64S];
+    let buf_len = raw_words.len() * size_of::<u64>();
     let mut entries = Vec::new();
     let mut subfolders = Vec::new();
-    let mut process = |item: std::fs::DirEntry, fast_skip_stat: bool| {
-        let os_name = item.file_name();
-        if is_hidden_name(&os_name) {
-            return;
-        }
-        let Ok(ft) = item.file_type() else {
-            return;
+
+    loop {
+        // SAFETY: `dir_fd` is a valid open directory fd, `attrlist` is initialized with
+        // `ATTR_BIT_MAP_COUNT`, and `raw_words` provides `buf_len` writable 8-byte-aligned bytes.
+        let count = unsafe {
+            libc::getattrlistbulk(
+                dir_fd.as_raw_fd(),
+                (&raw mut attrlist).cast(),
+                raw_words.as_mut_ptr().cast(),
+                buf_len,
+                0,
+            )
         };
-        if ft.is_dir() {
-            subfolders.push(FolderEntry {
-                path: item.path(),
-                name: os_name.to_string_lossy().into_owned(),
-            });
-        } else if ft.is_file() {
-            let Some(kind) = kind_of(Path::new(&os_name)) else {
-                return;
-            };
-            let (size, modified_secs) = if fast_skip_stat {
-                (0, 0)
+        if count < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if count == 0 {
+            break;
+        }
+
+        // SAFETY: `raw_words` is initialized for `buf_len` bytes and no mutable alias exists here.
+        let buf = unsafe { std::slice::from_raw_parts(raw_words.as_ptr().cast::<u8>(), buf_len) };
+        let mut entry_start = 0usize;
+        for _ in 0..count {
+            let mut header_off = entry_start;
+            let entry_len = read_u32(buf, &mut header_off)? as usize;
+            let entry_end = entry_start.checked_add(entry_len)?;
+            if entry_len < 4 + 20 || entry_end > buf.len() {
+                return None;
+            }
+            let entry = &buf[entry_start..entry_end];
+            entry_start = entry_end;
+
+            let mut off = 4usize;
+            // `ATTR_CMN_RETURNED_ATTRS` (`attribute_set_t`: 5 x u32) is always first.
+            let ret_common = read_u32(entry, &mut off)?;
+            let _ret_vol = read_u32(entry, &mut off)?;
+            let _ret_dir = read_u32(entry, &mut off)?;
+            let ret_file = read_u32(entry, &mut off)?;
+            let _ret_fork = read_u32(entry, &mut off)?;
+
+            // Per `getattrlistbulk(2)`, `ATTR_CMN_ERROR` immediately follows `ATTR_CMN_RETURNED_ATTRS`.
+            if ret_common & ATTR_CMN_ERROR != 0 {
+                let entry_err = read_u32(entry, &mut off)?;
+                if entry_err != 0 {
+                    continue;
+                }
+            }
+            if ret_common & libc::ATTR_CMN_NAME == 0 {
+                continue;
+            }
+            let name_ref_pos = off;
+            let name_offset = read_i32(entry, &mut off)?;
+            let name_len = read_u32(entry, &mut off)? as usize;
+            let name_start = name_ref_pos.checked_add_signed(name_offset as isize)?;
+            let name_end = name_start.checked_add(name_len)?;
+            let raw_name = entry.get(name_start..name_end)?;
+            let name_bytes = raw_name.split(|&b| b == 0).next().unwrap_or(raw_name);
+            if name_bytes.is_empty() || name_bytes[0] == b'.' {
+                continue;
+            }
+
+            // Remaining requested attributes follow in ascending bitmask order, each 4-byte aligned.
+            if ret_common & libc::ATTR_CMN_OBJTYPE == 0 {
+                return None;
+            }
+            let obj_type = read_u32(entry, &mut off)?;
+            let mod_secs = if ret_common & libc::ATTR_CMN_MODTIME != 0 {
+                let tv_sec = read_i64(entry, &mut off)?;
+                let _tv_nsec = read_i64(entry, &mut off)?;
+                Some(u64::try_from(tv_sec).unwrap_or(0))
             } else {
-                meta_size_and_mtime(item.metadata().ok())
+                None
             };
-            entries.push(Entry {
-                path: item.path(),
-                name: os_name.to_string_lossy().into_owned(),
-                kind,
-                size,
-                modified_secs,
-            });
-        } else if ft.is_symlink() {
-            if fast_skip_stat {
-                if let Some(kind) = kind_of(Path::new(&os_name)) {
-                    entries.push(Entry {
-                        path: item.path(),
+            let file_size = if ret_file & libc::ATTR_FILE_DATALENGTH != 0 {
+                let len = read_i64(entry, &mut off)?;
+                Some(u64::try_from(len).unwrap_or(0))
+            } else {
+                None
+            };
+
+            match obj_type {
+                VDIR => {
+                    let os_name = OsStr::from_bytes(name_bytes);
+                    subfolders.push(FolderEntry {
+                        path: join_dir_entry_path(dir, os_name),
                         name: os_name.to_string_lossy().into_owned(),
-                        kind,
-                        size: 0,
-                        modified_secs: 0,
                     });
                 }
-            } else if let Ok(meta) = item.metadata() {
-                if meta.is_dir() {
-                    subfolders.push(FolderEntry {
-                        path: item.path(),
-                        name: os_name.to_string_lossy().into_owned(),
-                    });
-                } else if meta.is_file()
-                    && let Some(kind) = kind_of(Path::new(&os_name))
-                {
-                    let (size, modified_secs) = meta_size_and_mtime(Some(meta));
+                VREG => {
+                    let Some(kind) = kind_of_name_bytes(name_bytes) else {
+                        continue;
+                    };
+                    let os_name = OsStr::from_bytes(name_bytes);
+                    let path = join_dir_entry_path(dir, os_name);
+                    let (size, modified_secs) = match (file_size, mod_secs) {
+                        (Some(size), Some(modified_secs)) => (size, modified_secs),
+                        _ => meta_size_and_mtime(std::fs::metadata(&path).ok()),
+                    };
                     entries.push(Entry {
-                        path: item.path(),
+                        path,
                         name: os_name.to_string_lossy().into_owned(),
                         kind,
                         size,
                         modified_secs,
                     });
                 }
+                VLNK => {
+                    let os_name = OsStr::from_bytes(name_bytes);
+                    let path = join_dir_entry_path(dir, os_name);
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.is_dir() {
+                            subfolders.push(FolderEntry {
+                                path,
+                                name: os_name.to_string_lossy().into_owned(),
+                            });
+                        } else if meta.is_file()
+                            && let Some(kind) = kind_of_name_bytes(name_bytes)
+                        {
+                            let (size, modified_secs) = meta_size_and_mtime(Some(meta));
+                            entries.push(Entry {
+                                path,
+                                name: os_name.to_string_lossy().into_owned(),
+                                kind,
+                                size,
+                                modified_secs,
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
-        }
-    };
-
-    if slow_share {
-        let items: Vec<std::fs::DirEntry> = read
-            .flatten()
-            .filter(|e| !is_hidden_name(&e.file_name()))
-            .collect();
-        let fast_skip_stat = items.len() > SLOW_SHARE_FAST_SCAN_THRESHOLD;
-        for item in items {
-            process(item, fast_skip_stat);
-        }
-    } else {
-        for item in read.flatten() {
-            process(item, false);
         }
     }
 
-    entries.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-    subfolders.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    entries.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    subfolders.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    Some(ScanResult {
+        entries,
+        subfolders,
+    })
+}
+
+fn scan_dir_read_dir(dir: &Path, slow_share: bool) -> ScanResult {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return ScanResult::default();
+    };
+    let mut entries = Vec::new();
+    let mut subfolders = Vec::new();
+    let mut process =
+        |item: std::fs::DirEntry, os_name: std::ffi::OsString, fast_skip_stat: bool| {
+            if is_hidden_name(&os_name) {
+                return;
+            }
+            let Ok(ft) = item.file_type() else {
+                return;
+            };
+            if ft.is_dir() {
+                subfolders.push(FolderEntry {
+                    path: item.path(),
+                    name: os_name.to_string_lossy().into_owned(),
+                });
+            } else if ft.is_file() {
+                let Some(kind) = kind_of(Path::new(&os_name)) else {
+                    return;
+                };
+                let (size, modified_secs) = if fast_skip_stat {
+                    (0, 0)
+                } else {
+                    meta_size_and_mtime(item.metadata().ok())
+                };
+                entries.push(Entry {
+                    path: item.path(),
+                    name: os_name.to_string_lossy().into_owned(),
+                    kind,
+                    size,
+                    modified_secs,
+                });
+            } else if ft.is_symlink() {
+                if fast_skip_stat {
+                    if let Some(kind) = kind_of(Path::new(&os_name)) {
+                        entries.push(Entry {
+                            path: item.path(),
+                            name: os_name.to_string_lossy().into_owned(),
+                            kind,
+                            size: 0,
+                            modified_secs: 0,
+                        });
+                    }
+                } else {
+                    let path = item.path();
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.is_dir() {
+                            subfolders.push(FolderEntry {
+                                path,
+                                name: os_name.to_string_lossy().into_owned(),
+                            });
+                        } else if meta.is_file()
+                            && let Some(kind) = kind_of(Path::new(&os_name))
+                        {
+                            let (size, modified_secs) = meta_size_and_mtime(Some(meta));
+                            entries.push(Entry {
+                                path,
+                                name: os_name.to_string_lossy().into_owned(),
+                                kind,
+                                size,
+                                modified_secs,
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+    if slow_share {
+        let items: Vec<(std::fs::DirEntry, std::ffi::OsString)> = read
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                (!is_hidden_name(&name)).then_some((e, name))
+            })
+            .collect();
+        let fast_skip_stat = items.len() > SLOW_SHARE_FAST_SCAN_THRESHOLD;
+        for (item, os_name) in items {
+            process(item, os_name, fast_skip_stat);
+        }
+    } else {
+        for item in read.flatten() {
+            let os_name = item.file_name();
+            process(item, os_name, false);
+        }
+    }
+
+    entries.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    subfolders.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
     ScanResult {
         entries,
         subfolders,
     }
+}
+
+fn scan_dir_with_mode(dir: &Path, slow_share: bool) -> ScanResult {
+    #[cfg(target_os = "macos")]
+    if !slow_share && let Some(res) = scan_dir_macos_bulk(dir) {
+        return res;
+    }
+    scan_dir_read_dir(dir, slow_share)
 }
 
 /// Scans `dir` for media files and subfolders, switching automatically to a zero-`stat`
@@ -777,5 +1048,176 @@ mod tests {
         assert_eq!(res.entries[1].name, "ep2.mp4");
         assert_eq!(res.entries[9].name, "ep10.mp4");
         assert_eq!(res.entries[0].size, 0);
+    }
+
+    #[test]
+    fn fast_kind_of_and_subtitle_match_canonical_extension_tables() {
+        let mixed_case = |ext: &str| -> String {
+            ext.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        for &ext in VIDEO_EXT {
+            for form in [ext.to_owned(), ext.to_ascii_uppercase(), mixed_case(ext)] {
+                assert_eq!(
+                    kind_of(Path::new(&format!("clip.{form}"))),
+                    Some(Kind::Video),
+                    "{form}"
+                );
+            }
+        }
+        for &ext in PHOTO_EXT.iter().chain(super::LOCAL_PREVIEW_EXT) {
+            for form in [ext.to_owned(), ext.to_ascii_uppercase(), mixed_case(ext)] {
+                assert_eq!(
+                    kind_of(Path::new(&format!("photo.{form}"))),
+                    Some(Kind::Photo),
+                    "{form}"
+                );
+            }
+        }
+        for &ext in AUDIO_EXT {
+            for form in [ext.to_owned(), ext.to_ascii_uppercase(), mixed_case(ext)] {
+                assert_eq!(
+                    kind_of(Path::new(&format!("song.{form}"))),
+                    Some(Kind::Audio),
+                    "{form}"
+                );
+            }
+        }
+        for &ext in super::SUBTITLE_EXT {
+            for form in [ext.to_owned(), ext.to_ascii_uppercase(), mixed_case(ext)] {
+                assert!(is_subtitle(Path::new(&format!("sub.{form}"))), "{form}");
+            }
+        }
+        for non_media in [
+            ".mp4",
+            "noext",
+            "trailing.",
+            "doc.txt",
+            "short.a",
+            "long.mpeg2",
+            "nonascii.äbc",
+            "archive.tar.gz",
+        ] {
+            assert_eq!(kind_of(Path::new(non_media)), None, "{non_media}");
+        }
+        assert_eq!(kind_of(Path::new("..mp4")), Some(Kind::Video));
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            for raw in [
+                b".mp4".as_slice(),
+                b"..mp4",
+                b"clip.MKV",
+                b"shot.HeIc",
+                b"track.FLAC",
+                b"doc.txt",
+                b"trailing.",
+                b"\xff.mp4",
+                b"bad.\xff",
+            ] {
+                assert_eq!(
+                    super::kind_of_name_bytes(raw),
+                    kind_of(Path::new(OsStr::from_bytes(raw))),
+                    "raw={raw:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_getattrlistbulk_matches_read_dir_across_edge_cases_and_multiple_batches() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = TestDir::new("macos-bulk-scan");
+        let dir = root.join("media");
+        let external = root.join("external");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(external.join("LinkedSubDir")).unwrap();
+        std::fs::create_dir_all(dir.join("SubB")).unwrap();
+        std::fs::create_dir_all(dir.join("SubA")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden_dir")).unwrap();
+
+        // Regular media files with distinct sizes and explicit mtimes (including UNIX_EPOCH).
+        let f_empty = dir.join("00_empty.mp4");
+        std::fs::write(&f_empty, b"").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f_empty)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+
+        let f_photo = dir.join("IMG_0010.HEIC");
+        std::fs::write(&f_photo, vec![0x5Au8; 4096]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f_photo)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_123))
+            .unwrap();
+
+        let f_unicode = dir.join("第2话.mkv");
+        std::fs::write(&f_unicode, b"mkv-payload-12345").unwrap();
+        std::fs::write(dir.join("第10话.mkv"), b"mkv-payload-10").unwrap();
+        std::fs::write(dir.join("track.FLAC"), b"flac-bytes").unwrap();
+        std::fs::write(dir.join("readme.txt"), b"ignored").unwrap();
+        std::fs::write(dir.join(".hidden.mp4"), b"hidden").unwrap();
+
+        // Symlinks: valid file, non-media file, directory, broken symlink, hidden symlink.
+        let ext_video = external.join("target.mp4");
+        std::fs::write(&ext_video, b"linked-video-content").unwrap();
+        let ext_doc = external.join("target.txt");
+        std::fs::write(&ext_doc, b"linked-doc").unwrap();
+        symlink(&ext_video, dir.join("link_video.mp4")).unwrap();
+        symlink(&ext_doc, dir.join("link_doc.txt")).unwrap();
+        symlink(external.join("LinkedSubDir"), dir.join("link_dir")).unwrap();
+        symlink(external.join("missing.mp4"), dir.join("broken.mp4")).unwrap();
+        symlink(&ext_video, dir.join(".hidden_link.mp4")).unwrap();
+
+        // Add 750 long-named files (~120 KiB total records) to span multiple 64 KiB bulk batches.
+        let long_prefix = "long_media_filename_prefix_to_cross_64kib_getattrlistbulk_buffer_";
+        for i in 0..750 {
+            let ext = if i % 3 == 0 {
+                "mp4"
+            } else if i % 3 == 1 {
+                "jpg"
+            } else {
+                "txt"
+            };
+            std::fs::write(dir.join(format!("{long_prefix}{i:04}.{ext}")), b"x").unwrap();
+        }
+
+        let bulk = super::scan_dir_macos_bulk(&dir).expect("getattrlistbulk succeeds on APFS");
+        let reference = super::scan_dir_read_dir(&dir, false);
+        assert_eq!(bulk.subfolders, reference.subfolders);
+        assert_eq!(bulk.entries, reference.entries);
+        assert_eq!(bulk.entries.len(), 500 + 6);
+        assert_eq!(bulk.subfolders.len(), 3);
+
+        // Scanning through a symlink to the directory matches as well.
+        let dir_link = root.join("media_link");
+        symlink(&dir, &dir_link).unwrap();
+        let link_bulk = super::scan_dir_macos_bulk(&dir_link).expect("bulk via dir symlink");
+        let link_ref = super::scan_dir_read_dir(&dir_link, false);
+        assert_eq!(link_bulk.subfolders, link_ref.subfolders);
+        assert_eq!(link_bulk.entries, link_ref.entries);
+
+        // Nonexistent directory falls back cleanly to empty ScanResult.
+        let missing = root.join("does-not-exist");
+        assert!(super::scan_dir_macos_bulk(&missing).is_none());
+        let empty = scan_dir_with_mode(&missing, false);
+        assert!(empty.entries.is_empty() && empty.subfolders.is_empty());
     }
 }

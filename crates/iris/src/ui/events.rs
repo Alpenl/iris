@@ -3,23 +3,96 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{BackgroundExecutor, Context, Task, Window};
 use iris_app::{
-    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
-    SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
+    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenBatchPlan,
+    OpenMediaBatchAction, SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
 };
+use iris_core::catalog::LocalDirectory;
 use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
 
 use super::WindowShell;
+use super::native_photo::{DecodeScope, Decoded, LaunchDecode, PhotoRequest};
 use super::views::should_repaint_playback;
 use super::window_manager::WindowManager;
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const LOCAL_LOAD_DELAY: Duration = Duration::from_millis(150);
+
+struct LocalOpen {
+    prepared: anyhow::Result<player::Prepared>,
+    decoded: Option<(DecodeScope, Decoded)>,
+}
+
+impl LocalOpen {
+    fn spawn(
+        path: PathBuf,
+        cached: Option<Arc<LocalDirectory>>,
+        request: Option<PhotoRequest>,
+        executor: &BackgroundExecutor,
+    ) -> Task<Self> {
+        executor.spawn(async move {
+            let prepared = player::prepare(&path, cached);
+            Self::decode(prepared, request).await
+        })
+    }
+
+    async fn decode(
+        prepared: anyhow::Result<player::Prepared>,
+        request: Option<PhotoRequest>,
+    ) -> Self {
+        let decoded = match (request, &prepared) {
+            (Some(req), Ok(item)) => {
+                let scope = req.scope.clone();
+                req.decode_open(item).await.map(|frame| (scope, frame))
+            }
+            _ => None,
+        };
+        Self { prepared, decoded }
+    }
+
+    // Clearing history can revoke an already completed decode before UI commit.
+    fn select(mut self) -> (anyhow::Result<player::Prepared>, Option<Decoded>) {
+        let frame = self.decoded.and_then(|(scope, result)| {
+            (scope.live()
+                && self
+                    .prepared
+                    .as_mut()
+                    .is_ok_and(|item| result.frame.select(item)))
+            .then_some(result)
+        });
+        (self.prepared, frame)
+    }
+}
+
+/// A new window has no directory or photo cache yet. Its first decode can
+/// run alongside session and window creation, before the shell exists.
+pub(crate) struct LaunchPaths {
+    plan: OpenBatchPlan,
+    opening: Option<(LaunchDecode, Task<LocalOpen>)>,
+}
+
+impl LaunchPaths {
+    pub(super) fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            plan: plan_open_paths(paths),
+            opening: None,
+        }
+    }
+
+    pub(super) fn start(&mut self, executor: &BackgroundExecutor) {
+        if let OpenMediaBatchAction::SinglePath(path) = &self.plan.media_action {
+            let (scope, request) = LaunchDecode::begin();
+            let task = LocalOpen::spawn(path.clone(), None, Some(request), executor);
+            self.opening = Some((scope, task));
+        }
+    }
+}
 
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
@@ -71,6 +144,9 @@ impl WindowShell {
         }
 
         self.sleep_preventer.set_active(report.sleep_prevent_active);
+        if report.became_actively_playing {
+            WindowManager::defer_claim_active_playback(self.window_id, cx);
+        }
         if self.catalog().last_save().elapsed() >= SAVE_EVERY {
             self.save_progress_periodic(cx);
         }
@@ -273,14 +349,20 @@ impl WindowShell {
         self.chrome.scrub.seek_preview_ratio = None;
         self.chrome.scrub.seek_preview_timeout = None;
         self.chrome.scrub.timeline_hover = false;
+        self.pending_subtitle_transfer = None;
+        self.pending_automation_conflict = None;
+        let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();
         self.sync_photo_load_ui(cx);
+        let wid = self.window_id;
+        if self.app.should_claim_playback_after_open() {
+            WindowManager::defer_claim_active_playback(wid, cx);
+        }
         self.sync_now_playing(true, cx);
         self.announce_plugin_media_if_loaded(cx);
-        let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::broadcast_store_sync(wid, cx);
             WindowManager::maybe_flush_deferred_github_updates(cx);
@@ -365,6 +447,9 @@ impl WindowShell {
                 }
                 self.active_mut().image = previous.unwrap_or_default();
                 self.on_media_opened_ui(cx);
+                if self.playback_view().current().is_some() {
+                    self.reveal_local_workbench_media(cx);
+                }
                 if previous.is_some() && self.playback_view().native_photo_rotation().is_none() {
                     self.apply_image_view(cx);
                 }
@@ -425,16 +510,29 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.settings().privacy_mode && !paths.is_empty() {
+        self.open_launch_paths(LaunchPaths::new(paths), window, cx);
+    }
+
+    pub(super) fn open_launch_paths(
+        &mut self,
+        paths: LaunchPaths,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let LaunchPaths { plan, opening } = paths;
+        if self.settings().privacy_mode
+            && (plan.package_to_review.is_some() || !plan.subtitles.is_empty())
+        {
             platform::clear_os_recent_documents();
         }
-        let plan = plan_open_paths(paths);
         if let Some(package) = plan.package_to_review {
             self.review_plugin_path(package, window, cx);
         }
         match plan.media_action {
             OpenMediaBatchAction::None => {}
-            OpenMediaBatchAction::SinglePath(path) => self.open_path(&path, cx),
+            OpenMediaBatchAction::SinglePath(path) => {
+                self.start_local_open(&path, LocalOpenIntent::Select, opening, cx)
+            }
             OpenMediaBatchAction::MultiQueue(paths) => self.open_multi_queue(paths, cx),
         }
         let pending = self.media_load_pending();
@@ -514,17 +612,23 @@ impl WindowShell {
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.start_local_open(path, LocalOpenIntent::Select, cx);
+        self.start_local_open(path, LocalOpenIntent::Select, None, cx);
     }
 
     /// Switch the active photo to mpv if the GPU surface rejected its native plane.
     pub(super) fn fallback_photo_to_mpv(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.playback_view().current().map(Path::to_owned) {
-            self.start_local_open(&path, LocalOpenIntent::PhotoFallback, cx);
+            self.start_local_open(&path, LocalOpenIntent::PhotoFallback, None, cx);
         }
     }
 
-    fn start_local_open(&mut self, path: &Path, intent: LocalOpenIntent, cx: &mut Context<Self>) {
+    fn start_local_open(
+        &mut self,
+        path: &Path,
+        intent: LocalOpenIntent,
+        opening: Option<(LaunchDecode, Task<LocalOpen>)>,
+        cx: &mut Context<Self>,
+    ) {
         self.end_photo_peek(None, cx);
         let selecting = intent == LocalOpenIntent::Select;
         let coalesce = selecting && self.playback().should_coalesce_photo_open(path);
@@ -541,6 +645,10 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(Some(path.to_path_buf()));
+        let opening = opening.map(|(scope, task)| {
+            scope.attach(&mut self.photos);
+            task
+        });
         if coalesce {
             self.ensure_filmstrip_thumbnails(cx);
             self.notify_ui(cx);
@@ -554,43 +662,25 @@ impl WindowShell {
                     .timer(Duration::from_millis(32))
                     .await;
             }
-            // Check before taking the directory snapshot or probing the file.
-            // Commit checks again in case navigation continued during prepare.
-            let Ok(Some((path, cached, request))) = this.update(cx, |this, cx| {
+            // Check before scanning or reusing the job started for this window.
+            let Ok(Some(job)) = this.update(cx, |this, cx| {
                 let path = this.playback().pending_path_for(generation)?;
                 this.schedule_loading_indicator(generation, cx);
-                Some((
-                    path.to_owned(),
-                    this.catalog().cached_parent_scan(path),
-                    (selecting && this.active().video.borrow().is_some())
-                        .then(|| this.photos.request(path)),
-                ))
+                Some(opening.unwrap_or_else(|| {
+                    let cached = this.catalog().cached_parent_scan(path);
+                    let request = (selecting && this.active().video.borrow().is_some())
+                        .then(|| this.photos.request(path));
+                    LocalOpen::spawn(path.to_owned(), cached, request, cx.background_executor())
+                }))
             }) else {
                 return;
             };
-            let decode_scope = request.as_ref().map(|req| req.scope.clone());
-            let (mut prepared, decoded) = cx
-                .background_executor()
-                .spawn(async move {
-                    let prepared = player::prepare(&path, cached);
-                    let decoded = match (request, &prepared) {
-                        (Some(req), Ok(item)) => req.decode_open(item).await,
-                        _ => None,
-                    };
-                    (prepared, decoded)
-                })
-                .await;
+            let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 if this.playback().pending_path_for(generation).is_none() {
                     return;
                 }
-                let decoded = decoded
-                    .filter(|_| decode_scope.as_ref().is_some_and(|scope| scope.live()))
-                    .filter(|result| {
-                        prepared
-                            .as_mut()
-                            .is_ok_and(|item| result.frame.select(item))
-                    });
+                let (prepared, decoded) = result.select();
                 let view = prepared
                     .as_ref()
                     .ok()
@@ -650,27 +740,15 @@ impl WindowShell {
             .first()
             .filter(|_| self.active().video.borrow().is_some())
             .map(|path| self.photos.request(path));
-        let scope = request.as_ref().map(|req| req.scope.clone());
-        let task = cx.background_executor().spawn(async move {
-            let prepared = player::prepare_queue(paths);
-            let decoded = match (request, prepared.as_ref()) {
-                (Some(req), Ok(item)) => req.decode_open(item).await,
-                _ => None,
-            };
-            (prepared, decoded)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { LocalOpen::decode(player::prepare_queue(paths), request).await });
         self.schedule_loading_indicator(generation, cx);
 
         cx.spawn(async move |this, cx| {
-            let (mut prepared, decoded) = task.await;
+            let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                let decoded = decoded
-                    .filter(|_| scope.as_ref().is_some_and(|scope| scope.live()))
-                    .filter(|result| {
-                        prepared
-                            .as_mut()
-                            .is_ok_and(|item| result.frame.select(item))
-                    });
+                let (prepared, decoded) = result.select();
                 let commit =
                     this.app
                         .commit_prepared_batch_open(generation, prepared, Instant::now());

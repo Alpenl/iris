@@ -19,23 +19,36 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use futures::StreamExt;
-use gpui::{App, Application};
+use gpui::{App, CursorHideMode, QuitMode};
+use iris_api::workbench_view::{DerivedWorkbenchScope, ViewAction};
 use iris_app::StartupWorkbench;
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
+use iris_core::safe_mode::{
+    LaunchMode, SafeModeReason, StartupDecision, StartupHealthStore, current_unix_ms,
+    resolve_launch_mode,
+};
 use iris_core::{logging, media_uri::MediaUri};
+use iris_plugin_host::ArchiveCheckReport;
 
 fn cli_help(locale: UiLocale) -> &'static str {
     locale.pick(
-        "Iris 照片 / 视频播放器\n用法：iris [--] [本地文件或文件夹…]\n  --version  显示版本\n  --help     显示本说明\n  --check-plugin-runtime  校验内嵌 Wasm 运行时",
-        "Iris Photo / Video Player\nUsage: iris [--] [local files or folders...]\n  --version               Show version\n  --help                  Show this help message\n  --check-plugin-runtime  Verify embedded Wasm runtime",
+        "Iris 照片 / 视频播放器\n用法：iris [--safe-mode] [--] [本地文件或文件夹…]\n  --safe-mode                    以安全模式启动（跳过全部插件与工作台）\n  --version                      显示版本\n  --help                         显示本说明\n  --check-plugin-runtime         校验内嵌 Wasm 运行时\n  --check-plugin-archive <路径>  离线校验 .irisplugin 插件包并输出 JSON",
+        "Iris Photo / Video Player\nUsage: iris [--safe-mode] [--] [local files or folders...]\n  --safe-mode                     Launch in Safe Mode (skip all plugins and workbenches)\n  --version                       Show version\n  --help                          Show this help message\n  --check-plugin-runtime          Verify embedded Wasm runtime\n  --check-plugin-archive <path>   Validate a .irisplugin archive offline and print JSON",
     )
 }
 
 enum Invocation {
-    Open(Vec<PathBuf>),
+    Open {
+        paths: Vec<PathBuf>,
+        safe_mode: bool,
+    },
     Help,
     Version,
     CheckPluginRuntime,
+    CheckPluginArchive {
+        path: PathBuf,
+        allow_official: bool,
+    },
 }
 
 fn parse_args(
@@ -59,8 +72,58 @@ fn parse_args(
             Ok(Invocation::CheckPluginRuntime)
         };
     }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "--check-plugin-archive")
+    {
+        args.next();
+        let mut allow_official = false;
+        let mut archive_path: Option<PathBuf> = None;
+        for arg in args {
+            if arg == "--allow-official" && !allow_official {
+                allow_official = true;
+            } else if archive_path.is_none() {
+                if arg.is_empty() {
+                    return Err(locale
+                        .pick(
+                            "--check-plugin-archive 插件包路径不能为空",
+                            "--check-plugin-archive path cannot be empty",
+                        )
+                        .into());
+                }
+                if arg.to_str().is_some_and(|s| s.starts_with('-')) {
+                    return Err(locale
+                        .pick(
+                            "--check-plugin-archive 必须单独使用",
+                            "--check-plugin-archive must be used with a single archive path",
+                        )
+                        .into());
+                }
+                archive_path = Some(PathBuf::from(arg));
+            } else {
+                return Err(locale
+                    .pick(
+                        "--check-plugin-archive 必须单独使用",
+                        "--check-plugin-archive must be used with a single archive path",
+                    )
+                    .into());
+            }
+        }
+        let Some(path) = archive_path else {
+            return Err(locale
+                .pick(
+                    "--check-plugin-archive 需要指定插件包路径",
+                    "--check-plugin-archive requires an archive path",
+                )
+                .into());
+        };
+        return Ok(Invocation::CheckPluginArchive {
+            path,
+            allow_official,
+        });
+    }
     if let Some("--help" | "--version") = args.peek().and_then(|arg| arg.to_str()) {
-        let help = args.next().unwrap() == "--help";
+        let help = args.next().is_some_and(|arg| arg == "--help");
         return if args.peek().is_some() {
             Err(locale
                 .pick(
@@ -76,10 +139,15 @@ fn parse_args(
     }
 
     let mut literal = false;
+    let mut safe_mode = false;
     let mut paths = Vec::new();
     for arg in args {
         if !literal && arg == "--" {
             literal = true;
+            continue;
+        }
+        if !literal && arg == "--safe-mode" {
+            safe_mode = true;
             continue;
         }
         if arg.is_empty() {
@@ -106,7 +174,134 @@ fn parse_args(
         };
         paths.push(path);
     }
-    Ok(Invocation::Open(paths))
+    Ok(Invocation::Open { paths, safe_mode })
+}
+
+fn push_json_str(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_opt_str(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => push_json_str(out, text),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_str_list<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>) {
+    out.push('[');
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
+}
+
+const fn view_action_wire_name(action: ViewAction) -> &'static str {
+    match action {
+        ViewAction::SeekAbsolute => "seek_absolute",
+        ViewAction::TogglePlayback => "toggle_playback",
+        ViewAction::ToggleFullscreen => "toggle_fullscreen",
+        ViewAction::OpenAuxiliary => "open_auxiliary",
+        ViewAction::BrowseSource => "browse_source",
+        ViewAction::OpenEntry => "open_entry",
+        ViewAction::PlayEntry => "play_entry",
+        ViewAction::EntryActions => "entry_actions",
+        ViewAction::ChooseSubtitle => "choose_subtitle",
+        ViewAction::TranslateTrack => "translate_track",
+        ViewAction::NavigateBack => "navigate_back",
+        ViewAction::NavigateTo => "navigate_to",
+    }
+}
+
+fn push_derived_scope_json(out: &mut String, scope: &DerivedWorkbenchScope) {
+    use std::fmt::Write as _;
+
+    out.push_str("{\"bindings\":");
+    push_json_str_list(out, scope.bindings.iter().map(|b| b.as_str()));
+    out.push_str(",\"actions\":");
+    push_json_str_list(out, scope.actions.iter().map(|a| view_action_wire_name(*a)));
+    out.push_str(",\"auxiliary_targets\":");
+    push_json_str_list(out, scope.auxiliary_targets.iter().map(String::as_str));
+    out.push_str(",\"region_ids\":");
+    push_json_str_list(out, scope.region_ids.iter().map(String::as_str));
+    out.push_str(",\"slot_accepts\":");
+    push_json_str_list(out, scope.slot_accepts.iter().map(String::as_str));
+    let _ = write!(
+        out,
+        ",\"has_viewport\":{},\"node_count\":{}}}",
+        scope.has_viewport, scope.node_count
+    );
+}
+
+fn format_archive_check_report_json(report: &ArchiveCheckReport) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"ok\":");
+    out.push_str(if report.valid { "true" } else { "false" });
+    out.push_str(",\"api_version\":");
+    push_json_str(&mut out, iris_api::PLUGIN_API_VERSION);
+    out.push_str(",\"plugin_id\":");
+    push_json_opt_str(&mut out, report.plugin_id.as_deref());
+    out.push_str(",\"version\":");
+    push_json_opt_str(&mut out, report.version.as_deref());
+    out.push_str(",\"content_digest\":");
+    let digest_hex = report
+        .content_digest
+        .as_ref()
+        .map(assets::format_digest_hex);
+    push_json_opt_str(&mut out, digest_hex.as_deref());
+    if report.valid {
+        out.push_str(",\"derived_scope\":");
+        match report.derived_scope.as_ref() {
+            Some(scope) => push_derived_scope_json(&mut out, scope),
+            None => out.push_str("null"),
+        }
+    } else {
+        out.push_str(",\"error_code\":");
+        let code_str = report.error_code.map(|code| format!("{code:?}"));
+        push_json_opt_str(&mut out, code_str.as_deref());
+        out.push_str(",\"diagnostics\":[");
+        for (idx, diag) in report.diagnostics.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &diag.file);
+            out.push_str(",\"path\":");
+            push_json_str(&mut out, &diag.path);
+            out.push_str(",\"field\":");
+            push_json_str(&mut out, &diag.path);
+            out.push_str(",\"code\":");
+            push_json_str(&mut out, diag.code);
+            out.push_str(",\"message\":");
+            push_json_str(&mut out, &diag.message);
+            out.push_str(",\"reason\":");
+            push_json_str(&mut out, &diag.message);
+            out.push_str(",\"hint\":\"\"}");
+        }
+        out.push(']');
+    }
+    out.push('}');
+    out
 }
 
 fn print_cli_line(line: std::fmt::Arguments<'_>) -> ExitCode {
@@ -125,8 +320,8 @@ fn print_cli_line(line: std::fmt::Arguments<'_>) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli_locale = resolve_locale(AppLocale::System, platform::system_locale_tag().as_deref());
-    let initial = match parse_args(std::env::args_os().skip(1), cli_locale) {
-        Ok(Invocation::Open(paths)) => paths,
+    let (initial, cli_safe_mode) = match parse_args(std::env::args_os().skip(1), cli_locale) {
+        Ok(Invocation::Open { paths, safe_mode }) => (paths, safe_mode),
         Ok(Invocation::Help) => return print_cli_line(format_args!("{}", cli_help(cli_locale))),
         Ok(Invocation::Version) => {
             return print_cli_line(format_args!("Iris {}", env!("CARGO_PKG_VERSION")));
@@ -143,6 +338,19 @@ fn main() -> ExitCode {
                     let _ = writeln!(io::stderr(), "Iris: {prefix}: {error:?}");
                     ExitCode::FAILURE
                 }
+            };
+        }
+        Ok(Invocation::CheckPluginArchive {
+            path,
+            allow_official,
+        }) => {
+            let report = iris_plugin_host::check_archive_path_with_options(&path, allow_official);
+            let json = format_archive_check_report_json(&report);
+            let printed = print_cli_line(format_args!("{json}"));
+            return if report.valid {
+                printed
+            } else {
+                ExitCode::FAILURE
             };
         }
         Err(message) => {
@@ -169,7 +377,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    run(initial, cli_locale)
+    run(initial, cli_safe_mode, cli_locale)
 }
 
 #[cfg(target_os = "windows")]
@@ -195,7 +403,7 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
-fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
+fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
     #[cfg(target_os = "windows")]
@@ -203,13 +411,23 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
     unsafe {
         std::env::remove_var("GPUI_DISABLE_DIRECT_COMPOSITION")
     };
+
+    // Resolve explicit Safe Mode strictly BEFORE file forwarding, StartupHealthStore,
+    // preset restoration, or PluginHost creation.
+    let explicit_safe_mode =
+        resolve_launch_mode(cli_safe_mode, platform::is_safe_mode_shift_held());
+
     #[cfg(target_os = "windows")]
     let (_instance, mut instance_rx) = {
         let (tx, rx) = futures::channel::mpsc::channel::<instance::OpenRequest>(0);
-        match instance::claim(&initial, tx) {
-            instance::Claim::Primary(guard) => (guard, rx),
-            instance::Claim::Forwarded => return ExitCode::SUCCESS,
-            instance::Claim::Rejected => {
+        match instance::claim_with_mode(&initial, tx, explicit_safe_mode.is_some()) {
+            instance::InstanceOutcome::Primary(guard) => (guard, rx),
+            instance::InstanceOutcome::Forwarded => return ExitCode::SUCCESS,
+            instance::InstanceOutcome::SafeModeConflict => {
+                platform::show_safe_mode_instance_conflict(cli_locale);
+                return ExitCode::SUCCESS;
+            }
+            instance::InstanceOutcome::Rejected => {
                 attach_parent_console(true);
                 let msg = cli_locale.pick(
                     "无法将打开请求交给正在运行的实例",
@@ -220,10 +438,74 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             }
         }
     };
+
+    // LaunchServices, the Windows forwarding endpoint and the CLI can all open the
+    // same profile. Every non-forwarded launch needs exclusive access before it
+    // reads startup health or restores settings, regardless of its launch mode.
+    let _instance_lock = match instance::acquire_primary_instance_lock() {
+        instance::InstanceLockOutcome::Acquired(guard) => guard,
+        instance::InstanceLockOutcome::AlreadyRunning if explicit_safe_mode.is_some() => {
+            platform::show_safe_mode_instance_conflict(cli_locale);
+            return ExitCode::SUCCESS;
+        }
+        failure => {
+            let message = match failure {
+                instance::InstanceLockOutcome::AlreadyRunning => cli_locale.pick(
+                    "已有 Iris 实例正在使用此配置，请退出后重试。",
+                    "Another Iris instance is using this profile. Quit it before trying again.",
+                ),
+                _ => cli_locale.pick(
+                    "无法锁定 Iris 配置目录，请检查目录权限后重试。",
+                    "Unable to lock the Iris profile. Check the directory permissions and try again.",
+                ),
+            };
+            attach_parent_console(true);
+            let _ = writeln!(io::stderr(), "Iris: {message}");
+            platform::show_profile_error(message);
+            return ExitCode::FAILURE;
+        }
+    };
+
     logging::init();
+
+    let (launch_mode, startup_health) = if let Some(reason) = explicit_safe_mode {
+        let mut health = StartupHealthStore::open_default();
+        health.record_safe_mode_entered();
+        (LaunchMode::SafeMode(reason), None)
+    } else {
+        let mut health = StartupHealthStore::open_default();
+        let pid = std::process::id();
+        let now_ms = current_unix_ms();
+        match health.begin_normal_launch(pid, now_ms) {
+            StartupDecision::ProceedNormal => (LaunchMode::Normal, Some(health)),
+            StartupDecision::PromptSafeMode {
+                consecutive_failures,
+            } => match platform::prompt_safe_mode_choice(consecutive_failures, cli_locale) {
+                platform::SafeModePromptChoice::SafeMode => {
+                    #[cfg(target_os = "windows")]
+                    instance::stop_windows_ipc_listener();
+                    health.record_safe_mode_entered();
+                    (LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt), None)
+                }
+                platform::SafeModePromptChoice::NormalRetry => {
+                    health.begin_normal_retry_after_prompt(pid, now_ms);
+                    (LaunchMode::Normal, Some(health))
+                }
+                platform::SafeModePromptChoice::Quit => {
+                    health.cancel_pending_launch();
+                    logging::shutdown();
+                    return ExitCode::SUCCESS;
+                }
+            },
+        }
+    };
+
     let startup = match StartupWorkbench::load() {
         Ok(startup) => startup,
         Err(e) => {
+            if let Some(mut health) = startup_health {
+                health.cancel_pending_launch();
+            }
             // A partially restored profile is unsafe even for key bindings,
             // plugins, automatic updates and the OS recent-document policy.
             log::error!("profile unavailable before startup: {:?}", e.kind());
@@ -240,7 +522,14 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
     };
     // Native file URLs delivered by the application backend (e.g. Finder).
     let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
-    let app = Application::new().with_assets(assets::Assets);
+    let app = platform::application()
+        .with_assets(assets::Assets)
+        // WindowManager includes queued GPUI opens when deciding whether this was the last window.
+        .with_quit_mode(QuitMode::Explicit);
+    // Start the session and first file together, after locking and restoring the
+    // profile. Both can overlap GPUI startup, plugin discovery and window creation.
+    let (first_session, first_action) =
+        ui::WindowLaunchAction::paths(initial).start(&app.background_executor());
     app.on_open_urls(move |urls| {
         let paths: Vec<_> = urls
             .iter()
@@ -254,6 +543,10 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
         ui::WindowManager::activate_or_reopen(cx);
     });
     app.run(move |cx: &mut App| {
+        // Prevent GPUI 0.3.0's default `OnTypingAndAction` from hiding the mouse
+        // cursor on playback shortcuts (Space, arrows, etc.); Iris manages
+        // fullscreen idle cursor hiding explicitly.
+        cx.set_cursor_hide_mode(CursorHideMode::Never);
         if let Err(e) = cx.text_system().add_fonts(vec![
             Cow::Borrowed(include_bytes!(
                 "../../../Resources/Fonts/SpaceGrotesk-VariableFont_wght.ttf"
@@ -282,11 +575,14 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             ui::WindowManager::spawn_new_empty_window(None, cx);
         });
 
-        let initial_tokens = theme::ThemeTokens::resolve_scaled(
-            &startup.settings().theme_id,
-            None,
-            startup.settings().ui_size,
-        );
+        let initial_theme_id =
+            if launch_mode.is_safe_mode() && startup.settings().theme_id.starts_with("plugin:") {
+                "graphite"
+            } else {
+                startup.settings().theme_id.as_str()
+            };
+        let initial_tokens =
+            theme::ThemeTokens::resolve_scaled(initial_theme_id, None, startup.settings().ui_size);
         cx.set_global(initial_tokens);
         cx.set_global(theme::ThemeFonts::resolve(
             &startup.settings().ui_font,
@@ -294,36 +590,6 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             None,
         ));
 
-        if let Err(e) = ui::WindowManager::bootstrap(startup, initial, cx) {
-            log::error!("opening initial window: {e:#}");
-            cx.quit();
-            return;
-        }
-        cx.spawn(async move |cx| {
-            while let Some(paths) = open_rx.next().await {
-                if cx
-                    .update(|cx| ui::WindowManager::route_external_open(paths, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        #[cfg(target_os = "windows")]
-        cx.spawn(async move |cx| {
-            while let Some(request) = instance_rx.next().await {
-                let forwarded = cx.update(|cx| {
-                    if request.ack.send(()).is_ok() {
-                        ui::WindowManager::route_external_open(request.paths, cx);
-                    }
-                });
-                if forwarded.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         cx.on_app_quit(|cx| {
             ui::WindowManager::shutdown_all_for_quit(cx);
             // AppKit may terminate without returning from Application::run.
@@ -331,16 +597,290 @@ fn run(initial: Vec<PathBuf>, cli_locale: UiLocale) -> ExitCode {
             async {}
         })
         .detach();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+
+        let initial_window = ui::WindowManager::bootstrap(
+            startup,
+            first_action,
+            launch_mode,
+            startup_health,
+            first_session,
+            cx,
+        );
+        cx.spawn(async move |cx| {
+            if let Err(e) = initial_window.await {
+                log::error!("opening initial window: {e:#}");
+                cx.update(|cx| cx.quit());
+                return;
             }
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    while let Some(paths) = open_rx.next().await {
+                        cx.update(|cx| ui::WindowManager::route_external_open(paths, cx))
+                            .await;
+                    }
+                })
+                .detach();
+                #[cfg(target_os = "windows")]
+                if !launch_mode.is_safe_mode() {
+                    cx.spawn(async move |cx| {
+                        while let Some(request) = instance_rx.next().await {
+                            handle_forwarded_open(request.ack, request.deadline, || {
+                                cx.update(|cx| {
+                                    ui::WindowManager::route_external_open(request.paths, cx)
+                                })
+                            })
+                            .await;
+                        }
+                    })
+                    .detach();
+                }
+            });
         })
         .detach();
         cx.activate(true);
     });
     logging::shutdown();
     ExitCode::SUCCESS
+}
+
+/// The primary may still be opening its first window when the pipe times
+/// out. Routing has immediate side effects, so defer even creating the task.
+#[cfg(any(target_os = "windows", test))]
+async fn handle_forwarded_open<F: std::future::Future<Output = bool>>(
+    ack: futures::channel::oneshot::Sender<()>,
+    deadline: std::time::Instant,
+    route: impl FnOnce() -> F,
+) -> bool {
+    if ack.is_canceled() || std::time::Instant::now() >= deadline {
+        return false;
+    }
+    route().await && ack.send(()).is_ok()
+}
+
+/// Runs `f` with a minimal headless `gpui::App` on any test worker thread (no AppKit main-thread
+/// or Win32 OLE/WindowServer dependency) so unit tests can exercise `KeyBinding::load` and
+/// `cx.platform_info()` without enabling `gpui/test-support`.
+#[cfg(test)]
+pub(crate) fn with_test_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::channel::oneshot;
+    use gpui::{
+        Action, ActivityGuard, AnyWindowHandle, Application, BackgroundExecutor, ClipboardItem,
+        CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Menu, MenuItem, NoopTextSystem,
+        OperatingSystem, PathPromptOptions, Platform, PlatformDispatcher, PlatformDisplay,
+        PlatformInfo, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget,
+        PlatformTextSystem, PlatformWindow, Priority, RunnableVariant, Task, ThermalState,
+        WindowAppearance, WindowParams,
+    };
+
+    struct NoopDispatcher;
+
+    impl PlatformDispatcher for NoopDispatcher {
+        fn is_main_thread(&self) -> bool {
+            true
+        }
+
+        fn dispatch(&self, _: RunnableVariant, _: Priority) {}
+        fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {}
+        fn dispatch_after(&self, _: Duration, _: RunnableVariant) {}
+        fn spawn_realtime(&self, _: Box<dyn FnOnce() + Send>) {}
+    }
+
+    struct NoopKeyboardLayout;
+
+    impl PlatformKeyboardLayout for NoopKeyboardLayout {
+        fn id(&self) -> &str {
+            "iris.test"
+        }
+
+        fn name(&self) -> &str {
+            "iris.test"
+        }
+    }
+
+    struct TestStubPlatform;
+
+    impl Platform for TestStubPlatform {
+        fn platform_info(&self) -> PlatformInfo {
+            PlatformInfo {
+                os: if cfg!(target_os = "macos") {
+                    OperatingSystem::Mac
+                } else if cfg!(target_os = "windows") {
+                    OperatingSystem::Windows
+                } else {
+                    OperatingSystem::Linux
+                },
+                target: PlatformTarget::Native,
+            }
+        }
+
+        fn background_executor(&self) -> BackgroundExecutor {
+            BackgroundExecutor::new(Arc::new(NoopDispatcher))
+        }
+
+        fn foreground_executor(&self) -> ForegroundExecutor {
+            ForegroundExecutor::new(Arc::new(NoopDispatcher))
+        }
+
+        fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
+            Arc::new(NoopTextSystem::new())
+        }
+
+        fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+            on_finish_launching();
+        }
+
+        fn quit(&self) {}
+        fn restart(&self, _: Option<PathBuf>, _: Vec<OsString>) {}
+        fn activate(&self, _: bool) {}
+        fn hide(&self) {}
+        fn hide_other_apps(&self) {}
+        fn unhide_other_apps(&self) {}
+
+        fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
+            Vec::new()
+        }
+
+        fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
+            None
+        }
+
+        fn on_displays_changed(&self, _: Box<dyn FnMut()>) {}
+
+        fn active_window(&self) -> Option<AnyWindowHandle> {
+            None
+        }
+
+        fn open_window(
+            &self,
+            _: AnyWindowHandle,
+            _: WindowParams,
+        ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+            anyhow::bail!("test stub platform does not open windows")
+        }
+
+        fn window_appearance(&self) -> WindowAppearance {
+            WindowAppearance::Dark
+        }
+
+        fn open_url(&self, _: &str) {}
+        fn on_open_urls(&self, _: Box<dyn FnMut(Vec<String>)>) {}
+
+        fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt_for_paths(
+            &self,
+            _: PathPromptOptions,
+        ) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+            oneshot::channel().1
+        }
+
+        fn prompt_for_new_path(
+            &self,
+            _: &Path,
+            _: Option<&str>,
+        ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+            oneshot::channel().1
+        }
+
+        fn can_select_mixed_files_and_dirs(&self) -> bool {
+            false
+        }
+
+        fn reveal_path(&self, _: &Path) {}
+        fn open_with_system(&self, _: &Path) {}
+        fn on_quit(&self, _: Box<dyn FnMut() -> bool>) {}
+        fn on_reopen(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_sleep(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_wake(&self, _: Box<dyn FnMut()>) {}
+        fn set_menus(&self, _: Vec<Menu>, _: &gpui::Keymap) {}
+        fn set_dock_menu(&self, _: Vec<MenuItem>, _: &gpui::Keymap) {}
+        fn on_app_menu_action(&self, _: Box<dyn FnMut(&dyn Action)>) {}
+        fn on_will_open_app_menu(&self, _: Box<dyn FnMut()>) {}
+        fn on_validate_app_menu_command(&self, _: Box<dyn FnMut(&dyn Action) -> bool>) {}
+
+        fn thermal_state(&self) -> ThermalState {
+            ThermalState::Nominal
+        }
+
+        fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
+
+        fn prevent_idle_sleep(&self, _: &str) -> Task<anyhow::Result<ActivityGuard>> {
+            Task::ready(Ok(ActivityGuard::noop()))
+        }
+
+        fn app_path(&self) -> anyhow::Result<PathBuf> {
+            anyhow::bail!("test stub platform has no app path")
+        }
+
+        fn path_for_auxiliary_executable(&self, _: &str) -> anyhow::Result<PathBuf> {
+            anyhow::bail!("test stub platform has no auxiliary executable")
+        }
+
+        fn set_cursor_style(&self, _: CursorStyle) {}
+        fn hide_cursor_until_mouse_moves(&self) {}
+
+        fn is_cursor_visible(&self) -> bool {
+            true
+        }
+
+        fn should_auto_hide_scrollbars(&self) -> bool {
+            false
+        }
+
+        fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        fn write_to_clipboard(&self, _: ClipboardItem) {}
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn read_from_primary(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn write_to_primary(&self, _: ClipboardItem) {}
+
+        #[cfg(target_os = "macos")]
+        fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+            None
+        }
+
+        #[cfg(target_os = "macos")]
+        fn write_to_find_pasteboard(&self, _: ClipboardItem) {}
+
+        fn write_credentials(&self, _: &str, _: &str, _: &[u8]) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn read_credentials(&self, _: &str) -> Task<anyhow::Result<Option<(String, Vec<u8>)>>> {
+            Task::ready(Ok(None))
+        }
+
+        fn delete_credentials(&self, _: &str) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+            Box::new(NoopKeyboardLayout)
+        }
+
+        fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+            Rc::new(DummyKeyboardMapper)
+        }
+
+        fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+    }
+
+    let handle = Application::with_platform(Rc::new(TestStubPlatform)).run_embedded(|_| {});
+    handle.update(f)
 }
 
 #[cfg(test)]
@@ -354,7 +894,7 @@ mod tests {
     use iris_core::media_uri::MediaUri;
 
     use super::ui::{self, window_manager::resolve_window_placement};
-    use super::{Invocation, parse_args};
+    use super::{Invocation, format_archive_check_report_json, parse_args};
 
     #[test]
     fn cli_validates_all_options_and_preserves_literal_paths() {
@@ -365,23 +905,114 @@ mod tests {
             parse(&["--check-plugin-runtime"]),
             Ok(Invocation::CheckPluginRuntime)
         ));
+        assert!(matches!(
+            parse(&["--check-plugin-archive", "demo.irisplugin"]),
+            Ok(Invocation::CheckPluginArchive {
+                path,
+                allow_official: false
+            }) if path == std::path::Path::new("demo.irisplugin")
+        ));
+        assert!(matches!(
+            parse(&[
+                "--check-plugin-archive",
+                "--allow-official",
+                "iris.guides.irisplugin"
+            ]),
+            Ok(Invocation::CheckPluginArchive {
+                path,
+                allow_official: true
+            }) if path == std::path::Path::new("iris.guides.irisplugin")
+        ));
+        assert!(parse(&["--check-plugin-archive"]).is_err());
+        assert!(parse(&["--check-plugin-archive", ""]).is_err());
+        assert!(parse(&["--check-plugin-archive", "a.irisplugin", "b.irisplugin"]).is_err());
+        assert!(parse(&["--check-plugin-archive", "a.irisplugin", "--safe-mode"]).is_err());
         assert!(parse(&["--check-plugin-runtime", "clip.mp4"]).is_err());
         assert!(parse(&["--version", "clip.mp4"]).is_err());
+        assert!(parse(&["--safe-mode", "--help"]).is_err());
         assert!(parse(&["clip.mp4", "--typo"]).is_err());
         assert!(parse(&["file://example.com/share/clip.mp4"]).is_err());
         let path = std::env::temp_dir().join("字幕 #1.srt");
         let url = url::Url::from_file_path(&path).unwrap();
-        let Ok(Invocation::Open(paths)) = parse(&[url.as_str(), "--", "-clip.mp4"]) else {
+        let Ok(Invocation::Open { paths, safe_mode }) = parse(&[url.as_str(), "--", "-clip.mp4"])
+        else {
             panic!("expected media paths");
         };
-        assert_eq!(paths, [path, PathBuf::from("-clip.mp4")]);
+        assert!(!safe_mode);
+        assert_eq!(paths, [path.clone(), PathBuf::from("-clip.mp4")]);
+        let Ok(Invocation::Open {
+            paths: safe_paths,
+            safe_mode: is_safe,
+        }) = parse(&["--safe-mode", url.as_str(), "--", "--safe-mode"])
+        else {
+            panic!("expected safe mode invocation");
+        };
+        assert!(is_safe);
+        assert_eq!(safe_paths, [path, PathBuf::from("--safe-mode")]);
         assert!(parse(&[&format!("{url}?option=x")]).is_err());
         assert!(parse(&[&format!("{url}#fragment")]).is_err());
         assert!(MediaUri::local_file_uri_path("https://example.com/video.mp4").is_none());
-        let Ok(Invocation::Open(empty_skipped)) = parse(&[""]) else {
+        let Ok(Invocation::Open {
+            paths: empty_skipped,
+            safe_mode: empty_safe,
+        }) = parse(&[""])
+        else {
             panic!("empty CLI arg must not fail");
         };
+        assert!(!empty_safe);
         assert!(empty_skipped.is_empty());
+    }
+
+    #[test]
+    fn archive_check_report_json_emits_canonical_ok_and_diagnostics() {
+        use iris_api::workbench_view::{DerivedWorkbenchScope, ViewAction, ViewBinding};
+        use iris_api::{WorkbenchDiagnostic, v2::ErrorCode};
+        use iris_plugin_host::ArchiveCheckReport;
+
+        let mut scope = DerivedWorkbenchScope::default();
+        scope.bindings.insert(ViewBinding::PlaybackPosition);
+        scope.actions.insert(ViewAction::SeekAbsolute);
+        scope.auxiliary_targets.insert("lyrics".into());
+        scope.node_count = 4;
+
+        let ok_report = ArchiveCheckReport {
+            valid: true,
+            plugin_id: Some("example.amber-dial".into()),
+            version: Some("0.0.1".into()),
+            content_digest: Some([0xab; 32]),
+            derived_scope: Some(scope),
+            diagnostics: Vec::new(),
+            error_code: None,
+        };
+        let ok_json = format_archive_check_report_json(&ok_report);
+        assert!(ok_json.starts_with("{\"ok\":true,"));
+        assert!(ok_json.contains("\"plugin_id\":\"example.amber-dial\""));
+        assert!(ok_json.contains("\"bindings\":[\"playback.position\"]"));
+        assert!(ok_json.contains("\"actions\":[\"seek_absolute\"]"));
+        assert!(ok_json.contains("\"auxiliary_targets\":[\"lyrics\"]"));
+        assert!(ok_json.contains("\"node_count\":4"));
+
+        let bad_report = ArchiveCheckReport {
+            valid: false,
+            plugin_id: None,
+            version: None,
+            content_digest: None,
+            derived_scope: None,
+            diagnostics: vec![WorkbenchDiagnostic {
+                file: "assets/main.json".into(),
+                path: "root.children[0]".into(),
+                code: "invalid_view_json",
+                message: "bad \"quote\" \\ slash\nline2".into(),
+            }],
+            error_code: Some(ErrorCode::InvalidArgument),
+        };
+        let bad_json = format_archive_check_report_json(&bad_report);
+        assert!(bad_json.starts_with("{\"ok\":false,"));
+        assert!(bad_json.contains("\"error_code\":\"InvalidArgument\""));
+        assert!(bad_json.contains("\"code\":\"invalid_view_json\""));
+        assert!(bad_json.contains("\"field\":\"root.children[0]\""));
+        assert!(bad_json.contains("\"message\":\"bad \\\"quote\\\" \\\\ slash\\nline2\""));
+        assert!(bad_json.contains("\"reason\":\"bad \\\"quote\\\" \\\\ slash\\nline2\""));
     }
 
     #[test]
@@ -596,5 +1227,69 @@ mod tests {
                 size(px(1400.), px(820.))
             ))
         );
+    }
+
+    #[test]
+    fn forwarded_open_ack_only_succeeds_after_routing_returns_true() {
+        use futures::channel::oneshot;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. ACK must not be sent while routing is still pending, and sends once routing resolves true.
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (route_tx, route_rx) = oneshot::channel::<bool>();
+        let mut fut = Box::pin(super::handle_forwarded_open(
+            ack_tx,
+            deadline,
+            || async move { route_rx.await.unwrap_or(false) },
+        ));
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending);
+        assert_eq!(ack_rx.try_recv(), Ok(None));
+        route_tx.send(true).unwrap();
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Ready(true));
+        assert_eq!(ack_rx.try_recv(), Ok(Some(())));
+
+        // 2. When routing returns false (e.g. app shutting down), ACK is dropped (rejected).
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let mut fut = Box::pin(super::handle_forwarded_open(ack_tx, deadline, || async {
+            false
+        }));
+        assert_eq!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Ready(false));
+        assert!(ack_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_forwarded_opens_do_not_route_before_a_live_retry() {
+        use futures::channel::oneshot;
+        use std::time::{Duration, Instant};
+        let routes = std::cell::Cell::new(0);
+        let route = || {
+            routes.set(routes.get() + 1);
+            std::future::ready(true)
+        };
+        let now = Instant::now();
+        let future = now + Duration::from_secs(3);
+        let (tx, mut rx) = oneshot::channel();
+        assert!(!futures::executor::block_on(super::handle_forwarded_open(
+            tx, now, route
+        )));
+        assert!(rx.try_recv().is_err());
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        assert!(!futures::executor::block_on(super::handle_forwarded_open(
+            tx, future, route
+        )));
+        assert_eq!(routes.get(), 0);
+        let (tx, mut rx) = oneshot::channel();
+        assert!(futures::executor::block_on(super::handle_forwarded_open(
+            tx, future, route
+        )));
+        assert_eq!(routes.get(), 1);
+        assert_eq!(rx.try_recv(), Ok(Some(())));
     }
 }

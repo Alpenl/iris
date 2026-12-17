@@ -1475,3 +1475,83 @@ fn promote_opening_to_loaded_is_noop_when_idle_or_failed() {
     assert!(!machine.state.loaded);
     assert!(machine.source.is_failed());
 }
+
+#[test]
+fn current_sub_text_updates_on_active_entry_and_clears_on_load_stop_and_error() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    let deliver = |machine: &mut PlayerMachine, id, event| {
+        machine.reduce_update(
+            &SessionUpdate {
+                playlist_entry_id: id,
+                event,
+            },
+            EnhancementView::default(),
+        )
+    };
+
+    machine.begin_load(
+        10,
+        identity("file:///ep01.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = deliver(&mut machine, Some(10), SessionEvent::Loaded);
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Active entry updates current_sub_text; stale entry is ignored.
+    let _ = deliver(
+        &mut machine,
+        Some(10),
+        SessionEvent::SubTextChanged(Some("First cue".into())),
+    );
+    assert_eq!(machine.state.current_sub_text.as_deref(), Some("First cue"));
+    assert!(
+        deliver(
+            &mut machine,
+            Some(9),
+            SessionEvent::SubTextChanged(Some("Stale cue".into())),
+        )
+        .is_none()
+    );
+    assert_eq!(machine.state.current_sub_text.as_deref(), Some("First cue"));
+
+    // Loading new media clears current_sub_text immediately.
+    machine.begin_load(
+        11,
+        identity("file:///ep02.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Transition to idle (stop) clears current_sub_text.
+    let _ = deliver(
+        &mut machine,
+        Some(11),
+        SessionEvent::SubTextChanged(Some("Second cue".into())),
+    );
+    assert_eq!(
+        machine.state.current_sub_text.as_deref(),
+        Some("Second cue")
+    );
+    machine.transition_to_idle(false);
+    assert_eq!(machine.state.current_sub_text, None);
+
+    // Error transition also clears current_sub_text.
+    machine.begin_load(
+        12,
+        identity("file:///ep03.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = deliver(
+        &mut machine,
+        Some(12),
+        SessionEvent::SubTextChanged(Some("Third cue".into())),
+    );
+    let _ = deliver(&mut machine, Some(12), SessionEvent::Error(-13));
+    assert_eq!(machine.state.current_sub_text, None);
+}

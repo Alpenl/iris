@@ -1,0 +1,316 @@
+//! Persistent version-scoped Wasm initialization fault attribution and
+//! suspension records (`<plugins_root>/faults/<installation_id>.json`).
+use super::valid_identity;
+use crate::json_error;
+use iris_api::v2::{ErrorCode, MESSAGE_LIMIT};
+use iris_core::{bounded_json, fs_util};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const FAULT_SCHEMA_VERSION: u32 = 1;
+const MAX_FAULT_VERSIONS: usize = 16;
+pub(crate) const NORMAL_INIT_FAILURE_THRESHOLD: u32 = 2;
+pub(crate) const UPDATE_CANDIDATE_FAILURE_THRESHOLD: u32 = 1;
+
+/// Classifies the cause of an initialization failure so non-attributable host,
+/// network, cancellation, revocation, or quota failures never suspend a plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitFailureCause {
+    /// Attributable plugin Wasm compile/instantiate/init fault (trap, timeout,
+    /// invalid ABI/command, guest init error reply).
+    WasmFault(ErrorCode),
+    /// Non-attributable external or host-side interruption (network, cancel,
+    /// revocation, host quota, I/O error).
+    ExternalOrHost(ErrorCode),
+}
+
+impl InitFailureCause {
+    pub(crate) fn code(self) -> ErrorCode {
+        match self {
+            Self::WasmFault(code) | Self::ExternalOrHost(code) => code,
+        }
+    }
+
+    pub(crate) fn is_attributable(self) -> bool {
+        match self {
+            Self::ExternalOrHost(_) => false,
+            Self::WasmFault(code) => is_attributable_init_error_code(code),
+        }
+    }
+}
+
+pub(crate) fn is_attributable_init_error_code(code: ErrorCode) -> bool {
+    !matches!(
+        code,
+        ErrorCode::Cancelled
+            | ErrorCode::IoError
+            | ErrorCode::Backpressure
+            | ErrorCode::QuotaExceeded
+            | ErrorCode::AuthFailed
+            | ErrorCode::StaleHandle
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultVersionRecord {
+    pub version: String,
+    pub content_digest: [u8; 32],
+    pub consecutive_init_failures: u32,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<i32>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FaultIsolationRecord {
+    pub schema: u32,
+    pub installation_id: String,
+    pub entries: Vec<FaultVersionRecord>,
+}
+
+impl FaultIsolationRecord {
+    fn empty(installation_id: &str) -> Self {
+        Self {
+            schema: FAULT_SCHEMA_VERSION,
+            installation_id: installation_id.to_owned(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn entry(&self, version: &str, content_digest: [u8; 32]) -> Option<&FaultVersionRecord> {
+        self.entries
+            .iter()
+            .find(|e| e.version == version && e.content_digest == content_digest)
+    }
+
+    pub fn entry_by_digest(&self, content_digest: [u8; 32]) -> Option<&FaultVersionRecord> {
+        self.entries
+            .iter()
+            .find(|e| e.content_digest == content_digest)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FaultStore {
+    dir: PathBuf,
+}
+
+impl FaultStore {
+    pub(crate) fn new(plugins_root: &Path) -> Self {
+        Self {
+            dir: plugins_root.join("faults"),
+        }
+    }
+
+    fn path_for(&self, installation_id: &str) -> Result<PathBuf, ErrorCode> {
+        if !valid_identity(installation_id) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Ok(self.dir.join(format!("{installation_id}.json")))
+    }
+
+    pub(crate) fn read(&self, installation_id: &str) -> Result<FaultIsolationRecord, ErrorCode> {
+        let path = self.path_for(installation_id)?;
+        let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(&path)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(FaultIsolationRecord::empty(installation_id));
+            }
+            Err(_) => return Err(ErrorCode::IoError),
+        };
+        let mut bytes = Vec::new();
+        file.take(MESSAGE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ErrorCode::IoError)?;
+        let record: FaultIsolationRecord =
+            bounded_json::decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
+        if record.schema != FAULT_SCHEMA_VERSION
+            || record.installation_id != installation_id
+            || record.entries.len() > MAX_FAULT_VERSIONS
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Ok(record)
+    }
+
+    fn write(&self, record: &FaultIsolationRecord) -> Result<(), ErrorCode> {
+        let path = self.path_for(&record.installation_id)?;
+        let bytes = bounded_json::encode(record, MESSAGE_LIMIT).map_err(json_error)?;
+        fs_util::atomic_write_private(&path, bytes).map_err(|_| ErrorCode::IoError)
+    }
+
+    pub(crate) fn version_state(
+        &self,
+        installation_id: &str,
+        version: Option<&str>,
+        content_digest: [u8; 32],
+    ) -> Result<Option<FaultVersionRecord>, ErrorCode> {
+        let record = self.read(installation_id)?;
+        Ok(record
+            .entries
+            .iter()
+            .find(|e| matches_entry(e, version, content_digest))
+            .cloned())
+    }
+
+    /// Records a single initialization attempt failure for `(installation_id, version, content_digest)`.
+    /// When `version` is `None` (e.g. corrupt archive with unreadable manifest), keys strictly by
+    /// `content_digest`. Non-attributable causes never increment counters or suspend the plugin.
+    pub(crate) fn record_init_failure(
+        &self,
+        installation_id: &str,
+        version: Option<&str>,
+        content_digest: [u8; 32],
+        cause: InitFailureCause,
+        pending_first_use: bool,
+    ) -> Result<FaultVersionRecord, ErrorCode> {
+        let mut record = self.read(installation_id)?;
+        if !cause.is_attributable() {
+            return Ok(record
+                .entries
+                .iter()
+                .find(|e| matches_entry(e, version, content_digest))
+                .cloned()
+                .unwrap_or_else(|| FaultVersionRecord {
+                    version: version.unwrap_or_default().to_owned(),
+                    content_digest,
+                    consecutive_init_failures: 0,
+                    suspended: false,
+                    last_error: Some(cause.code() as i32),
+                    updated_at_ms: now_ms(),
+                }));
+        }
+        let threshold = if pending_first_use {
+            UPDATE_CANDIDATE_FAILURE_THRESHOLD
+        } else {
+            NORMAL_INIT_FAILURE_THRESHOLD
+        };
+        let now = now_ms();
+        let entry = if let Some(existing) = record
+            .entries
+            .iter_mut()
+            .find(|e| matches_entry(e, version, content_digest))
+        {
+            if existing.version.is_empty()
+                && let Some(v) = version
+            {
+                existing.version = v.to_owned();
+            }
+            existing.consecutive_init_failures =
+                existing.consecutive_init_failures.saturating_add(1);
+            if existing.consecutive_init_failures >= threshold {
+                existing.suspended = true;
+            }
+            existing.last_error = Some(cause.code() as i32);
+            existing.updated_at_ms = now;
+            existing.clone()
+        } else {
+            let entry = FaultVersionRecord {
+                version: version.unwrap_or_default().to_owned(),
+                content_digest,
+                consecutive_init_failures: 1,
+                suspended: 1 >= threshold,
+                last_error: Some(cause.code() as i32),
+                updated_at_ms: now,
+            };
+            record.entries.push(entry.clone());
+            if record.entries.len() > MAX_FAULT_VERSIONS {
+                record.entries.sort_by_key(|e| e.updated_at_ms);
+                let excess = record.entries.len() - MAX_FAULT_VERSIONS;
+                record.entries.drain(0..excess);
+            }
+            entry
+        };
+        self.write(&record)?;
+        Ok(entry)
+    }
+
+    /// Clears ONLY the exact `(version, content_digest)` fault entry on successful init.
+    pub(crate) fn record_init_success(
+        &self,
+        installation_id: &str,
+        version: Option<&str>,
+        content_digest: [u8; 32],
+    ) -> Result<(), ErrorCode> {
+        let mut record = self.read(installation_id)?;
+        let Some(existing) = record
+            .entries
+            .iter_mut()
+            .find(|e| matches_entry(e, version, content_digest))
+        else {
+            return Ok(());
+        };
+        if existing.consecutive_init_failures == 0 && !existing.suspended {
+            return Ok(());
+        }
+        existing.consecutive_init_failures = 0;
+        existing.suspended = false;
+        existing.last_error = None;
+        existing.updated_at_ms = now_ms();
+        self.write(&record)
+    }
+
+    /// Clears `suspended` for a single explicit user-triggered retry on this version.
+    /// Keeps `consecutive_init_failures` clamped to `NORMAL_INIT_FAILURE_THRESHOLD - 1`
+    /// so a failed manual retry immediately re-suspends on the first fault.
+    pub(crate) fn prepare_manual_retry(
+        &self,
+        installation_id: &str,
+        version: Option<&str>,
+        content_digest: [u8; 32],
+    ) -> Result<(), ErrorCode> {
+        let mut record = self.read(installation_id)?;
+        if let Some(existing) = record
+            .entries
+            .iter_mut()
+            .find(|e| matches_entry(e, version, content_digest))
+        {
+            existing.suspended = false;
+            existing.consecutive_init_failures = existing
+                .consecutive_init_failures
+                .min(NORMAL_INIT_FAILURE_THRESHOLD.saturating_sub(1));
+            existing.updated_at_ms = now_ms();
+            self.write(&record)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_installation(&self, installation_id: &str) -> Result<(), ErrorCode> {
+        let path = self.path_for(installation_id)?;
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(ErrorCode::IoError);
+        }
+        Ok(())
+    }
+}
+
+fn matches_entry(
+    entry: &FaultVersionRecord,
+    version: Option<&str>,
+    content_digest: [u8; 32],
+) -> bool {
+    if entry.content_digest != content_digest {
+        return false;
+    }
+    match version {
+        Some(v) => entry.version == v || entry.version.is_empty(),
+        None => true,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

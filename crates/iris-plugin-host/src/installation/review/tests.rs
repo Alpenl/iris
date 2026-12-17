@@ -126,6 +126,7 @@ fn review_rejects_missing_and_incompatible_api_version_while_preserving_prior_ma
                 digest,
                 grants: BTreeSet::new(),
                 network: iris_api::v2::NetworkDeclaration::default(),
+                subtitle_transfer: None,
                 previous: None,
             },
         )

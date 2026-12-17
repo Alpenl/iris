@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use iris_plugin_sdk::api::{v2::ErrorCode, validate_single_line};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -145,14 +146,73 @@ fn clean_segments(raw_path: &str) -> Vec<&str> {
     stack
 }
 
+fn decoded_segment(part: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let decoded = if part.as_bytes().contains(&b'%') {
+        percent_decode_str(part).decode_utf8().ok()?
+    } else {
+        std::borrow::Cow::Borrowed(part)
+    };
+    (!matches!(decoded.as_ref(), "." | "..")
+        && !decoded.bytes().any(|b| matches!(b, b'/' | b'\\'))
+        && validate_single_line(decoded.as_ref(), 4096).is_ok())
+    .then_some(decoded)
+}
+
 fn href_segments(path: &str) -> Option<Vec<String>> {
     path.split('/')
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            let decoded = percent_decode_str(part).decode_utf8().ok()?;
-            (!decoded.contains(['/', '\\', '\0'])).then(|| decoded.into_owned())
-        })
+        .map(|part| decoded_segment(part).map(|segment| segment.into_owned()))
         .collect()
+}
+
+/// A DAV response can use an absolute path or a URI reference. Paths carry no
+/// authority. Resolve every other form (including //host) against the request.
+/// Both use the same decoded, exactly-one-child scope check.
+fn listing_child(request: &Url, parent: &[String], href: &str) -> Option<(String, bool)> {
+    if href.contains('\\') || validate_single_line(href, href.len()).is_err() {
+        return None;
+    }
+    let raw_path = href
+        .bytes()
+        .position(|b| matches!(b, b'?' | b'#'))
+        .map_or(href, |end| &href[..end]);
+    let resolved;
+    let path = if raw_path.starts_with('/') && !raw_path.starts_with("//") {
+        raw_path
+    } else {
+        // A bare trailing component can denote the directory itself. An
+        // explicit ./name/ still identifies a child of the same name.
+        if let Some(component) = raw_path.strip_suffix('/')
+            && !component.contains('/')
+            && parent.last().is_some_and(|last| {
+                decoded_segment(component).is_some_and(|name| name.eq_ignore_ascii_case(last))
+            })
+        {
+            return None;
+        }
+        resolved = request.join(href).ok()?;
+        let same_authority = resolved.host_str() == request.host_str()
+            && ((resolved.scheme() == request.scheme() && resolved.port() == request.port())
+                || (request.scheme() == "https"
+                    && resolved.scheme() == "http"
+                    && request.port().is_none()
+                    && resolved.port().is_none()));
+        if !same_authority || has_userinfo(&resolved) {
+            return None;
+        }
+        resolved.path()
+    };
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    for expected in parent {
+        if !decoded_segment(segments.next()?)?.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
+    let name = decoded_segment(segments.next()?)?;
+    if segments.next().is_some() || name.starts_with('.') {
+        return None;
+    }
+    Some((name.into_owned(), path.ends_with('/')))
 }
 
 pub(super) fn has_userinfo(url: &Url) -> bool {
@@ -309,199 +369,417 @@ fn status_is_ok(status_text: &str) -> bool {
         .is_some_and(|c| (200..300).contains(&c))
 }
 
-pub(super) fn parse_propfind_xml(
-    xml: &str,
-    request_url: &Url,
-    root_segments: &[String],
-    queried_rel_path: &str,
-) -> Result<WebDavListResult> {
-    let normalized_dir = normalize_dav_path(queried_rel_path);
-    let mut queried_full = root_segments.to_vec();
-    queried_full.extend(
-        clean_segments(&normalized_dir)
-            .into_iter()
-            .map(str::to_owned),
-    );
+/// A read completion is one bounded guest call. Consume complete direct
+/// children on each read; never expose a page until the actual XML ends.
+pub(super) const PROPFIND_READ_BYTES: u32 = 64 * 1024;
+const MAX_XML_NODES: u32 = 131_072;
+const MAX_ITEMS: usize = 10_000;
 
-    let doc = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 131_072,
-        },
-    )
-    .context("malformed WebDAV Multi-Status XML")?;
-    let (mut subfolders, mut entries, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
-    let mut seen = HashSet::new();
-    let root = doc.root_element();
-    if !is_tag(root, "multistatus") {
-        bail!("WebDAV response must be a DAV: multistatus document");
+pub(super) struct Propfind {
+    input: Vec<u8>,
+    received: usize,
+    scan_at: usize,
+    consumed_nodes: u32,
+    parent: Vec<String>,
+    seen: HashSet<String>,
+    listing: WebDavListResult,
+}
+
+// Only locate complete XML element boundaries. roxmltree remains responsible
+// for validating each batch, including matching names, namespaces and entities.
+// Retain the original prolog and root opening in the input for the next batch.
+fn complete_children(xml: &str) -> Option<(usize, usize, String)> {
+    use xmlparser::{ElementEnd, Token, Tokenizer};
+    let mut depth = 0;
+    let (mut name, mut start, mut end) = ("", 0, 0);
+    for token in Tokenizer::from(xml) {
+        match token {
+            Ok(Token::ElementStart { span, .. }) if depth == 0 => {
+                name = &span.as_str()[1..];
+            }
+            Ok(Token::ElementEnd { end: tag, span }) => match tag {
+                ElementEnd::Open => {
+                    depth += 1;
+                    if depth == 1 {
+                        start = span.end();
+                    }
+                }
+                ElementEnd::Empty if depth == 0 => return None,
+                ElementEnd::Close(..) if depth <= 1 => break,
+                ElementEnd::Empty | ElementEnd::Close(..) => {
+                    if matches!(tag, ElementEnd::Close(..)) {
+                        depth -= 1;
+                    }
+                    if depth == 1 {
+                        end = span.end();
+                    }
+                }
+            },
+            // Incomplete tokens stay in the input. On EOF the strict parser
+            // sees the entire remaining suffix, including the real closing tag.
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    (end > start).then(|| (start, end, format!("</{name}>")))
+}
+
+impl Propfind {
+    pub(super) fn new(url: &Url, path: &str) -> Result<Self, ErrorCode> {
+        let path = normalize_dav_path(path);
+        Ok(Self {
+            input: Vec::new(),
+            received: 0,
+            scan_at: PROPFIND_READ_BYTES as usize / 2,
+            consumed_nodes: 0,
+            parent: href_segments(url.path()).ok_or(ErrorCode::InvalidArgument)?,
+            seen: HashSet::new(),
+            listing: WebDavListResult {
+                parent_path: parent_dav_path(&path),
+                path,
+                ..Default::default()
+            },
+        })
     }
 
-    for resp_node in root.children().filter(|n| is_tag(*n, "response")) {
-        if child_by_tag(resp_node, "status")
-            .and_then(|status| status.text())
-            .is_some_and(|status| !status_is_ok(status))
-        {
-            continue;
+    pub(super) fn push(
+        &mut self,
+        request_url: &Url,
+        bytes: &[u8],
+        eof: bool,
+    ) -> Result<Option<WebDavListResult>, ErrorCode> {
+        if bytes.len() > MAX_PROPFIND_XML_BYTES - self.received {
+            return Err(ErrorCode::QuotaExceeded);
         }
-        let Some(href_raw) = child_by_tag(resp_node, "href")
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
+        self.received += bytes.len();
+        self.input.extend_from_slice(bytes);
+        if eof {
+            let data = std::mem::take(&mut self.input);
+            let xml = std::str::from_utf8(&data).map_err(|_| ErrorCode::InvalidArgument)?;
+            self.consume(request_url, xml, true)?;
+            let mut listing = std::mem::take(&mut self.listing);
+            listing
+                .subfolders
+                .sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
+            listing
+                .entries
+                .sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
+            listing
+                .subtitles
+                .sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
+            return Ok(Some(listing));
+        }
+        if bytes.is_empty() {
+            return Err(ErrorCode::IoError);
+        }
+        if self.input.len() < self.scan_at {
+            return Ok(None);
+        }
+        let xml = match std::str::from_utf8(&self.input) {
+            Ok(xml) => xml,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&self.input[..e.valid_up_to()])
+                    .map_err(|_| ErrorCode::InvalidArgument)?
+            }
+            Err(_) => return Err(ErrorCode::InvalidArgument),
         };
+        if let Some((start, end, close)) = complete_children(xml) {
+            let mut batch = String::with_capacity(end + close.len());
+            batch.push_str(&xml[..end]);
+            batch.push_str(&close);
+            self.input.drain(start..end);
+            self.consume(request_url, &batch, false)?;
+        }
+        // Avoid repeatedly scanning a large incomplete element on short reads.
+        self.scan_at = self.input.len() + self.input.len().max(PROPFIND_READ_BYTES as usize / 2);
+        Ok(None)
+    }
 
-        let (mut ok_props, mut saw_propstat) = (Vec::new(), false);
-        for ps in resp_node.children().filter(|n| is_tag(*n, "propstat")) {
-            saw_propstat = true;
-            if child_by_tag(ps, "status")
-                .and_then(|s| s.text())
-                .is_none_or(status_is_ok)
-                && let Some(prop) = child_by_tag(ps, "prop")
-            {
-                ok_props.push(prop);
-            }
-        }
-        if !saw_propstat && let Some(prop) = child_by_tag(resp_node, "prop") {
-            ok_props.push(prop);
-        }
-        if saw_propstat && ok_props.is_empty() {
-            continue;
+    fn consume(&mut self, request_url: &Url, xml: &str, eof: bool) -> Result<(), ErrorCode> {
+        let WebDavListResult {
+            path: normalized_dir,
+            subfolders,
+            entries,
+            subtitles,
+            ..
+        } = &mut self.listing;
+        let seen = &mut self.seen;
+        let doc = roxmltree::Document::parse_with_options(
+            xml,
+            roxmltree::ParsingOptions {
+                allow_dtd: false,
+                nodes_limit: MAX_XML_NODES - self.consumed_nodes,
+            },
+        )
+        .map_err(|err| match err {
+            roxmltree::Error::NodesLimitReached => ErrorCode::QuotaExceeded,
+            _ => ErrorCode::InvalidArgument,
+        })?;
+
+        let root = doc.root_element();
+        if !is_tag(root, "multistatus") {
+            return Err(ErrorCode::InvalidArgument);
         }
 
-        let (mut is_collection, mut content_length, mut modified_secs, mut display_name) =
-            (false, 0u64, 0u64, None);
-        for prop in ok_props {
-            if child_by_tag(prop, "resourcetype")
-                .is_some_and(|rt| rt.descendants().any(|d| is_tag(d, "collection")))
+        // The prolog, root and trailing nodes are accounted for by the final parse.
+        if !eof {
+            self.consumed_nodes += (root.descendants().len() - 1) as u32;
+        }
+        let responses = root.children().filter(|n| is_tag(*n, "response"));
+        seen.reserve(responses.clone().take(MAX_ITEMS - seen.len()).count());
+        for resp_node in responses {
+            if child_by_tag(resp_node, "status")
+                .and_then(|status| status.text())
+                .is_some_and(|status| !status_is_ok(status))
             {
-                is_collection = true;
+                continue;
             }
-            if let Some(t) = child_by_tag(prop, "getcontentlength").and_then(|n| n.text())
-                && let Ok(parsed) = t.trim().parse::<u64>()
-            {
-                content_length = parsed;
-            }
-            if let Some(t) = child_by_tag(prop, "getlastmodified").and_then(|n| n.text())
-                && let Some(ts) = parse_http_date(t)
-            {
-                modified_secs = ts;
-            }
-            if let Some(dn) = child_by_tag(prop, "displayname")
+            let Some(href_raw) = child_by_tag(resp_node, "href")
                 .and_then(|n| n.text())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                display_name = Some(dn.to_string());
+            else {
+                continue;
+            };
+
+            let mut statuses = resp_node
+                .children()
+                .filter(|n| is_tag(*n, "propstat"))
+                .peekable();
+            let has_statuses = statuses.peek().is_some();
+            let direct = (!has_statuses)
+                .then(|| child_by_tag(resp_node, "prop"))
+                .flatten();
+            let mut ok_props = direct
+                .into_iter()
+                .chain(statuses.filter_map(|status| {
+                    if child_by_tag(status, "status")
+                        .and_then(|s| s.text())
+                        .is_some_and(|s| !status_is_ok(s))
+                    {
+                        return None;
+                    }
+                    child_by_tag(status, "prop")
+                }))
+                .peekable();
+            if has_statuses && ok_props.peek().is_none() {
+                continue;
             }
-        }
 
-        // Some servers spell the self response as a bare last path component.
-        // Explicit forms such as ./name/ still identify a real child of the same name.
-        let bare = href_raw.split(['?', '#']).next().unwrap_or(href_raw);
-        if let Some(component) = bare.strip_suffix('/')
-            && !component.contains('/')
-            && queried_full.last().is_some_and(|last| {
-                percent_decode_str(component)
-                    .decode_utf8()
-                    .is_ok_and(|name| name.eq_ignore_ascii_case(last))
-            })
-        {
-            continue;
-        }
-        if href_raw.contains('\\') {
-            continue;
-        }
-        let Ok(href) = request_url.join(href_raw) else {
-            continue;
-        };
-        let same_authority = matches!(href.scheme(), "http" | "https")
-            && href.host_str() == request_url.host_str()
-            && (href.origin() == request_url.origin()
-                || (request_url.scheme() == "https"
-                    && href.scheme() == "http"
-                    && request_url.port().is_none()
-                    && href.port().is_none()));
-        if !same_authority || has_userinfo(&href) {
-            continue;
-        }
-        let Some(mut href_segs) = href_segments(href.path()) else {
-            continue;
-        };
-        if href_segs.len() != queried_full.len() + 1 {
-            continue;
-        }
-        let child_name = href_segs.pop().unwrap();
-        if !href_segs
-            .iter()
-            .zip(&queried_full)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            || child_name.starts_with('.')
-        {
-            continue;
-        }
-        is_collection |= href.path().ends_with('/');
-        let item_rel = if normalized_dir == "/" {
-            format!("/{child_name}")
-        } else {
-            format!("{normalized_dir}/{child_name}")
-        };
-        if item_rel.len() > 4096 || child_name.len() > 256 {
-            bail!("WebDAV item name or path exceeds the supported limit");
-        }
-        if seen.len() >= 10_000 {
-            bail!("WebDAV directory exceeds 10,000 supported entries");
-        }
-        if is_collection {
-            if seen.insert(item_rel.clone()) {
-                subfolders.push(WebDavFolder {
-                    path: item_rel,
-                    name: child_name,
-                    modified_secs,
-                });
+            let (mut is_collection, mut content_length, mut modified_secs, mut display_name) =
+                (false, 0u64, 0u64, None);
+            for prop in ok_props {
+                if child_by_tag(prop, "resourcetype")
+                    .is_some_and(|rt| rt.descendants().any(|d| is_tag(d, "collection")))
+                {
+                    is_collection = true;
+                }
+                if let Some(t) = child_by_tag(prop, "getcontentlength").and_then(|n| n.text())
+                    && let Ok(parsed) = t.trim().parse::<u64>()
+                {
+                    content_length = parsed;
+                }
+                if let Some(t) = child_by_tag(prop, "getlastmodified").and_then(|n| n.text())
+                    && let Some(ts) = parse_http_date(t)
+                {
+                    modified_secs = ts;
+                }
+                if let Some(dn) = child_by_tag(prop, "displayname")
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    display_name = Some(dn.to_string());
+                }
             }
-            continue;
-        }
 
-        let known = |s: &str| {
-            library::kind_of(Path::new(s)).is_some() || library::is_subtitle(Path::new(s))
-        };
-        let Some(classify_name) = known(&child_name).then_some(child_name).or_else(|| {
-            display_name
-                .map(|s| s.replace(['/', '\\', '\0', '\r', '\n'], ""))
-                .filter(|dn| !dn.is_empty() && known(dn))
-        }) else {
-            continue;
-        };
+            let Some((child_name, directory_href)) =
+                listing_child(request_url, &self.parent, href_raw)
+            else {
+                continue;
+            };
+            is_collection |= directory_href;
+            let mut item_rel = String::with_capacity(normalized_dir.len() + 1 + child_name.len());
+            item_rel.push_str(normalized_dir);
+            if normalized_dir != "/" {
+                item_rel.push('/');
+            }
+            item_rel.push_str(&child_name);
+            if item_rel.len() > 4096 || child_name.len() > 256 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if seen.len() >= MAX_ITEMS && !seen.contains(&item_rel) {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            if is_collection {
+                if seen.insert(item_rel.clone()) {
+                    subfolders.push(WebDavFolder {
+                        path: item_rel,
+                        name: child_name,
+                        modified_secs,
+                    });
+                }
+                continue;
+            }
 
-        if let Some(kind) = library::kind_of(Path::new(&classify_name)) {
-            if seen.insert(item_rel.clone()) {
-                entries.push(WebDavEntry {
+            let classify = |name: String| {
+                let path = Path::new(&name);
+                let kind = library::kind_of(path);
+                (kind.is_some() || library::is_subtitle(path)).then_some((name, kind))
+            };
+            let clean_display_name = |raw: String| -> Option<String> {
+                let cleaned: String = raw
+                    .chars()
+                    .filter(|&ch| {
+                        !matches!(ch, '/' | '\\')
+                            && !ch.is_control()
+                            && !crate::modal::is_bidi_control(ch)
+                    })
+                    .collect();
+                let trimmed = cleaned.trim();
+                (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
+            };
+            let Some((classify_name, kind)) =
+                classify(child_name).or_else(|| classify(clean_display_name(display_name?)?))
+            else {
+                continue;
+            };
+
+            if let Some(kind) = kind {
+                if seen.insert(item_rel.clone()) {
+                    entries.push(WebDavEntry {
+                        path: item_rel,
+                        name: classify_name,
+                        kind,
+                        size: content_length,
+                        modified_secs,
+                    });
+                }
+            } else if seen.insert(item_rel.clone()) {
+                subtitles.push(WebDavSubtitle {
                     path: item_rel,
                     name: classify_name,
-                    kind,
-                    size: content_length,
-                    modified_secs,
                 });
             }
-        } else if library::is_subtitle(Path::new(&classify_name)) && seen.insert(item_rel.clone()) {
-            subtitles.push(WebDavSubtitle {
-                path: item_rel,
-                name: classify_name,
-            });
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batches {
+    use super::*;
+
+    #[test]
+    fn every_split_retains_xml_context_and_commits_only_at_eof() {
+        let url = Url::parse("https://nas.example/dav/").unwrap();
+        let xml = concat!(
+            "<?xml version='1.0'?><d:multistatus xmlns:d='DAV:' xmlns:x='urn:not-dav'>",
+            "<d:response><d:href>/dav/ep10.mp4</d:href></d:response>",
+            "<!-- </d:response> --><x:response><d:href>/dav/ignored.mp4</d:href></x:response>",
+            "<d:response><d:href>/dav/ep2.mp4</d:href><d:prop>",
+            "<d:displayname><![CDATA[中文</d:response>]]></d:displayname></d:prop></d:response>",
+            "<d:response><d:href>/dav/ep10.mp4</d:href></d:response>",
+            "<d:response><d:href>/dav/影片&amp;1.mp4</d:href></d:response></d:multistatus>"
+        );
+        let expected = Propfind::new(&url, "/")
+            .unwrap()
+            .push(&url, xml.as_bytes(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            expected
+                .entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/ep2.mp4", "/ep10.mp4", "/影片&1.mp4"]
+        );
+        for cut in 1..=xml.len() {
+            let mut parser = Propfind::new(&url, "/").unwrap();
+            parser.scan_at = 1;
+            let (first, last) = xml.as_bytes().split_at(cut);
+            assert_eq!(parser.push(&url, first, false), Ok(None), "cut {cut}");
+            assert_eq!(
+                parser.push(&url, last, true).unwrap().as_ref(),
+                Some(&expected),
+                "cut {cut}"
+            );
         }
     }
 
-    subfolders.sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
-    entries.sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
-    subtitles.sort_by(|a, b| library::natural_cmp(&a.name, &b.name));
-    Ok(WebDavListResult {
-        path: normalized_dir.clone(),
-        parent_path: parent_dav_path(&normalized_dir),
-        subfolders,
-        entries,
-        subtitles,
-    })
+    #[test]
+    fn invalid_final_document_can_never_publish_a_valid_prefix() {
+        let url = Url::parse("https://nas.example/dav/").unwrap();
+        for suffix in [
+            "",
+            "</wrong>",
+            "</multistatus><extra/>",
+            "<!DOCTYPE x></multistatus>",
+            "<bad></multistatus>",
+        ] {
+            let mut parser = Propfind::new(&url, "/").unwrap();
+            let prefix = format!(
+                "<multistatus xmlns='DAV:'>{}<response><href>/dav/a.mp4</href></response>",
+                " ".repeat(32 * 1024)
+            );
+            assert_eq!(parser.push(&url, prefix.as_bytes(), false), Ok(None));
+            assert_eq!(parser.listing.entries.len(), 1);
+            assert!(parser.input.len() < 64);
+            assert_eq!(
+                parser.push(&url, suffix.as_bytes(), true),
+                Err(ErrorCode::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn quotas_apply_to_the_whole_response_across_reads() {
+        let url = Url::parse("https://nas.example/dav/").unwrap();
+        let mut parser = Propfind::new(&url, "/").unwrap();
+        let xml = format!("<multistatus xmlns='DAV:'>{}", "<x/>".repeat(10_000));
+        assert_eq!(parser.push(&url, xml.as_bytes(), false), Ok(None));
+        assert_eq!(parser.consumed_nodes, 10_000);
+        assert_eq!(parser.received, xml.len());
+        let tail = format!("{}</multistatus>", "<x/>".repeat(122_000));
+        assert_eq!(
+            parser.push(&url, tail.as_bytes(), true),
+            Err(ErrorCode::QuotaExceeded)
+        );
+
+        let mut parser = Propfind::new(&url, "/").unwrap();
+        parser.received = MAX_PROPFIND_XML_BYTES - 1;
+        assert_eq!(
+            parser.push(&url, b"xx", false),
+            Err(ErrorCode::QuotaExceeded)
+        );
+
+        let mut parser = Propfind::new(&url, "/").unwrap();
+        assert_eq!(
+            parser.push(&url, b"<multistatus xmlns='DAV:'>", false),
+            Ok(None)
+        );
+        for batch in 0..10 {
+            use std::fmt::Write as _;
+            let mut rows = String::new();
+            for i in 0..1000 {
+                write!(
+                    rows,
+                    "<response><href>/dav/{batch}-{i}.mp4</href></response>"
+                )
+                .unwrap();
+            }
+            assert_eq!(parser.push(&url, rows.as_bytes(), false), Ok(None));
+            assert_eq!(parser.seen.len(), (batch + 1) * 1000);
+        }
+        assert_eq!(
+            parser.push(
+                &url,
+                b"<response><href>/dav/more.mp4</href></response></multistatus>",
+                true
+            ),
+            Err(ErrorCode::QuotaExceeded)
+        );
+    }
 }

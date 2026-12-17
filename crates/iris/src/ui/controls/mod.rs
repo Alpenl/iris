@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas,
-    div, prelude::FluentBuilder, px,
+    ParentElement, Pixels, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
 
@@ -117,12 +117,13 @@ impl WindowShell {
         window: &Window,
     ) -> DockVisibility {
         let avail_w = self.dock_available_width(window);
-        DockVisibility::for_scaled_width_with_slots(
+        DockVisibility::for_scaled_width_with_precision(
             avail_w,
             self.settings().ui_size.layout_scale(),
             kind,
             self.effective_shell_config().dock_style,
             self.dock_slot_occupancy(),
+            self.settings().dock_precision_controls,
         )
     }
 
@@ -233,16 +234,13 @@ pub(super) fn render_volume(
         .flex()
         .items_center()
         .gap(px(if compact { 2. } else { 4. }))
-        .on_scroll_wheel(model_listener(
-            model,
-            |this, ev: &ScrollWheelEvent, _, cx| {
-                let delta = this.damped_volume_delta(ev);
-                if delta.abs() >= 0.5 {
-                    this.adjust_volume_by(delta, cx);
-                }
-                cx.stop_propagation();
-            },
-        ))
+        .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
+            let delta = this.damped_volume_delta(ev);
+            if delta.abs() >= 0.5 {
+                this.adjust_volume_by(delta, cx);
+            }
+            cx.stop_propagation();
+        }))
         .child(
             Button::icon(
                 ("mute", usize::from(silent)),

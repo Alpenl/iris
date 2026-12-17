@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Context, CursorStyle, Div, Entity, InteractiveElement, IntoElement, KeyContext,
-    MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point,
-    ScrollWheelEvent, Styled, Window, canvas, div, prelude::FluentBuilder, px,
+    MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Pixels, Point, ScrollEvent,
+    Styled, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use iris_core::geometry::ImageView;
 use iris_core::input::{self, InputContext, PointerCommand, PointerInput};
@@ -40,8 +40,8 @@ impl VideoRect {
         ]
     }
 
-    // Native pinch recognizers receive events from the entire window, bypassing
-    // GPUI's hit testing and the controls that stop wheel propagation.
+    // Window-level pinch events are handled globally on the root canvas so keyboard
+    // shortcuts never suppress hit-testing, bypassing controls that stop wheel propagation.
     fn accepts_photo_pinch(
         self,
         point: Point<Pixels>,
@@ -227,6 +227,7 @@ pub(in crate::ui) struct Viewport {
     pub(super) rect: Rc<Cell<Option<VideoRect>>>,
     pub(super) window_size: Rc<Cell<Option<[f64; 2]>>>,
     pub(super) scale: Rc<Cell<Option<f64>>>,
+    pub(super) workbench_hidden: Rc<Cell<bool>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
     pub(super) pending_win_drag_origin: Option<Point<Pixels>>,
@@ -240,10 +241,28 @@ impl Viewport {
             rect: Rc::new(Cell::new(None)),
             window_size: Rc::new(Cell::new(None)),
             scale: Rc::new(Cell::new(None)),
+            workbench_hidden: Rc::new(Cell::new(false)),
             image: ImageView::default(),
             drag_origin: None,
             pending_win_drag_origin: None,
             pending_click_origin: None,
+        }
+    }
+
+    pub(in crate::ui) fn is_hidden_for_workbench(&self) -> bool {
+        self.workbench_hidden.get()
+    }
+
+    /// Hides or reveals the window's single native video surface when a custom declarative
+    /// workbench switches between non-player pages and player pages WITHOUT unloading media.
+    pub(in crate::ui) fn set_hidden_for_workbench(&mut self, hidden: bool) {
+        if self.workbench_hidden.get() == hidden {
+            return;
+        }
+        self.workbench_hidden.set(hidden);
+        self.rect.set(None);
+        if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
+            v.set_frame(0.0, 0.0, 0.0, 0.0);
         }
     }
 
@@ -266,6 +285,28 @@ impl Viewport {
 }
 
 impl WindowShell {
+    /// The surface focus handle carries the same bindings with or without a video slot.
+    pub(super) fn surface_key_context(&self, window: &Window) -> KeyContext {
+        let gallery = self.gallery_open();
+        let mut context = build_viewport_key_context_with_sidebar_modes(
+            self.has_blocking_overlay(),
+            self.overlays.dir_popup.is_open() || gallery,
+            self.sidebar_kb_nav_active(),
+            self.sidebar_grid_nav_active(),
+            self.text_inputs.is_any_focused(window),
+            if self.photo_open_failed() && !self.media_load_pending() {
+                Some(Kind::Photo)
+            } else {
+                self.playback_view().kind()
+            },
+            self.active().image.zoomed(),
+        );
+        if gallery {
+            context.add("PhotoGallery");
+        }
+        context
+    }
+
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
         let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
         let (w, h) = self.playback_view().display_size();
@@ -511,12 +552,7 @@ impl WindowShell {
         }
     }
 
-    fn on_viewport_wheel(
-        &mut self,
-        ev: &ScrollWheelEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
         if raw_y == 0. {
             return;
@@ -646,7 +682,7 @@ impl WindowShell {
         }
         if !self.is_fullscreen()
             && !self.has_blocking_overlay()
-            && (ev.modifiers.alt || ev.modifiers.secondary())
+            && (ev.modifiers.alt || ev.modifiers.secondary(cx))
         {
             self.chrome.scrub.click_seq += 1;
             let vp = self.active_mut();
@@ -687,21 +723,19 @@ impl WindowShell {
     }
 }
 
-/// Invisible canvas that reports the viewport's pixel bounds to the native video
-/// surface and installs the window-level capture listeners for pointer drags.
+/// Reports the viewport's pixel bounds to the native video surface.
 fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
     let last_window_size = vp.window_size.clone();
     let last_scale = vp.scale.clone();
+    let workbench_hidden = vp.workbench_hidden.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
-    let on_move = model_listener(model, WindowShell::on_root_mouse_move);
-    let on_up = model_listener(model, WindowShell::on_root_mouse_up);
-    let on_exit = model_listener(model, |this, _: &gpui::MouseExitEvent, window, cx| {
-        this.on_window_pointer_exit(window, cx);
-    });
     canvas(
         move |bounds, window, _| {
+            if workbench_hidden.get() {
+                return;
+            }
             let r = VideoRect([
                 f32::from(bounds.origin.x) as f64,
                 f32::from(bounds.origin.y) as f64,
@@ -754,25 +788,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 });
             });
         },
-        move |_, _, window, _| {
-            // Scrims occlude sibling hitboxes and native drag release may be outside
-            // the client area. Both still belong to the window pointer state machine.
-            window.on_mouse_event(move |event, phase, window, cx| {
-                if phase.capture() {
-                    on_move(event, window, cx);
-                }
-            });
-            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                if phase.capture() && event.button == MouseButton::Left {
-                    on_up(event, window, cx);
-                }
-            });
-            window.on_mouse_event(move |event, phase, window, cx| {
-                if phase.capture() {
-                    on_exit(event, window, cx);
-                }
-            });
-        },
+        |_, _, _, _| {},
     )
     .absolute()
     .inset_0()
@@ -835,7 +851,7 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
         .h(px(dock_h))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(dock);
     if let Some(max_w) = geom.max_width {
         inner = inner.max_w(px(max_w));
@@ -872,7 +888,7 @@ fn side_dir_drawer(
         .bottom(px(dock_h))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(super::sidebar::render_sidebar(
             model, true, false, window, cx,
         ));
@@ -918,7 +934,7 @@ fn bottom_dir_drawer(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(super::sidebar::render_sidebar(
             model, true, true, window, cx,
         ))
@@ -937,7 +953,11 @@ pub(in crate::ui) fn render_viewport(
     let session = m.playback_view();
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
-    let dock_kind = m.visible_dock_kind();
+    let dock_kind = if m.app.active_custom_workbench().is_some() {
+        None
+    } else {
+        m.visible_dock_kind()
+    };
     let cursor_shown = m.cursor_shown();
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
@@ -948,14 +968,14 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
-    let handing_off = has_visual_surface
-        && kind == Some(Kind::Photo)
-        && session.native_photo_rotation().is_none()
-        && vp
-            .video
-            .borrow()
-            .as_ref()
-            .is_some_and(|video| video.awaiting_photo_present());
+    let handing_off =
+        has_visual_surface
+            && kind == Some(Kind::Photo)
+            && session.native_photo_rotation().is_none()
+            && (!m.photo_ready()
+                || vp.video.borrow().as_ref().is_some_and(|video| {
+                    video.awaiting_photo_present(m.playback().load_generation())
+                }));
     if handing_off {
         window.request_animation_frame();
     }
@@ -1011,23 +1031,6 @@ pub(in crate::ui) fn render_viewport(
     let bottom_drawer_open = m.bottom_drawer_open();
     let focus = m.focus.clone();
 
-    let mut kc = build_viewport_key_context_with_sidebar_modes(
-        m.has_blocking_overlay(),
-        dir_popup_open || gallery,
-        m.sidebar_kb_nav_active(),
-        m.sidebar_grid_nav_active(),
-        m.text_inputs.is_any_focused(window),
-        if failed_photo {
-            Some(Kind::Photo)
-        } else {
-            kind
-        },
-        vp.image.zoomed(),
-    );
-    if gallery {
-        kc.add("PhotoGallery");
-    }
-
     let fs_chip_data = m
         .fullscreen_name_chip_visible()
         .then(|| {
@@ -1065,9 +1068,11 @@ pub(in crate::ui) fn render_viewport(
             d.cursor(CursorStyle::OpenHand)
         })
         .child(probe)
-        .key_context(kc)
+        .when(m.app.active_custom_workbench().is_none(), |d| {
+            d.key_context(m.surface_key_context(window))
+        })
         .track_focus(&focus)
-        .on_scroll_wheel(model_listener(model, WindowShell::on_viewport_wheel))
+        .on_scroll(model_listener(model, WindowShell::on_viewport_wheel))
         .on_mouse_down(
             MouseButton::Right,
             model_listener(model, WindowShell::on_viewport_right_down),
@@ -1210,7 +1215,7 @@ pub(in crate::ui) fn render_viewport(
                         .absolute()
                         .inset_0()
                         .bg(t.scrim)
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, model_listener(model, dismiss))
                         .on_mouse_down(MouseButton::Right, model_listener(model, dismiss)),
                 )
@@ -1418,5 +1423,31 @@ mod tests {
         let avail_fs = super::available_viewport_height_for_bottom_drawer(800.0, false, 36.0);
         assert_eq!(avail_fs, 800.0);
         assert_eq!(iris_app::compute_bottom_drawer_height(avail_fs), 496.0);
+    }
+
+    #[test]
+    fn workbench_hide_toggles_visibility_and_invalidates_cached_rect_without_resetting_image() {
+        let mut vp = super::Viewport::new(None);
+        vp.rect.set(Some(VideoRect([0., 0., 640., 360.])));
+        vp.image
+            .toggle_actual_size([640., 360.], [1920., 1080.], 2.0);
+        let saved_image = vp.image;
+
+        assert!(!vp.is_hidden_for_workbench());
+        vp.set_hidden_for_workbench(true);
+        assert!(vp.is_hidden_for_workbench());
+        assert!(vp.rect.get().is_none());
+        assert_eq!(vp.image, saved_image);
+
+        // Idempotent second call leaves state unchanged.
+        vp.rect.set(Some(VideoRect([1., 1., 10., 10.])));
+        vp.set_hidden_for_workbench(true);
+        assert!(vp.rect.get().is_some());
+
+        // Revealing clears cached rect so the next bounds probe restores native bounds.
+        vp.set_hidden_for_workbench(false);
+        assert!(!vp.is_hidden_for_workbench());
+        assert!(vp.rect.get().is_none());
+        assert_eq!(vp.image, saved_image);
     }
 }

@@ -233,7 +233,7 @@ pub struct UpdaterController {
     rx: Option<UnboundedReceiver<UpdaterEvent>>,
     last_auto_check: Option<Instant>,
     locale: UiLocale,
-    ignore_events_until_started: bool,
+    active_job_id: Option<u64>,
 }
 
 impl UpdaterController {
@@ -246,7 +246,7 @@ impl UpdaterController {
             rx: None,
             last_auto_check: None,
             locale: UiLocale::default(),
-            ignore_events_until_started: false,
+            active_job_id: None,
         }
     }
 
@@ -265,7 +265,7 @@ impl UpdaterController {
             rx: Some(rx),
             last_auto_check: None,
             locale: UiLocale::default(),
-            ignore_events_until_started: false,
+            active_job_id: None,
         }
     }
 
@@ -309,14 +309,14 @@ impl UpdaterController {
             }
         }
         let auto_download = mode == AutoUpdateMode::AutoDownload;
-        let started = handle.start_check(manual, auto_download);
-        if started {
-            self.ignore_events_until_started = false;
-            if !manual {
-                self.last_auto_check = Some(now);
-            }
+        let Some(job_id) = handle.start_check(manual, auto_download) else {
+            return false;
+        };
+        self.active_job_id = Some(job_id);
+        if !manual {
+            self.last_auto_check = Some(now);
         }
-        started
+        true
     }
 
     /// Starts downloading & staging a previously discovered update (`Available` or retryable `Error`).
@@ -335,19 +335,22 @@ impl UpdaterController {
         let Some(info) = candidate else {
             return false;
         };
-        let started = handle.start_download(info);
-        if started {
-            self.ignore_events_until_started = false;
-        }
-        started
+        let Some(job_id) = handle.start_download(info) else {
+            return false;
+        };
+        self.active_job_id = Some(job_id);
+        true
     }
 
     /// Applies an incoming worker event onto `self.state` and computes minimal UI invalidations.
     pub fn apply_event(&mut self, event: UpdaterEvent) -> UpdaterTransition {
-        if self.ignore_events_until_started {
+        let UpdaterEvent::StateChanged {
+            job_id,
+            state: next,
+        } = event;
+        if self.active_job_id != Some(job_id) {
             return UpdaterTransition::default();
         }
-        let UpdaterEvent::StateChanged(next) = event;
         let state_changed = self.state != next;
         if state_changed {
             self.pending_relaunch = None;
@@ -559,15 +562,20 @@ impl UpdaterController {
     }
 
     /// Cancels any active check/download worker and synchronously resets updater state to `Idle`,
-    /// ignoring any stale in-flight events already queued before cancellation. Returns whether the
-    /// visible updater state changed.
+    /// fencing out any stale in-flight events already queued before cancellation. Returns whether
+    /// the visible updater state changed.
     pub fn cancel_and_reset(&mut self) -> bool {
         self.shutdown();
         self.pending_relaunch = None;
-        self.ignore_events_until_started = true;
+        self.active_job_id = None;
         let dirty = !matches!(self.state, UpdaterState::Idle);
         self.state = UpdaterState::Idle;
         dirty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_job_id_for_test(&mut self, job_id: Option<u64>) {
+        self.active_job_id = job_id;
     }
 }
 
@@ -647,19 +655,21 @@ mod tests {
         std::fs::create_dir(&staging_dir).unwrap();
         let mut staged = StagedUpdate {
             version: "0.0.5".into(),
-            tag: "v0.0.5".into(),
-            html_url: info.html_url.clone(),
             kind: TargetAssetKind::WindowsSetupExe,
             staging_dir: staging_dir.clone(),
             payload_path: staging_dir.join("installer.exe"),
+            payload_sha256: "9b8db510ef42b8ed54a3712636fda55a4f8cfcd5493e20b74ab00cd4f3979f2d"
+                .into(),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
         };
         std::fs::write(&staged.payload_path, b"MZ").unwrap();
+        let active_job_id = ctrl.active_job_id.expect("check started job 1");
         // Background check transitions that never appear in the titlebar must not trigger titlebar repaints.
-        let hidden = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: false,
-        }));
+        let hidden = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: active_job_id,
+            state: UpdaterState::Checking { manual: false },
+        });
         assert!(!hidden.titlebar_visible_changed);
         assert!(hidden.state_changed);
 
@@ -669,7 +679,10 @@ mod tests {
             can_replace_in_place: false,
             fallback_reason: Some("只读测试目录".into()),
         };
-        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(ready.clone()));
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: active_job_id,
+            state: ready.clone(),
+        });
         assert!(delta.titlebar_visible_changed);
         assert!(delta.state_changed);
         assert!(delta.toast.is_some());
@@ -749,50 +762,182 @@ mod tests {
         assert!(!ctrl.cancel_and_reset());
         let t0 = Instant::now();
         assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
-        let delta = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Downloading {
-            info: ReleaseUpdateInfo {
-                version: "0.0.5".into(),
-                tag: "v0.0.5".into(),
-                html_url: "https://example.invalid/v0.0.5".into(),
-                notes: String::new(),
-                published_at: None,
-                asset: None,
-                delta: None,
+        let job1 = ctrl.active_job_id.expect("job 1 active");
+        let delta = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Downloading {
+                info: ReleaseUpdateInfo {
+                    version: "0.0.5".into(),
+                    tag: "v0.0.5".into(),
+                    html_url: "https://example.invalid/v0.0.5".into(),
+                    notes: String::new(),
+                    published_at: None,
+                    asset: None,
+                    delta: None,
+                },
+                downloaded_bytes: 512,
+                total_bytes: Some(1024),
+                is_delta: false,
             },
-            downloaded_bytes: 512,
-            total_bytes: Some(1024),
-            is_delta: false,
-        }));
+        });
         assert!(delta.state_changed);
         assert!(delta.titlebar_visible_changed);
 
         // Turning auto-update off cancels the active job and resets to Idle immediately.
         assert!(ctrl.cancel_and_reset());
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
+        assert_eq!(ctrl.active_job_id, None);
         assert!(!ctrl.cancel_and_reset());
 
-        // Any stale progress event queued before cancellation is ignored until next check starts.
-        let stale = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true,
-        }));
+        // Any stale progress event queued before cancellation is dropped while idle.
+        let stale = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Checking { manual: true },
+        });
         assert!(!stale.state_changed);
         assert_eq!(*ctrl.state(), UpdaterState::Idle);
 
         // Wait for the cancelled singleton AppUpdater worker thread to unwind before re-checking.
         wait_for_app_updater_idle();
 
-        // Starting a new manual check re-enables state transitions.
+        // Starting Job #2 advances active_job_id; stale Job #1 UpToDate/Error buffered in `rx`
+        // BEFORE draining must still be dropped instead of overwriting Job #2.
         assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
-        let fresh = ctrl.apply_event(UpdaterEvent::StateChanged(UpdaterState::Checking {
-            manual: true,
-        }));
+        let job2 = ctrl.active_job_id.expect("job 2 active");
+        assert!(job2 > job1);
+
+        let stale_up_to_date = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.4".into(),
+                manual: true,
+            },
+        });
+        assert!(!stale_up_to_date.state_changed);
+        assert!(stale_up_to_date.toast.is_none());
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+
+        let stale_err = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job1,
+            state: UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::CheckFailed,
+                message: "stale failure".into(),
+                retry_info: None,
+                manual: true,
+            },
+        });
+        assert!(!stale_err.state_changed);
+        assert!(stale_err.toast.is_none());
+        assert_eq!(*ctrl.state(), UpdaterState::Idle);
+
+        let fresh = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job2,
+            state: UpdaterState::Checking { manual: true },
+        });
         assert!(fresh.state_changed);
         assert!(matches!(
             ctrl.state(),
             UpdaterState::Checking { manual: true }
         ));
+
+        // Non-WouldBlock spawn failure tagged with the active job_id is delivered (not swallowed).
+        let spawn_err = ctrl.apply_event(UpdaterEvent::StateChanged {
+            job_id: job2,
+            state: UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::SpawnCheckThread,
+                message: "os thread limit".into(),
+                retry_info: None,
+                manual: true,
+            },
+        });
+        assert!(spawn_err.state_changed);
+        assert!(matches!(spawn_err.toast, Some((_, true))));
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::SpawnCheckThread,
+                ..
+            }
+        ));
         ctrl.shutdown();
         wait_for_app_updater_idle();
+    }
+
+    #[test]
+    fn buffered_job1_events_in_rx_are_dropped_after_cancel_and_job2_start() {
+        let _serial = APP_UPDATER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        wait_for_app_updater_idle();
+        let mut ctrl = UpdaterController::with_config(UpdaterConfig {
+            current_version: "invalid-semver".into(),
+            latest_json_url: String::new(),
+            github_api_latest_url: String::new(),
+            updates_root: None,
+            install_target: InstallTargetKind::Unsupported {
+                reason: iris_updater::FallbackReason::UnsupportedPlatform,
+            },
+            platform_target: None,
+            allow_loopback_http: false,
+            manifest_keys: Vec::new(),
+        });
+        let mut rx = ctrl.take_receiver().expect("receiver");
+        let t0 = Instant::now();
+
+        // Job #1 runs to completion and buffers Checking + Error(InvalidCurrentVersion) in `rx`,
+        // without the UI having drained `rx` yet.
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let job1 = ctrl.active_job_id.expect("job 1 active");
+        wait_for_app_updater_idle();
+
+        // User resets (e.g. AutoUpdateMode::Off) and immediately starts manual Job #2 before `rx` drains.
+        assert!(!ctrl.cancel_and_reset());
+        assert!(ctrl.check_for_updates(true, AutoUpdateMode::Off, t0));
+        let job2 = ctrl.active_job_id.expect("job 2 active");
+        assert!(job2 > job1);
+        wait_for_app_updater_idle();
+
+        let mut dropped_job1 = 0usize;
+        let mut applied_job2 = 0usize;
+        while let Ok(event) = rx.try_recv() {
+            let UpdaterEvent::StateChanged { job_id, .. } = &event;
+            let id = *job_id;
+            let tr = ctrl.apply_event(event);
+            if id == job1 {
+                assert!(
+                    !tr.state_changed && tr.toast.is_none(),
+                    "buffered job 1 event must be dropped after job 2 starts"
+                );
+                dropped_job1 += 1;
+            } else {
+                assert_eq!(id, job2);
+                assert!(tr.state_changed);
+                applied_job2 += 1;
+            }
+        }
+        assert!(dropped_job1 >= 2, "expected buffered job 1 events in rx");
+        assert!(applied_job2 >= 2, "expected job 2 events in rx");
+        assert!(matches!(
+            ctrl.state(),
+            UpdaterState::Error {
+                kind: iris_updater::UpdaterErrorKind::InvalidCurrentVersion,
+                manual: true,
+                ..
+            }
+        ));
+
+        // Disabled controller with no active job drops stray events cleanly.
+        let mut disabled = UpdaterController::disabled();
+        let ignored = disabled.apply_event(UpdaterEvent::StateChanged {
+            job_id: 1,
+            state: UpdaterState::UpToDate {
+                current_version: "0.0.4".into(),
+                manual: true,
+            },
+        });
+        assert!(!ignored.state_changed);
+        assert!(ignored.toast.is_none());
+        assert_eq!(*disabled.state(), UpdaterState::Idle);
     }
 
     #[test]

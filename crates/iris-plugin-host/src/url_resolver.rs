@@ -3,12 +3,15 @@
 //! are not part of a routing pattern.
 mod policy;
 pub(crate) use policy::{
-    Origin, TransportKind, matches_host, normalize_url, parse_consent_origin_url,
-    validate_declaration, validate_headers,
+    Origin, TransportKind, canonicalize_optional_subtitle_transfer,
+    canonicalize_subtitle_transfer_spec, has_forbidden_encoded_path_chars,
+    is_non_public_transfer_host, matches_host, normalize_subtitle_transfer_url, normalize_url,
+    parse_consent_origin_url, subtitle_transfer_is_subset, validate_declaration, validate_headers,
 };
 
 pub(crate) fn valid_pattern(pattern: &str) -> bool {
-    parse_pattern(pattern, "https").is_some()
+    iris_api::v2::manifest::validate_url_pattern(pattern).is_ok()
+        && parse_pattern(pattern, "https").is_some()
 }
 
 struct ParsedPattern<'a> {

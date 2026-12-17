@@ -109,7 +109,15 @@ impl Prepared {
             && self.target().is_some_and(|p| !photo::is_preview_format(p))
             && source.0 > 0
             && source.1 > 0
-            && self.photo.as_ref().and_then(|p| p.display_dimensions(0)) == Some(source);
+            && self.photo.as_ref().is_some_and(|p| {
+                p.display_dimensions(0) == Some(source)
+                    && match p.bmp {
+                        None | Some(photo::BmpLayout::Opaque) => true,
+                        // Only the Windows decoder reads the fourth byte itself.
+                        Some(photo::BmpLayout::Bgra { .. }) => cfg!(windows),
+                        Some(photo::BmpLayout::Other) => false,
+                    }
+            });
         self.native_photo
     }
 }
@@ -316,6 +324,30 @@ mod tests {
         assert_eq!(s.native_photo_rotation(), Some(0));
         assert_eq!(s.display_flips(), (false, false));
         assert!(s.may_share_current_identity());
+    }
+
+    #[test]
+    fn only_the_explicit_bgra_decoder_can_replace_mpv_for_32_bit_bmp() {
+        let dir = TestDir::new("bmp-alpha");
+        let path = dir.join("alpha.bmp");
+        // The fourth byte can be alpha even without an explicit bit mask.
+        let mut bmp = [0_u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 58;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[22] = 1;
+        bmp[26] = 1;
+        bmp[28] = 32;
+        bmp[54..].copy_from_slice(&[0, 255, 0, 64]);
+        std::fs::write(&path, bmp).unwrap();
+        let mut prepared = prepare(&path, None).unwrap();
+        assert_eq!(prepared.photo.as_ref().unwrap().size, Some((1, 1)));
+        assert_eq!(prepared.select_native_photo((1, 1)), cfg!(windows));
+        bmp[30] = 3;
+        std::fs::write(&path, bmp).unwrap();
+        assert!(!prepare(&path, None).unwrap().select_native_photo((1, 1)));
     }
 
     #[test]
@@ -605,6 +637,9 @@ mod tests {
 
     #[test]
     fn session_validates_local_uri_and_remote_subtitles() {
+        let _hls_guard = crate::player::backend::HLS_PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TestDir::new("session-uri");
         let clip = dir.join("demo.mp4");
         std::fs::write(&clip, b"stub").unwrap();
@@ -685,6 +720,8 @@ mod tests {
             codec: "flac".into(),
             selected: false,
             external: false,
+            external_path: None,
+            is_text_codec: false,
         }];
         session.apply(&SessionEvent::Audio("1".into()));
         assert!(session.state().tracks[0].selected);

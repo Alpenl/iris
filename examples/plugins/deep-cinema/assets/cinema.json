@@ -1,0 +1,116 @@
+{
+  "kind": "pages",
+  "id": "cinema",
+  "start": "home",
+  "children": [
+    {
+      "kind": "flow",
+      "id": "home",
+      "direction": "column",
+      "gap": 12.0,
+      "padding": 24.0,
+      "background": "#07121C",
+      "children": [
+        { "kind": "text", "id": "home-title", "message_key": "home.title", "foreground": "white", "font_size": 22.0 },
+        {
+          "kind": "list",
+          "id": "sources",
+          "bind": "media.sources",
+          "item": {
+            "kind": "button",
+            "id": "source",
+            "action": "browse_source",
+            "target": "catalog",
+            "label": { "bind": "item.name" }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "catalog",
+      "direction": "column",
+      "gap": 12.0,
+      "padding": 24.0,
+      "background": "#07121C",
+      "children": [
+        { "kind": "button", "id": "back", "action": "navigate_back", "label": { "message_key": "nav.back" } },
+        {
+          "kind": "grid",
+          "id": "posters",
+          "bind": "source.entries",
+          "min_column_width": 180.0,
+          "gap": 12.0,
+          "prefetch_rows": 1,
+          "item": {
+            "kind": "button",
+            "id": "poster",
+            "action": "open_entry",
+            "target": "detail",
+            "label": { "bind": "item.name" },
+            "image": { "bind": "item.thumbnail", "aspect": [2, 3] }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "detail",
+      "direction": "column",
+      "gap": 16.0,
+      "padding": 24.0,
+      "background": "#07121C",
+      "children": [
+        { "kind": "button", "id": "back", "action": "navigate_back", "label": { "message_key": "nav.back" } },
+        { "kind": "text", "id": "detail-name", "bind": "selection.name", "foreground": "white", "font_size": 24.0 },
+        {
+          "kind": "flow",
+          "id": "detail-actions",
+          "direction": "row",
+          "gap": 12.0,
+          "children": [
+            {
+              "kind": "button",
+              "id": "watch",
+              "action": "play_entry",
+              "target": "player",
+              "icon": "play",
+              "fill": "accent",
+              "foreground": "dark",
+              "label": { "message_key": "detail.watch" }
+            },
+            { "kind": "button", "id": "more", "action": "entry_actions", "label": { "message_key": "detail.more" } }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flow",
+      "id": "player",
+      "direction": "column",
+      "gap": 0.0,
+      "background": "#000000",
+      "children": [
+        { "kind": "viewport", "id": "screen" },
+        {
+          "kind": "flow",
+          "id": "controls",
+          "direction": "row",
+          "compact_below": 640.0,
+          "gap": 8.0,
+          "padding": 12.0,
+          "background": "#07121CE6",
+          "children": [
+            { "kind": "button", "id": "back", "action": "navigate_back", "label": { "message_key": "nav.back" } },
+            { "kind": "button", "id": "transport", "action": "toggle_playback", "icon": "play", "label": { "message_key": "player.transport" } },
+            { "kind": "text", "id": "clock", "bind": "playback.position", "format": "time", "foreground": "muted" },
+            { "kind": "button", "id": "subtitle", "action": "choose_subtitle", "label": { "message_key": "player.subtitle" } },
+            { "kind": "button", "id": "translate", "action": "translate_track", "label": { "message_key": "player.translate" } },
+            { "kind": "button", "id": "fullscreen", "action": "toggle_fullscreen", "label": { "message_key": "player.fullscreen" } },
+            { "kind": "slot", "id": "tools", "accept": "media.tools" }
+          ]
+        }
+      ]
+    }
+  ]
+}

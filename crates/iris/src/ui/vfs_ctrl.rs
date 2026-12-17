@@ -97,25 +97,65 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(super) fn reset_item_progress(&mut self, uri: &MediaUri, cx: &mut Context<Self>) {
+        let loc = self.ui_locale();
+        match self.app.reset_progress(uri) {
+            Ok(true) => {
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+                self.notify_ui(cx);
+                self.show_toast(loc.pick("已重置该项播放进度", "Item progress reset"), cx);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                log::warn!("resetting playback progress failed: {err}");
+                self.show_toast(
+                    loc.pick(
+                        "无法重置播放进度，请检查记录文件后重试",
+                        "Could not reset progress. Check the records file and retry.",
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn toggle_current_location_bookmark(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self
             .catalog()
             .current_location_bookmark_id()
             .map(str::to_owned)
         {
-            self.app.remove_bookmark(&id);
-            let wid = self.window_id;
-            cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-            self.notify_ui(cx);
-            let loc = self.ui_locale();
-            self.show_toast(loc.pick("已移除常驻书签", "Bookmark removed"), cx);
+            self.remove_bookmark(&id, cx);
         } else {
             self.pin_current_location(cx);
         }
     }
 
+    pub(super) fn remove_bookmark(&mut self, id: &str, cx: &mut Context<Self>) {
+        match self.app.remove_bookmark(id) {
+            Ok(true) => {
+                let wid = self.window_id;
+                cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
+                self.notify_ui(cx);
+                self.show_toast(self.ui_locale().pick("已移除书签", "Bookmark removed"), cx);
+            }
+            Ok(false) => {}
+            Err(msg) => self.show_toast(msg, cx),
+        }
+    }
+
     pub(super) fn pin_current_location(&mut self, cx: &mut Context<Self>) {
-        match self.app.pin_current_location() {
+        let result = self.app.pin_current_location();
+        self.finish_pin_bookmark(result, cx);
+    }
+
+    fn finish_pin_bookmark(
+        &mut self,
+        result: Result<PinnedBookmark, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(bm) => {
                 let wid = self.window_id;
                 cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
@@ -134,12 +174,8 @@ impl WindowShell {
         folder_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.app.pin_bookmark(name.clone(), uri, folder_id);
-        let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::broadcast_store_sync(wid, cx));
-        self.notify_ui(cx);
-        let prefix = self.ui_locale().pick("已固定书签", "Pinned bookmark");
-        self.show_toast(format!("{prefix} · {name}"), cx);
+        let result = self.app.pin_bookmark(name, uri, folder_id);
+        self.finish_pin_bookmark(result, cx);
     }
 
     pub(super) fn open_bookmark(&mut self, bm: &PinnedBookmark, cx: &mut Context<Self>) {

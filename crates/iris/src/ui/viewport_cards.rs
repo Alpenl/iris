@@ -5,7 +5,7 @@ use super::kit::{IconSize, icon_px};
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use iris_core::catalog::SidebarMode;
@@ -149,7 +149,7 @@ pub(super) fn render_media_error_card(
         .inset_0()
         .when(bottom_clearance > 0., |d| d.pb(px(bottom_clearance)))
         .bg(t.window_bg)
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .justify_center()
@@ -354,7 +354,7 @@ pub(super) fn render_empty_state(
         .absolute()
         .inset_0()
         .bg(t.window_bg)
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .id("empty-state-scroll")
@@ -908,38 +908,35 @@ pub(super) fn render_photo_filmstrip(
                     .border_color(t.line)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(model_listener(
-                        model,
-                        |this, ev: &ScrollWheelEvent, _, cx| {
-                            let delta = ev.delta.pixel_delta(px(20.));
-                            let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                            let raw = if dx.abs() > dy.abs() { dx } else { dy };
-                            let step: isize = if ev.delta.precise() {
-                                this.chrome.scrub.wheel_accum += raw;
-                                if this.chrome.scrub.wheel_accum.abs() >= 36. {
-                                    let dir = if this.chrome.scrub.wheel_accum < 0. {
-                                        1
-                                    } else {
-                                        -1
-                                    };
-                                    this.chrome.scrub.wheel_accum = 0.;
-                                    dir
+                    .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
+                        let delta = ev.delta.pixel_delta(px(20.));
+                        let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
+                        let raw = if dx.abs() > dy.abs() { dx } else { dy };
+                        let step: isize = if ev.delta.precise() {
+                            this.chrome.scrub.wheel_accum += raw;
+                            if this.chrome.scrub.wheel_accum.abs() >= 36. {
+                                let dir = if this.chrome.scrub.wheel_accum < 0. {
+                                    1
                                 } else {
-                                    0
-                                }
-                            } else if raw < 0. {
-                                1
-                            } else if raw > 0. {
-                                -1
+                                    -1
+                                };
+                                this.chrome.scrub.wheel_accum = 0.;
+                                dir
                             } else {
                                 0
-                            };
-                            if step != 0 {
-                                this.step_photo(step, cx);
                             }
-                            cx.stop_propagation();
-                        },
-                    ))
+                        } else if raw < 0. {
+                            1
+                        } else if raw > 0. {
+                            -1
+                        } else {
+                            0
+                        };
+                        if step != 0 {
+                            this.step_photo(step, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
                     .child(
                         canvas(move |b, _, _| strip_slot.set(Some(b)), |_, _, _, _| {})
                             .absolute()

@@ -6,8 +6,11 @@ use super::{Command, PlayerActionError, Session};
 
 impl Session {
     pub fn execute(&mut self, command: Command) -> Result<()> {
-        if let Some(time) = self.plugin_chapter_seek(&command) {
-            return self.execute(Command::SeekAbsolute(time));
+        if let Some(target_time) = self.plugin_chapter_seek(&command) {
+            return match target_time {
+                Some(time) => self.execute(Command::SeekAbsolute(time)),
+                None => Ok(()),
+            };
         }
         if (matches!(
             command,
