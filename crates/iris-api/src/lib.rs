@@ -50,7 +50,7 @@ pub use workbench_view::{
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.0.3";
+pub const PLUGIN_API_VERSION: &str = "0.1.0";
 /// Maximum byte size for a declarative workbench view JSON document (matches host `MESSAGE_LIMIT`).
 pub const VIEW_JSON_LIMIT: usize = v2::MESSAGE_LIMIT;
 /// Maximum byte size for a packaged locale catalog JSON document (matches host `MESSAGE_LIMIT`).

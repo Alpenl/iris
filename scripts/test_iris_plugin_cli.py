@@ -796,7 +796,7 @@ class IrisPluginCliTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, sys\n"
             "assert sys.argv[1] == '--dir'\n"
-            "print(json.dumps({'ok': False, 'api_version': '0.0.3', 'diagnostics': [{'file': 'plugin.json',"
+            "print(json.dumps({'ok': False, 'api_version': '0.1.0', 'diagnostics': [{'file': 'plugin.json',"
             " 'object_id': None, 'field': 'name', 'code': 'fake', 'reason': 'fake rejection', 'hint': 'h'}]}))\n"
             "sys.exit(1)\n",
             encoding="utf-8",
@@ -814,7 +814,7 @@ class IrisPluginCliTests(unittest.TestCase):
             "assert sys.argv[1] == '--check-plugin-archive'\n"
             "names = zipfile.ZipFile(sys.argv[2]).namelist()\n"
             "assert 'plugin.json' in names and 'assets/player.json' in names, names\n"
-            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            "print(json.dumps({'ok': True, 'api_version': '0.1.0', 'derived_scope': None}))\n",
             encoding="utf-8",
         )
         fake_iris.chmod(0o755)
@@ -1086,7 +1086,7 @@ class IrisPluginCliTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, sys\n"
             "assert sys.argv[1] == '--dir'\n"
-            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            "print(json.dumps({'ok': True, 'api_version': '0.1.0', 'derived_scope': None}))\n",
             encoding="utf-8",
         )
         fake_val.chmod(0o755)

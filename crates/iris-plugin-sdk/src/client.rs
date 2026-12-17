@@ -35,6 +35,15 @@ impl Init {
         }
     }
 
+    /// Negotiate an optional operation declared by its first API and permission.
+    /// This never requests additional grants. Use the base path if unavailable.
+    pub fn supports(&self, since: &str, capability: Capability) -> bool {
+        self.protocol == iris_api::PROTOCOL_VERSION
+            && self.abi == iris_api::v2::ABI_VERSION
+            && iris_api::check_api_compatibility(Some(since), &self.api_version).is_compatible()
+            && self.has_capability(capability)
+    }
+
     /// Returns `true` if the host granted `capability` during `Init`.
     pub fn has_capability(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
@@ -328,6 +337,10 @@ mod tests {
         let init = Init::from_event(&ev).expect("Init event");
         assert_eq!(init.api_version, iris_api::PLUGIN_API_VERSION);
         assert!(init.has_capability(Capability::ControlPlayback));
+        assert!(init.supports("0.1.0", Capability::ControlPlayback));
+        assert!(!init.supports("0.1.0", Capability::NetHttp));
+        assert!(!init.supports("0.2.0", Capability::ControlPlayback));
+        assert!(!init.supports("invalid", Capability::ControlPlayback));
         assert!(!init.has_capability(Capability::NetHttp));
         assert!(Init::from_event(&HostEvent::<serde_json::Value>::Shutdown).is_none());
     }

@@ -14,7 +14,7 @@
       "tags": ["bilibili", "video", "live", "danmaku"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-bilibili",
       "min_iris_version": "0.0.7",
-      "api_version": "0.0.3",
+      "api_version": "0.1.0",
       "permissions_hint": ["media_source", "url_resolver", "media_enhance", "net_http", "secrets", "ui_sidebar", "ui_overlay"]
     },
     {
@@ -29,7 +29,7 @@
       "tags": ["hongguo", "drama", "short-video", "series"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-hongguo",
       "min_iris_version": "0.0.7",
-      "api_version": "0.0.3",
+      "api_version": "0.1.0",
       "permissions_hint": ["net_http", "media_source", "read_state", "control_playback", "ui_theme", "ui_sidebar", "ui_modal", "ui_status", "ui_toolbar", "ui_overlay", "notifications"]
     },
     {
@@ -44,7 +44,7 @@
       "tags": ["youtube", "video", "live", "sponsorblock"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-youtube",
       "min_iris_version": "0.0.7",
-      "api_version": "0.0.3",
+      "api_version": "0.1.0",
       "permissions_hint": ["media_source", "url_resolver", "media_enhance", "net_http", "secrets", "ui_sidebar"]
     },
     {
@@ -59,7 +59,7 @@
       "tags": ["baidupan", "cloud", "video", "photo"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-baidupan",
       "min_iris_version": "0.0.7",
-      "api_version": "0.0.3",
+      "api_version": "0.1.0",
       "permissions_hint": ["media_source", "media_enhance", "net_http", "secrets", "ui_sidebar"]
     },
     {
@@ -74,7 +74,7 @@
       "tags": ["theme", "preset", "minimal", "declarative"],
       "homepage": "https://github.com/iris-plugins/iris-plugin-slate",
       "min_iris_version": "0.0.7",
-      "api_version": "0.0.3",
+      "api_version": "0.1.0",
       "permissions_hint": ["ui_theme"]
     }
   ]

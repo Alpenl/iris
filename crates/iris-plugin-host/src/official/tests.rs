@@ -170,7 +170,7 @@ fn official_package_matches_current_api_version_and_identifies_which_side_must_u
         ApiCompatibility::Compatible
     );
 
-    for host in ["0.0.1", "0.0.9", "0.1.0"] {
+    for host in ["0.0.1", "0.2.0", "1.0.0"] {
         let compat = manifest.check_api_compatibility(host);
         let (en, zh) = if host == "0.0.1" {
             assert!(matches!(compat, ApiCompatibility::HostTooOld { .. }));
