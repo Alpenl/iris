@@ -49,7 +49,7 @@ python3 -B scripts/build-example-plugins.py
 ```
 
 Install any generated `target/plugin-v2/examples/*.irisplugin` archive through
-Settings → Plugins → Install. Installation reviews and displays the requested
+Settings → Plugins → Discover → Manual Install → Local Package…. Installation reviews and displays the requested
 capabilities before activation. Copying a source folder into the plugin
 directory does not execute it. Protocol 1 Python/stdio plugins are not supported.
 

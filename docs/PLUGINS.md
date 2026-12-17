@@ -46,7 +46,7 @@
 
 ## 2. 选择与宿主接口对应的 SDK
 
-当前源码使用 `0.0.3`（`iris-api` 与 `iris-plugin-sdk` 按 DECISIONS 4.13 / 4.17 保持同步锁定；SDK 独立发版记为未来目标方向）。在 [iris-api](https://crates.io/crates/iris-api) 和 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk) 均发布对应版本前，使用同一次检出的本地 SDK。在仓库中运行 `init` 创建 `basic` 或 `source` 项目时，脚手架会把这两个 crate 的源码和许可证放入项目的 `vendor/`。将该目录和 `.github/` 一并提交到插件仓库，开发机和 CI 就能使用同一份源码。它们不会进入安装包。单独复制脚本时，用 `--sdk-path /绝对路径/iris/crates/iris-plugin-sdk` 指向匹配版本的检出目录。纯主题（`theme`）与纯声明式工作台（`workbench`）项目无需 SDK。仅在两个包都已发布后，才可在独立工程中使用 `iris-plugin-sdk = "0.0.3"`。SDK 会引入对应版本的 `iris-api`。
+当前源码使用 `0.0.3`（`iris-api` 与 `iris-plugin-sdk` 按 DECISIONS 4.13 / 4.17 保持同步锁定；SDK 独立发版记为未来目标方向）。[iris-api](https://crates.io/crates/iris-api) 和 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk) 均已发布 `0.0.3`，独立工程直接写 `iris-plugin-sdk = "0.0.3"`，它会引入对应版本的 `iris-api`。开发尚未发布的接口时，改用同一次检出的本地 SDK。在仓库中运行 `init` 创建 `basic` 或 `source` 项目时，脚手架会把这两个 crate 的源码和许可证放入项目的 `vendor/`。将该目录和 `.github/` 一并提交到插件仓库，开发机和 CI 就能使用同一份源码。它们不会进入安装包。单独复制脚本时，用 `--sdk-path /绝对路径/iris/crates/iris-plugin-sdk` 指向匹配版本的检出目录。纯主题（`theme`）与纯声明式工作台（`workbench`）项目无需 SDK。
 
 使用 [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) 时也要核对依赖和清单接口版本。两个 crate 的版本跟随插件接口版本，不跟随宿主版本，由 `.github/workflows/plugin-sdk-publish.yml` 发布（推 `plugin-sdk-v<版本>` 标签或手动触发，只上传 crates.io 上还没有的版本；凭据走 crates.io Trusted Publishing，不存长期 token）。**发布后**，只要改了 `crates/iris-api` 或 `crates/iris-plugin-sdk` 里会进入发布包的内容，就要在发版前把对应 crate 的版本号加一（`0.0.x` 下每次加一都视为不兼容版本，外部插件需手动升级依赖），否则 crates.io 上的旧版本与仓库源码不一致。下面的脚本用于本仓库内开发：
 
