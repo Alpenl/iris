@@ -73,7 +73,7 @@
 - **外部输入零注入 & 统一脱敏**：任何外源输入、URL 与插件消息绝不拼接为 mpv 命令字符串；所有运行日志与结构化事件必须走 `iris-core::logging` 的单一脱敏路径。
 - **持久化 Fail-Closed 与前向兼容**。配置文件或记录读盘、解析失败时必须阻断后续覆盖写回，保留磁盘原件。文本配置与 TSV 写回时保留未知键和未来扩展列，无法安全保留时拒绝写入。
 - **官方插件确定性同步**：修改 `crates/iris-api`、`crates/iris-plugin-sdk`、`crates/iris-plugin-guides` 或 `crates/iris-plugin-webdav` 时，必须同步运行 `scripts/build-official-plugins.py` 校验或更新 `Resources/Plugins/` 内嵌产物与摘要。
-- **已发布 SDK 直接升版切断（不做兼容垫片）**：`iris-api`、`iris-plugin-sdk` 已发布到 crates.io（见 [docs/DECISIONS.md](docs/DECISIONS.md) 4.17），已发布的版本不可覆盖。清理旧协议或改动会进入发布包的内容时，同一 PR 里直接给对应 crate 升版本（`0.0.x` 递增 patch 位）并同步重建 `Resources/Plugins/` 与示例清单；**严禁**为了兼容旧版 SDK 在源码中保留死字段、开放未知键或过渡垫片。
+- **已发布 SDK 不可覆盖，破坏性变更升版切断**：`iris-api`、`iris-plugin-sdk` 已发布到 crates.io（见 [docs/DECISIONS.md](docs/DECISIONS.md) 4.17），已发布的版本不可覆盖。清理旧协议或改动会进入发布包的内容时，同一 PR 里直接给对应 crate 升版本（`0.1.x` 兼容变更递增 patch 位，破坏契约时切换次版本）并同步重建 `Resources/Plugins/` 与示例清单；**严禁**为了兼容旧版 SDK 在源码中保留死字段、开放未知键或过渡垫片。
 - **在线更新契约与客观环境适配边界**：存量客户端自动更新契约（`latest.json`、`latest.json.sig`、`IRIS-DELTA v1`）受 [scripts/release/verify_upgrade.py](scripts/release/verify_upgrade.py) 门禁保护，变更须显式设计切换方案而不得静默破坏；针对 macOS/Windows 平台差异、GPUI/libmpv 上游限制、签名/公证与 CI 工具链的最小定向适配（须写明具体根因与作用域）属于客观环境/安全边界，不属于历史兼容——两者均不得误删，也不得借此在其他子系统夹带兼容代码。
 - **实事求是验证**：不在未编译或未实测的平台上宣称“已验证”；若本机环境无法编译 GPUI（`crates/iris`）或链接 `libmpv`，最终验收一律以 GitHub Actions 的 macOS / Windows 全量 CI 为准。
 
@@ -107,6 +107,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 5. **Tag 选择已绿提交**：tag 不必打在 prepare 提交上；任何已在 `main` 上、`Cargo.toml` 版本正确且 push `Checks` 全绿的后续提交都可以。
 6. **发版期间暂停合并**：暂停合并其他 PR，避免 `main` 前移导致 `Checks` 被取消重跑。
 7. **媒体配方与预编译包同步**：改动 `build-media.py` 或 `sources.lock.json` 的 PR，必须从该分支通过 `media-sdk-release.yml` 的 `workflow_dispatch` 构建预编译包，再用 `fetch-media-sdk.py write-lock` 在同一 PR 刷新 lock；PR 离线校验会拒绝过期 lock。
+8. **每次本体或接口发版都验收社区包**。按[兼容矩阵](docs/PLUGIN_API_0_0_1_MIGRATION.md)检查最低宿主、候选宿主和已安装插件的原地升级。普通本体升级保持接口版本，新增可选操作须检查版本和已授权能力。发版前用 `scripts/release/community_plugins.py` 驱动候选宿主验证线上目录全部真实包。发现不兼容时先完成 SDK、官方包、社区包与主题、模板、目录和文档的协同交付，禁止删条目或跳过失败包放行。
 
 ---
 

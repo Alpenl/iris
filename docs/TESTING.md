@@ -458,6 +458,12 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 
 以上调试构建的结果不用于评估性能。GPUI 0.3.0 和 0.2.2 的发布构建仍待同机对照测量。
 
+### 社区插件升级与接口冻结（2026-12-17）
+
+- 发布前用 `python3 -B scripts/release/community_plugins.py /path/to/iris APP_VERSION` 核对[线上目录](https://github.com/iris-plugins/.github/blob/main/registry.json)与真实 GitHub 最新发布包。正式发版在签名材料清理后、产物上传前，用每个平台打包的 Iris 检查。网络异常、目录缺项、最低宿主不满足、摘要不符、身份或版本不符、宿主拒绝均会中断。签名作业不执行社区 Wasm。
+- 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
+- Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
+
 ### 插件生态与工作台契约验证（Issue #269 / API 0.0.3）
 
 本节记录 `gpui-0.3.0` 分支上 Issue #269 的实现、Linux 无头验证和 macOS 原生复审。关闭条件需要结合各平台实际验收结果判断。
