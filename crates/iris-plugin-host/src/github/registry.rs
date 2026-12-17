@@ -536,17 +536,12 @@ mod tests {
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.11"))
+                .all(|e| e.is_compatible_with_host("0.0.43"))
         );
         assert!(
             reg.entries
                 .iter()
-                .all(|e| e.is_compatible_with_host("0.0.7"))
-        );
-        assert!(
-            reg.entries
-                .iter()
-                .all(|e| !e.is_compatible_with_host("0.0.6"))
+                .all(|e| !e.is_compatible_with_host("0.0.42"))
         );
     }
 
