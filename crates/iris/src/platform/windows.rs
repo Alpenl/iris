@@ -585,6 +585,7 @@ struct WinWindowState {
     scale_factor: f64,
     is_fullscreen: bool,
     restore_maximized: bool,
+    live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
     touch_zoom: Option<super::TouchZoom>,
@@ -930,6 +931,16 @@ unsafe extern "system" fn window_subclass_wndproc(
             res
         }
         WM_SIZING => {
+            // Mark the native live-resize gesture before evaluating the aspect
+            // lock. Fit-to-video reads this flag on the next GPUI frame and
+            // leaves the user's intermediate geometry untouched.
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.live_resize = true;
+            }
             let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
                 handle_wm_sizing(hwnd, key, wparam, lparam)
             }))
@@ -939,6 +950,17 @@ unsafe extern "system" fn window_subclass_wndproc(
             } else {
                 unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
             }
+        }
+        WM_EXITSIZEMOVE => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.live_resize = false;
+            }
+            res
         }
         WM_WINDOWPOSCHANGED
         | WM_DPICHANGED
@@ -1058,6 +1080,7 @@ fn install_window_subclass(
                 scale_factor,
                 is_fullscreen,
                 restore_maximized: false,
+                live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
                 touch_zoom: None,
@@ -1795,6 +1818,17 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     window.toggle_fullscreen();
 }
 
+/// Returns whether the native window is in a live edge-resize gesture.
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| {
+        WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(hwnd.0 as isize))
+            .is_some_and(|state| state.live_resize)
+    })
+}
+
 /// Updates the `WM_SIZING` aspect-ratio lock on the subclassed main HWND.
 pub(crate) fn sync_window_aspect_lock(
     window: &gpui::Window,
@@ -1831,12 +1865,12 @@ pub(crate) fn prepare_set_window_bounds(
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return;
         }
-        let is_fs = WIN_WINDOW_STATES
+        let busy = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&handle)
-            .is_some_and(|st| st.is_fullscreen);
-        if is_fs {
+            .is_some_and(|st| st.is_fullscreen || st.live_resize);
+        if busy {
             return;
         }
         if IsZoomed(hwnd).as_bool() {

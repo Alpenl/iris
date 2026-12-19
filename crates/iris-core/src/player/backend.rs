@@ -12,7 +12,7 @@ use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
-use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
+use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent};
 use super::scoped::ScopedPlayback;
 use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
@@ -361,6 +361,8 @@ impl Session {
                     detail_edge: w.max(h),
                     zoom,
                     pan,
+                    width_event: false,
+                    height_event: false,
                 }
             } else {
                 PhotoResolution::Fit
@@ -386,19 +388,40 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn finish_photo_refit(&mut self) {
+    pub(super) fn finish_photo_refit(&mut self, event: Option<&SessionEvent>) {
         // VIDEO_RECONFIG can still report the previous output. Wait for
         // a smaller valid surface. The two dimension events arrive separately.
-        let (w, h) = self.machine.state.video_size;
-        if let PhotoResolution::Refitting {
+        let PhotoResolution::Refitting {
             detail_edge,
             zoom,
             pan,
-        } = self.visual.photo_resolution
+            width_event,
+            height_event,
+        } = &mut self.visual.photo_resolution
+        else {
+            return;
+        };
+        match event {
+            Some(SessionEvent::Width(_)) => *width_event = true,
+            Some(SessionEvent::Height(_)) => *height_event = true,
+            // Queue overflow is followed by `resync_after_overflow`, which reads
+            // the complete output-parameter pair in one pass. Treat that snapshot
+            // as both dimension notifications so a pending refit cannot remain
+            // stuck after the event stream recovers.
+            None => {
+                *width_event = true;
+                *height_event = true;
+            }
+        }
+        let (w, h) = self.machine.state.video_size;
+        if *width_event
+            && *height_event
             && w > 0
             && h > 0
-            && w.max(h) < detail_edge
+            && w.max(h) < *detail_edge
         {
+            let zoom = *zoom;
+            let pan = *pan;
             self.visual.photo_resolution = PhotoResolution::Fit;
             Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
         }
@@ -865,6 +888,8 @@ mod tests {
             detail_edge: from.0,
             zoom: 0.,
             pan: [0.; 2],
+            width_event: false,
+            height_event: false,
         };
         session.visual.photo_resolution = pending;
         session.transform(-0.5, [0.; 2]).unwrap();
@@ -873,6 +898,13 @@ mod tests {
             PhotoResolution::Refitting { zoom: -0.5, .. }
         ));
         session.apply(&SessionEvent::Reconfigured);
+        // A width notification can arrive while height still describes the old
+        // detail surface. It must not complete the refit by itself.
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
         session.apply(&SessionEvent::Height(0));
         session.apply(&SessionEvent::Width(2364));
         assert!(matches!(
@@ -887,6 +919,20 @@ mod tests {
 
         session.visual.photo_resolution = pending;
         session.prepare_enhancements_for_load();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.machine.state.video_size = (2364, 1774);
+        session.visual.photo_resolution = PhotoResolution::Refitting {
+            detail_edge: from.0,
+            zoom: -0.5,
+            pan: [0.; 2],
+            width_event: false,
+            height_event: false,
+        };
+        session.finish_photo_refit(None);
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Fit

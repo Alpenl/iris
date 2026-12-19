@@ -955,6 +955,14 @@ impl WindowShell {
         target: WindowRect,
         cx: &mut Context<Self>,
     ) {
+        // Native live resize owns every intermediate frame. A fit-to-video task
+        // queued before the gesture can otherwise snap the border while GPUI is
+        // still laying out the old viewport, leaving the native video surface
+        // one frame behind the shell.
+        if platform::is_window_resizing(window) {
+            self.chrome.geometry.cancel_pending_bounds_apply();
+            return;
+        }
         if self
             .chrome
             .geometry

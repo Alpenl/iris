@@ -38,7 +38,7 @@ pub(crate) use file_associations::{
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,
-    is_cursor_inside_window, mark_app_menus_dirty, next_traffic_light_slot,
+    is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty, next_traffic_light_slot,
     prepare_set_window_bounds, set_always_on_top, set_cursor_hidden, sync_app_menus,
     sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights, sync_window_appearance,
     sync_window_aspect_lock, sync_window_icon, titlebar_double_click, toggle_fullscreen,
@@ -52,7 +52,7 @@ pub(crate) use macos::{
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     MediaKeyBridge, SleepPreventer, WinVideoUnderlay, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, mark_app_menus_dirty,
+    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
     next_traffic_light_slot, pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
     sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
     sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,

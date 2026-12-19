@@ -115,6 +115,12 @@ enum PhotoResolution {
         detail_edge: i64,
         zoom: f64,
         pan: [f64; 2],
+        // mpv reports output width and height as separate property events. Keep
+        // the pending transform until both events from this reconfiguration have
+        // arrived, so a stale dimension cannot make the old detail surface look
+        // ready for the fit transform.
+        width_event: bool,
+        height_event: bool,
     },
 }
 

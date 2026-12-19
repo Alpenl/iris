@@ -1020,6 +1020,17 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
     }
 }
 
+/// Returns whether AppKit is currently running the native live-resize loop.
+///
+/// Fit-to-video must not issue a competing `setFrame:` while the user is dragging
+/// the window edge. AppKit owns the intermediate frames until the gesture ends.
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    ns_window(window).is_some_and(|win| unsafe {
+        let resizing: BOOL = msg_send![win, inLiveResize];
+        resizing == YES
+    })
+}
+
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
     if window.is_fullscreen() {
         window.toggle_fullscreen();
@@ -1090,7 +1101,8 @@ pub(crate) fn prepare_set_window_bounds(
             const NS_FULL_SCREEN_WINDOW_MASK: usize = 1 << 14;
             let win = *retained_win;
             let visible: BOOL = msg_send![win, isVisible];
-            if visible == NO {
+            let resizing: BOOL = msg_send![win, inLiveResize];
+            if visible == NO || resizing == YES {
                 return;
             }
             let style_mask: usize = msg_send![win, styleMask];
