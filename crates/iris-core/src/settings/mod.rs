@@ -1166,6 +1166,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_settings_file_blocks_reads_and_preserves_bytes() {
+        let dir = crate::test_util::TestDir::new("settings-oversized");
+        let file = dir.join("settings.conf");
+        let oversized = vec![b'x'; super::parse::MAX_SETTINGS_FILE_BYTES + 1];
+        std::fs::write(&file, &oversized).unwrap();
+
+        let loaded = Settings::load_from_checked(&file);
+        assert!(loaded.write_blocked);
+        assert_eq!(loaded.settings, Settings::default());
+        assert_eq!(std::fs::read(&file).unwrap(), oversized);
+
+        let error = loaded.settings.save_to(&file).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&file).unwrap(), oversized);
+    }
+
+    #[test]
     fn sub_font_sanitization_back_color_audio_eq_and_video_eq_profiles_enforce_invariants() {
         // Control chars, bidi overrides, BOM, and >128 UTF-8 byte inputs are stripped/truncated safely.
         assert_eq!(

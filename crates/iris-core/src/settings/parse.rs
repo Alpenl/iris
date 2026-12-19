@@ -10,6 +10,9 @@ use super::types::{ConfEnum, MAX_SUB_FONT_LEN, UiSize};
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<f32> = 480. ..=7680.;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<f32> = 300. ..=4320.;
 pub(super) const WINDOW_POS: std::ops::RangeInclusive<f32> = -16384. ..=16384.;
+/// Bound settings reads before allocating so a replaced or damaged file cannot
+/// force an unbounded allocation during startup or a later save.
+pub(super) const MAX_SETTINGS_FILE_BYTES: usize = 2 << 20;
 
 pub(super) fn validate_conf_text(text: &str) -> Result<(), String> {
     for (idx, raw) in text.lines().enumerate() {
@@ -36,9 +39,12 @@ fn is_valid_unknown_key(key: &str) -> bool {
 }
 
 pub(super) fn read_conf(path: &Path) -> std::io::Result<String> {
-    match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        result => result,
+    match fs_util::retry_sharing_violation(|| {
+        fs_util::read_regular_utf8_bounded(path, MAX_SETTINGS_FILE_BYTES)
+    }) {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => Ok(String::new()),
+        Err(error) => Err(error),
     }
 }
 
