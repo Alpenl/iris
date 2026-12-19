@@ -999,10 +999,12 @@ pub(in crate::ui) fn render_viewport(
     // The probe captures the actual player layout box, which also covers
     // custom viewport placements. Before the first prepaint, derive the
     // normal player height from the shell's docked titlebar state.
-    let fallback_viewport_h = f32::from(window.viewport_size().height)
-        - (pres.titlebar == super::chrome::TitlebarState::Docked)
-            .then_some(f32::from(t.titlebar_h))
-            .unwrap_or(0.0);
+    let titlebar_height = if pres.titlebar == super::chrome::TitlebarState::Docked {
+        f32::from(t.titlebar_h)
+    } else {
+        0.0
+    };
+    let fallback_viewport_h = f32::from(window.viewport_size().height) - titlebar_height;
     let viewport_h = vp
         .layout_height
         .get()
@@ -1309,7 +1311,7 @@ mod tests {
         // bottom-anchored origin upward would otherwise make 1515 + 61 =
         // 1576 physical pixels for a 1575-pixel viewport.
         let top = super::device_floor(900.0 - 34.857_143, 1.75);
-        assert!((top - 865.142_86).abs() < 0.001);
+        assert!((top - 865.142_9).abs() < 0.001);
         assert!(top + 34.857_143 <= 900.0);
         // A docked titlebar consumes layout height above the player. The
         // floating dock must remain inside that reduced player rectangle.
