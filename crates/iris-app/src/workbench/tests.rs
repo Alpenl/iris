@@ -866,6 +866,15 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
         wb.set_sidebar_row_density(SidebarRowDensity::Comfortable),
         WorkbenchDomainChanges::empty()
     );
+
+    let initial_width = wb.settings().directory_width;
+    assert_eq!(
+        wb.drag_sidebar_width(f32::NAN, 800.0, 200.0, 256.0),
+        WorkbenchDomainChanges::empty()
+    );
+    assert!(wb.settings().directory_width_auto);
+    assert_eq!(wb.settings().directory_width, initial_width);
+
     let (next_density, toggle_changes) = wb.toggle_sidebar_row_density();
     assert_eq!(next_density, SidebarRowDensity::Compact);
     assert!(toggle_changes.changed && toggle_changes.layout_changed);

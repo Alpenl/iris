@@ -461,6 +461,9 @@ impl WorkbenchController {
         start_x: f32,
         start_w: f32,
     ) -> WorkbenchDomainChanges {
+        if !pointer_x.is_finite() || !start_x.is_finite() || !start_w.is_finite() {
+            return WorkbenchDomainChanges::empty();
+        }
         let dx = pointer_x - start_x;
         let signed = if self.settings.directory_side == Side::Left {
             dx
