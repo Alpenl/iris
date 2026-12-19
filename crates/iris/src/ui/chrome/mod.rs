@@ -838,6 +838,12 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Native live resizing owns each intermediate frame. A fit-to-video
+        // correction would compete with AppKit/Win32 while the border is still
+        // moving, so wait for the settled resize event before planning bounds.
+        if platform::is_window_resizing(window) {
+            return;
+        }
         let fs = window.is_fullscreen();
         let max = !fs
             && (window.is_maximized()
