@@ -283,7 +283,16 @@ pub fn compute_fitted_window_rect(
     let work = WorkRect {
         x: if work.x.is_finite() { work.x } else { 0.0 },
         y: if work.y.is_finite() { work.y } else { 0.0 },
-        ..work
+        w: if work.w.is_finite() && work.w > 0.0 {
+            work.w
+        } else {
+            min_win_w
+        },
+        h: if work.h.is_finite() && work.h > 0.0 {
+            work.h
+        } else {
+            min_win_h
+        },
     };
     let (vw, vh) =
         fit_video_viewport_size(video, desired_video, (chrome_w, chrome_h), work, min_window);
@@ -651,6 +660,26 @@ mod tests {
                 y: f32::INFINITY,
                 w: 1920.0,
                 h: 1080.0,
+            },
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::CenterInWorkArea,
+        );
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= MIN_WINDOW_SIZE.0 && rect.h >= MIN_WINDOW_SIZE.1);
+    }
+
+    #[test]
+    fn compute_fitted_rect_sanitizes_non_finite_display_dimensions() {
+        let rect = compute_fitted_window_rect(
+            (1920.0, 1080.0),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: 40.0,
+                y: 20.0,
+                w: f32::NAN,
+                h: f32::INFINITY,
             },
             MIN_WINDOW_SIZE,
             WindowFitAnchor::CenterInWorkArea,
