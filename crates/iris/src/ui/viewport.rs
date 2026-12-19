@@ -225,6 +225,10 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
 pub(in crate::ui) struct Viewport {
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) rect: Rc<Cell<Option<VideoRect>>>,
+    /// Height of the `render_viewport` layout box, captured by its outer bounds probe.
+    /// This is distinct from `Window::viewport_size()`, which includes a docked titlebar
+    /// and therefore cannot anchor the floating dock in the correct coordinate space.
+    pub(super) layout_height: Rc<Cell<Option<f32>>>,
     pub(super) window_size: Rc<Cell<Option<[f64; 2]>>>,
     pub(super) scale: Rc<Cell<Option<f64>>>,
     pub(super) workbench_hidden: Rc<Cell<bool>>,
@@ -239,6 +243,7 @@ impl Viewport {
         Self {
             video: Rc::new(RefCell::new(video)),
             rect: Rc::new(Cell::new(None)),
+            layout_height: Rc::new(Cell::new(None)),
             window_size: Rc::new(Cell::new(None)),
             scale: Rc::new(Cell::new(None)),
             workbench_hidden: Rc::new(Cell::new(false)),
@@ -261,6 +266,7 @@ impl Viewport {
         }
         self.workbench_hidden.set(hidden);
         self.rect.set(None);
+        self.layout_height.set(None);
         if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
             v.set_frame(0.0, 0.0, 0.0, 0.0);
         }
@@ -726,6 +732,7 @@ impl WindowShell {
 /// Reports the viewport's pixel bounds to the native video surface.
 fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
+    let last_layout_height = vp.layout_height.clone();
     let last_window_size = vp.window_size.clone();
     let last_scale = vp.scale.clone();
     let workbench_hidden = vp.workbench_hidden.clone();
@@ -735,6 +742,13 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
         move |bounds, window, _| {
             if workbench_hidden.get() {
                 return;
+            }
+            let layout_height = f32::from(bounds.size.height);
+            let layout_height_changed = layout_height.is_finite()
+                && layout_height > 0.
+                && last_layout_height.get() != Some(layout_height);
+            if layout_height_changed {
+                last_layout_height.set(Some(layout_height));
             }
             let r = VideoRect([
                 f32::from(bounds.origin.x) as f64,
@@ -754,7 +768,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 scale: last_scale.get(),
             };
             let (next, delta) = probe_surface_delta(prev, r, win_size, scale);
-            if !delta.any() {
+            if !delta.any() && !layout_height_changed {
                 return;
             }
             if delta.rect_changed {
@@ -780,8 +794,9 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
                     // The dock was rendered before this frame's bounds probe.
-                    if (delta.rect_changed || delta.scale_changed)
-                        && this.playback_view().kind() == Some(Kind::Photo)
+                    if layout_height_changed
+                        || ((delta.rect_changed || delta.scale_changed)
+                            && this.playback_view().kind() == Some(Kind::Photo))
                     {
                         this.notify_ui(cx);
                     }
@@ -981,7 +996,18 @@ pub(in crate::ui) fn render_viewport(
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
     let dock_h = m.effective_dock_height(t);
-    let viewport_h = f32::from(window.viewport_size().height);
+    // The probe captures the actual player layout box, which also covers
+    // custom viewport placements. Before the first prepaint, derive the
+    // normal player height from the shell's docked titlebar state.
+    let fallback_viewport_h = f32::from(window.viewport_size().height)
+        - (pres.titlebar == super::chrome::TitlebarState::Docked)
+            .then_some(f32::from(t.titlebar_h))
+            .unwrap_or(0.0);
+    let viewport_h = vp
+        .layout_height
+        .get()
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .unwrap_or(fallback_viewport_h.max(0.0));
     let layout_scale = window.scale_factor().max(0.5);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let media_failed = has_media && session.is_failed() && !m.media_load_pending();
@@ -1285,6 +1311,12 @@ mod tests {
         let top = super::device_floor(900.0 - 34.857_143, 1.75);
         assert!((top - 865.142_86).abs() < 0.001);
         assert!(top + 34.857_143 <= 900.0);
+        // A docked titlebar consumes layout height above the player. The
+        // floating dock must remain inside that reduced player rectangle.
+        let player_h = 900.0 - 30.285_714;
+        let player_top = super::device_floor(player_h - 34.857_143, 1.75);
+        assert!(player_top + 34.857_143 <= player_h);
+        assert!((top - player_top) > 30.0);
         assert_eq!(super::device_floor(100.0, 1.0), 100.0);
         assert!(super::device_floor(f32::NAN, 1.75).is_nan());
     }
