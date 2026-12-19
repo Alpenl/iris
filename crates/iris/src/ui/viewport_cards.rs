@@ -3,6 +3,9 @@
 
 use super::kit::{IconSize, icon_px};
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
@@ -25,6 +28,18 @@ use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 use std::path::{Path, PathBuf};
+
+// The filmstrip window is recentered on every photo change. An index-based
+// ElementId would therefore reuse GPUI pointer state for a different path when
+// `start` moves. Keep identity tied to the media path instead.
+static FILMSTRIP_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
+    gpui::ElementId::named_usize(
+        "photo-filmstrip-thumb",
+        FILMSTRIP_HASHER.hash_one(path) as usize,
+    )
+}
 
 pub(super) fn render_audio_card(
     m: &WindowShell,
@@ -958,7 +973,7 @@ pub(super) fn render_photo_filmstrip(
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let label = filmstrip_file_label(&name, budget);
                         div()
-                            .id(("thumb", start + offset))
+                            .id(filmstrip_thumb_id(path))
                             .relative()
                             .w(px(56.))
                             .h(px(38.))
@@ -1013,6 +1028,7 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 mod filmstrip_tests {
     use super::{
         Annotations, UiLocale, filmstrip_file_label, filmstrip_path_is_current, filmstrip_position,
+        filmstrip_thumb_id,
     };
     use iris_core::store::ColorLabel;
     use std::path::PathBuf;
@@ -1053,5 +1069,13 @@ mod filmstrip_tests {
         assert!(!filmstrip_path_is_current(7, 8, &current, &a));
         let old = PathBuf::from("/photos/old.jpg");
         assert!(!filmstrip_path_is_current(7, 7, &current, &old));
+    }
+
+    #[test]
+    fn filmstrip_thumb_identity_follows_path_when_window_recenters() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        assert_eq!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&a));
+        assert_ne!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&b));
     }
 }
