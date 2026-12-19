@@ -16,7 +16,7 @@ use iris_core::vault::CredentialVault;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -101,9 +101,9 @@ impl Storage {
                 // Confirmed-mode open crash recovery: if a prior process committed
                 // `installed/<id>.json` -> `Confirmed` for this exact digest and
                 // crashed before promoting `<inst>.staged.<digest>.json`, promote now.
-                if staged_path.try_exists().map_err(|_| ErrorCode::IoError)? {
-                    let staged_rec =
-                        read_staged_from_path(&staged_path, &installation, &digest_hex)?;
+                if let Some(staged_rec) =
+                    read_staged_from_path(&staged_path, &installation, &digest_hex)?
+                {
                     let confirmed = read_record_from_path(&path, &installation)?;
                     if confirmed.revision == staged_rec.base_revision {
                         let bytes = bounded_json::encode(&staged_rec.record, STATE_BYTES)
@@ -144,14 +144,11 @@ impl Storage {
         if !self.staged_mode.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !self
-            .staged_path
-            .try_exists()
-            .map_err(|_| ErrorCode::IoError)?
-        {
+        let Some(staged_rec) =
+            read_staged_from_path(&self.staged_path, &self.owner, &self.digest_hex)?
+        else {
             return Ok(());
-        }
-        let staged_rec = read_staged_from_path(&self.staged_path, &self.owner, &self.digest_hex)?;
+        };
         let confirmed = self.read_from(&self.path)?;
         if confirmed.revision != staged_rec.base_revision {
             return Err(ErrorCode::StaleHandle);
@@ -167,13 +164,9 @@ impl Storage {
         if !self.staged_mode.load(Ordering::Acquire) {
             return Ok(());
         }
-        if self
-            .staged_path
-            .try_exists()
-            .map_err(|_| ErrorCode::IoError)?
+        if let Some(staged_rec) =
+            read_staged_from_path(&self.staged_path, &self.owner, &self.digest_hex)?
         {
-            let staged_rec =
-                read_staged_from_path(&self.staged_path, &self.owner, &self.digest_hex)?;
             let confirmed = self.read_from(&self.path)?;
             if confirmed.revision != staged_rec.base_revision {
                 return Err(ErrorCode::StaleHandle);
@@ -211,15 +204,11 @@ impl Storage {
         format!("plugin-v2.{}", self.owner)
     }
     fn read(&self) -> Result<Record, ErrorCode> {
-        if self.staged_mode.load(Ordering::Acquire) {
-            match fs_util::retry_sharing_violation(|| std::fs::File::open(&self.staged_path)) {
-                Ok(file) => {
-                    return decode_staged_record(file, &self.owner, &self.digest_hex)
-                        .map(|s| s.record);
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(_) => return Err(ErrorCode::IoError),
-            }
+        if self.staged_mode.load(Ordering::Acquire)
+            && let Some(staged) =
+                read_staged_from_path(&self.staged_path, &self.owner, &self.digest_hex)?
+        {
+            return Ok(staged.record);
         }
         self.read_from(&self.path)
     }
@@ -359,28 +348,22 @@ fn validate_record(record: &Record, owner: &str) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+fn read_state_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, ErrorCode> {
+    fs_util::read_regular_file_bounded(path, limit).map_err(|err| match err.kind() {
+        ErrorKind::InvalidData => ErrorCode::QuotaExceeded,
+        _ => ErrorCode::IoError,
+    })
+}
+
 fn read_record_from_path(path: &Path, owner: &str) -> Result<Record, ErrorCode> {
-    let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Record {
-                schema: 1,
-                installation: owner.to_owned(),
-                revision: Id(0),
-                entries: BTreeMap::new(),
-            });
-        }
-        Err(_) => return Err(ErrorCode::IoError),
+    let Some(bytes) = read_state_bytes(path, STATE_BYTES)? else {
+        return Ok(Record {
+            schema: 1,
+            installation: owner.to_owned(),
+            revision: Id(0),
+            entries: BTreeMap::new(),
+        });
     };
-    let initial_cap = file
-        .metadata()
-        .ok()
-        .map(|m| (m.len() as usize).min(STATE_BYTES + 1))
-        .unwrap_or(0);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    file.take(STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ErrorCode::IoError)?;
     let record: Record = bounded_json::decode(&bytes, STATE_BYTES).map_err(json_error)?;
     validate_record(&record, owner)?;
     Ok(record)
@@ -390,33 +373,17 @@ fn read_staged_from_path(
     path: &Path,
     owner: &str,
     digest_hex: &str,
-) -> Result<StagedRecord, ErrorCode> {
-    let file = fs_util::retry_sharing_violation(|| std::fs::File::open(path))
-        .map_err(|_| ErrorCode::IoError)?;
-    decode_staged_record(file, owner, digest_hex)
-}
-
-fn decode_staged_record(
-    file: std::fs::File,
-    owner: &str,
-    digest_hex: &str,
-) -> Result<StagedRecord, ErrorCode> {
-    let initial_cap = file
-        .metadata()
-        .ok()
-        .map(|m| (m.len() as usize).min(STAGED_STATE_BYTES + 1))
-        .unwrap_or(0);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    file.take(STAGED_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ErrorCode::IoError)?;
+) -> Result<Option<StagedRecord>, ErrorCode> {
+    let Some(bytes) = read_state_bytes(path, STAGED_STATE_BYTES)? else {
+        return Ok(None);
+    };
     let staged: StagedRecord =
         bounded_json::decode(&bytes, STAGED_STATE_BYTES).map_err(json_error)?;
     if staged.schema != 1 || staged.installation != owner || staged.digest != digest_hex {
         return Err(ErrorCode::InvalidArgument);
     }
     validate_record(&staged.record, owner)?;
-    Ok(staged)
+    Ok(Some(staged))
 }
 
 fn remove_staged_files_locked(
