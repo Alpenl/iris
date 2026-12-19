@@ -21,6 +21,7 @@ pub(in crate::ui) use layout::render_trusted_workbench_modals;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -162,7 +163,7 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
     pub(super) list_scroll: ScrollHandle,
     pub(super) grid_scroll: ScrollHandle,
-    pub(super) last_region_sync: Option<(Id, Id, usize, u64)>,
+    pub(super) last_region_sync: Option<(Id, Id, u64, u64)>,
     pub(super) decor_effective_secs: Cell<f64>,
     pub(super) decor_last_instant: Cell<Option<Instant>>,
     pub(super) bar_drag: Option<LinearRangeDragState>,
@@ -581,6 +582,19 @@ fn find_region_canvas_size(
     }
 }
 
+/// Returns a stable-in-process fingerprint for the chapter payload sent to workbench regions.
+/// Chapter titles and positions can change while media generation, duration, and chapter count
+/// stay the same, so the region request stamp must include their content as well.
+fn chapter_fingerprint(chapters: &[iris_core::player::Chapter]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    chapters.len().hash(&mut hasher);
+    for chapter in chapters {
+        chapter.title.hash(&mut hasher);
+        chapter.time.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Renders the active custom declarative workbench inside `IrisWindow`'s main content area.
 pub(in crate::ui) fn render_custom_workbench(
     model: &Entity<WindowShell>,
@@ -611,7 +625,7 @@ pub(in crate::ui) fn render_custom_workbench(
         let stamp = (
             wb.workbench_instance_id,
             media_gen,
-            st.chapters.len(),
+            chapter_fingerprint(&st.chapters),
             dur_ms,
         );
         let has_wasm = m
@@ -716,7 +730,7 @@ impl WindowShell {
     /// Requests updated Wasm `DecorNode` regions once per `(workbench_instance_id, media_gen, chapters, duration)`.
     pub(super) fn request_workbench_regions_for_stamp(
         &mut self,
-        stamp: (Id, Id, usize, u64),
+        stamp: (Id, Id, u64, u64),
         cx: &mut Context<Self>,
     ) {
         if self.workbench_ui.last_region_sync == Some(stamp) {
@@ -1847,6 +1861,20 @@ mod tests {
             layout::effective_flow_direction(FlowDirection::Column, Some(560.0), 1200.0),
             FlowDirection::Column
         );
+    }
+
+    #[test]
+    fn chapter_fingerprint_changes_when_region_payload_changes_without_count_change() {
+        let mut chapters = vec![iris_core::player::Chapter {
+            title: "Intro".into(),
+            time: 0.,
+        }];
+        let original = chapter_fingerprint(&chapters);
+        chapters[0].title = "Opening".into();
+        assert_ne!(chapter_fingerprint(&chapters), original);
+        chapters[0].title = "Intro".into();
+        chapters[0].time = 12.5;
+        assert_ne!(chapter_fingerprint(&chapters), original);
     }
 
     #[test]
