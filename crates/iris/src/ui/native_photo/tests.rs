@@ -158,12 +158,21 @@ fn stale_upgrade_completion_cannot_clear_a_new_request() {
     let current = photos.begin_upgrade();
     photos.requested = 4096;
 
-    assert!(!photos.complete_upgrade(old, false));
+    assert!(!photos.complete_upgrade(old));
     assert!(photos.upgrading);
     assert_eq!(photos.requested, 4096);
-    assert!(photos.complete_upgrade(current, true));
+    assert!(photos.complete_upgrade(current));
+    photos.reset_upgrade_request(false);
     assert!(!photos.upgrading);
     assert_eq!(photos.requested, 0);
+
+    let album = Album::new("upgrade-slots");
+    let path = album.add("reference.png", 12);
+    photos.install(load(&photos, &path), true);
+    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    photos.reference.as_mut().unwrap().requested = 4096;
+    photos.reset_upgrade_request(true);
+    assert_eq!(photos.reference.as_ref().unwrap().requested, 0);
 }
 
 #[test]

@@ -332,18 +332,26 @@ impl NativePhotos {
         self.upgrade_token
     }
 
-    fn complete_upgrade(&mut self, token: u64, retry: bool) -> bool {
+    fn complete_upgrade(&mut self, token: u64) -> bool {
         if self.upgrade_token != token {
             return false;
         }
         self.upgrading = false;
-        if retry {
-            // A generation fence discarded this request before it could
-            // publish pixels. Let the next sync issue a fresh decode instead
-            // of treating the old edge as an already-completed request.
+        true
+    }
+
+    fn reset_upgrade_request(&mut self, pinned: bool) {
+        // A generation fence discarded this request before it could publish
+        // pixels. Let the next sync issue a fresh decode instead of treating
+        // the old edge as an already-completed request. The comparison pane
+        // owns a separate request marker from the current frame.
+        if pinned {
+            if let Some(reference) = &mut self.reference {
+                reference.requested = 0;
+            }
+        } else {
             self.requested = 0;
         }
-        true
     }
 
     fn cached_entries(&self) -> Vec<CachedPhotoEntry> {
@@ -591,9 +599,10 @@ impl WindowShell {
                 // request that captured this token, so an old generation cannot
                 // clear the newer request's in-flight marker.
                 let generation_current = generation == this.playback().load_generation();
-                let upgrade_current = this
-                    .photos
-                    .complete_upgrade(upgrade_token, !generation_current);
+                let upgrade_current = this.photos.complete_upgrade(upgrade_token);
+                if upgrade_current && !generation_current {
+                    this.photos.reset_upgrade_request(pinned);
+                }
                 if !scope.live() || !generation_current || !upgrade_current {
                     this.photos.discarded += 1;
                     return;
