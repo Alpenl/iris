@@ -210,6 +210,12 @@ pub(super) fn redact_url(raw: &str) -> String {
     match Url::parse(raw.trim()) {
         Ok(url) => {
             let scheme = url.scheme();
+            // mpv's pseudo-URLs carry opaque user/media data in the authority
+            // slot.  Treat that slot as payload instead of exposing its first
+            // token as a host in diagnostics.
+            if matches!(scheme, "iris-plugin" | "lavfi" | "memory") {
+                return format!("{scheme}://{REDACTED}");
+            }
             match (url.host_str(), url.port()) {
                 (Some(host), Some(port)) => format!("{scheme}://{host}:{port}/{REDACTED}"),
                 (Some(host), None) => format!("{scheme}://{host}/{REDACTED}"),
@@ -523,27 +529,24 @@ fn redact_embedded_urls_cow(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-const URL_SCHEMES: &[&[u8]] = &[
-    b"webdavs", b"webdav", b"socks5h", b"socks5", b"socks4a", b"socks4", b"https", b"rtsps",
-    b"rtmps", b"http", b"rtsp", b"rtmp", b"ftps", b"sftp", b"davs", b"file", b"wss", b"ftp",
-    b"dav", b"smb", b"ws",
-];
-
 fn find_url_scheme(s: &str) -> Option<usize> {
     let b = s.as_bytes();
-    let mut i = 2;
+    let mut i = 0;
     while i + 3 <= b.len() {
         if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
-            for &scheme in URL_SCHEMES {
-                let len = scheme.len();
-                if i >= len
-                    && b[i - len..i].eq_ignore_ascii_case(scheme)
-                    && (i == len
-                        || !(b[i - len - 1].is_ascii_alphanumeric()
-                            || matches!(b[i - len - 1], b'+' | b'-' | b'.')))
-                {
-                    return Some(i - len);
-                }
+            // URI schemes are ASCII and begin with a letter, followed by
+            // letters, digits, `+`, `-`, or `.`.  Keep this syntactic check
+            // generic so plugin and mpv-private schemes cannot bypass the
+            // single URL redaction path merely because they are new.
+            let mut start = i;
+            while start > 0
+                && (b[start - 1].is_ascii_alphanumeric()
+                    || matches!(b[start - 1], b'+' | b'-' | b'.'))
+            {
+                start -= 1;
+            }
+            if start < i && b[start].is_ascii_alphabetic() {
+                return Some(start);
             }
         }
         i += 1;
@@ -862,6 +865,31 @@ mod tests {
         assert_eq!(
             redact_text(r"Failed opening C:\Users\alice from D:\media\a.mp4"),
             r"Failed opening <USER_HOME> from D:\media\a.mp4"
+        );
+    }
+
+    #[test]
+    fn redaction_covers_project_private_and_unknown_uri_schemes() {
+        use super::redact_text;
+
+        // Plugin source identities can contain private paths or query tokens.
+        assert_eq!(
+            redact_text("open iris-plugin://provider/private/source?token=secret"),
+            "open iris-plugin://<redacted>"
+        );
+        // mpv pseudo-URLs put their payload in what URL parsers call the host.
+        assert_eq!(
+            redact_text("subtitle memory://WEBVTT-secret-content"),
+            "subtitle memory://<redacted>"
+        );
+        assert_eq!(
+            redact_text("filter lavfi://movie=private-filter"),
+            "filter lavfi://<redacted>"
+        );
+        // A newly introduced or plugin-defined scheme must use the same path.
+        assert_eq!(
+            redact_text("fetch x://user:password@private.example/path?token=secret"),
+            "fetch x://private.example/<redacted>"
         );
     }
 }
