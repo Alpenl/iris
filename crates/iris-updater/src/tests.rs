@@ -501,6 +501,11 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         ("/latest.json.sig".into(), sign_manifest(&key, &good_json)),
         ("/latest.json".into(), good_json.clone()),
         (
+            "/query.json.sig?channel=stable".into(),
+            sign_manifest(&key, &good_json),
+        ),
+        ("/query.json?channel=stable".into(), good_json.clone()),
+        (
             "/wrong-key.json.sig".into(),
             sign_manifest(&wrong_key, &good_json),
         ),
@@ -600,6 +605,16 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     };
     assert_eq!(info.version, "0.0.5");
     assert!(staged.payload_path.join("Contents/MacOS/iris").is_file());
+
+    // A cache/query suffix belongs to the URL, not the path. Signature lookup must
+    // append `.sig` before the query string so signed updates remain installable.
+    let UpdaterState::ReadyToRestart { info, .. } = run(UpdaterConfig {
+        latest_json_url: format!("{base}/query.json?channel=stable#ignored"),
+        ..config("latest.json", "query")
+    }) else {
+        panic!("signed manifest with query parameters must stage the update");
+    };
+    assert_eq!(info.version, "0.0.5");
 
     // 2. A signature from an untrusted key, a missing manifest (GitHub API fallback) and a
     //    build without keys all announce the release but never download it.
