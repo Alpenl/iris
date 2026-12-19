@@ -576,18 +576,22 @@ impl DisplayWorkBounds {
     /// window crosses displays or the compositor is rebuilding a surface.
     pub(crate) fn sanitized(self) -> Self {
         let finite_positive = |value: f32, fallback: f32| {
-            (value.is_finite() && value > 0.0)
-                .then_some(value)
-                .unwrap_or(fallback)
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                fallback
+            }
         };
         let nonnegative = |value: f32| {
-            (value.is_finite() && value >= 0.0)
-                .then_some(value)
-                .unwrap_or(0.0)
+            if value.is_finite() && value >= 0.0 {
+                value
+            } else {
+                0.0
+            }
         };
         Self {
-            x: self.x.is_finite().then_some(self.x).unwrap_or(0.0),
-            y: self.y.is_finite().then_some(self.y).unwrap_or(0.0),
+            x: if self.x.is_finite() { self.x } else { 0.0 },
+            y: if self.y.is_finite() { self.y } else { 0.0 },
             w: finite_positive(self.w, iris_app::MIN_WINDOW_SIZE.0),
             h: finite_positive(self.h, iris_app::MIN_WINDOW_SIZE.1),
             top_inset: nonnegative(self.top_inset),
