@@ -101,6 +101,8 @@ fn parses_normalizes_and_redacts_http_and_socks5_proxy_urls() {
         "http://127.0.0.1:0",
         "http://127.0.0.1:7890/pac",
         "http://127.0.0.1:7890?x=1",
+        "http://al\u{202e}ice:secret@proxy.example:8080",
+        "http://al%E2%80%AEice:secret@proxy.example:8080",
     ] {
         assert!(
             parse_proxy_endpoint(bad).is_none(),
