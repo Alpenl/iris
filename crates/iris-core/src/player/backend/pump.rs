@@ -87,6 +87,7 @@ impl Drop for DispatchTimer {
 
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
+const EVENT_WAIT_TIMEOUT_SECS: f64 = 0.1;
 
 pub(super) mod prop {
     pub const TIME_POS: u64 = 1;
@@ -288,6 +289,7 @@ impl EventPump {
             }
             mpv.wakeup();
             let _ = thread.join();
+            self.recovery.on_shutdown();
         }
     }
 }
@@ -334,14 +336,14 @@ pub(in crate::player) fn spawn_event_pump(
         let mut pending_hooks: VecDeque<PendingLoadHook> = VecDeque::new();
         let mut last_decode_burst: Option<Instant> = None;
         let mut suppressed_decode_errors: u32 = 0;
-        while !stopped.is_cancelled() {
+        while !stopped.is_cancelled() && !shutting_down.is_cancelled() {
             drain_ready_load_hooks(
                 &mpv,
                 &mut pending_hooks,
                 &mut hls,
                 shutting_down.is_cancelled(),
             );
-            let Some(raw) = mpv.wait_event(-1.0) else {
+            let Some(raw) = mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
                 continue;
             };
             let _dispatch_timer = DispatchTimer::new(&raw);
