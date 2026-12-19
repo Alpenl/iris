@@ -220,7 +220,11 @@ pub fn fit_video_viewport_size(
 
     let (mut vw, mut vh) = match desired_video {
         Some((cur_w, cur_h))
-            if cur_w.is_finite() && cur_h.is_finite() && cur_w > 1.0 && cur_h > 1.0 =>
+            if cur_w.is_finite()
+                && cur_h.is_finite()
+                && cur_w > 1.0
+                && cur_h > 1.0
+                && (cur_w * cur_h).is_finite() =>
         {
             let area = cur_w * cur_h;
             let mut w = (area * aspect).sqrt();
@@ -549,6 +553,26 @@ mod tests {
         assert_eq!(centered.x, 320.0);
         assert!((centered.y - (25.0 + (1055.0 - 720.0) * 0.5)).abs() < 0.01);
         assert_eq!((centered.w, centered.h), (1280.0, 720.0));
+    }
+
+    #[test]
+    fn fit_rejects_desired_viewport_area_overflow() {
+        let work = WorkRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1040.0,
+        };
+        let (w, h) = fit_video_viewport_size(
+            (1920.0, 1080.0),
+            Some((f32::MAX, f32::MAX)),
+            (0.0, 0.0),
+            work,
+            MIN_WINDOW_SIZE,
+        );
+        assert!(w.is_finite() && h.is_finite());
+        assert!(w <= work.w && h <= work.h);
+        assert_aspect_within_1pt(w, h, (1920.0, 1080.0));
     }
 
     #[test]
