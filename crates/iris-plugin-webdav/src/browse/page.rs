@@ -24,6 +24,7 @@ pub(crate) struct Cache {
     pub listing: Rc<WebDavListResult>,
     serial: Id,
     query: Option<String>,
+    folder_id: Option<String>,
 }
 impl Cache {
     pub fn new(
@@ -31,6 +32,7 @@ impl Cache {
         listing: Rc<WebDavListResult>,
         serial: Id,
         query: Option<String>,
+        folder_id: Option<String>,
     ) -> Result<Self, ErrorCode> {
         let bytes = listing
             .subfolders
@@ -55,6 +57,7 @@ impl Cache {
             listing,
             serial,
             query,
+            folder_id,
         })
     }
     pub fn page(
@@ -66,7 +69,11 @@ impl Cache {
         cursor: &str,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         let path = protocol::normalize_dav_path(folder_id.unwrap_or("/"));
-        if source != self.conn.id || path != self.listing.path || query != self.query.as_deref() {
+        if source != self.conn.id
+            || path != self.listing.path
+            || query != self.query.as_deref()
+            || folder_id != self.folder_id.as_deref()
+        {
             return Err(ErrorCode::StaleHandle);
         }
         let (serial, offset) = cursor.split_once(':').ok_or(ErrorCode::InvalidArgument)?;

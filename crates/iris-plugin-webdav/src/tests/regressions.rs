@@ -723,8 +723,14 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
         "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{deep_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
     );
     let deep_listing = parse_listing(&deep_xml, &deep_url, &deep_path).unwrap();
-    let deep_cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(deep_listing), Id(10), None).unwrap();
+    let deep_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(deep_listing),
+        Id(10),
+        None,
+        None,
+    )
+    .unwrap();
     let deep_cmds = deep_cache.first_page(Id(10), Some(&deep_path)).unwrap();
     let [HostCommand::ProvideSourcePage { page, .. }] = deep_cmds.as_slice() else {
         panic!("expected ProvideSourcePage");
@@ -746,8 +752,14 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
         "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{wide_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
     );
     let wide_listing = parse_listing(&wide_xml, &wide_url, &wide_path).unwrap();
-    let wide_cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(wide_listing), Id(11), None).unwrap();
+    let wide_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(wide_listing),
+        Id(11),
+        None,
+        None,
+    )
+    .unwrap();
     let wide_cmds = wide_cache.first_page(Id(11), Some(&wide_path)).unwrap();
     let [
         HostCommand::ProvideSourcePage {

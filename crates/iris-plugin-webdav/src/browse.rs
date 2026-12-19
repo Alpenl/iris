@@ -481,6 +481,10 @@ impl Job {
                 Intent::Browse { query, .. } => query.clone(),
                 _ => None,
             },
+            match &self.intent {
+                Intent::Browse { folder_id, .. } => folder_id.clone(),
+                _ => None,
+            },
         )?;
         let (commands, next_cache) = match &self.intent {
             Intent::Browse { folder_id, .. } => (
