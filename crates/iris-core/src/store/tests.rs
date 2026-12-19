@@ -127,6 +127,19 @@ fn recent_rejects_bidi_uri_components_before_hex_roundtrip() {
         std::fs::read_to_string(dir.join("recent.tsv")).unwrap(),
         format!("{encoded}\n")
     );
+
+    let records_dir = TestDir::new("store-record-uri-controls");
+    let record = format!("{encoded}\t1\t10.000\t100.000\n");
+    std::fs::write(records_dir.join("records.tsv"), &record).unwrap();
+    let mut records_store = Store::load_from_dir(records_dir.path());
+    assert!(records_store.is_records_write_blocked());
+    assert!(records_store.records().is_empty());
+    assert!(!records_store.toggle_favorite(&bidi));
+    assert!(!records_store.remember(&bidi, 10., 100., false));
+    assert_eq!(
+        std::fs::read_to_string(records_dir.join("records.tsv")).unwrap(),
+        record
+    );
 }
 
 #[cfg(unix)]

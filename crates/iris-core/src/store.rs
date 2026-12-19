@@ -53,6 +53,37 @@ fn valid_extra_tail(tail: &str) -> bool {
     tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
 }
 
+/// Checks URI components before their canonical serialization can percent-encode
+/// display controls. Local paths are hex/percent encoded in TSV and may legally
+/// contain tabs or newlines on Unix, so they remain supported.
+pub(super) fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
+    let has_forbidden = |text: &str| {
+        text.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    };
+    match uri {
+        MediaUri::Local(_) => false,
+        MediaUri::HttpUrl(raw) => has_forbidden(raw),
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } => [plugin_id, source_id, entry_id]
+            .into_iter()
+            .any(|part| has_forbidden(part)),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
     favorite: Option<bool>,
@@ -341,6 +372,9 @@ impl Store {
             }
             let key = uri.to_uri_string();
             if key.is_empty() || key.len() > MAX_RECORD_KEY {
+                return RowStatus::Corrupt;
+            }
+            if media_uri_has_forbidden_char(&uri) {
                 return RowStatus::Corrupt;
             }
             if !uri.may_share_identity() {
@@ -682,7 +716,7 @@ impl Store {
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
-        if !uri.may_share_identity() {
+        if media_uri_has_forbidden_char(uri) || !uri.may_share_identity() {
             return false;
         }
         let key = uri.to_uri_string();
@@ -703,6 +737,9 @@ impl Store {
     }
 
     pub fn remove_favorite(&mut self, uri: &MediaUri) -> bool {
+        if media_uri_has_forbidden_char(uri) || !uri.may_share_identity() {
+            return false;
+        }
         let key = uri.to_uri_string();
         if let Some(mut r) = self.fast_records.get(&key).copied()
             && r.favorite
@@ -777,6 +814,7 @@ impl Store {
 
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
         if self.suppress_playback_progress
+            || media_uri_has_forbidden_char(uri)
             || !uri.may_share_identity()
             || !position.is_finite()
             || !duration.is_finite()

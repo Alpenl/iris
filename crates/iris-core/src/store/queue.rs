@@ -497,7 +497,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() || media_uri_has_forbidden_char(uri) {
+    if !uri.may_share_identity() || super::media_uri_has_forbidden_char(uri) {
         return false;
     }
     match uri {
@@ -508,22 +508,6 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
             source_id,
             entry_id,
         } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
-    }
-}
-
-fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
-    match uri {
-        // Local paths are percent-encoded by MediaUri and can legally contain
-        // tabs/newlines on Unix. They never become queue JSON delimiters.
-        MediaUri::Local(_) => false,
-        MediaUri::HttpUrl(raw) => raw.chars().any(is_forbidden_export_char),
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } => [plugin_id, source_id, entry_id]
-            .into_iter()
-            .any(|part| part.chars().any(is_forbidden_export_char)),
     }
 }
 
