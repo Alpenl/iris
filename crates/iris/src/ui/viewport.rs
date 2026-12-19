@@ -844,7 +844,25 @@ fn fullscreen_name_chip(
 
 /// Floating / bottom-hover dock bar overlaid on the media, honoring `dock_margin`
 /// (`0` = edge-flush) and `floating_dock_max_width` (`None` = full-width).
-fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoElement) -> Div {
+/// Floors an absolute top edge to the device-pixel grid. GPUI rounds layout
+/// origins and sizes independently. A bottom-anchored dock can therefore gain
+/// one physical pixel at fractional DPI and report a lower edge just outside
+/// the viewport. Flooring the top edge absorbs that rounding carry while
+/// keeping the dock flush with the viewport in device pixels.
+fn device_floor(value: f32, scale: f32) -> f32 {
+    if !value.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return value;
+    }
+    (value * scale).floor() / scale
+}
+
+fn floating_dock_bar(
+    geom: FloatingDockGeometry,
+    dock_h: f32,
+    viewport_h: f32,
+    scale: f32,
+    dock: impl IntoElement,
+) -> Div {
     let mut inner = div()
         .relative()
         .w_full()
@@ -856,11 +874,12 @@ fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoEle
     if let Some(max_w) = geom.max_width {
         inner = inner.max_w(px(max_w));
     }
+    let top = device_floor(viewport_h - geom.margin_bottom - dock_h, scale);
     div()
         .absolute()
         .left(px(geom.margin_x))
         .right(px(geom.margin_x))
-        .bottom(px(geom.margin_bottom))
+        .top(px(top))
         .flex()
         .justify_center()
         .child(inner)
@@ -962,6 +981,8 @@ pub(in crate::ui) fn render_viewport(
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
     let dock_h = m.effective_dock_height(t);
+    let viewport_h = f32::from(window.viewport_size().height);
+    let layout_scale = window.scale_factor().max(0.5);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let media_failed = has_media && session.is_failed() && !m.media_load_pending();
     let has_visual_surface = has_media
@@ -1236,6 +1257,8 @@ pub(in crate::ui) fn render_viewport(
             d.child(floating_dock_bar(
                 floating_geom,
                 dock_h,
+                viewport_h,
+                layout_scale,
                 super::controls::render_dock(model, kind, window, cx),
             ))
         })
@@ -1253,6 +1276,18 @@ pub(in crate::ui) fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::{SurfaceProbeState, VideoRect, probe_surface_delta};
+
+    #[test]
+    fn floating_dock_top_floors_fractional_dpi_rounding_carry() {
+        // At 175% one logical point is 1/1.75 device pixels. Rounding the
+        // bottom-anchored origin upward would otherwise make 1515 + 61 =
+        // 1576 physical pixels for a 1575-pixel viewport.
+        let top = super::device_floor(900.0 - 34.857_143, 1.75);
+        assert!((top - 865.142_86).abs() < 0.001);
+        assert!(top + 34.857_143 <= 900.0);
+        assert_eq!(super::device_floor(100.0, 1.0), 100.0);
+        assert!(super::device_floor(f32::NAN, 1.75).is_nan());
+    }
 
     #[test]
     fn rejected_open_preserves_the_current_photo_but_clears_stale_drag_and_lost_source() {
