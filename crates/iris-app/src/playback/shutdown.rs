@@ -1,6 +1,9 @@
 //! Narrow window-initialization `VideoAttachSlot` token and idempotent two-phase
 //! `VideoSurface -> Session::shutdown()` teardown coordinator.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use iris_core::player::Session;
 
 /// Narrow one-shot binding token issued exclusively during window initialization
@@ -38,14 +41,15 @@ impl<'a> VideoAttachSlot<'a> {
 ///    completes and macOS OpenGL / Windows D3D11 render threads exit cleanly.
 /// 6. **Phase 2 (Player session)**: Run `Session::shutdown()` SECOND (`quit` + event-pump join),
 ///    preventing quit/join from interleaving with an active render thread and stalling exit.
-#[derive(Debug, Default)]
+/// Clones observe the same teardown even while the UI holds a mutable shell lease.
+#[derive(Clone, Debug, Default)]
 pub struct WindowShutdownCoordinator {
-    done: bool,
+    done: Rc<Cell<bool>>,
 }
 
 impl WindowShutdownCoordinator {
-    pub const fn is_done(&self) -> bool {
-        self.done
+    pub fn is_done(&self) -> bool {
+        self.done.get()
     }
 
     /// Executes the 6-step window shutdown sequence at most once, guaranteeing that
@@ -59,10 +63,9 @@ impl WindowShutdownCoordinator {
         drop_video_surface_first: impl FnOnce(),
         shutdown_session_second: impl FnOnce(),
     ) -> bool {
-        if self.done {
+        if self.done.replace(true) {
             return false;
         }
-        self.done = true;
         disable_sleep_preventer();
         release_media_keys();
         shutdown_plugins_and_host();
