@@ -518,6 +518,26 @@ fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&st
     }
 }
 
+fn valid_external_filename(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_METADATA_FIELD_BYTES {
+        return false;
+    }
+    let memory_payload = path
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
+    if memory_payload {
+        // Inline subtitle payloads intentionally contain line breaks. NUL and
+        // bidi controls remain forbidden because they can corrupt parsing or UI.
+        !path
+            .chars()
+            .any(|ch| ch == '\0' || has_forbidden_bidi_char(ch))
+    } else {
+        !path
+            .chars()
+            .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
+    }
+}
+
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
     let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
@@ -549,14 +569,7 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
         let external_path = obj
             .get("external-filename")
             .and_then(|v| v.as_str())
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= MAX_METADATA_FIELD_BYTES
-                    // memory:// subtitle payloads intentionally contain line breaks.
-                    && !s
-                        .chars()
-                        .any(|ch| ch == '\0' || has_forbidden_bidi_char(ch))
-            })
+            .filter(|s| valid_external_filename(s))
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
@@ -833,17 +846,24 @@ mod tests {
                 {{"type":"audio","codec":"aac"}},
                 {{"id":0,"type":"audio","codec":"aac"}},
                 {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}},
-                {{"id":2,"type":"sub","title":"bad\u202e","external":true,"external-filename":"memory://ok\u202e"}}
+                {{"id":2,"type":"sub","title":"bad\u202e","external":true,"external-filename":"memory://ok\u202e"}},
+                {{"id":3,"type":"sub","title":"control path","external":true,"external-filename":"/tmp/sub\n.srt"}},
+                {{"id":4,"type":"sub","title":"memory cue","external":true,"external-filename":"memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi"}}
             ]"#,
             "title".repeat(2_000),
             "subtitle.srt".repeat(1_000),
         ));
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 4);
         assert_eq!(tracks[0].id, 1);
         assert!(tracks[0].title.len() <= 4 * 1024);
         assert!(tracks[0].external_path.is_none());
         assert_eq!(tracks[1].title, "");
         assert!(tracks[1].external_path.is_none());
+        assert!(tracks[2].external_path.is_none());
+        assert_eq!(
+            tracks[3].external_path.as_deref(),
+            Some("memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi")
+        );
 
         let chapters = parse_chapter_list_json(
             r#"[
