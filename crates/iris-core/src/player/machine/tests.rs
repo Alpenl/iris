@@ -1092,6 +1092,16 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     );
     assert_eq!(machine.state.speed, 4.0);
 
+    let audio_device = machine
+        .reduce_pure_command(&Command::SetAudioDevice("BuiltIn\u{202e}Speaker".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_device, "auto");
+    assert_eq!(
+        audio_device,
+        vec![MpvOp::cmd_async(&["set", "audio-device", "auto"])]
+    );
+
     // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
     let sub_ops_1 = machine
         .reduce_pure_command(&Command::SubDelayBy(0.1))

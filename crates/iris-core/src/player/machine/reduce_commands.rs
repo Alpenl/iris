@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::library::Kind;
 use crate::player::machine::{MpvOp, PlayerMachine};
-use crate::player::model::{AspectMode, Command, PlayerActionError};
+use crate::player::model::{AspectMode, Command, PlayerActionError, sanitize_audio_device};
 use crate::player::mpv_path;
 use crate::settings::{
     BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET,
@@ -397,11 +397,7 @@ impl PlayerMachine {
                 if *enable { "yes" } else { "no" },
             ])])),
             Command::SetAudioDevice(dev) => {
-                let clean = if dev.trim().is_empty() || dev.chars().any(char::is_control) {
-                    "auto".into()
-                } else {
-                    dev.trim().to_string()
-                };
+                let clean = sanitize_audio_device(dev);
                 self.state.audio_device.clone_from(&clean);
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "audio-device", &clean])]))
             }

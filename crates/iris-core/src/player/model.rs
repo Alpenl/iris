@@ -140,6 +140,31 @@ pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
     (!bounded.is_empty()).then(|| bounded.to_owned())
 }
 
+/// Keeps audio-device names safe for structured mpv commands and UI labels.
+/// Device names are opaque to Iris, so any control or bidi character makes the
+/// input unusable and falls back to mpv's automatic device selection.
+pub(super) fn sanitize_audio_device(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    {
+        "auto".into()
+    } else {
+        clean.to_owned()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackKind {
     Audio,

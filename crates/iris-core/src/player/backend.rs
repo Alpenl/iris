@@ -12,7 +12,9 @@ use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
-use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent};
+use super::model::{
+    AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent, sanitize_audio_device,
+};
 use super::scoped::ScopedPlayback;
 use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
@@ -262,13 +264,11 @@ impl Session {
         let _ = self.execute(Command::SetAudioPitchCorrection(
             settings.audio_pitch_correction,
         ));
-        let dev = settings.audio_device.trim();
-        if !dev.is_empty() && !dev.chars().any(char::is_control) {
-            Self::log_mpv_err(
-                "set audio-device",
-                self.mpv.command_async(&["set", "audio-device", dev]),
-            );
-        }
+        let dev = sanitize_audio_device(&settings.audio_device);
+        Self::log_mpv_err(
+            "set audio-device",
+            self.mpv.command_async(&["set", "audio-device", &dev]),
+        );
     }
 
     pub(super) fn retire_active_lut(&mut self) {
