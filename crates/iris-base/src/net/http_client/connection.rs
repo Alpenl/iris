@@ -184,12 +184,23 @@ fn is_bidi_format(ch: char) -> bool {
 }
 
 fn contains_forbidden_url_char(raw: &str) -> bool {
-    raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
+    has_malformed_percent_escape(raw)
+        || raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
         || percent_decode_str(raw).decode_utf8().is_ok_and(|decoded| {
             decoded
                 .chars()
                 .any(|ch| ch.is_control() || is_bidi_format(ch))
         })
+}
+
+fn has_malformed_percent_escape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == b'%'
+            && (index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit())
+    })
 }
 
 /// Validates a remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).

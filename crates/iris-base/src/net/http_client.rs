@@ -887,6 +887,8 @@ mod tests {
             "https://example.com/clip\u{202e}.mp4",
             "https://example.com/clip%E2%80%AE.mp4",
             "https://example.com/clip%0a.mp4",
+            "https://example.com/clip%ZZ.mp4",
+            "https://example.com/clip%0.mp4",
         ] {
             assert!(
                 validate_stream_url(raw).is_err(),
