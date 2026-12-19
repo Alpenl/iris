@@ -1859,7 +1859,7 @@ pub(crate) fn prepare_set_window_bounds(
         return None;
     }
     let handle = hwnd(window)?.0 as isize;
-    let scale = window.scale_factor().max(0.5);
+    let fallback_scale = window.scale_factor().max(0.5);
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
@@ -1885,6 +1885,13 @@ pub(crate) fn prepare_set_window_bounds(
         {
             return;
         }
+        // The bounds task can run after the window crossed to a monitor with a
+        // different DPI. Resolve the scale at execution time so the outer-frame
+        // conversion uses the same physical scale as the current client rect.
+        let scale = match GetDpiForWindow(hwnd) {
+            0 => fallback_scale,
+            dpi => (dpi as f32 / 96.0).max(0.5),
+        };
         let (wx, wy, ww, wh) = super::win32_outer_rect_for_client(
             (x, y, w, h),
             scale,
