@@ -221,12 +221,11 @@ impl CancelToken {
             }
         }
         for child in children {
-            if let Some(arc) = child.upgrade() {
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| Self(arc).cancel()))
-                    && first_panic.is_none()
-                {
-                    first_panic = Some(payload);
-                }
+            if let Some(arc) = child.upgrade()
+                && let Err(payload) = catch_unwind(AssertUnwindSafe(|| Self(arc).cancel()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
             }
         }
         if let Some(payload) = first_panic {

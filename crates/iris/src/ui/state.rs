@@ -1363,17 +1363,19 @@ mod tests {
 
     #[test]
     fn media_change_reset_releases_all_pointer_capture_state() {
-        let mut scrub = ScrubState::default();
-        scrub.timeline_hover = true;
-        scrub.seeking = true;
-        scrub.seek_dragged = true;
-        scrub.seek_preview_ratio = Some(0.5);
-        scrub.dragging_volume = true;
-        scrub.scrollbar_drag = Some(ScrollbarDrag {
-            target: ScrollbarTarget::Files,
-            grab_offset: 12.,
-        });
-        scrub.wheel = Some((super::WheelTarget::Seek, 24.));
+        let mut scrub = ScrubState {
+            timeline_hover: true,
+            seeking: true,
+            seek_dragged: true,
+            seek_preview_ratio: Some(0.5),
+            dragging_volume: true,
+            scrollbar_drag: Some(ScrollbarDrag {
+                target: ScrollbarTarget::Files,
+                grab_offset: 12.,
+            }),
+            wheel: Some((super::WheelTarget::Seek, 24.)),
+            ..Default::default()
+        };
 
         scrub.reset_for_media_change();
 

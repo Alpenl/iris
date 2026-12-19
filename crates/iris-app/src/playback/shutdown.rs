@@ -41,7 +41,7 @@ impl<'a> VideoAttachSlot<'a> {
 ///    completes and macOS OpenGL / Windows D3D11 render threads exit cleanly.
 /// 6. **Phase 2 (Player session)**: Run `Session::shutdown()` SECOND (`quit` + event-pump join),
 ///    preventing quit/join from interleaving with an active render thread and stalling exit.
-/// Clones observe the same teardown even while the UI holds a mutable shell lease.
+///    Clones observe the same teardown even while the UI holds a mutable shell lease.
 #[derive(Clone, Debug, Default)]
 pub struct WindowShutdownCoordinator {
     done: Rc<Cell<bool>>,

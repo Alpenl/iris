@@ -860,10 +860,11 @@ impl Store {
         if next_pos < 5. || next_pos >= duration - 5. {
             return false;
         }
-        if let Some(r) = previous {
-            if (r.position - next_pos).abs() < 0.25 && (r.duration - duration).abs() < 0.01 {
-                return false;
-            }
+        if let Some(r) = previous
+            && (r.position - next_pos).abs() < 0.25
+            && (r.duration - duration).abs() < 0.01
+        {
+            return false;
         }
         self.edits
             .entry(key.clone())
