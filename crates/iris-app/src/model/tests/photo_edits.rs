@@ -213,13 +213,25 @@ fn annotation_io_failure_blocks_until_disk_refresh_repairs_the_file() {
     );
 
     std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, &valid).unwrap();
+    app.refresh_shared_stores();
+    assert!(app.catalog.store().annotations_available());
+
+    // A file can become malformed after startup too. The transaction must
+    // classify the disk read failure as I/O and fence the in-memory snapshot.
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    let error = run(job);
+    assert!(matches!(&error, Err(ErrorCode::IoError)));
+    app.finish_host_annotation(true, error);
+    assert!(!app.catalog.store().annotations_available());
+
     std::fs::write(&path, valid).unwrap();
     app.refresh_shared_stores();
     assert!(app.catalog.store().annotations_available());
-    assert!(
-        app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
-            .is_ok()
-    );
 }
 
 #[test]
