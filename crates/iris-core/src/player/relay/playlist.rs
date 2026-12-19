@@ -29,6 +29,11 @@ fn rewrite_playlist_inner(
     routes: &Routes,
     mut extracted: Option<&mut Vec<String>>,
 ) -> Result<String> {
+    let body = input.trim_start_matches('\u{feff}');
+    ensure!(
+        !body.chars().any(is_forbidden_hls_format),
+        "HLS playlist contains forbidden bidi format controls"
+    );
     let lines = parse_lines(input, HlsLineOptions::CORE_REWRITE).map_err(|e| anyhow!(e))?;
     let mut out = String::with_capacity(input.len().saturating_mul(2).min(MAX_REWRITTEN_PLAYLIST));
     out.push_str("#EXTM3U\n");
@@ -132,6 +137,17 @@ fn rewrite_playlist_inner(
         );
     }
     Ok(out)
+}
+
+fn is_forbidden_hls_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Bounded, zero-network HLS playlist parser entry point for differential fuzz tests.
