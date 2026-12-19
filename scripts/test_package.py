@@ -496,6 +496,9 @@ class PluginRuntimeTests(unittest.TestCase):
                     self.assertEqual(run.call_args.args[0][0], str(root / ("iris.exe" if windows else "Contents/MacOS/iris")))
                     self.assertTrue(run.call_args.kwargs["check"])
                     self.assertEqual(run.call_args.kwargs["timeout"], 180)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[0].args[0][1:], ["--version"])
+                    self.assertEqual(run.call_args_list[0].kwargs["timeout"], 30)
             run_plugin_v2_ci.verify_runtime_receipt(receipt)
             a, b = receipt["plugins"]
             record = root / "plugin-runtime-check.json"
