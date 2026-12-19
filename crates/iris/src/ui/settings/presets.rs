@@ -122,19 +122,6 @@ fn render_active_card(
         .into_any_element()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::preset_action_element_id;
-
-    #[test]
-    fn preset_action_ids_follow_preset_identity_instead_of_card_position() {
-        let first = preset_action_element_id("preset-edit", "custom.first");
-        let second = preset_action_element_id("preset-edit", "custom.second");
-        assert_ne!(first, second);
-        assert_eq!(first.as_ref(), "preset-edit:custom.first");
-    }
-}
-
 fn render_preset_card(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -398,4 +385,17 @@ pub(super) fn render_presets_page(
                 .children(builtin_cards),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preset_action_element_id;
+
+    #[test]
+    fn preset_action_ids_follow_preset_identity_instead_of_card_position() {
+        let first = preset_action_element_id("preset-edit", "custom.first");
+        let second = preset_action_element_id("preset-edit", "custom.second");
+        assert_ne!(first, second);
+        assert_eq!(first.as_ref(), "preset-edit:custom.first");
+    }
 }

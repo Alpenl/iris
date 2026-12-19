@@ -148,7 +148,7 @@ impl WindowShell {
                 &mut self.catalog_ui.sidebar_kb_active,
                 &mut self.catalog_ui.source_tab_dropdown_open,
             );
-            if let Some(window) = window.as_deref_mut() {
+            if let Some(window) = window {
                 self.reconcile_input_focus(window, cx);
             } else {
                 self.chrome.pending_focus_reconcile = true;
