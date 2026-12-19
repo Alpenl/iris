@@ -489,12 +489,14 @@ pub(super) fn timestamp_min_w(
         0.
     };
     let max_sec = dur.max(pos);
-    let base_chars = if max_sec >= 36_000.0 {
-        8.0
-    } else if max_sec >= 3_600.0 {
-        7.0
-    } else {
+    let total_seconds = max_sec as u64;
+    let hours = total_seconds / 3_600;
+    let base_chars = if hours == 0 {
         5.0
+    } else {
+        // `format_time` keeps all hour digits, so 100:00:00 needs one more
+        // reserved glyph than 10:00:00. Reserve the exact width up front.
+        (hours.ilog10() + 7) as f32
     };
     let chars = base_chars + if include_minus { 1.0 } else { 0.0 };
     let font_px = if text_size.is_finite() && text_size > 0. {
@@ -748,6 +750,11 @@ mod tests {
 
         // 10+ hour streams reserve HH:MM:SS cleanly, and non-finite inputs stay finite.
         assert!(timestamp_min_w(40_000., 0., false, 0., 11.) > hour_start);
+        // Three-digit hours must reserve the full `100:00:00` width too.
+        assert!(
+            timestamp_min_w(360_000., 0., false, 0., 11.)
+                > timestamp_min_w(40_000., 0., false, 0., 11.)
+        );
         assert_eq!(
             timestamp_min_w(f64::NAN, f64::INFINITY, false, f32::NAN, f32::NAN),
             36.0
