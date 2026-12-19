@@ -106,6 +106,53 @@ fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
         .map(|(_, _, id)| id)
 }
 
+fn is_forbidden_track_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn validate_external_track(track: &dyn ExternalTrack) -> Result<()> {
+    ensure!(
+        !track.owner().is_empty()
+            && track.owner().len() <= 256
+            && !track.owner().chars().any(is_forbidden_track_char),
+        "invalid attachment owner"
+    );
+    ensure!(
+        !track.id().is_empty()
+            && track.id().len() <= 256
+            && !track.id().chars().any(is_forbidden_track_char),
+        "invalid attachment id"
+    );
+    ensure!(
+        track.label().len() <= 256 && !track.label().chars().any(is_forbidden_track_char),
+        "invalid attachment label"
+    );
+    if let Some(lang) = track.lang() {
+        ensure!(
+            lang.len() <= 48
+                && lang
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "invalid attachment language"
+        );
+    }
+    ensure!(
+        !track.url().is_empty()
+            && track.url().len() <= 16 * 1024
+            && !track.url().chars().any(is_forbidden_track_char),
+        "invalid attachment URL"
+    );
+    Ok(())
+}
+
 impl TrackState {
     fn has_sub_track(&self) -> bool {
         self.active.values().any(|t| !t.is_audio())
@@ -446,6 +493,7 @@ impl TrackState {
 
 impl Session {
     pub fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> Result<()> {
+        validate_external_track(track.as_ref())?;
         ensure!(
             matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
                 && self.machine.state.loaded
@@ -783,6 +831,36 @@ mod tests {
         owner: &'static str,
         id: &'static str,
         url: &'static str,
+    }
+
+    #[test]
+    fn external_track_metadata_rejects_controls_and_bidi_before_mpv_commands() {
+        struct UnsafeTrack;
+        impl super::ExternalTrack for UnsafeTrack {
+            fn owner(&self) -> &str {
+                "plugin"
+            }
+            fn id(&self) -> &str {
+                "sub"
+            }
+            fn label(&self) -> &str {
+                "bad\u{202e}label"
+            }
+            fn lang(&self) -> Option<&str> {
+                Some("en")
+            }
+            fn is_audio(&self) -> bool {
+                false
+            }
+            fn url(&self) -> &str {
+                "memory://subtitle"
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(super::validate_external_track(&UnsafeTrack).is_err());
     }
 
     impl super::ExternalTrack for StubTrack {
