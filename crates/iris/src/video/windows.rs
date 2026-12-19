@@ -57,10 +57,6 @@ fn render_timeout(retry: bool, photo: bool, elapsed: Duration) -> Option<Duratio
     }
 }
 
-fn stale_handoff_without_new_frame(handoff: bool, new_frame: bool) -> bool {
-    handoff && !new_frame
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
     rect: [f64; 4],
@@ -790,26 +786,21 @@ impl Renderer {
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        if stale_handoff_without_new_frame(handoff.is_some(), new_frame) {
-            // A direct mpv load can leave the previous video frame in the swapchain
-            // while `request_mpv` is waiting for this generation's first buffer. Do
-            // not let `has_frame` satisfy the handoff, or the GPUI loading cover is
-            // removed while the old media is still visible. Invalidate layout so the
-            // opaque black backing is committed immediately and the next mpv update
-            // is the only frame that can clear `awaiting_present`.
-            self.has_frame = false;
-            self.layout = None;
+        let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
+        let size_changed = size != self.size;
+        let immediate_present = geometry_changed || size_changed || needs_attach;
+        use super::SwapAction;
+        let action = SwapAction::for_update(
+            new_frame,
+            self.has_frame,
+            immediate_present,
+            handoff.is_some(),
+        );
+        match action {
+            SwapAction::Idle => return Ok(()),
+            SwapAction::Confirm => return self.confirm_photo_present(handoff, pending),
+            SwapAction::Render | SwapAction::Clear => {}
         }
-        let client_size = client_pixel_size(self.hwnd);
-        let (_, _, expected_size) = physical_rect(layout.rect, layout.scale, client_size);
-        let size_changed = expected_size != self.size;
-        // The load notification can arrive just after this worker submitted
-        // the new frame. Fence that submission without drawing it a second
-        // time. Minimized and native scenes invalidate layout on their own.
-        if !new_frame && !geometry_changed && !needs_attach && !size_changed {
-            return self.confirm_photo_present(handoff, pending);
-        }
-        let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_size);
         if size_changed {
             unsafe {
                 // Ensure no swapchain render target remains bound before resizing.
@@ -825,8 +816,7 @@ impl Renderer {
             }
             self.size = size;
         }
-        let immediate_present = geometry_changed || size_changed || needs_attach;
-        if new_frame || self.has_frame {
+        if action == SwapAction::Render {
             let texture: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
             unsafe {
                 self.render.render_d3d11(texture.as_raw())?;
@@ -1045,10 +1035,7 @@ fn monitor_profile(monitor: isize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DisplayProfile, MONITOR_POLL_INTERVAL, physical_rect, render_timeout,
-        stale_handoff_without_new_frame,
-    };
+    use super::{DisplayProfile, MONITOR_POLL_INTERVAL, physical_rect, render_timeout};
     use std::time::Duration;
 
     #[test]
@@ -1142,12 +1129,5 @@ mod tests {
 
         let (_, _, clamped) = physical_rect([0.0, 0.0, 2500.0, 1500.0], 1.75, Some((3840, 2160)));
         assert_eq!(clamped, (3840, 2160));
-    }
-
-    #[test]
-    fn pending_handoff_cannot_reuse_a_retained_frame() {
-        assert!(stale_handoff_without_new_frame(true, false));
-        assert!(!stale_handoff_without_new_frame(true, true));
-        assert!(!stale_handoff_without_new_frame(false, false));
     }
 }

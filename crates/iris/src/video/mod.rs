@@ -120,6 +120,34 @@ mod mac;
 #[cfg(target_os = "macos")]
 type PlatformVideoSurface = mac::MacVideoSurface;
 
+// DXGI and the UI receive mpv's render callback and load event independently.
+// Keep this decision testable without a D3D device.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum SwapAction {
+    Idle,
+    Render,
+    Clear,
+    Confirm,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SwapAction {
+    fn for_update(new_frame: bool, retained: bool, relayout: bool, handoff: bool) -> Self {
+        if new_frame || (retained && relayout) {
+            Self::Render
+        } else if relayout {
+            Self::Clear
+        } else if handoff && retained {
+            // A still submitted before the load notification may never get another
+            // render callback. Fence the submitted buffer before revealing it.
+            Self::Confirm
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -181,6 +209,23 @@ mod tests {
     use iris_mpv::RenderHandle;
 
     use super::{PhotoPlane, VideoReset, VideoSurfaceBackend, photo_background_pixels};
+
+    #[test]
+    fn still_handoff_fences_an_early_frame_and_waits_for_a_late_one() {
+        use super::SwapAction::{self, *};
+        let update = SwapAction::for_update;
+        // The only frame may arrive before the UI requests a presentation fence.
+        assert_eq!(update(true, false, false, false), Render);
+        assert_eq!(update(false, true, false, true), Confirm);
+        // Native photo scenes discard the old mpv frame. The black backing
+        // cannot complete the handoff until the replacement arrives.
+        assert_eq!(update(false, false, true, true), Clear);
+        assert_eq!(update(false, false, false, true), Idle);
+        assert_eq!(update(true, false, false, true), Render);
+        // Restoration and DPI changes must redraw even a paused still.
+        assert_eq!(update(false, true, true, true), Render);
+        assert_eq!(update(false, true, false, false), Idle);
+    }
 
     #[test]
     fn backgrounds_share_photo_pixels_and_never_fill_the_letterbox_or_other_pane() {
