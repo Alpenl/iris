@@ -736,6 +736,11 @@ impl WindowGeometryState {
             if !input.enabled || input.fullscreen || input.maximized || input.active_video.is_none()
             {
                 self.fit.settle_task = None;
+                // A previously planned native resize belongs to the old fit state.  If fit is
+                // disabled, the window enters a managed mode, or the media disappears, let the
+                // current state supersede that request before its async task can apply stale
+                // geometry.
+                self.cancel_pending_bounds_apply();
             }
             return WindowFitPlan {
                 aspect_lock,
@@ -1665,6 +1670,49 @@ mod tests {
             resolve_window_bounds_apply(actual, None, true),
             WindowBoundsApplyAction::Keep
         );
+    }
+
+    #[test]
+    fn disabling_fit_cancels_an_inflight_resize_before_it_can_apply() {
+        let now = Instant::now();
+        let display = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        let input = WindowFitInput {
+            enabled: true,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 60.),
+            active_video: Some(ActiveVideoFit {
+                size: (1920., 1080.),
+                key: (7, 1920, 1080),
+            }),
+            actual_bounds: WindowRect {
+                x: 100.,
+                y: 100.,
+                w: 960.,
+                h: 700.,
+            },
+        };
+        let target = geom
+            .plan_window_fit(input, || display, None, now)
+            .schedule_bounds
+            .expect("non-fitting viewport should schedule a correction");
+        let seq = geom.register_bounds_apply_target(target);
+
+        // Turning the preference off before the async native call runs must revoke that target.
+        let disabled = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                ..input
+            },
+            || display,
+            None,
+            now,
+        );
+        assert_eq!(disabled.schedule_bounds, None);
+        assert!(!geom.claim_bounds_apply(seq));
+        assert!(geom.fit.pending_bounds_target.is_none());
     }
 
     #[test]
