@@ -24,7 +24,25 @@ def is_client_binary_asset(name: str) -> bool:
 
 def is_safe_release_filename(name: str) -> bool:
     """Accept only a plain archive basename, never a path supplied by release metadata."""
-    return bool(name) and name not in {".", ".."} and not any(char in name for char in "/\\:")
+    return (
+        bool(name)
+        and name not in {".", ".."}
+        and all(char.isascii() and (char.isalnum() or char in "._-+") for char in name)
+    )
+
+
+def is_safe_repository_slug(repo: str) -> bool:
+    """Accept the owner/repo form used in GitHub release URLs."""
+    parts = repo.split("/")
+    return (
+        len(parts) == 2
+        and all(
+            part
+            and len(part) <= 100
+            and all(char.isascii() and (char.isalnum() or char in "._-") for char in part)
+            for part in parts
+        )
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -53,8 +71,17 @@ def build_latest_manifest(
     if not SEMVER_RE.fullmatch(clean_ver):
         raise ValueError(f"Invalid stable semantic version: {version!r}")
     clean_repo = repo.strip().strip("/")
-    if clean_repo.count("/") != 1:
+    if not is_safe_repository_slug(clean_repo):
         raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
+
+    expected_assets = {
+        f"Iris-{clean_ver}-macos-arm64.dmg",
+        f"Iris-{clean_ver}-macos-arm64.zip",
+        f"Iris-{clean_ver}-macos-x86_64.dmg",
+        f"Iris-{clean_ver}-macos-x86_64.zip",
+        f"Iris-{clean_ver}-windows-x86_64-setup.exe",
+        f"Iris-{clean_ver}-windows-x86_64.zip",
+    }
 
     tag = f"v{clean_ver}"
     seen = set()
@@ -74,9 +101,15 @@ def build_latest_manifest(
             raise ValueError(f"Malformed SHA-256 digest in {sums_file}: {digest!r}")
         if not is_safe_release_filename(filename):
             raise ValueError(f"Unsafe release asset filename: {filename!r}")
+        if filename in all_sums:
+            raise ValueError(f"Duplicate SHA256SUMS entry: {filename!r}")
         all_sums[filename] = digest
         if not is_client_binary_asset(filename) or filename in seen:
             continue
+        if filename not in expected_assets:
+            raise ValueError(
+                f"Release asset filename does not match version {clean_ver}: {filename!r}"
+            )
         file_path = assets_dir / filename
         if not file_path.is_file():
             raise FileNotFoundError(f"Listed release binary missing on disk: {file_path}")

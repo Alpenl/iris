@@ -2452,6 +2452,41 @@ class LatestManifestScriptTests(unittest.TestCase):
                         deltas=[item],
                     )
 
+    def test_build_latest_manifest_rejects_mismatched_versions_duplicate_sums_and_bad_repo(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_validation", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.8-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "does not match version"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.7")
+
+            sums.write_text(
+                f"{digest}  Iris-0.0.8-macos-arm64.zip\n"
+                f"{digest}  Iris-0.0.8-macos-arm64.zip\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate SHA256SUMS entry"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid GitHub repository slug"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris?x=1", "0.0.8")
+
+            sums.write_text(f"{digest}  Iris-0.0.8-macos-arm64?.zip\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsafe release asset filename"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
     def test_release_packaging_uses_clean_names_and_omits_redundant_license_tarball(self):
         pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
         self.assertIn('artifact = f"Iris-{args.version}-{manifest[\'target\']}"', pkg_src)
