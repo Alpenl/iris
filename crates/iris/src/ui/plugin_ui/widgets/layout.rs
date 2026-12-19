@@ -167,7 +167,7 @@ fn render_children(
             render_widget_node(
                 ctx.model,
                 ctx.pid,
-                format!("{}.{index}", ctx.scope),
+                format!("{}.{}", ctx.scope, super::widget_scope_id(&child, index)),
                 depth + 1,
                 mode,
                 child,

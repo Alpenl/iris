@@ -65,6 +65,65 @@ fn widget_id_scope(pid: &str, surface: &WidgetSurface<'_>, base_id: usize) -> St
     }
 }
 
+/// Derives a deterministic scope from a widget's declared identity. Modal widgets are
+/// filtered when `visible_when` changes, so a positional index would otherwise be reused by
+/// the next visible widget and leave GPUI handlers attached to the previous control.
+pub(super) fn widget_scope_id(widget: &Widget, fallback: usize) -> usize {
+    let Some(key) = widget_scope_key(widget) else {
+        return fallback;
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash as usize
+}
+
+fn widget_scope_key(widget: &Widget) -> Option<String> {
+    let key = match widget {
+        Widget::Slider { id, .. }
+        | Widget::Input { id, .. }
+        | Widget::Toggle { id, .. }
+        | Widget::Select { id, .. }
+        | Widget::ListItem { id, .. } => format!("id:{id}"),
+        Widget::Button {
+            label, action_id, ..
+        } => format!("button:{action_id}:{label}"),
+        Widget::ButtonGroup { buttons } => {
+            let values = buttons
+                .iter()
+                .map(|button| format!("{}:{}", button.action_id, button.label))
+                .collect::<Vec<_>>()
+                .join("|");
+            format!("button-group:{values}")
+        }
+        Widget::Link { label, url, .. } => format!("link:{url}:{label}"),
+        Widget::Image {
+            action_id: Some(action_id),
+            ..
+        }
+        | Widget::Badge {
+            action_id: Some(action_id),
+            ..
+        } => format!("action:{action_id}"),
+        Widget::Row { children, .. }
+        | Widget::Column { children, .. }
+        | Widget::Card { children, .. } => {
+            let child_keys = children
+                .iter()
+                .filter_map(widget_scope_key)
+                .collect::<Vec<_>>();
+            if child_keys.is_empty() {
+                return None;
+            }
+            format!("container:{}", child_keys.join("|"))
+        }
+        _ => return None,
+    };
+    Some(key)
+}
+
 fn widget_element_id(kind: &str, scope: &str, sub: Option<&str>) -> SharedString {
     match sub {
         Some(part) => SharedString::from(format!("{kind}:{scope}:{part}")),
@@ -470,7 +529,7 @@ pub(super) fn render_plugin_widget(
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
-    let scope = widget_id_scope(pid, &surface, base_id);
+    let scope = widget_id_scope(pid, &surface, widget_scope_id(&widget, base_id));
     render_widget_node(
         model,
         pid,
@@ -945,7 +1004,7 @@ pub(super) fn render_widget_node(
 mod tests {
     use super::{
         QR_QUIET_MODULES, QrMatrix, finite_value, qr_canvas_metrics, sanitize_range, step_clamped,
-        widget_element_id,
+        widget_element_id, widget_scope_id,
     };
 
     #[test]
@@ -987,6 +1046,30 @@ mod tests {
             0usize
         );
         assert_ne!(scoped, other);
+    }
+
+    #[test]
+    fn widget_scopes_follow_declared_ids_when_visible_rows_change() {
+        let input = |id: &str| iris_api::Widget::Input {
+            id: id.into(),
+            label: None,
+            value: String::new(),
+            placeholder: String::new(),
+            secret: false,
+            action_id: None,
+            visible_when: None,
+        };
+        let input_a = input("account");
+        let input_b = input("password");
+        assert_eq!(widget_scope_id(&input_a, 0), widget_scope_id(&input_a, 7));
+        assert_ne!(widget_scope_id(&input_a, 0), widget_scope_id(&input_b, 0));
+
+        let row = iris_api::Widget::Column {
+            children: vec![input_a.clone()],
+            gap: None,
+            visible_when: None,
+        };
+        assert_eq!(widget_scope_id(&row, 1), widget_scope_id(&row, 4));
     }
 
     #[test]
