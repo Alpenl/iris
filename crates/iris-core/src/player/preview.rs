@@ -70,10 +70,14 @@ impl From<RawFrame> for PreviewFrame {
 }
 
 fn validate_preview_frame(raw: RawFrame) -> Option<PreviewFrame> {
+    let row_bytes = (raw.width as usize).checked_mul(4);
+    let expected_bytes = row_bytes.and_then(|row| row.checked_mul(raw.height as usize));
     if raw.width == 0
         || raw.height == 0
         || raw.width > MAX_PREVIEW_SIDE
         || raw.height > MAX_PREVIEW_SIDE
+        || raw.stride != row_bytes.unwrap_or(usize::MAX)
+        || expected_bytes != Some(raw.bgra.len())
         || raw.bgra.len() > MAX_PREVIEW_FRAME_BYTES
     {
         log::warn!(
@@ -1221,6 +1225,26 @@ mod tests {
                 bgra: vec![0; MAX_PREVIEW_FRAME_BYTES],
             })
             .is_some()
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: 16,
+                height: 2,
+                stride: 68,
+                bgra: vec![0; 16 * 2 * 4],
+            })
+            .is_none(),
+            "non-tight stride must be rejected"
+        );
+        assert!(
+            validate_preview_frame(RawFrame {
+                width: 16,
+                height: 2,
+                stride: 16 * 4,
+                bgra: vec![0; 16 * 2 * 4 - 1],
+            })
+            .is_none(),
+            "truncated pixel buffers must be rejected"
         );
     }
 
