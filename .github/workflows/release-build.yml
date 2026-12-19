@@ -205,6 +205,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-official-plugins
+          overwrite: true
           path: |
             ${{ runner.temp }}/official-plugins/index.json
             ${{ runner.temp }}/official-plugins/*.irisplugin
@@ -274,6 +275,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-rust-source
+          overwrite: true
           path: ${{ runner.temp }}/rust-source.tar
           if-no-files-found: error
           compression-level: 0

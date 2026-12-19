@@ -92,6 +92,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: media-sdk-${{ inputs.target }}
+          overwrite: true
           path: ${{ runner.temp }}/media-sdk.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -101,6 +102,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: media-failure-${{ inputs.target }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/media-sdk/compliance/
             ${{ runner.temp }}/media-work/build/**/meson-logs/

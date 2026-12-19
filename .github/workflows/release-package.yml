@@ -245,6 +245,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Iris-${{ inputs.version }}-${{ inputs.target }}-${{ inputs.mode }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/iris-dist/Iris-*.zip
             ${{ runner.temp }}/iris-dist/*.dmg
@@ -265,6 +266,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: notary-diagnostics-${{ inputs.target }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/iris-dist/notary-*-result.json
             ${{ runner.temp }}/iris-dist/notary-result.json

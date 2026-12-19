@@ -4183,6 +4183,48 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-inno-setup-6-", package_wf)
         self.assertIn("compression-level: 0", package_wf)
 
+        # GitHub artifact v4 rejects a second upload with the same name during a
+        # workflow rerun unless the upload explicitly replaces the prior run's
+        # artifact. Keep the stable names used by downstream jobs while making
+        # every retryable upload idempotent.
+        def assert_upload_overwrite(wf_name: str, text: str, artifact_name: str):
+            lines = text.splitlines()
+            upload_indices = []
+            for idx, line in enumerate(lines):
+                if line.strip() != f"name: {artifact_name}":
+                    continue
+                start = max(0, idx - 4)
+                prior_upload = [
+                    candidate
+                    for candidate in range(start, idx)
+                    if "actions/upload-artifact@" in lines[candidate]
+                ]
+                if prior_upload:
+                    upload_indices.append((prior_upload[-1], idx))
+            self.assertTrue(upload_indices, f"{wf_name} is missing artifact upload {artifact_name!r}")
+            upload_start, name_idx = upload_indices[-1]
+            block = "\n".join(lines[upload_start:name_idx + 12])
+            self.assertRegex(
+                block,
+                r"(?m)^\s+overwrite: true\s*$",
+                msg=f"{wf_name} artifact {artifact_name!r} must overwrite on rerun",
+            )
+
+        for wf_name, wf_text, artifact_name in (
+            ("release-build.yml", workflow, "verified-official-plugins"),
+            ("release-build.yml", workflow, "verified-rust-source"),
+            ("release-compile.yml", compile_wf, "iris-unsigned-${{ inputs.target }}"),
+            ("release-package.yml", package_wf, "Iris-${{ inputs.version }}-${{ inputs.target }}-${{ inputs.mode }}"),
+            ("release-package.yml", package_wf, "notary-diagnostics-${{ inputs.target }}"),
+            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}"),
+            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-failure-${{ inputs.target }}"),
+            ("media-sdk-release.yml", (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8"), "media-sdk-prebuilt-lock-${{ needs.resolve.outputs.tag }}"),
+            ("official-plugins-build.yml", (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8"), "official-plugins-linux-amd64"),
+            ("check.yml", check_wf, "verified-official-plugins"),
+            ("check.yml", check_wf, "v2-wasm-fixtures"),
+        ):
+            assert_upload_overwrite(wf_name, wf_text, artifact_name)
+
         # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, require official-plugins before signing, and scope signing secrets by OS.
         self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
         win_pkg = job_block(workflow, "package-windows-x86_64")
