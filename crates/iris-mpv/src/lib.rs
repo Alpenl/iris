@@ -314,14 +314,17 @@ impl Mpv {
         };
         // SAFETY: The option tree stays alive through the command. mpv fills
         // the result node on success and transfers ownership to this caller.
-        check(
-            unsafe { sys::mpv_command_node(self.handle, &raw mut root_node, &raw mut result) },
-            || "loadfile_with_options".into(),
-        )?;
-        // SAFETY: A successful command returned a valid result node.
-        let id = unsafe { event::load_entry_id(&result) };
-        // SAFETY: The result and its contents are freed exactly once here.
+        let code =
+            unsafe { sys::mpv_command_node(self.handle, &raw mut root_node, &raw mut result) };
+        // SAFETY: mpv owns any result allocations even when a command reports an error. Free the
+        // result exactly once on every return path.
+        let id = if code >= 0 {
+            unsafe { event::load_entry_id(&result) }
+        } else {
+            None
+        };
         unsafe { sys::mpv_free_node_contents(&raw mut result) };
+        check(code, || "loadfile_with_options".into())?;
         id.ok_or_else(|| Error {
             code: sys::MPV_ERROR_PROPERTY_UNAVAILABLE,
             context: "loadfile did not return a playlist entry ID".into(),
@@ -362,14 +365,19 @@ impl Mpv {
         };
         // SAFETY: `args` stays alive through `mpv_command_node`. On success, mpv
         // populates `result` and transfers ownership to this caller.
-        check(
-            unsafe { sys::mpv_command_node(self.handle, &raw mut args, &raw mut result) },
-            || "screenshot-raw video".into(),
-        )?;
-        // SAFETY: `result` is a valid node returned by `mpv_command_node`.
-        let frame = unsafe { event::decode_raw_frame(&result) };
-        // SAFETY: Free the result node contents exactly once regardless of decode outcome.
+        let code = unsafe { sys::mpv_command_node(self.handle, &raw mut args, &raw mut result) };
+        // SAFETY: Free the result node contents exactly once regardless of command or decode
+        // outcome. mpv may have populated partial contents before returning an error.
+        let frame = if code >= 0 {
+            unsafe { event::decode_raw_frame(&result) }
+        } else {
+            Err(Error {
+                code,
+                context: "screenshot-raw video".into(),
+            })
+        };
         unsafe { sys::mpv_free_node_contents(&raw mut result) };
+        check(code, || "screenshot-raw video".into())?;
         frame
     }
 

@@ -215,6 +215,7 @@ pub struct RawFrame {
 pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<RawFrame> {
     const MAX_DIM: u32 = 16_384;
     const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_MAP_ENTRIES: usize = 1024;
 
     let err = |msg: &str| crate::Error {
         code: sys::MPV_ERROR_INVALID_PARAMETER,
@@ -232,7 +233,7 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
     // SAFETY: `list_ptr` is non-null and points to a valid `mpv_node_list`.
     let list = unsafe { &*list_ptr };
     let len = usize::try_from(list.num).map_err(|_| err("negative map length"))?;
-    if len == 0 || list.keys.is_null() || list.values.is_null() {
+    if len == 0 || len > MAX_MAP_ENTRIES || list.keys.is_null() || list.values.is_null() {
         return Err(err("empty result map"));
     }
 
@@ -337,6 +338,7 @@ pub(crate) unsafe fn decode_raw_frame(result: &sys::mpv_node) -> crate::Result<R
 /// # Safety
 /// `result` must be a valid mpv node returned by a successful command.
 pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
+    const MAX_MAP_ENTRIES: usize = 1024;
     if result.format != sys::MPV_FORMAT_NODE_MAP {
         return None;
     }
@@ -350,7 +352,7 @@ pub(crate) unsafe fn load_entry_id(result: &sys::mpv_node) -> Option<i64> {
     let Ok(len) = usize::try_from(list.num) else {
         return None;
     };
-    if len == 0 || list.keys.is_null() || list.values.is_null() {
+    if len == 0 || len > MAX_MAP_ENTRIES || list.keys.is_null() || list.values.is_null() {
         return None;
     }
     for i in 0..len {
@@ -582,6 +584,19 @@ mod tests {
             format: sys::MPV_FORMAT_NODE_MAP,
         };
         assert_eq!(unsafe { load_entry_id(&node) }, Some(77));
+
+        let mut oversized = sys::mpv_node_list {
+            num: 1025,
+            values: values.as_mut_ptr(),
+            keys: keys.as_mut_ptr(),
+        };
+        let oversized_node = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut oversized,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        assert_eq!(unsafe { load_entry_id(&oversized_node) }, None);
     }
 
     #[test]
@@ -591,6 +606,19 @@ mod tests {
             format: sys::MPV_FORMAT_INT64,
         };
         assert!(unsafe { decode_raw_frame(&non_map) }.is_err());
+
+        let mut oversized_list = sys::mpv_node_list {
+            num: 1025,
+            values: ptr::null_mut(),
+            keys: ptr::null_mut(),
+        };
+        let oversized_map = sys::mpv_node {
+            u: sys::mpv_node_u {
+                list: &raw mut oversized_list,
+            },
+            format: sys::MPV_FORMAT_NODE_MAP,
+        };
+        assert!(unsafe { decode_raw_frame(&oversized_map) }.is_err());
 
         // 2x2 bgr0 with 12-byte stride (4 bytes row padding) and zeroed alpha bytes.
         let mut raw_pixels: Vec<u8> = vec![
