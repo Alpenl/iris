@@ -21,6 +21,21 @@ fn bounded_metadata_string(raw: &str) -> String {
     raw[..raw.floor_char_boundary(MAX_METADATA_FIELD_BYTES)].to_owned()
 }
 
+fn has_forbidden_metadata_char(raw: &str) -> bool {
+    raw.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
 fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
     if raw.len() > MAX_MPV_JSON_BYTES {
         return None;
@@ -608,7 +623,7 @@ pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
             continue;
         };
         if name.trim().is_empty()
-            || name.chars().any(char::is_control)
+            || has_forbidden_metadata_char(name)
             || name.len() > MAX_METADATA_FIELD_BYTES
         {
             continue;
@@ -617,7 +632,7 @@ pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
         let description = obj
             .get("description")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !has_forbidden_metadata_char(s))
             .map(bounded_metadata_string)
             .unwrap_or_else(|| name.clone());
         devices.push(AudioDevice { name, description });
@@ -832,11 +847,15 @@ mod tests {
         let devices = parse_audio_device_list_json(
             r#"[
                 {"name":"\n","description":"bad"},
-                {"name":"dac","description":"ok"}
+                {"name":"dac","description":"ok"},
+                {"name":"bidi\u202e","description":"hidden"},
+                {"name":"clean","description":"shown\u202e"}
             ]"#,
         );
-        assert_eq!(devices.len(), 1);
+        assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].name, "dac");
+        assert_eq!(devices[1].name, "clean");
+        assert_eq!(devices[1].description, "clean");
     }
 
     #[test]
