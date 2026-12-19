@@ -53,8 +53,30 @@ pub(super) fn sanitize_recent_title(raw: &str) -> Option<String> {
 fn is_bidi_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
+}
+
+fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
+    let has_forbidden = |text: &str| text.chars().any(|ch| ch.is_control() || is_bidi_format(ch));
+    match uri {
+        // Local paths are hex-encoded before reaching TSV and may legally contain
+        // tabs/newlines on Unix. Their bytes never become a TSV field delimiter.
+        MediaUri::Local(_) => false,
+        MediaUri::HttpUrl(raw) => has_forbidden(raw),
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } => [plugin_id, source_id, entry_id]
+            .into_iter()
+            .any(|part| has_forbidden(part)),
+    }
 }
 
 fn decode_hex_utf8(hex_text: &str, max_bytes: usize) -> Option<String> {
@@ -83,6 +105,9 @@ pub(super) fn read_recent(
         };
         let key = uri.to_uri_string();
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
+            return RowStatus::Corrupt;
+        }
+        if media_uri_has_forbidden_char(&uri) {
             return RowStatus::Corrupt;
         }
         if !uri.may_share_identity() {
@@ -382,7 +407,10 @@ impl Store {
     }
 
     pub fn push_recent_with_title(&mut self, uri: &MediaUri, title: Option<&str>) {
-        if uri.may_share_identity() && uri.to_uri_string().len() <= MAX_RECORD_KEY {
+        if uri.may_share_identity()
+            && !media_uri_has_forbidden_char(uri)
+            && uri.to_uri_string().len() <= MAX_RECORD_KEY
+        {
             self.recent_removals.remove(uri);
             let clean = title.and_then(sanitize_recent_title);
             promote_recent(

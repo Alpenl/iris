@@ -513,7 +513,9 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
 
 fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
     match uri {
-        MediaUri::Local(path) => path.to_string_lossy().chars().any(is_forbidden_export_char),
+        // Local paths are percent-encoded by MediaUri and can legally contain
+        // tabs/newlines on Unix. They never become queue JSON delimiters.
+        MediaUri::Local(_) => false,
         MediaUri::HttpUrl(raw) => raw.chars().any(is_forbidden_export_char),
         MediaUri::Plugin {
             plugin_id,

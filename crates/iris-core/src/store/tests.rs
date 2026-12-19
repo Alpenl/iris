@@ -105,6 +105,30 @@ fn session_only_links_never_become_records_or_history() {
     assert!(reopened.is_favorite(&public));
 }
 
+#[test]
+fn recent_rejects_bidi_uri_components_before_hex_roundtrip() {
+    let dir = TestDir::new("store-recent-uri-controls");
+    let mut store = Store::load_from_dir(dir.path());
+    let bidi = MediaUri::Plugin {
+        plugin_id: "plugin".into(),
+        source_id: "source".into(),
+        entry_id: "entry\u{202e}".into(),
+    };
+    store.push_recent(&bidi);
+    assert!(store.recent().is_empty());
+    assert!(!dir.join("recent.tsv").exists());
+
+    let encoded = hex_str("iris-plugin://plugin/source/entry%E2%80%AE");
+    std::fs::write(dir.join("recent.tsv"), format!("{encoded}\n")).unwrap();
+    let loaded = Store::load_from_dir(dir.path());
+    assert!(loaded.is_recent_write_blocked());
+    assert!(loaded.recent().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("recent.tsv")).unwrap(),
+        format!("{encoded}\n")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_tsv_files_are_rejected_without_following_targets() {
