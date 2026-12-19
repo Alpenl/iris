@@ -317,7 +317,7 @@ fn verify_latest_json_at_url(
     if config.manifest_keys.is_empty() {
         bail!("no update signing public key configured");
     }
-    let sig = fetch_bounded_bytes(&sig_url, &BTreeMap::new(), cancel)?;
+    let sig = fetch_bounded_bytes(sig_url, &BTreeMap::new(), cancel)?;
     verify_manifest_signature(&config.manifest_keys, manifest, &sig)
 }
 
