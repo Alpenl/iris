@@ -166,12 +166,20 @@ fn probe_windows_registry() -> Option<OsProxySnapshot> {
 
 #[cfg(target_os = "linux")]
 fn probe_linux_kioslaverc() -> Option<OsProxySnapshot> {
+    // KDE's proxy file is user-controlled configuration. Keep malformed or
+    // unexpectedly large files from turning proxy discovery into an unbounded
+    // allocation, while preserving the best-effort probe semantics.
+    const MAX_KIOSLAVERC_BYTES: usize = 1024 * 1024;
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
         })?;
-    let text = std::fs::read_to_string(config_dir.join("kioslaverc")).ok()?;
+    let text = crate::fs_util::read_regular_utf8_bounded(
+        &config_dir.join("kioslaverc"),
+        MAX_KIOSLAVERC_BYTES,
+    )
+    .ok()??;
     let mut in_section = false;
     let mut proxy_type = 0u8;
     let mut https = None;
