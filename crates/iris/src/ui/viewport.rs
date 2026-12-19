@@ -107,7 +107,12 @@ fn probe_surface_delta(
     window_size: [f64; 2],
     scale: f64,
 ) -> (SurfaceProbeState, SurfaceProbeDelta) {
-    let rect_changed = prev.rect != Some(rect);
+    // GPUI normally supplies finite bounds, but a transient invalid layout must never reach
+    // the native surface. Windows keeps the raw rectangle and would otherwise propagate NaN or
+    // infinity into DComp geometry. Preserve the last accepted rectangle until a valid frame
+    // arrives, while still allowing finite zero-sized bounds to hide the surface during layout.
+    let rect_valid = rect.0.iter().all(|value| value.is_finite());
+    let rect_changed = rect_valid && prev.rect != Some(rect);
     let window_size_changed = window_size[0].is_finite()
         && window_size[1].is_finite()
         && prev.window_size != Some(window_size);
@@ -1434,6 +1439,17 @@ mod tests {
         let (next, invalid) =
             probe_surface_delta(state, docked_rect, [f64::NAN, 516.], f64::INFINITY);
         assert!(!invalid.any());
+        assert_eq!(next, state);
+
+        // A transient invalid bounds rectangle must likewise preserve the last valid frame.
+        let (next, invalid_rect) = probe_surface_delta(
+            state,
+            VideoRect([0.0, f64::NAN, 852.0, 480.0]),
+            [852.0, 516.0],
+            1.0,
+        );
+        assert!(!invalid_rect.rect_changed);
+        assert!(!invalid_rect.any());
         assert_eq!(next, state);
     }
 
