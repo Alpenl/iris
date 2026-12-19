@@ -790,6 +790,22 @@ impl Default for ScrubState {
     }
 }
 
+impl ScrubState {
+    /// Media changes invalidate every pointer interaction tied to the previous source.  A
+    /// keyboard or side-button navigation can happen without a matching mouse-up, so leave no
+    /// drag capture, hover debounce, or wheel remainder attached to the next media item.
+    pub(super) fn reset_for_media_change(&mut self) {
+        self.timeline_hover = false;
+        self.seeking = false;
+        self.seek_dragged = false;
+        self.seek_preview_ratio = None;
+        self.seek_preview_timeout = None;
+        self.dragging_volume = false;
+        self.scrollbar_drag = None;
+        self.wheel_accum = 0.;
+    }
+}
+
 /// Bounded LRU thumbnail cache with priority decode queue and concurrency cap.
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
@@ -1248,12 +1264,37 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, TextInputBuffers, ThumbCache,
-        VideoPreviewUiState,
+        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, ScrollbarDrag, ScrollbarTarget,
+        ScrubState, TextInputBuffers, ThumbCache, VideoPreviewUiState,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn media_change_reset_releases_all_pointer_capture_state() {
+        let mut scrub = ScrubState::default();
+        scrub.timeline_hover = true;
+        scrub.seeking = true;
+        scrub.seek_dragged = true;
+        scrub.seek_preview_ratio = Some(0.5);
+        scrub.dragging_volume = true;
+        scrub.scrollbar_drag = Some(ScrollbarDrag {
+            target: ScrollbarTarget::Files,
+            grab_offset: 12.,
+        });
+        scrub.wheel_accum = 24.;
+
+        scrub.reset_for_media_change();
+
+        assert!(!scrub.timeline_hover);
+        assert!(!scrub.seeking);
+        assert!(!scrub.seek_dragged);
+        assert!(scrub.seek_preview_ratio.is_none());
+        assert!(!scrub.dragging_volume);
+        assert!(scrub.scrollbar_drag.is_none());
+        assert_eq!(scrub.wheel_accum, 0.);
+    }
 
     #[test]
     fn closing_a_dialog_only_releases_its_own_active_field() {

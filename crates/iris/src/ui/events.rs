@@ -345,10 +345,7 @@ impl WindowShell {
             vp.pending_click_origin = None;
         }
         self.chrome.render.reset();
-        self.chrome.scrub.seeking = false;
-        self.chrome.scrub.seek_preview_ratio = None;
-        self.chrome.scrub.seek_preview_timeout = None;
-        self.chrome.scrub.timeline_hover = false;
+        self.chrome.scrub.reset_for_media_change();
         self.pending_subtitle_transfer = None;
         self.pending_automation_conflict = None;
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
