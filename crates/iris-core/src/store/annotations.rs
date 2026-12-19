@@ -376,6 +376,16 @@ impl AnnotationStore {
         self.lease = None;
     }
 
+    /// Blocks annotation reads and writes after a background transaction cannot
+    /// read the canonical file. Advance the revision so a delayed snapshot
+    /// from before the failure cannot silently clear the fail-closed state.
+    pub(super) fn block_writes(&mut self) {
+        self.write_blocked = true;
+        if let Ok(revision) = next_revision() {
+            self.revision = revision;
+        }
+    }
+
     pub fn get(&self, uri: &MediaUri) -> Option<&Annotations> {
         uri.with_uri_str(|k| self.records.get(k))
     }

@@ -289,6 +289,11 @@ impl Store {
             self.target_dir().ok_or(AnnotationError::Io)?,
         ))
     }
+    /// Fences annotation operations after a background transaction reports a
+    /// canonical-file I/O failure. A later successful refresh can clear it.
+    pub fn block_annotation_writes(&mut self) {
+        self.annotations.block_writes();
+    }
     pub fn apply_annotation_snapshot(
         &mut self,
         snapshot: AnnotationSnapshot,
