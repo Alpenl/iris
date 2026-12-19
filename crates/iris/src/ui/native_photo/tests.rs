@@ -106,6 +106,30 @@ fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour
 }
 
 #[test]
+fn completed_prefetch_never_duplicates_visible_or_cached_paths() {
+    let album = Album::new("prefetch-dedup");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 11);
+    let mut photos = NativePhotos::default();
+    let (frame_a, _) = load(&photos, &a);
+    photos.install((frame_a.clone(), false), true);
+
+    // A completion racing with navigation must not leave a neighbour copy of
+    // the frame that is already on screen.
+    photos.cached.push_back(frame_a.clone());
+    photos.cache_prefetched(frame_a.clone());
+    assert!(photos.cached.is_empty());
+
+    photos.install(load(&photos, &b), true);
+    photos.cache_prefetched(frame_a.clone());
+    photos.cache_prefetched(frame_a);
+    assert_eq!(
+        photos.cached.iter().filter(|frame| frame.path == a).count(),
+        1
+    );
+}
+
+#[test]
 fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
     let album = Album::new("pin");
     let mut photos = NativePhotos::default();

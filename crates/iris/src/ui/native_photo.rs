@@ -329,6 +329,25 @@ impl NativePhotos {
             })
             .collect()
     }
+
+    /// Commit one completed neighbour decode without allowing a navigation
+    /// race to retain the same path twice. A path that became the visible
+    /// frame or comparison reference no longer belongs in the neighbour cache.
+    fn cache_prefetched(&mut self, frame: Frame) {
+        self.cached.retain(|old| old.path != frame.path);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.path == frame.path)
+            || self
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.frame.path == frame.path)
+        {
+            return;
+        }
+        self.cached.push_back(frame);
+    }
 }
 
 // Only one attempt for a stable target. Zooming out or cancelling a
@@ -633,7 +652,7 @@ impl WindowShell {
                         return false;
                     }
                     if let Some(frame) = result {
-                        this.photos.cached.push_back(frame);
+                        this.photos.cache_prefetched(frame);
                         this.trim_photo_cache();
                     }
                     true
