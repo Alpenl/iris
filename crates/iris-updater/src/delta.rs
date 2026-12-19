@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::normalize_sha256_hex;
 use super::{
-    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, validate_relative_symlink_target,
-    validate_relative_zip_path,
+    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
+    open_regular_nofollow, validate_relative_symlink_target, validate_relative_zip_path,
 };
 
 pub const DELTA_MANIFEST_SCHEMA: u32 = 1;
@@ -284,7 +284,8 @@ pub(super) fn reconstruct_from_delta_zip(
     out_root: &Path,
     expected: &DeltaReconstructExpectation<'_>,
 ) -> Result<Vec<String>> {
-    let file = File::open(delta_zip_path).context("failed to open delta update archive")?;
+    let file =
+        open_regular_nofollow(delta_zip_path).context("failed to open delta update archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("invalid delta ZIP archive: {e}")))?;
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
@@ -509,7 +510,7 @@ pub(super) fn reconstruct_from_delta_zip(
                     }
                     .into());
                 }
-                let mut out = File::create(&dest)?;
+                let mut out = create_new_regular_file(&dest)?;
                 out.write_all(&new_bytes)?;
                 drop(out);
                 apply_unix_mode(&dest, *mode);
@@ -630,8 +631,8 @@ fn copy_verified_regular_file(
         }
         .into());
     }
-    let mut input = File::open(src)?;
-    let mut output = File::create(dest)?;
+    let mut input = open_regular_nofollow(src)?;
+    let mut output = create_new_regular_file(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     loop {
@@ -690,7 +691,7 @@ fn read_verified_regular_file(
         ))
         .into());
     }
-    let mut input = File::open(src)?;
+    let mut input = open_regular_nofollow(src)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     (&mut input)
         .take(MAX_PATCH_FILE_BYTES + 1)
@@ -757,7 +758,7 @@ fn extract_verified_zip_blob(
         ))
         .into());
     }
-    let mut output = File::create(dest)?;
+    let mut output = create_new_regular_file(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     loop {
@@ -883,7 +884,7 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     parts.push(seg_str);
                 }
                 let rel_posix = normalize_manifest_rel_path(&parts.join("/"))?;
-                let mut file = File::open(&path)?;
+                let mut file = open_regular_nofollow(&path)?;
                 let mut hasher = ShaContext::new(&SHA256);
                 let mut file_size = 0u64;
                 loop {
