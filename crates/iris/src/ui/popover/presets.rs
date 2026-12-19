@@ -26,6 +26,14 @@ use crate::ui::kit::{badge_pill, ellipsis_text, hstack, icon};
 use crate::ui::strings::presets as p_str;
 use crate::ui::views::model_listener;
 
+fn preset_row_id(preset_id: &str) -> gpui::ElementId {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    gpui::ElementId::named_usize("preset-pop-row", HASHER.hash_one(preset_id) as usize)
+}
+
 pub(super) enum PresetsStatic {
     Header(&'static str),
     Divider,
@@ -33,7 +41,6 @@ pub(super) enum PresetsStatic {
 
 pub(super) enum PresetsRow {
     Preset {
-        index: usize,
         preset: Box<WorkspacePreset>,
         active: bool,
         modified: bool,
@@ -102,7 +109,6 @@ fn build_presets_model_from_parts(
     }
 
     let mut scroll_nodes: Vec<ScrollNode<PresetsStatic, PresetsRow>> = Vec::new();
-    let mut row_ix = 0usize;
     let sections = [
         (p_str::section_builtin(loc), builtin),
         (p_str::section_plugins(loc), plugins),
@@ -125,14 +131,12 @@ fn build_presets_model_from_parts(
                 label,
                 action,
                 row: PresetsRow::Preset {
-                    index: row_ix,
                     preset: Box::new(preset),
                     active,
                     modified,
                     shortcut,
                 },
             });
-            row_ix += 1;
         }
     }
 
@@ -229,7 +233,6 @@ fn render_preset_row(
     loc: UiLocale,
     label: SharedString,
     preset: &WorkspacePreset,
-    entry_ix: usize,
     active: bool,
     modified: bool,
     shortcut: Option<SharedString>,
@@ -250,7 +253,7 @@ fn render_preset_row(
 
     with_kb_focus_ring(
         div()
-            .id(("preset-pop-row", entry_ix))
+            .id(preset_row_id(&target_id))
             .w_full()
             .px(px(8.))
             .py(px(5.))
@@ -398,15 +401,15 @@ pub(super) fn render_presets_popover(
                 kb_focused,
                 row:
                     PresetsRow::Preset {
-                        index,
                         preset,
                         active,
                         modified,
                         shortcut,
+                        ..
                     },
                 ..
             }) => render_preset_row(
-                model, loc, label, &preset, index, active, modified, shortcut, kb_focused, t, cx,
+                model, loc, label, &preset, active, modified, shortcut, kb_focused, t, cx,
             ),
             RenderScrollNode::Action(other) => render_footer_row(model, other, t),
         })
@@ -458,7 +461,7 @@ mod tests {
     use iris_core::locale::UiLocale;
     use iris_core::preset::{PresetManager, PresetOrigin, WorkspacePreset};
 
-    use super::{PresetsRow, PresetsStatic, build_presets_model_from_parts};
+    use super::{PresetsRow, PresetsStatic, build_presets_model_from_parts, preset_row_id};
     use crate::ui::popover::{PopoverAction, RenderScrollNode};
 
     #[test]
@@ -538,5 +541,11 @@ mod tests {
         assert_eq!(focused_scroll, 0);
         assert_eq!(parts.trailing.len(), 4);
         assert!(parts.trailing.last().unwrap().kb_focused);
+    }
+
+    #[test]
+    fn preset_row_ids_follow_preset_identity_across_reordering() {
+        assert_eq!(preset_row_id("night-watch"), preset_row_id("night-watch"));
+        assert_ne!(preset_row_id("night-watch"), preset_row_id("plugin:demo"));
     }
 }
