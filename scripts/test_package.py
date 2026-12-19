@@ -4314,6 +4314,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         win_job = job_block(check_wf, "windows")
         self.assertNotIn("--component rustfmt", win_job)
         self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}", win_job)
+        # PR checks may be superseded, while each main push must finish so a
+        # release can consume a complete trusted Checks run.
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", check_wf)
+        self.assertNotIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}", check_wf)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", policy_wf)
         self.assertNotIn("iris-cargo-v3-", check_wf)
         self.assertNotIn("iris-cargo-v2-", check_wf)

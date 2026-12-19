@@ -16,7 +16,9 @@ permissions:
   contents: read
 concurrency:
   group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref_name) || format('{0}-{1}', github.event_name, github.sha)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  # Keep every main push run complete so release gates can wait for a trusted
+  # result. PR runs still cancel when a newer commit supersedes them.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   IRIS_FUZZ_ITERATIONS: ${{ github.event_name == 'schedule' && '200000' || '2000' }}
   IRIS_FUZZ_SEED: ${{ github.run_id }}
