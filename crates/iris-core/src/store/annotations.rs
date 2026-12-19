@@ -776,7 +776,7 @@ mod tests {
                 noop_reserve,
                 || Ok(()),
             ),
-            Err(AnnotationError::InvalidArgument)
+            Err(AnnotationError::Io)
         ));
         assert_eq!(std::fs::read_to_string(&json_path).unwrap(), invalid);
 
