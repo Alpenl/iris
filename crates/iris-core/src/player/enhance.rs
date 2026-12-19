@@ -68,12 +68,32 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
         .take(1024)
         .filter_map(|v| {
             let url = v["external-filename"].as_str()?.to_owned();
+            if url.is_empty()
+                || url.len() > 4 * 1024
+                || url.chars().any(|ch| {
+                    ch == '\0'
+                        || matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{FEFF}'
+                        )
+                })
+            {
+                return None;
+            }
             let is_audio = match v["type"].as_str()? {
                 "audio" => true,
                 "sub" => false,
                 _ => return None,
             };
             let id = v["id"].as_i64()?;
+            if id <= 0 {
+                return None;
+            }
             Some((url, is_audio, id))
         })
         .collect()
