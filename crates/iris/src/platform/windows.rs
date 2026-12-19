@@ -627,7 +627,7 @@ fn write_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
 fn disable_window_transitions(hwnd: HWND) -> Option<bool> {
     let mut previous = 0i32;
     // SAFETY: `previous` is writable storage for the BOOL-sized DWM attribute.
-    let had_previous = unsafe {
+    if unsafe {
         DwmGetWindowAttribute(
             hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -635,9 +635,14 @@ fn disable_window_transitions(hwnd: HWND) -> Option<bool> {
             std::mem::size_of::<i32>() as u32,
         )
     }
-    .is_ok();
-    write_window_transitions_disabled(hwnd, true)
-        .then_some(had_previous.then_some(previous != 0).unwrap_or(false))
+    .is_err()
+    {
+        // Do not change a policy whose previous value cannot be read. This keeps
+        // teardown from accidentally enabling transitions that the host had
+        // disabled before Iris created its video underlay.
+        return None;
+    }
+    write_window_transitions_disabled(hwnd, true).then_some(previous != 0)
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {
