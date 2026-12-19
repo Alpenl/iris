@@ -602,6 +602,43 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
         .map(|raw| HWND(raw as *mut _))
 }
 
+/// Windows renders the GPUI client and Iris video in separate composition surfaces.
+/// DWM normally animates the top-level window independently during minimize, restore,
+/// and maximize, which leaves the video underlay at its old geometry for part of the
+/// transition. Disable only those non-client transitions while the underlay is alive so
+/// the border and video surface always move as one atomic window.
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+
+fn write_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
+    let value = i32::from(disabled);
+    // SAFETY: `value` is valid storage for the documented BOOL-sized DWM attribute,
+    // and `hwnd` is owned by the current UI thread.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const value).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) >= 0
+    }
+}
+
+fn disable_window_transitions(hwnd: HWND) -> Option<bool> {
+    let mut previous = 0i32;
+    // SAFETY: `previous` is writable storage for the BOOL-sized DWM attribute.
+    let had_previous = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw mut previous).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    }
+    .is_ok();
+    write_window_transitions_disabled(hwnd, true)
+        .then_some(had_previous.then_some(previous != 0).unwrap_or(false))
+}
+
 fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `cloaked` is writable 4-byte stack storage matching `DWMWA_CLOAKED`.
@@ -1082,6 +1119,7 @@ fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
 pub(crate) struct WinVideoUnderlay {
     top_hwnd: HWND,
     video_hwnd: HWND,
+    previous_transitions_disabled: Option<bool>,
 }
 
 impl WinVideoUnderlay {
@@ -1126,9 +1164,13 @@ impl WinVideoUnderlay {
             )?
         };
         // Own the popup before any fallible operation. Drop also undoes a partial registration.
+        // Set the transition policy only after every operation above that can fail, so a
+        // failed surface creation never leaves the host window with animation disabled.
+        let previous_transitions_disabled = disable_window_transitions(top_hwnd);
         let underlay = Self {
             top_hwnd,
             video_hwnd,
+            previous_transitions_disabled,
         };
         {
             let mut guard = WIN_WINDOW_STATES
@@ -1176,6 +1218,11 @@ impl Drop for WinVideoUnderlay {
             if IsWindow(Some(self.video_hwnd)).as_bool() {
                 let _ = DestroyWindow(self.video_hwnd);
             }
+        }
+        if let Some(previous) = self.previous_transitions_disabled {
+            // Restore the shell's prior policy only after the separate video surface
+            // has been destroyed, including hosts that had already disabled transitions.
+            let _ = write_window_transitions_disabled(self.top_hwnd, previous);
         }
     }
 }
