@@ -401,8 +401,11 @@ impl TextInputState {
         let r = if !self.selected_range.is_empty() {
             self.clamped_range(self.selected_range.clone())
         } else {
-            let pos = self.selected_range.end;
-            self.grapheme_start(pos)..self.next_grapheme_boundary(pos)
+            let pos = self.clamped_boundary(self.selected_range.end);
+            if pos >= self.content.len() {
+                return;
+            }
+            pos..self.next_grapheme_boundary(pos)
         };
         self.replace_utf8(r, "");
     }
@@ -644,10 +647,6 @@ impl TextInputState {
     fn clamped_range(&self, r: Range<usize>) -> Range<usize> {
         let s = self.clamped_boundary(r.start);
         s..self.clamped_boundary(r.end).max(s)
-    }
-
-    fn grapheme_start(&self, pos: usize) -> usize {
-        self.prev_grapheme_boundary(pos.saturating_add(1))
     }
 
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
@@ -1202,6 +1201,15 @@ mod tests {
         input.replace_and_mark_utf16(None, "你\n🎬\t好", Some(2..4));
         assert_eq!(input.text(), "你🎬好");
         assert_eq!(input.range_to_utf16(&input.selected_range), 1..3);
+    }
+
+    #[test]
+    fn delete_forward_at_end_is_a_noop() {
+        let mut input = TextInputState::with_text("abc🎬");
+        input.move_end(false);
+        input.delete_forward();
+        assert_eq!(input.text(), "abc🎬");
+        assert_eq!(input.selected_range, input.text().len()..input.text().len());
     }
 
     #[test]
