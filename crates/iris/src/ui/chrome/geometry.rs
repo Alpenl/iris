@@ -344,6 +344,11 @@ struct FitTracker {
     last_enabled: bool,
     last_aspect_lock: Option<platform::WindowAspectLock>,
     settle_task: Option<gpui::Task<()>>,
+    /// Re-runs Fit-to-Video after the native window finishes an interactive
+    /// edge resize. The final WM_SIZE/windowDidResize callback can arrive
+    /// before the platform clears its live-resize flag, so one deferred retry
+    /// is kept separate from the macOS chrome-aspect settle task.
+    resize_settle_task: Option<gpui::Task<()>>,
     /// Target bounds of an in-flight async `schedule_set_window_bounds` call that has not yet
     /// executed `apply()`. Rapid toggles (e.g. double-Tab) derive from this target and cancel
     /// superseded tasks instead of computing from stale pre-resize `window.bounds()`.
@@ -535,6 +540,21 @@ impl WindowGeometryState {
     #[inline]
     pub(super) fn set_settle_task(&mut self, task: gpui::Task<()>) {
         self.fit.settle_task = Some(task);
+    }
+
+    #[inline]
+    pub(super) fn has_resize_settle_task(&self) -> bool {
+        self.fit.resize_settle_task.is_some()
+    }
+
+    #[inline]
+    pub(super) fn clear_resize_settle_task(&mut self) {
+        self.fit.resize_settle_task = None;
+    }
+
+    #[inline]
+    pub(super) fn set_resize_settle_task(&mut self, task: gpui::Task<()>) {
+        self.fit.resize_settle_task = Some(task);
     }
 
     fn is_pending_startup(&self) -> bool {
