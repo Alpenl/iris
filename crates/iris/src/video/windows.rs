@@ -385,6 +385,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         let rect = [x, y, w, h];
         if layout.rect == rect {
+            // The GPUI viewport can keep the same logical rect while the host
+            // client area changes size (for example when a dock opens). The
+            // renderer still needs a wake so it can compare the new physical
+            // client size and resize the swapchain.
+            drop(layout);
+            self.request_redraw();
             return;
         }
         layout.rect = rect;
@@ -780,15 +786,16 @@ impl Renderer {
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
+        let client_size = client_pixel_size(self.hwnd);
+        let (_, _, expected_size) = physical_rect(layout.rect, layout.scale, client_size);
+        let size_changed = expected_size != self.size;
         // The load notification can arrive just after this worker submitted
         // the new frame. Fence that submission without drawing it a second
         // time. Minimized and native scenes invalidate layout on their own.
-        if !new_frame && !geometry_changed && !needs_attach {
+        if !new_frame && !geometry_changed && !needs_attach && !size_changed {
             return self.confirm_photo_present(handoff, pending);
         }
-        let client_size = client_pixel_size(self.hwnd);
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_size);
-        let size_changed = size != self.size;
         if size_changed {
             unsafe {
                 // Ensure no swapchain render target remains bound before resizing.
