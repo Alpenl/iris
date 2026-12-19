@@ -345,21 +345,23 @@ impl AnnotationStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             _ => return,
         };
-        *self = Self {
-            revision,
-            ..Default::default()
-        };
-        match read(&directory.join("annotations.json")) {
-            Ok(records) => {
-                self.records = Arc::new(records);
-                self.loaded = true;
-            }
+        let records = match read(&directory.join("annotations.json")) {
+            Ok(records) => records,
             Err(_) => {
+                // Keep the last accepted snapshot when a refresh cannot read
+                // the new file. Replacing `self` before parsing would silently
+                // discard usable in-memory annotations and contradict the
+                // fail-closed persistence contract.
                 log::warn!(
                     "could not load personal annotations; existing data will not be replaced"
                 );
+                return;
             }
-        }
+        };
+        self.records = Arc::new(records);
+        self.loaded = true;
+        self.revision = revision;
+        self.lease = None;
     }
 
     pub fn get(&self, uri: &MediaUri) -> Option<&Annotations> {
@@ -593,6 +595,35 @@ mod tests {
 
     fn noop_reserve(_: &str, _: u64) -> Result<Arc<dyn Any + Send + Sync>, AnnotationError> {
         Ok(Arc::new(()))
+    }
+
+    #[test]
+    fn refresh_corrupt_file_keeps_last_accepted_snapshot() {
+        let dir = TestDir::new("annotations-refresh-corrupt");
+        let source = dir.path().join("video.mp4");
+        std::fs::write(&source, b"source bytes").unwrap();
+        let uri = MediaUri::from(source);
+        let uris = [uri.clone()];
+        let target = AnnotationTarget::new(dir.path().to_path_buf());
+        target
+            .transact(
+                Some((&uris, &AnnotationEdit::Rating { rating: 4 })),
+                "test",
+                noop_reserve,
+                || Ok(()),
+            )
+            .unwrap();
+
+        let mut store = AnnotationStore::load(dir.path());
+        let revision = store.revision;
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+
+        std::fs::write(dir.path().join("annotations.json"), b"broken").unwrap();
+        store.refresh(dir.path());
+
+        assert_eq!(store.revision, revision);
+        assert!(store.loaded);
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
     }
 
     #[test]
