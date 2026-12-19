@@ -857,7 +857,8 @@ mod tests {
 
     use super::{
         CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, host_header,
-        open_stream, origin_headers, read_bounded, validate_request_headers, validate_stream_url,
+        open_stream, origin_headers, read_bounded, validate_parsed_stream_url,
+        validate_request_headers, validate_stream_url,
     };
     use anyhow::{Result, bail};
     use std::collections::BTreeMap;
@@ -878,6 +879,23 @@ mod tests {
             host_header(&Url::parse("https://media.example/video").unwrap()),
             "media.example"
         );
+    }
+
+    #[test]
+    fn stream_urls_reject_literal_and_percent_encoded_controls_and_bidi() {
+        for raw in [
+            "https://example.com/clip\u{202e}.mp4",
+            "https://example.com/clip%E2%80%AE.mp4",
+            "https://example.com/clip%0a.mp4",
+        ] {
+            assert!(
+                validate_stream_url(raw).is_err(),
+                "accepted forbidden URL: {raw:?}"
+            );
+        }
+
+        let encoded = Url::parse("https://example.com/clip%E2%80%AE.mp4").unwrap();
+        assert!(validate_parsed_stream_url(encoded).is_err());
     }
 
     #[test]
