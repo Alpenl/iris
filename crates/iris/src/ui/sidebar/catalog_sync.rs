@@ -133,6 +133,7 @@ impl WindowShell {
                     // completed task handle instead of leaving stale loading
                     // state attached to the window indefinitely.
                     this.catalog_ui.favorite_scan = None;
+                    this.notify_ui(cx);
                 }
             });
         }));
