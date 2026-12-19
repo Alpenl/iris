@@ -392,10 +392,9 @@ impl AnnotationStore {
 }
 
 pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {
-    let file = match crate::fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(_) => return Err(AnnotationError::Io),
+    let Some(file) = crate::fs_util::open_regular_file(path).map_err(|_| AnnotationError::Io)?
+    else {
+        return Ok(BTreeMap::new());
     };
     let mut bytes = Vec::new();
     file.take(BYTE_LIMIT as u64 + 1)
@@ -617,6 +616,20 @@ mod tests {
 
     fn noop_reserve(_: &str, _: u64) -> Result<Arc<dyn Any + Send + Sync>, AnnotationError> {
         Ok(Arc::new(()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_annotations_file_is_rejected_without_following_target() {
+        let dir = TestDir::new("annotations-symlink");
+        let target = dir.path().join("target.json");
+        let path = dir.path().join("annotations.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = AnnotationStore::load(dir.path());
+        assert!(store.write_blocked);
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
     }
 
     #[test]

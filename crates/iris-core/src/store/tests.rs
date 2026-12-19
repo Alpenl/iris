@@ -105,6 +105,27 @@ fn session_only_links_never_become_records_or_history() {
     assert!(reopened.is_favorite(&public));
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_tsv_files_are_rejected_without_following_targets() {
+    let dir = TestDir::new("store-symlinked-tsv");
+    let record_target = dir.join("records-target.tsv");
+    let recent_target = dir.join("recent-target.tsv");
+    let record = hex_str("https://example.com/clip.mp4");
+    let record_bytes = format!("{record}\t1\t10\t100\n").into_bytes();
+    let recent_bytes = format!("{record}\n").into_bytes();
+    std::fs::write(&record_target, &record_bytes).unwrap();
+    std::fs::write(&recent_target, &recent_bytes).unwrap();
+    std::os::unix::fs::symlink(&record_target, dir.join("records.tsv")).unwrap();
+    std::os::unix::fs::symlink(&recent_target, dir.join("recent.tsv")).unwrap();
+
+    let store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    assert_eq!(std::fs::read(&record_target).unwrap(), record_bytes);
+    assert_eq!(std::fs::read(&recent_target).unwrap(), recent_bytes);
+}
+
 #[test]
 fn scrub_existing_files_before_clear() {
     let dir = TestDir::new("store-scrub");

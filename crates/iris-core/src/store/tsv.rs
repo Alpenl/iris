@@ -38,10 +38,8 @@ pub(super) fn read_tsv(
     path: &Path,
     mut row: impl FnMut(&str) -> RowStatus,
 ) -> io::Result<TsvReadOutcome> {
-    let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TsvReadOutcome::default()),
-        Err(e) => return Err(e),
+    let Some(file) = fs_util::open_regular_file(path)? else {
+        return Ok(TsvReadOutcome::default());
     };
     let mut reader = io::BufReader::new(file);
     let mut line = Vec::new();

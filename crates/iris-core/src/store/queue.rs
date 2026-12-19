@@ -302,10 +302,8 @@ impl super::Store {
 type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
 
 fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
-    let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(QueueStoreError::Io),
+    let Some(file) = fs_util::open_regular_file(path).map_err(|_| QueueStoreError::Io)? else {
+        return Ok(None);
     };
     let meta = file.metadata().map_err(|_| QueueStoreError::Io)?;
     if !meta.is_file() {
@@ -567,6 +565,28 @@ mod tests {
         assert_eq!(restored.get(1).map(|i| &i.uri), Some(&public_http));
         assert_eq!(restored.get(2).map(|i| &i.uri), Some(&plugin_uri));
         assert_eq!(restored.get(2).map(|i| i.kind), Some(Kind::Audio));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_queue_file_is_rejected_without_following_target() {
+        let dir = TestDir::new("queue-store-symlink");
+        let target = dir.join("target.json");
+        let path = dir.join("queue.json");
+        let mut target_store = QueueStore::load_from(&target);
+        let mut queue = PlayQueue::new();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
+            "episode",
+            Kind::Video,
+        ));
+        target_store.sync_from_queue(&queue).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = QueueStore::load_from(&path);
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 
     #[test]

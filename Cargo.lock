@@ -2325,6 +2325,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "httparse",
+ "libc",
  "log",
  "mio",
  "percent-encoding",
@@ -2334,6 +2335,7 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
