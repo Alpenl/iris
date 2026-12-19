@@ -391,6 +391,12 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
         guides_manifest = self.root / "crates/iris-plugin-guides/plugin.json"
         guides_manifest.write_text(json.dumps({
             "id": "iris.guides", "version": "0.0.2", "protocol": 2, "abi": 2,
+            "entry": "plugin.wasm", "permissions": ["ui_overlay", "ui_overlay"],
+        }), encoding="utf-8", newline="\n")
+        with self.assertRaisesRegex(AssertionError, "duplicate permissions"):
+            self.invoke("--output", self.embedded)
+        guides_manifest.write_text(json.dumps({
+            "id": "iris.guides", "version": "0.0.2", "protocol": 2, "abi": 2,
             "entry": "plugin.wasm", "permissions": ["ui_overlay", "net_tcp"],
         }), encoding="utf-8", newline="\n")
         with self.assertRaisesRegex(AssertionError, "expanded permissions"):
