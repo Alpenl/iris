@@ -565,11 +565,13 @@ pub(super) fn reconstruct_from_delta_zip_with_cancel(
                 }
                 extract_verified_zip_blob(
                     &mut zip,
-                    &format!("blobs/{blob_id}"),
-                    &dest,
-                    *size,
-                    &expected_sha,
-                    &rel_posix,
+                    ExtractZipBlobSpec {
+                        zip_name: &format!("blobs/{blob_id}"),
+                        dest: &dest,
+                        expected_size: *size,
+                        expected_sha256: &expected_sha,
+                        rel_label: &rel_posix,
+                    },
                     &mut io_buf,
                     cancel,
                 )?;
@@ -808,16 +810,27 @@ fn read_zip_entry_bounded(
     Ok(out)
 }
 
+struct ExtractZipBlobSpec<'a> {
+    zip_name: &'a str,
+    dest: &'a Path,
+    expected_size: u64,
+    expected_sha256: &'a str,
+    rel_label: &'a str,
+}
+
 fn extract_verified_zip_blob(
     zip: &mut zip::ZipArchive<File>,
-    zip_name: &str,
-    dest: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-    rel_label: &str,
+    spec: ExtractZipBlobSpec<'_>,
     buf: &mut [u8],
     cancel: &CancelToken,
 ) -> Result<()> {
+    let ExtractZipBlobSpec {
+        zip_name,
+        dest,
+        expected_size,
+        expected_sha256,
+        rel_label,
+    } = spec;
     let mut entry = zip.by_name(zip_name).map_err(|_| {
         StageError::InvalidArchive(format!(
             "missing replacement blob {zip_name} for {rel_label}"
