@@ -1162,6 +1162,17 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             .is_empty()
     );
 
+    machine.state.duration = 0.;
+    machine.state.time_pos = f64::MAX;
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SeekRelative(1e308))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(machine.state.time_pos, f64::MAX);
+
     // 7. MediaSourceState::is_failed() reflects Failed transition and clears on Idle.
     assert!(!machine.source.is_failed());
     machine.reduce_event(&SessionEvent::Error(-13), EnhancementView::default());

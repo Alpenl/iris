@@ -129,7 +129,11 @@ impl PlayerMachine {
                     return Some(Ok(Vec::new()));
                 }
                 if self.state.loaded && !self.state.is_live {
-                    let next = (self.state.time_pos + s).max(0.);
+                    let raw_next = self.state.time_pos + s;
+                    if !raw_next.is_finite() {
+                        return Some(Ok(Vec::new()));
+                    }
+                    let next = raw_next.max(0.);
                     self.state.time_pos = if self.state.duration > 0. {
                         next.min(self.state.duration)
                     } else {
