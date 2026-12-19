@@ -402,8 +402,8 @@ impl Session {
             return;
         };
         match event {
-            Some(SessionEvent::Width(_)) => *width_event = true,
-            Some(SessionEvent::Height(_)) => *height_event = true,
+            Some(SessionEvent::Width(value)) if *value > 0 => *width_event = true,
+            Some(SessionEvent::Height(value)) if *value > 0 => *height_event = true,
             // Queue overflow is followed by `resync_after_overflow`, which reads
             // the complete output-parameter pair in one pass. Treat that snapshot
             // as both dimension notifications so a pending refit cannot remain

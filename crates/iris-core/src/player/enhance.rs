@@ -184,6 +184,7 @@ impl TrackState {
         let Some(pending) = self.pending.remove(&id) else {
             return false;
         };
+        let mut current_entry_reply = true;
         match pending {
             Pending::Add {
                 track,
@@ -192,6 +193,11 @@ impl TrackState {
                 stopping,
             } => {
                 let same_entry = entry_id.is_some() && entry_id == current_entry;
+                // The receipt remains globally scoped in the mpv event pump,
+                // so an add from a previous media item can arrive after a
+                // switch. It may still be retired below, but must not trigger
+                // a track refresh on the newly loaded item.
+                current_entry_reply = same_entry;
                 if error >= 0
                     && wanted
                     && same_entry
@@ -266,7 +272,7 @@ impl TrackState {
             }
             _ => {}
         }
-        true
+        current_entry_reply
     }
     pub fn revoke(&mut self, mpv: &Mpv, owner: &str) {
         for pending in self.pending.values_mut() {
@@ -657,6 +663,60 @@ mod tests {
         assert!(session.enhancements.retired_luts.is_empty());
 
         session.apply(&SessionEvent::CommandReply { id: 999, error: 0 });
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        session.shutdown();
+    }
+
+    #[test]
+    fn stale_track_add_reply_does_not_dirty_the_new_media() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.machine.begin_load(
+            1,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///old.mp4".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = session.machine.promote_opening_to_loaded();
+        let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
+            owner: "plug",
+            id: "stale",
+            url: "memory://stale",
+        });
+        session.enhancements.tracks.pending.insert(
+            700,
+            super::Pending::Add {
+                track,
+                entry_id: Some(1),
+                wanted: true,
+                stopping: false,
+            },
+        );
+
+        session.machine.begin_load(
+            2,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///new.mp4".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = session.machine.promote_opening_to_loaded();
+        let _ = session.machine.take_deferred_refresh_ops();
+        session.apply(&SessionEvent::CommandReply { id: 700, error: 0 });
         assert!(session.machine.take_deferred_refresh_ops().is_empty());
         session.shutdown();
     }

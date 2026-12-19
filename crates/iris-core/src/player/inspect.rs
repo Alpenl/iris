@@ -10,6 +10,16 @@ use super::Session;
 use super::model::{AudioDevice, BackendDiagnostics, Chapter, MediaStats, Track, TrackKind};
 
 const MAX_MPV_JSON_BYTES: usize = 1 << 20;
+/// Bound individual strings copied from mpv metadata so one malformed track or
+/// device cannot retain the entire JSON budget in UI state.
+const MAX_METADATA_FIELD_BYTES: usize = 4 * 1024;
+
+fn bounded_metadata_string(raw: &str) -> String {
+    if raw.len() <= MAX_METADATA_FIELD_BYTES {
+        return raw.to_owned();
+    }
+    raw[..raw.floor_char_boundary(MAX_METADATA_FIELD_BYTES)].to_owned()
+}
 
 fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
     if raw.len() > MAX_MPV_JSON_BYTES {
@@ -493,7 +503,7 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
         return Vec::new();
     };
     let mut tracks = Vec::with_capacity(items.len().min(64));
-    for (i, item) in items.iter().take(64).enumerate() {
+    for item in items.iter().take(64) {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -502,15 +512,16 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
             Some("sub") => TrackKind::Sub,
             _ => continue,
         };
-        let id = obj
-            .get("id")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(i as i64 + 1);
+        let Some(id) = obj.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
+            // Track commands address mpv tracks by this id. Inventing an id for
+            // malformed metadata can target a different track after selection.
+            continue;
+        };
         let str_field = |k: &str| {
             obj.get(k)
                 .and_then(|v| v.as_str())
+                .map(bounded_metadata_string)
                 .unwrap_or_default()
-                .to_string()
         };
         let bool_field = |k: &str| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         let codec = str_field("codec");
@@ -518,7 +529,7 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
         let external_path = obj
             .get("external-filename")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_METADATA_FIELD_BYTES)
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
@@ -541,22 +552,32 @@ pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
     let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
-    let mut chapters = Vec::with_capacity(items.len().min(128));
+    let mut chapters: Vec<Chapter> = Vec::with_capacity(items.len().min(128));
     for item in items.iter().take(128) {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let time = obj
+        let Some(time) = obj
             .get("time")
             .and_then(|v| v.as_f64())
-            .filter(|t| t.is_finite())
-            .unwrap_or(0.);
+            .filter(|t| t.is_finite() && *t >= 0.)
+        else {
+            // A missing, negative, or non-finite timestamp cannot identify a
+            // chapter safely. Drop the malformed entry instead of turning it
+            // into chapter zero and corrupting chapter navigation.
+            continue;
+        };
         let title = obj
             .get("title")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
+            .map(bounded_metadata_string)
+            .unwrap_or_default();
+        // mpv reports chapter-list in timeline order. Keep the invariant used
+        // by chapter_index_at even when a malformed backend response is not.
+        if chapters.last().is_some_and(|previous| time < previous.time) {
+            continue;
+        }
         chapters.push(Chapter { title, time });
     }
     chapters
@@ -586,19 +607,20 @@ pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if name.trim().is_empty() {
+        if name.trim().is_empty()
+            || name.chars().any(char::is_control)
+            || name.len() > MAX_METADATA_FIELD_BYTES
+        {
             continue;
         }
+        let name = name.to_owned();
         let description = obj
             .get("description")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name)
-            .to_string();
-        devices.push(AudioDevice {
-            name: name.to_string(),
-            description,
-        });
+            .map(bounded_metadata_string)
+            .unwrap_or_else(|| name.clone());
+        devices.push(AudioDevice { name, description });
     }
     devices
 }
@@ -775,6 +797,46 @@ mod tests {
             "]".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1)
         );
         assert!(parse_chapter_list_json(&deep).is_empty());
+    }
+
+    #[test]
+    fn mpv_metadata_parsers_drop_invalid_timeline_ids_and_bound_fields() {
+        let tracks = parse_track_list_json(&format!(
+            r#"[
+                {{"type":"audio","codec":"aac"}},
+                {{"id":0,"type":"audio","codec":"aac"}},
+                {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}}
+            ]"#,
+            "title".repeat(2_000),
+            "subtitle.srt".repeat(1_000),
+        ));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, 1);
+        assert!(tracks[0].title.len() <= 4 * 1024);
+        assert!(tracks[0].external_path.is_none());
+
+        let chapters = parse_chapter_list_json(
+            r#"[
+                {"title":"bad","time":-1},
+                {"title":"ok","time":5},
+                {"title":"bad","time":3},
+                {"title":"nan","time":null},
+                {"title":"later","time":9}
+            ]"#,
+        );
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "ok");
+        assert_eq!(chapters[1].title, "later");
+        assert_eq!(chapters[1].time, 9.);
+
+        let devices = parse_audio_device_list_json(
+            r#"[
+                {"name":"\n","description":"bad"},
+                {"name":"dac","description":"ok"}
+            ]"#,
+        );
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "dac");
     }
 
     #[test]

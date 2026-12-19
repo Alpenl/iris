@@ -1258,6 +1258,45 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
 }
 
 #[test]
+fn backend_property_events_keep_numeric_state_finite_and_bounded() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.state.volume = 42.0;
+    machine.state.max_volume = 150.0;
+    machine.state.speed = 1.0;
+    machine.state.video_size = (640, 360);
+    machine.state.sub_delay = 2.0;
+    machine.state.audio_delay = 1.0;
+
+    machine.reduce_event(&SessionEvent::Duration(-5.0), EnhancementView::default());
+    assert_eq!(machine.state.duration, 0.0);
+    machine.reduce_event(&SessionEvent::Volume(f64::NAN), EnhancementView::default());
+    assert_eq!(machine.state.volume, 42.0);
+    machine.reduce_event(&SessionEvent::Volume(999.0), EnhancementView::default());
+    assert_eq!(machine.state.volume, 150.0);
+    machine.reduce_event(
+        &SessionEvent::Speed(f64::INFINITY),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.speed, 1.0);
+    machine.reduce_event(&SessionEvent::Speed(-1.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 0.25);
+    machine.reduce_event(&SessionEvent::Speed(99.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 4.0);
+    machine.reduce_event(&SessionEvent::Width(-1), EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Height(0), EnhancementView::default());
+    assert_eq!(machine.state.video_size, (640, 360));
+    machine.reduce_event(&SessionEvent::SubDelay(999.0), EnhancementView::default());
+    machine.reduce_event(
+        &SessionEvent::AudioDelay(-999.0),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.sub_delay, 60.0);
+    assert_eq!(machine.state.audio_delay, -10.0);
+    machine.reduce_event(&SessionEvent::Chapter(-99), EnhancementView::default());
+    assert_eq!(machine.state.current_chapter, -1);
+}
+
+#[test]
 fn timeline_seeks_compose_with_relative_keys_once_duration_is_known() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     machine.state.loaded = true;
