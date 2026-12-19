@@ -394,6 +394,10 @@ impl<S: SessionPort> AppModel<S> {
         Some((ticket, self.playback.load_generation()))
     }
 
+    pub fn is_local_directory_refresh_in_flight(&self) -> bool {
+        self.catalog.is_local_directory_refresh_in_flight()
+    }
+
     pub fn finish_local_directory_refresh(
         &mut self,
         ticket: &LocalRefreshTicket,

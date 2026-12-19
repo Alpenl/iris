@@ -307,6 +307,9 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
     pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
+    /// Catalog generation owning `directory_refresh`. A stale completion must not
+    /// clear a newer refresh task that replaced this handle.
+    pub(in crate::ui) directory_refresh_gen: Option<u64>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
     pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,

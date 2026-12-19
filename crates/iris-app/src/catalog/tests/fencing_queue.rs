@@ -108,8 +108,13 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
         None,
         None,
     ));
+    // A result fenced by media loading still retires its request slot. A later
+    // refresh must be able to start without another navigation bump.
+    assert!(!rig.catalog.is_local_directory_refresh_in_flight());
+    let retry_ticket = rig.catalog.begin_local_directory_refresh().unwrap();
+    assert_ne!(retry_ticket.generation, newer_ticket.generation);
     assert!(rig.catalog.finish_local_directory_refresh(
-        &newer_ticket,
+        &retry_ticket,
         stale_scan_a,
         false,
         &rig.plugins,
