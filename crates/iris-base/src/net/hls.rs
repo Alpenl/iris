@@ -201,7 +201,11 @@ fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, 
         }
         raw
     };
-    if opts.reject_unicode_controls && line.chars().any(char::is_control) {
+    if opts.reject_unicode_controls
+        && line
+            .chars()
+            .any(|ch| ch.is_control() || is_unicode_format_control(ch))
+    {
         return Err(HlsError::InvalidSyntax("invalid HLS control character"));
     }
     if line.is_empty() {
@@ -221,6 +225,17 @@ fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, 
     } else {
         Ok(HlsLine::Uri(line))
     }
+}
+
+fn is_unicode_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Allowed byte set for unquoted RFC 8216 attribute values.
@@ -294,7 +309,9 @@ pub fn parse_attributes(
             if (!opts.allow_empty_quoted && v.is_empty())
                 || opts.max_quoted_value_bytes.is_some_and(|cap| v.len() > cap)
                 || v.contains(['\\', '\t'])
-                || (opts.reject_unicode_controls_in_quoted && v.chars().any(char::is_control))
+                || (opts.reject_unicode_controls_in_quoted
+                    && v.chars()
+                        .any(|ch| ch.is_control() || is_unicode_format_control(ch)))
             {
                 return Err(HlsError::InvalidSyntax("invalid quoted HLS attribute"));
             }
@@ -486,6 +503,21 @@ mod tests {
             strict_lines.next(),
             Some(Err(HlsError::InvalidSyntax(_)))
         ));
+        for bidi in ['\u{061c}', '\u{200e}', '\u{202e}', '\u{2066}', '\u{feff}'] {
+            let line = format!("#EXTM3U\nsegment{bidi}.ts\n");
+            let mut parsed = parse_lines(&line, HlsLineOptions::strict_remote(4096)).unwrap();
+            assert!(matches!(
+                parsed.next(),
+                Some(Err(HlsError::InvalidSyntax(_)))
+            ));
+            assert!(
+                parse_attributes(
+                    &format!("NAME=\"segment{bidi}\""),
+                    AttributeOptions::STRICT_REMOTE,
+                )
+                .is_err()
+            );
+        }
 
         // Core allows empty quoted non-URI attributes and unquoted `:` / `-`, while strict remote rejects both.
         assert!(parse_attributes("ID=\"ad-1\",CLASS=\"\"", AttributeOptions::CORE_REWRITE).is_ok());
