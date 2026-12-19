@@ -15,6 +15,9 @@ const MAX_MPV_JSON_BYTES: usize = 1 << 20;
 const MAX_METADATA_FIELD_BYTES: usize = 4 * 1024;
 
 fn bounded_metadata_string(raw: &str) -> String {
+    if has_forbidden_metadata_char(raw) {
+        return String::new();
+    }
     if raw.len() <= MAX_METADATA_FIELD_BYTES {
         return raw.to_owned();
     }
@@ -22,18 +25,20 @@ fn bounded_metadata_string(raw: &str) -> String {
 }
 
 fn has_forbidden_metadata_char(raw: &str) -> bool {
-    raw.chars().any(|ch| {
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-    })
+    raw.chars()
+        .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
+}
+
+fn has_forbidden_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
@@ -544,7 +549,14 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
         let external_path = obj
             .get("external-filename")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty() && s.len() <= MAX_METADATA_FIELD_BYTES)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= MAX_METADATA_FIELD_BYTES
+                    // memory:// subtitle payloads intentionally contain line breaks.
+                    && !s
+                        .chars()
+                        .any(|ch| ch == '\0' || has_forbidden_bidi_char(ch))
+            })
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
@@ -820,15 +832,18 @@ mod tests {
             r#"[
                 {{"type":"audio","codec":"aac"}},
                 {{"id":0,"type":"audio","codec":"aac"}},
-                {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}}
+                {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}},
+                {{"id":2,"type":"sub","title":"bad\u202e","external":true,"external-filename":"memory://ok\u202e"}}
             ]"#,
             "title".repeat(2_000),
             "subtitle.srt".repeat(1_000),
         ));
-        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].id, 1);
         assert!(tracks[0].title.len() <= 4 * 1024);
         assert!(tracks[0].external_path.is_none());
+        assert_eq!(tracks[1].title, "");
+        assert!(tracks[1].external_path.is_none());
 
         let chapters = parse_chapter_list_json(
             r#"[
