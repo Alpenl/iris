@@ -98,6 +98,7 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 ```
 
 - `audit` 对照标签、发布说明、签名清单和 GitHub 附件清单，匿名下载核对长度和 SHA-256。三个完整 ZIP 内的源码摘要也必须对应同版本附件。
+- 已启用来源证明的发行版可用 `gh attestation verify "$ASSET" --repo Alpenl/iris --signer-workflow Alpenl/iris/.github/workflows/release-build.yml --source-digest "$(git rev-parse "$TAG^{commit}")"` 验证。先把 `ASSET` 设为下载的附件路径，`TAG` 设为对应的版本标签。发布任务会验证本次生成的证明，并在上传前逐一比对所有附件的文件名和 SHA-256。
 - `replay` 在临时目录里编译前一标签中的更新器，验证两个签名清单、四种安装类型的选包和所有已声明的增量。对照完整包核对重建后的路径、内容、删除清单和 Mac 可执行位。Windows 安装版另测安装目录不可用时选择完整安装程序。此项不替换本机应用。
 - Windows Checks 复用插件测试生成的 `target/debug/iris.exe`，用打包脚本递归检查普通和延迟加载的 DLL。仅调试主程序允许动态导入 `VCRUNTIME140.dll`，此例外不适用于媒体 DLL 和静态链接 CRT 的发行包。新增系统库时对照实际导入的 Windows API 核实来源，媒体 DLL 必须匹配锁定的 SDK 摘要。正式打包会对 release 可执行文件再检查一次。
 - 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。

@@ -2525,17 +2525,15 @@ class LatestManifestScriptTests(unittest.TestCase):
             for target in ("macos-arm64", "macos-x86_64", "windows-x86_64")
             for kind in ("", "rust-", "iris-")
         }
-        expected_assets = expected_sources | {
+        expected_binaries = {
             "Iris-${IRIS_VERSION}-macos-arm64.dmg",
             "Iris-${IRIS_VERSION}-macos-arm64.zip",
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg",
             "Iris-${IRIS_VERSION}-macos-x86_64.zip",
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe",
             "Iris-${IRIS_VERSION}-windows-x86_64.zip",
-            "latest.json",
-            "latest.json.sig",
         }
-        for array, expected in (("EXPECTED_SOURCES", expected_sources), ("EXPECTED_ASSETS", expected_assets)):
+        for array, expected in (("EXPECTED_SOURCES", expected_sources), ("EXPECTED_BINARIES", expected_binaries)):
             with self.subTest(array=array):
                 match = re.search(rf"\b{array}=\(\s*\n(.*?)^\s*\)", workflow, re.MULTILINE | re.DOTALL)
                 self.assertIsNotNone(match)
@@ -4258,14 +4256,22 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             "permissions:\n      contents: write\n      id-token: write\n      attestations: write",
             publish_job,
         )
-        attest_idx = publish_job.find(
-            "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
-        )
-        verify_idx = publish_job.find("Require the previous updater to accept the signed candidate")
-        publish_idx = publish_job.find("Publish GitHub release and verify public downloads")
-        self.assertGreater(attest_idx, verify_idx)
-        self.assertLess(attest_idx, publish_idx)
-        self.assertIn("subject-path: ${{ runner.temp }}/release-assets/*", publish_job)
+        ordered_steps = [
+            "verify_upgrade.py verify",
+            "publish_release.py subjects",
+            "uses: actions/attest@",
+            "gh attestation verify",
+            "check-release-gate.py tag",
+            "publish_release.py publish",
+        ]
+        positions = [publish_job.index(step) for step in ordered_steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("subject-checksums: ${{ runner.temp }}/release-subjects.txt", publish_job)
+        self.assertIn("BUNDLE: ${{ steps.release-provenance.outputs.bundle-path }}", publish_job)
+        self.assertIn('--bundle "$BUNDLE"', publish_job)
+        self.assertIn('--source-digest "$RELEASE_SHA"', publish_job)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml"', publish_job)
+        self.assertIn('--verified-provenance "$RUNNER_TEMP/verified-provenance.json"', publish_job)
         self.assertNotIn("artifact-metadata: write", publish_job)
 
         # check.yml retains macos-15-intel (fast PR skip on ubuntu-24.04; slim native Intel runtime on main/release),
