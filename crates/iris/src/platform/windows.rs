@@ -1154,11 +1154,6 @@ impl WinVideoUnderlay {
     pub(crate) fn create(window: &gpui::Window) -> anyhow::Result<Self> {
         let top_hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))?;
         disable_window_composition_accent(top_hwnd);
-        install_window_subclass(
-            top_hwnd,
-            f64::from(window.scale_factor()).max(1.0),
-            window.is_fullscreen(),
-        )?;
 
         // SAFETY: Runs on GPUI's UI thread; `GetModuleHandleW(null)` yields the executable module.
         let module = unsafe {
@@ -1191,6 +1186,20 @@ impl WinVideoUnderlay {
                 None,
             )?
         };
+        // Install the host subclass only after all class and popup creation steps
+        // succeed. If subclassing fails, release the popup immediately instead of
+        // leaving a hidden HWND behind with no owning surface.
+        if let Err(error) = install_window_subclass(
+            top_hwnd,
+            f64::from(window.scale_factor()).max(1.0),
+            window.is_fullscreen(),
+        ) {
+            // SAFETY: The popup was created on this UI thread and has no owner.
+            unsafe {
+                let _ = DestroyWindow(video_hwnd);
+            }
+            return Err(error);
+        }
         // Own the popup before any fallible operation. Drop also undoes a partial registration.
         // Set the transition policy only after every operation above that can fail, so a
         // failed surface creation never leaves the host window with animation disabled.
