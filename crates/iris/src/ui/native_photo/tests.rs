@@ -151,6 +151,19 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
 }
 
 #[test]
+fn stale_upgrade_completion_cannot_clear_a_new_request() {
+    let mut photos = NativePhotos::default();
+    let old = photos.begin_upgrade();
+    photos.cancel();
+    let current = photos.begin_upgrade();
+
+    assert!(!photos.complete_upgrade(old));
+    assert!(photos.upgrading);
+    assert!(photos.complete_upgrade(current));
+    assert!(!photos.upgrading);
+}
+
+#[test]
 fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
     let album = Album::new("motion");
     let animation = album.0.join("motion.gif");
