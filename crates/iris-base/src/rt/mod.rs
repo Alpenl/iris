@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::{Shutdown, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
@@ -211,13 +212,25 @@ impl CancelToken {
         for wake in connects.into_values() {
             let _ = wake.wake();
         }
+        let mut first_panic = None;
         for wake in callbacks.into_values() {
-            wake();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
         }
         for child in children {
             if let Some(arc) = child.upgrade() {
-                Self(arc).cancel();
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| Self(arc).cancel()))
+                    && first_panic.is_none()
+                {
+                    first_panic = Some(payload);
+                }
             }
+        }
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
         }
         true
     }
@@ -597,6 +610,27 @@ mod tests {
         assert!(linked.is_cancelled());
         assert_eq!(root.check(Some(future)), Err(WaitError::Cancelled));
         assert!(root.child().is_err());
+    }
+
+    #[test]
+    fn cancellation_drains_callbacks_and_children_before_rethrowing_callback_panic() {
+        let root = CancelToken::new();
+        let child = root.child().unwrap();
+        let callback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_ran_clone = callback_ran.clone();
+        let _panic_reg = root
+            .register_callback(Arc::new(|| panic!("callback fixture")))
+            .unwrap();
+        let _normal_reg = root
+            .register_callback(Arc::new(move || {
+                callback_ran_clone.store(true, std::sync::atomic::Ordering::Release);
+            }))
+            .unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| root.cancel()));
+        assert!(result.is_err());
+        assert!(callback_ran.load(std::sync::atomic::Ordering::Acquire));
+        assert!(child.is_cancelled());
     }
 
     #[test]
