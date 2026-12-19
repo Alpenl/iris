@@ -262,6 +262,7 @@ pub(super) fn subtitle_text(text: &str) -> Result<&str> {
     if header.is_empty()
         || text.len() > 8 * 1024 * 1024
         || text.contains('\0')
+        || text.chars().any(is_forbidden_sub_text_char)
         || ["# mpv EDL", "#EXTM3U", "[playlist]", "<asx", "<?xml"]
             .into_iter()
             .any(starts)
@@ -542,4 +543,24 @@ pub enum Command {
         path: PathBuf,
         with_subs: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_text;
+
+    #[test]
+    fn external_subtitle_text_rejects_controls_and_bidi_overrides() {
+        assert!(subtitle_text("WEBVTT\r\n\r\n00:00.000 --> 00:01.000\r\nHello").is_ok());
+        for raw in [
+            "caption\u{061c}",
+            "caption\u{200e}",
+            "caption\u{202e}",
+            "caption\u{2066}",
+            "caption\u{feff}",
+            "caption\u{001b}",
+        ] {
+            assert!(subtitle_text(raw).is_err(), "{raw:?}");
+        }
+    }
 }
