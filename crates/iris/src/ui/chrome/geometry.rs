@@ -1376,6 +1376,26 @@ mod tests {
     }
 
     #[test]
+    fn extreme_display_insets_keep_work_rect_finite() {
+        let display = DisplayWorkBounds {
+            x: f32::MAX,
+            y: f32::MAX,
+            w: f32::MAX,
+            h: f32::MAX,
+            top_inset: f32::MAX,
+            left_inset: f32::MAX,
+            right_inset: f32::MAX,
+            bottom_inset: f32::MAX,
+        };
+        let work = display.usable_work_rect();
+        assert!(
+            [work.x, work.y, work.w, work.h]
+                .into_iter()
+                .all(|value| value.is_finite())
+        );
+    }
+
+    #[test]
     fn window_size_cycle_deduplicates_and_excludes_maximized() {
         let display = DisplayWorkBounds {
             x: 0.,

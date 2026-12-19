@@ -608,11 +608,17 @@ impl DisplayWorkBounds {
         let top = display.top_inset;
         let right = display.right_inset;
         let bottom = display.bottom_inset;
+        let x = display.x + left;
+        let y = display.y + top;
+        let usable_w = display.w - left - right;
+        let usable_h = display.h - top - bottom;
         iris_app::WorkRect {
-            x: display.x + left,
-            y: display.y + top,
-            w: (display.w - left - right).max(iris_app::MIN_WINDOW_SIZE.0),
-            h: (display.h - top - bottom).max(iris_app::MIN_WINDOW_SIZE.1),
+            // Display APIs can briefly report extreme finite coordinates while a window
+            // crosses displays. Never let the inset arithmetic turn those into infinity.
+            x: x.is_finite().then_some(x).unwrap_or(display.x),
+            y: y.is_finite().then_some(y).unwrap_or(display.y),
+            w: usable_w.max(iris_app::MIN_WINDOW_SIZE.0),
+            h: usable_h.max(iris_app::MIN_WINDOW_SIZE.1),
         }
     }
 }
@@ -638,11 +644,15 @@ pub(super) fn macos_cocoa_frame(
 ) -> (f64, f64, f64, f64) {
     let (screen_x, screen_y, screen_h) = screen_frame;
     let (x, y, w, h) = rect;
+    let cx = screen_x + f64::from(x);
+    let cy = screen_y + screen_h - f64::from(y) - f64::from(h);
+    let width = f64::from(w);
+    let height = f64::from(h);
     (
-        screen_x + f64::from(x),
-        screen_y + screen_h - f64::from(y) - f64::from(h),
-        f64::from(w),
-        f64::from(h),
+        cx.is_finite().then_some(cx).unwrap_or(screen_x),
+        cy.is_finite().then_some(cy).unwrap_or(screen_y),
+        width.is_finite().then_some(width).unwrap_or(0.0),
+        height.is_finite().then_some(height).unwrap_or(0.0),
     )
 }
 
@@ -662,19 +672,25 @@ pub(super) fn win32_outer_rect_for_client(
     } else {
         1.0
     };
-    let left_off = cli_origin.0 - win_rc.0;
-    let top_off = cli_origin.1 - win_rc.1;
-    let w_off = (win_rc.2 - win_rc.0) - (cli_rc.2 - cli_rc.0);
-    let h_off = (win_rc.3 - win_rc.1) - (cli_rc.3 - cli_rc.1);
+    let left_off = cli_origin.0.saturating_sub(win_rc.0);
+    let top_off = cli_origin.1.saturating_sub(win_rc.1);
+    let w_off = win_rc
+        .2
+        .saturating_sub(win_rc.0)
+        .saturating_sub(cli_rc.2.saturating_sub(cli_rc.0));
+    let h_off = win_rc
+        .3
+        .saturating_sub(win_rc.1)
+        .saturating_sub(cli_rc.3.saturating_sub(cli_rc.1));
     let target_cli_x = (x * s).round() as i32;
     let target_cli_y = (y * s).round() as i32;
     let target_cli_w = (w * s).round() as i32;
     let target_cli_h = (h * s).round() as i32;
     (
-        target_cli_x - left_off,
-        target_cli_y - top_off,
-        (target_cli_w + w_off).max(1),
-        (target_cli_h + h_off).max(1),
+        target_cli_x.saturating_sub(left_off),
+        target_cli_y.saturating_sub(top_off),
+        target_cli_w.saturating_add(w_off).max(1),
+        target_cli_h.saturating_add(h_off).max(1),
     )
 }
 
@@ -1023,6 +1039,25 @@ mod tests {
             assert!((got.2 - desired.2).abs() < 0.01);
             assert!((got.3 - desired.3).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn native_geometry_helpers_bound_extreme_arithmetic() {
+        let frame = macos_cocoa_frame(
+            (f64::MAX, f64::MAX, f64::MAX),
+            (f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+        );
+        let (fx, fy, fw, fh) = frame;
+        assert!([fx, fy, fw, fh].into_iter().all(|value| value.is_finite()));
+
+        let outer = win32_outer_rect_for_client(
+            (f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+            f32::MAX,
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MAX, i32::MAX),
+        );
+        assert!(outer.2 > 0 && outer.3 > 0);
     }
 
     #[test]
