@@ -205,7 +205,12 @@ pub fn fit_video_viewport_size(
         min_win_h
     };
     let aspect = if video.0.is_finite() && video.1.is_finite() && video.0 > 0.0 && video.1 > 0.0 {
-        video.0 / video.1
+        let ratio = video.0 / video.1;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            16.0 / 9.0
+        }
     } else {
         16.0 / 9.0
     };
@@ -590,6 +595,25 @@ mod tests {
         assert!(w.is_finite() && h.is_finite());
         assert!(w <= work.w && h <= work.h);
         assert_aspect_within_1pt(w, h, (1920.0, 1080.0));
+    }
+
+    #[test]
+    fn fit_falls_back_for_unrepresentable_video_aspect_ratio() {
+        let (w, h) = fit_video_viewport_size(
+            (f32::MAX, f32::MIN_POSITIVE),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1040.0,
+            },
+            MIN_WINDOW_SIZE,
+        );
+        assert!(w.is_finite() && h.is_finite());
+        assert!(w >= MIN_WINDOW_SIZE.0 && w <= 1920.0);
+        assert!(h >= MIN_WINDOW_SIZE.1 && h <= 1040.0);
     }
 
     #[test]
