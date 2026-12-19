@@ -360,7 +360,11 @@ impl MediaUri {
                     && url.fragment().is_none()
             }),
             Self::Local(path) => !path.as_os_str().is_empty(),
-            Self::Plugin { .. } => true,
+            Self::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
         }
     }
 
@@ -527,6 +531,17 @@ mod tests {
             assert!(!parsed.may_share_identity());
             assert_eq!(parsed.to_uri_string(), "");
         }
+    }
+
+    #[test]
+    fn malformed_plugin_uri_components_cannot_be_shared_as_identity() {
+        for raw in ["iris-plugin:///source/entry", "iris-plugin://plugin//entry"] {
+            assert!(
+                !MediaUri::parse(raw).may_share_identity(),
+                "malformed plugin URI must not enter persistent identity stores: {raw}"
+            );
+        }
+        assert!(MediaUri::parse("iris-plugin://plugin/source/entry").may_share_identity());
     }
 
     #[test]
