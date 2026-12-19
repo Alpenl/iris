@@ -242,7 +242,8 @@ fn redact_text_cow(raw: &str) -> Cow<'_, str> {
             Cow::Owned(next) => Cow::Owned(next),
         },
     };
-    redact_tracked_secrets_cow(without_assignments)
+    let without_tracked = redact_tracked_secrets_cow(without_assignments);
+    redact_control_chars_cow(without_tracked)
 }
 
 /// Sanitizes arbitrary diagnostic text by removing user home directory names,
@@ -274,6 +275,24 @@ fn redact_tracked_secrets_cow(text: Cow<'_, str>) -> Cow<'_, str> {
         }
     }
     Cow::Owned(owned)
+}
+
+fn redact_control_chars_cow(text: Cow<'_, str>) -> Cow<'_, str> {
+    let has_unsafe = text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    });
+    if !has_unsafe {
+        return text;
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|c| {
+                !(c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                    && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            })
+            .collect(),
+    )
 }
 
 /// Recursively sanitizes all strings and sensitive field keys inside structured JSON payloads.
@@ -891,5 +910,17 @@ mod tests {
             redact_text("fetch x://user:password@private.example/path?token=secret"),
             "fetch x://private.example/<redacted>"
         );
+    }
+
+    #[test]
+    fn redaction_removes_terminal_and_bidirectional_controls() {
+        use super::redact_text;
+
+        let clean = redact_text("before\x1b[2J\x00middle\u{202E}rtl\u{2066}after\tline\nnext");
+        assert_eq!(clean, "before[2Jmiddlertlafter\tline\nnext");
+        assert!(!clean.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }));
     }
 }
