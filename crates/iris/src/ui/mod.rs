@@ -384,6 +384,11 @@ impl WindowShell {
                     this.chrome.titlebar_hover = false;
                     this.chrome.cursor_visible = true;
                     this.chrome.hide_armed = false;
+                    // Delayed click-to-toggle playback belongs to the active window only.
+                    // Invalidate any callback already waiting on the 200ms double-click
+                    // disambiguation timer before focus moves elsewhere.
+                    this.chrome.scrub.click_seq = this.chrome.scrub.click_seq.wrapping_add(1);
+                    this.active_mut().pending_click_origin = None;
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
