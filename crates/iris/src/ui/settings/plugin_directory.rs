@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
 use iris_app::{RegistryEntry, RegistryKind};
 use iris_core::locale::UiLocale;
@@ -25,6 +25,11 @@ use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 const DIR_SEARCH_KEY: &str = settings_keys::PLUGIN_DIR_SEARCH;
+
+#[inline]
+fn directory_action_element_id(kind: &str, entry_id: &str) -> SharedString {
+    SharedString::from(format!("{kind}:{entry_id}"))
+}
 
 /// `Permissions`: installed plugins grouped by high-signal capability; each plugin chip
 /// opens that plugin's detail page.
@@ -314,7 +319,7 @@ pub(super) fn render_plugin_directory(
     let host_ver = env!("CARGO_PKG_VERSION");
     let prefer_en = loc == UiLocale::En;
     let mono_font = ThemeFonts::of(cx).mono;
-    let entry_cards = entries.into_iter().enumerate().map(|(ix, entry)| {
+    let entry_cards = entries.into_iter().map(|entry| {
         let installed_entry = installed_owners.get(&entry.id);
         let installed = installed_entry.is_some();
         let entry_owner = entry.github_owner();
@@ -339,7 +344,7 @@ pub(super) fn render_plugin_directory(
 
         let action_el: AnyElement = if installed && !source_migration {
             chip_button(
-                ("plugin-dir-open", ix),
+                directory_action_element_id("plugin-dir-open", &entry.id),
                 s_ws::plugin_dir_installed_btn(loc),
                 false,
                 t,
@@ -363,7 +368,7 @@ pub(super) fn render_plugin_directory(
             // Different packages can queue. Only the matching package is busy.
             let spec = entry.github_spec.clone();
             chip_button(
-                ("plugin-dir-install", ix),
+                directory_action_element_id("plugin-dir-install", &entry.id),
                 btn_label,
                 !gh_installing && !entry_installing,
                 t,
@@ -457,4 +462,17 @@ pub(super) fn render_plugin_directory(
 
     page.child(vstack(6.).w_full().children(entry_cards))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directory_action_element_id;
+
+    #[test]
+    fn directory_action_ids_follow_entry_identity_instead_of_visible_index() {
+        let first = directory_action_element_id("plugin-dir-install", "demo.one");
+        let second = directory_action_element_id("plugin-dir-install", "demo.two");
+        assert_ne!(first, second);
+        assert_eq!(first.as_ref(), "plugin-dir-install:demo.one");
+    }
 }
