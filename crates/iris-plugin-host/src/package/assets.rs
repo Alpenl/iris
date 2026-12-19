@@ -1,7 +1,10 @@
 //! Content-addressed immutable package asset cache keyed strictly by
 //! `(installation_id, content_digest)`. An old or foreign address NEVER falls
 //! back to another plugin's or newer digest's same-named asset.
-use super::{EXPANDED_LIMIT, PACKAGE_LIMIT, Package, Provenance, read_bounded, validate_path};
+use super::{
+    EXPANDED_LIMIT, PACKAGE_LIMIT, Package, Provenance, open_regular_nofollow, read_bounded,
+    validate_path,
+};
 use crate::ledger::{Ledger, Resource};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -208,9 +211,7 @@ impl AssetStore {
             hex_digest(&content_digest)
         );
         let object_path = objects_dir.join(object_name);
-        let file =
-            iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&object_path))
-                .ok()?;
+        let file = open_regular_nofollow(&object_path).ok()?;
         let bytes = read_bounded(file, PACKAGE_LIMIT).ok()?;
         let files = Package::extract_zip_files(&bytes).ok()?;
         let computed = Package::content_digest(&files).ok()?;

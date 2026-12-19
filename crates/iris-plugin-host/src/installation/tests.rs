@@ -51,6 +51,28 @@ fn bundled_digest(bytes: &[u8]) -> [u8; 32] {
     hash.finish().as_ref().try_into().unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn read_candidate_rejects_symlinked_archives() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "iris-read-candidate-{}",
+        random_identity().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("target.irisplugin");
+    let alias = root.join("alias.irisplugin");
+    std::fs::write(&target, archive("")).unwrap();
+    symlink(&target, &alias).unwrap();
+
+    assert_eq!(
+        Installer::read_candidate(&alias),
+        Err(ErrorCode::Unsupported)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn bundled_names_require_the_host_index_at_install_and_reload() {
     let root = std::env::temp_dir().join(format!("iris-v2-bundle-{}", random_identity().unwrap()));

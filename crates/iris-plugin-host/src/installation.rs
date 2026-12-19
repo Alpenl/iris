@@ -12,7 +12,10 @@ use super::{
     github::GithubSourceRecord,
     json_error,
     ledger::{Ledger, Resource},
-    package::{PACKAGE_LIMIT, Package, PackageAssetMap, Provenance, ValidatedWorkbenchBundle},
+    package::{
+        PACKAGE_LIMIT, Package, PackageAssetMap, Provenance, ValidatedWorkbenchBundle,
+        open_regular_nofollow,
+    },
 };
 pub(crate) use dev::DevReloadDecision;
 pub use faults::{FaultIsolationRecord, FaultVersionRecord};
@@ -821,8 +824,7 @@ impl Installer {
             &record.subtitle_transfer,
         )?;
         let path = self.root.join("objects").join(&record.object);
-        let file = iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
-            .map_err(|_| ErrorCode::IoError)?;
+        let file = open_regular_nofollow(&path)?;
         if file
             .metadata()
             .is_ok_and(|meta| meta.len() != bundled_bytes.len() as u64)
@@ -913,8 +915,7 @@ impl Installer {
             telemetry.inc_manifest_reads();
         }
         let path = self.root.join("objects").join(&record.object);
-        let file =
-            iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path)).ok()?;
+        let file = open_regular_nofollow(&path).ok()?;
         let bytes = super::package::read_bounded(file, PACKAGE_LIMIT).ok()?;
         let mut pins = BTreeMap::new();
         pins.insert(record.plugin_id.clone(), record.digest);
@@ -949,7 +950,7 @@ impl Installer {
     }
 
     pub(crate) fn read_candidate(path: &Path) -> Result<Vec<u8>, ErrorCode> {
-        let file = std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?;
+        let file = open_regular_nofollow(path)?;
         super::package::read_bounded(file, PACKAGE_LIMIT)
     }
 }
