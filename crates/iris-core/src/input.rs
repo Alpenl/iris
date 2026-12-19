@@ -93,6 +93,10 @@ fn map_wheel_action(
 }
 
 pub fn resolve_pointer_input(input: PointerInput, context: InputContext) -> Option<PointerCommand> {
+    if matches!(input, PointerInput::Wheel { delta, .. } | PointerInput::Pinch(delta) if !delta.is_finite())
+    {
+        return None;
+    }
     if context.overlay {
         return match input {
             PointerInput::SingleClick
@@ -436,5 +440,25 @@ mod tests {
             resolve_pointer_input(PointerInput::DoubleClick, photo),
             Some(PointerCommand::OpenFile)
         );
+    }
+
+    #[test]
+    fn non_finite_wheel_and_pinch_deltas_are_ignored() {
+        let context = ctx(Some(Kind::Video));
+        for input in [
+            PointerInput::Wheel {
+                delta: f64::NAN,
+                ctrl: false,
+                shift: false,
+            },
+            PointerInput::Wheel {
+                delta: f64::INFINITY,
+                ctrl: true,
+                shift: false,
+            },
+            PointerInput::Pinch(f64::NEG_INFINITY),
+        ] {
+            assert_eq!(resolve_pointer_input(input, context), None);
+        }
     }
 }
