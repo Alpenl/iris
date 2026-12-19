@@ -469,6 +469,11 @@ impl WindowShell {
                 if !accepted {
                     return;
                 }
+                // A directory refresh can replace a file at the same path.
+                // Path-only thumbnail caches must not keep presenting pixels
+                // decoded from the previous file contents.
+                this.catalog_ui.thumbs.clear();
+                this.video_preview.clear_caches();
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);
