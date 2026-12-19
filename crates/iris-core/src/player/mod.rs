@@ -49,7 +49,7 @@ pub use preview::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
     quantize_preview_secs, thumbnail_target_secs,
 };
-pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};
+pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;
 pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStream, StreamProfile};
