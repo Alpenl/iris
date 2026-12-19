@@ -414,12 +414,7 @@ impl Session {
             }
         }
         let (w, h) = self.machine.state.video_size;
-        if *width_event
-            && *height_event
-            && w > 0
-            && h > 0
-            && w.max(h) < *detail_edge
-        {
+        if *width_event && *height_event && w > 0 && h > 0 && w.max(h) < *detail_edge {
             let zoom = *zoom;
             let pan = *pan;
             self.visual.photo_resolution = PhotoResolution::Fit;
