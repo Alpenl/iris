@@ -1333,18 +1333,23 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         }
         let (http_op, task) = host.pop();
         assert!(matches!(task, Task::HttpStart { .. }));
-        plugin
+        let commands = plugin
             .event(
                 scoped(
                     1,
                     done(
                         http_op,
-                        json!({"ok":{"state":"response","stream_handle":"900","status":status,"url":url,"headers":headers,"written":null}}),
+                        json!({"ok":{"state":"response","stream_handle":(900 + req).to_string(),"status":status,"url":url,"headers":headers,"written":null}}),
                     ),
                 ),
                 host,
             )
-            .unwrap()
+            .unwrap();
+        assert!(
+            host.closed.contains(&Id(900 + req)),
+            "HTTP response handle must close on status {status}"
+        );
+        commands
     };
 
     // Basic auth 401 -> SourceErrorKind::Auth + focus_field = Some("password").
