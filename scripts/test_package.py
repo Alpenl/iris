@@ -4105,6 +4105,14 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         check_wf = (root / ".github/workflows/check.yml").read_text(encoding="utf-8")
         policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
 
+        self.assertIn("Validate GitHub Actions workflows with pinned actionlint", policy_wf)
+        self.assertIn("actionlint_1.7.12_linux_amd64.tar.gz", policy_wf)
+        self.assertIn(
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+            policy_wf,
+        )
+        self.assertIn('"$RUNNER_TEMP/actionlint" -color=false -shellcheck=', policy_wf)
+
         def job_block(text: str, name: str) -> str:
             match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
             self.assertIsNotNone(match, f"Missing job {name}")
