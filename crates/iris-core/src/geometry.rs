@@ -212,6 +212,9 @@ impl ImageView {
     }
 
     pub fn flip_pan(&mut self, axis: usize) {
+        if axis >= self.pan.len() {
+            return;
+        }
         self.pan[axis] *= -1.;
         if axis == 1
             && let PhotoScale::Width(progress) = &mut self.photo_scale
@@ -750,6 +753,16 @@ mod tests {
         assert!(view.zoomed() && !view.fits_width());
         view.reset();
         assert_eq!(view, ImageView::default());
+    }
+
+    #[test]
+    fn flip_pan_ignores_invalid_axis_without_panicking() {
+        let mut view = ImageView {
+            pan: [0.25, -0.5],
+            ..ImageView::default()
+        };
+        view.flip_pan(2);
+        assert_eq!(view.pan, [0.25, -0.5]);
     }
 
     #[test]
