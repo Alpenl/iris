@@ -860,8 +860,20 @@ impl WindowManager {
         if !cx.has_global::<Self>() {
             return Vec::new();
         }
+        let live_ids: Vec<u64> = cx
+            .global::<Self>()
+            .windows
+            .iter()
+            .filter_map(|w| {
+                w.shell
+                    .upgrade()
+                    .is_some_and(|shell| !shell.read(cx).shutdown_started())
+                    .then_some(w.id)
+            })
+            .collect();
         let mgr = cx.global_mut::<Self>();
-        mgr.windows.retain(|w| w.shell.upgrade().is_some());
+        mgr.windows
+            .retain(|w| live_ids.iter().any(|id| *id == w.id));
         mgr.windows.clone()
     }
 
