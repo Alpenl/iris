@@ -615,8 +615,8 @@ impl DisplayWorkBounds {
         iris_app::WorkRect {
             // Display APIs can briefly report extreme finite coordinates while a window
             // crosses displays. Never let the inset arithmetic turn those into infinity.
-            x: x.is_finite().then_some(x).unwrap_or(display.x),
-            y: y.is_finite().then_some(y).unwrap_or(display.y),
+            x: if x.is_finite() { x } else { display.x },
+            y: if y.is_finite() { y } else { display.y },
             w: usable_w.max(iris_app::MIN_WINDOW_SIZE.0),
             h: usable_h.max(iris_app::MIN_WINDOW_SIZE.1),
         }
@@ -649,10 +649,10 @@ pub(super) fn macos_cocoa_frame(
     let width = f64::from(w);
     let height = f64::from(h);
     (
-        cx.is_finite().then_some(cx).unwrap_or(screen_x),
-        cy.is_finite().then_some(cy).unwrap_or(screen_y),
-        width.is_finite().then_some(width).unwrap_or(0.0),
-        height.is_finite().then_some(height).unwrap_or(0.0),
+        if cx.is_finite() { cx } else { screen_x },
+        if cy.is_finite() { cy } else { screen_y },
+        if width.is_finite() { width } else { 0.0 },
+        if height.is_finite() { height } else { 0.0 },
     )
 }
 
