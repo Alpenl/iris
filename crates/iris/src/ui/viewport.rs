@@ -111,10 +111,13 @@ fn probe_surface_delta(
     // the native surface. Windows keeps the raw rectangle and would otherwise propagate NaN or
     // infinity into DComp geometry. Preserve the last accepted rectangle until a valid frame
     // arrives, while still allowing finite zero-sized bounds to hide the surface during layout.
-    let rect_valid = rect.0.iter().all(|value| value.is_finite());
+    let rect_valid =
+        rect.0.iter().all(|value| value.is_finite()) && rect.0[2] >= 0.0 && rect.0[3] >= 0.0;
     let rect_changed = rect_valid && prev.rect != Some(rect);
     let window_size_changed = window_size[0].is_finite()
         && window_size[1].is_finite()
+        && window_size[0] >= 0.0
+        && window_size[1] >= 0.0
         && prev.window_size != Some(window_size);
     let scale_changed = scale.is_finite() && scale > 0. && prev.scale != Some(scale);
     let next = SurfaceProbeState {
@@ -1411,6 +1414,19 @@ mod tests {
             probes.reset_frame_anchors();
             assert!(accepts(700., 540.));
         }
+    }
+
+    #[test]
+    fn surface_probe_rejects_negative_frames_and_window_sizes() {
+        let previous = SurfaceProbeState {
+            rect: Some(VideoRect([1., 2., 800., 600.])),
+            window_size: Some([800., 600.]),
+            scale: Some(1.),
+        };
+        let (next, delta) =
+            probe_surface_delta(previous, VideoRect([1., 2., -1., 600.]), [-1., 600.], 1.);
+        assert_eq!(next, previous);
+        assert!(!delta.any());
     }
 
     #[test]
