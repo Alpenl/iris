@@ -525,12 +525,34 @@ impl Installer {
             }
             return Err(error);
         }
-        if let Some(prior) = &state.current
-            && prior.object != record.object
-            && record.previous_good.as_ref().map(|p| p.object.as_str())
-                != Some(prior.object.as_str())
-        {
-            let _ = std::fs::remove_file(objects.join(&prior.object));
+        if let Some(prior) = &state.current {
+            // A retry of the same pending candidate can promote it directly to
+            // Confirmed, dropping `previous_good` without changing
+            // `record.object`. Retain only objects still referenced by the
+            // committed record and remove both superseded references that are
+            // no longer reachable. This closes the orphan-object leak on
+            // repeated first-use updates while preserving rollback material.
+            let retained = [
+                record.object.as_str(),
+                record
+                    .previous_good
+                    .as_ref()
+                    .map(|p| p.object.as_str())
+                    .unwrap_or_default(),
+            ];
+            let obsolete = [
+                prior.object.as_str(),
+                prior
+                    .previous_good
+                    .as_ref()
+                    .map(|p| p.object.as_str())
+                    .unwrap_or_default(),
+            ];
+            for object in obsolete {
+                if !object.is_empty() && !retained.contains(&object) {
+                    let _ = std::fs::remove_file(objects.join(object));
+                }
+            }
         }
         Ok(record)
     }

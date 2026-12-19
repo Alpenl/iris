@@ -383,6 +383,43 @@ fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_obje
 }
 
 #[test]
+fn retrying_pending_candidate_drops_previous_good_object_when_promoted() {
+    let root = std::env::temp_dir().join(format!(
+        "iris-v2-pending-retry-{}",
+        random_identity().unwrap()
+    ));
+    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let v1_bytes = archive(r#", "description":"v1""#);
+    let v1 = installer.install(&v1_bytes, approval(&v1_bytes)).unwrap();
+    let v1_obj = root.join("objects").join(&v1.object);
+
+    let v2_bytes = archive(r#", "description":"v2""#);
+    let mut first_update = approval(&v2_bytes);
+    first_update.previous = Some((v1.installation_id.clone(), v1.digest));
+    let pending = installer.install(&v2_bytes, first_update).unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(
+        v1_obj.exists(),
+        "rollback object must survive pending update"
+    );
+
+    // A repeated update of the same candidate can happen before first-use
+    // confirmation. It promotes the candidate and must release the old
+    // rollback object instead of orphaning it forever.
+    let mut retry = approval(&v2_bytes);
+    retry.previous = Some((pending.installation_id.clone(), pending.digest));
+    let confirmed = installer.install(&v2_bytes, retry).unwrap();
+    assert_eq!(confirmed.commit_state, UpdateCommitState::Confirmed);
+    assert!(confirmed.previous_good.is_none());
+    assert!(
+        !v1_obj.exists(),
+        "dropped previous_good object must be pruned"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn subtitle_transfer_approval_rollback_subset_and_fail_closed_disk_validation() {
     use iris_api::v2::{SubtitleTransferMode, SubtitleTransferSpec};
 
