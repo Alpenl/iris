@@ -853,12 +853,17 @@ impl Store {
             return true;
         }
         let next_pos = position.max(0.);
+        // A sample at or beyond the final five seconds is an EOF-adjacent
+        // tick, even when a prior record exists. Applying this guard to both
+        // first-play and existing records prevents stale progress from being
+        // advanced past the reported duration.
+        if next_pos < 5. || next_pos >= duration - 5. {
+            return false;
+        }
         if let Some(r) = previous {
             if (r.position - next_pos).abs() < 0.25 && (r.duration - duration).abs() < 0.01 {
                 return false;
             }
-        } else if next_pos < 5. || next_pos >= duration - 5. {
-            return false;
         }
         self.edits
             .entry(key.clone())

@@ -224,6 +224,25 @@ fn failed_flush_retains_edits_and_preserves_previous_data() {
 }
 
 #[test]
+fn remember_rejects_out_of_duration_samples_after_existing_progress() {
+    let dir = TestDir::new("store-progress-range");
+    let clip = MediaUri::parse("range.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 20., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+
+    // Existing records used to bypass the near-EOF guard and accept positions
+    // beyond duration, which could poison the persisted resume point.
+    assert!(!store.remember(&clip, 200., 100., false));
+    assert!(!store.remember(&clip, 96., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+    assert_eq!(
+        store.records().get(&clip.to_uri_string()).unwrap().position,
+        20.
+    );
+}
+
+#[test]
 fn stale_instances_merge_fields_and_never_restore_unrelated_deletes() {
     let dir = TestDir::new("store-merge");
     let x = MediaUri::parse("x.mkv");
