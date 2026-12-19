@@ -132,12 +132,28 @@ pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.chars().any(is_forbidden_sub_text_char) {
+        return None;
+    }
     if trimmed.len() <= MAX_SUB_TEXT_BYTES {
         return Some(trimmed.to_owned());
     }
     let end = trimmed.floor_char_boundary(MAX_SUB_TEXT_BYTES);
     let bounded = trimmed[..end].trim_end();
     (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+fn is_forbidden_sub_text_char(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Keeps audio-device names safe for structured mpv commands and UI labels.

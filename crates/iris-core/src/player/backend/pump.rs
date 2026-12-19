@@ -782,6 +782,30 @@ mod timing_tests {
         assert_eq!(bounded.len(), (crate::player::MAX_SUB_TEXT_BYTES / 3) * 3);
         assert!(bounded.chars().all(|c| c == '字'));
     }
+
+    #[test]
+    fn sub_text_property_rejects_terminal_controls_and_bidi_overrides() {
+        for unsafe_text in ["safe\u{1b}[31m", "safe\u{202e}cue", "safe\0cue"] {
+            assert_eq!(
+                SessionEvent::from_backend(Event::PropertyChange {
+                    id: prop::SUB_TEXT,
+                    name: "sub-text".into(),
+                    value: Value::Str(unsafe_text.into()),
+                }),
+                Some(SessionEvent::SubTextChanged(None))
+            );
+        }
+        assert_eq!(
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::Str("first\nsecond\tline".into()),
+            }),
+            Some(SessionEvent::SubTextChanged(Some(
+                "first\nsecond\tline".into()
+            )))
+        );
+    }
 }
 
 #[cfg(test)]
