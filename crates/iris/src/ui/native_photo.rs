@@ -558,6 +558,13 @@ impl WindowShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !scope.live() || generation != this.playback().load_generation() {
+                    // Plugin media transitions advance playback without always
+                    // replacing NativePhotos' decode scope. Retire an upgrade
+                    // that belongs to the old generation, while leaving a new
+                    // scope's in-flight upgrade untouched after cancellation.
+                    if scope.live() {
+                        this.photos.upgrading = false;
+                    }
                     this.photos.discarded += 1;
                     return;
                 }
