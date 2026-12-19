@@ -22,6 +22,11 @@ def is_client_binary_asset(name: str) -> bool:
     return any(name.endswith(suffix) for suffix in CLIENT_BINARY_SUFFIXES)
 
 
+def is_safe_release_filename(name: str) -> bool:
+    """Accept only a plain archive basename, never a path supplied by release metadata."""
+    return bool(name) and name not in {".", ".."} and not any(char in name for char in "/\\:")
+
+
 def _sha256_file(path: Path) -> str:
     with path.open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
@@ -67,6 +72,8 @@ def build_latest_manifest(
         filename = parts[1].strip().lstrip("*")
         if not HEX64_RE.fullmatch(digest):
             raise ValueError(f"Malformed SHA-256 digest in {sums_file}: {digest!r}")
+        if not is_safe_release_filename(filename):
+            raise ValueError(f"Unsafe release asset filename: {filename!r}")
         all_sums[filename] = digest
         if not is_client_binary_asset(filename) or filename in seen:
             continue
@@ -84,7 +91,8 @@ def build_latest_manifest(
         seen_deltas = set()
         for item in deltas:
             name = str(item["name"])
-            if not name.startswith("Iris-") or not name.endswith(".delta.zip") or name in seen_deltas:
+            if (not name.startswith("Iris-") or not name.endswith(".delta.zip")
+                    or not is_safe_release_filename(name) or name in seen_deltas):
                 raise ValueError(f"Invalid or duplicate delta filename: {name!r}")
             from_ver = str(item["from_version"]).strip().removeprefix("v")
             if not SEMVER_RE.fullmatch(from_ver):

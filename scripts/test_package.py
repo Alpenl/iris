@@ -2393,6 +2393,65 @@ class LatestManifestScriptTests(unittest.TestCase):
                     version="0.0.7",
                 )
 
+    def test_build_latest_manifest_rejects_path_like_asset_and_delta_names(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_paths", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.7-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+
+            for bad_name in (
+                "Iris-0.0.7-macos-arm64/../../outside.zip",
+                r"Iris-0.0.7-macos-arm64\\outside.zip",
+                "../Iris-0.0.7-macos-arm64.zip",
+                "/tmp/Iris-0.0.7-macos-arm64.zip",
+            ):
+                sums.write_text(f"{digest}  {bad_name}\n", encoding="utf-8")
+                with self.subTest(kind="checksum", bad_name=bad_name), self.assertRaisesRegex(
+                    ValueError, "Unsafe release asset filename"
+                ):
+                    mod.build_latest_manifest(
+                        assets_dir=root,
+                        sums_file=sums,
+                        repo="Alpenl/iris",
+                        version="0.0.7",
+                    )
+
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            delta_base = {
+                "from_version": "0.0.6",
+                "platform": "macos-arm64",
+                "target_kind": "mac_app_zip",
+                "sha256": digest,
+                "size": archive.stat().st_size,
+                "target_tree_sha256": "a" * 64,
+            }
+            for bad_name in (
+                "Iris-0.0.6-to-0.0.7-macos-arm64/../../outside.delta.zip",
+                r"Iris-0.0.6-to-0.0.7-macos-arm64\\outside.delta.zip",
+                "../Iris-0.0.6-to-0.0.7-macos-arm64.delta.zip",
+                "/tmp/Iris-0.0.6-to-0.0.7-macos-arm64.delta.zip",
+            ):
+                item = {**delta_base, "name": bad_name}
+                with self.subTest(kind="delta", bad_name=bad_name), self.assertRaisesRegex(
+                    ValueError, "Invalid or duplicate delta filename"
+                ):
+                    mod.build_latest_manifest(
+                        assets_dir=root,
+                        sums_file=sums,
+                        repo="Alpenl/iris",
+                        version="0.0.7",
+                        deltas=[item],
+                    )
+
     def test_release_packaging_uses_clean_names_and_omits_redundant_license_tarball(self):
         pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
         self.assertIn('artifact = f"Iris-{args.version}-{manifest[\'target\']}"', pkg_src)
