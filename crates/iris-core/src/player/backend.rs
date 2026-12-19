@@ -431,11 +431,13 @@ impl Session {
     }
 
     pub fn subtitle_inset(&mut self, logical_inset: f64, viewport_height: f64) {
-        let offset = if viewport_height > 0. {
-            logical_inset * 720. / viewport_height
-        } else {
-            0.
-        };
+        let offset =
+            if logical_inset.is_finite() && viewport_height.is_finite() && viewport_height > 0. {
+                let scaled = logical_inset * 720. / viewport_height;
+                if scaled.is_finite() { scaled } else { 0. }
+            } else {
+                0.
+            };
         if (offset - self.visual.subtitle_inset).abs() < 0.1 {
             return;
         }
@@ -1030,6 +1032,16 @@ mod tests {
         assert_eq!(session.effective_hwdec_str(), "auto-copy");
         session.stop().unwrap();
         assert_eq!(session.effective_hwdec_str(), "auto-safe");
+        session.shutdown();
+    }
+
+    #[test]
+    fn subtitle_inset_rejects_non_finite_viewport_inputs() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.subtitle_inset(f64::NAN, 900.);
+        session.subtitle_inset(132., f64::INFINITY);
+        session.subtitle_inset(f64::INFINITY, 900.);
+        assert_eq!(session.visual.subtitle_inset, 0.);
         session.shutdown();
     }
 
