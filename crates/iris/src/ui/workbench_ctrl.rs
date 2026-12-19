@@ -30,6 +30,17 @@ fn is_normal_window(window: &Window) -> bool {
         && !matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_))
 }
 
+fn reconcile_sidebar_visibility_state(
+    visible: bool,
+    sidebar_kb_active: &mut bool,
+    source_tab_dropdown_open: &mut bool,
+) {
+    if !visible {
+        *sidebar_kb_active = false;
+        *source_tab_dropdown_open = false;
+    }
+}
+
 impl WindowShell {
     pub(super) fn sync_theme_tokens(&mut self, cx: &mut Context<Self>) {
         let (theme_id, plugin_theme, scale) = self.app.select_active_theme();
@@ -63,7 +74,7 @@ impl WindowShell {
     fn apply_shell_changes(
         &mut self,
         changes: &WorkbenchDomainChanges,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if !changes.theme_changed && !changes.layout_changed {
@@ -73,6 +84,15 @@ impl WindowShell {
             return;
         }
         let previous = self.effective_shell_config();
+        // `WorkbenchDomainChanges` are emitted after AppModel mutates settings, so asking
+        // `sidebar_is_visible` here would already observe the new docked value.  Use the cached
+        // shell snapshot for the old docked visibility while retaining the window-local floating
+        // popup state.
+        let sidebar_visible_before = if self.sidebar_floats() {
+            self.overlays.dir_popup.is_open()
+        } else {
+            previous.directory_open
+        };
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
         } else {
@@ -94,7 +114,7 @@ impl WindowShell {
             self.arm_chrome_hide(cx);
         }
         if let Some(size) = changes.window_resize {
-            self.apply_preset_window_resize(size, window, cx);
+            self.apply_preset_window_resize(size, window.as_deref_mut(), cx);
         } else {
             let snap = current.frame == WindowFrame::Frameless
                 && (previous.frame != current.frame
@@ -114,13 +134,26 @@ impl WindowShell {
                 };
                 self.chrome.geometry.request_video_snap(generation);
             }
-            if let Some(window) = window {
+            if let Some(window) = window.as_deref_mut() {
                 self.sync_window_fit(window, cx);
             } else {
                 self.schedule_sync_window_fit(cx);
             }
         }
         self.sync_viewport_effects(cx);
+        let sidebar_visible_after = self.sidebar_is_visible();
+        if sidebar_visible_before != sidebar_visible_after {
+            reconcile_sidebar_visibility_state(
+                sidebar_visible_after,
+                &mut self.catalog_ui.sidebar_kb_active,
+                &mut self.catalog_ui.source_tab_dropdown_open,
+            );
+            if let Some(window) = window.as_deref_mut() {
+                self.reconcile_input_focus(window, cx);
+            } else {
+                self.chrome.pending_focus_reconcile = true;
+            }
+        }
     }
 
     /// Applies pure headless [`WorkbenchDomainChanges`] onto GPUI globals, key bindings,
@@ -986,5 +1019,25 @@ impl WindowShell {
         self.open_settings_tab(Some(SettingsTab::Appearance), Some(window), cx);
         self.wake_cursor(cx);
         self.notify_ui(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reconcile_sidebar_visibility_state;
+
+    #[test]
+    fn hidden_sidebar_releases_keyboard_and_dropdown_state() {
+        let mut kb = true;
+        let mut dropdown = true;
+        reconcile_sidebar_visibility_state(false, &mut kb, &mut dropdown);
+        assert!(!kb);
+        assert!(!dropdown);
+
+        kb = true;
+        dropdown = true;
+        reconcile_sidebar_visibility_state(true, &mut kb, &mut dropdown);
+        assert!(kb);
+        assert!(dropdown);
     }
 }
