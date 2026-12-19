@@ -15,7 +15,9 @@
 //!   compact 40px Win11 caption strip: `[Pin]` + OS trio (`WindowControlArea::{Min, Max, Close}`)
 //!   with shared inactive dimming & `#C42B1C` Close hover
 
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use super::kit::icon_px;
 use crate::ui::kit::IconSize;
@@ -41,7 +43,7 @@ use super::kit::modal::{menu_divider, menu_panel, menu_row};
 use super::kit::{Button, ellipsis_text, icon, tip};
 use super::nav::ListCursor;
 use super::popover::presets::render_preset_icon;
-use super::state::{PopoverKind, SettingsTab};
+use super::state::{AppMenuState, PopoverKind, SettingsTab};
 use super::strings::{actions::action_title, chrome, presets as p_str};
 use super::views::model_listener;
 use crate::assets::Icon;
@@ -313,6 +315,57 @@ fn app_menu_layout(m: &WindowShell) -> Vec<Option<AppMenuAction>> {
     items
 }
 
+/// Stable identity for a menu action across dynamic layout rebuilds.
+///
+/// Workbench entries can be inserted or removed while the menu is open as
+/// plugins finish loading. Keeping the selected action by row index would then
+/// move the keyboard selection onto a different command.
+fn app_menu_action_id(action: &AppMenuAction) -> String {
+    match action {
+        AppMenuAction::NewWindow => "new-window".into(),
+        AppMenuAction::OpenFile => "open-file".into(),
+        AppMenuAction::OpenFolder => "open-folder".into(),
+        AppMenuAction::OpenUrl => "open-url".into(),
+        AppMenuAction::ManagePlugins => "manage-plugins".into(),
+        AppMenuAction::RelaunchNormal => "relaunch-normal".into(),
+        AppMenuAction::SelectWorkbench { plugin_id, .. } => format!("workbench:{plugin_id}"),
+        AppMenuAction::ExitWorkbench => "exit-workbench".into(),
+        AppMenuAction::Palette => "palette".into(),
+        AppMenuAction::PrivacyMode => "privacy-mode".into(),
+        AppMenuAction::Shortcuts => "shortcuts".into(),
+        AppMenuAction::ResetAppearance => "reset-appearance".into(),
+        AppMenuAction::Settings => "settings".into(),
+        AppMenuAction::Quit => "quit".into(),
+    }
+}
+
+fn app_menu_workbench_element_id(plugin_id: &str) -> ElementId {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    ElementId::named_usize("app-menu-workbench", HASHER.hash_one(plugin_id) as usize)
+}
+
+fn app_menu_selected_index(layout: &[Option<AppMenuAction>], menu: &AppMenuState) -> Option<usize> {
+    if let Some(action_id) = menu.action_id.as_deref() {
+        // A removed action intentionally clears the keyboard selection instead
+        // of falling back to the old index and executing a different command.
+        return layout.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|action| app_menu_action_id(action) == action_id)
+        });
+    }
+    menu.index
+        .filter(|&index| layout.get(index).is_some_and(Option::is_some))
+}
+
+fn set_app_menu_selection(menu: &mut AppMenuState, layout: &[Option<AppMenuAction>], index: usize) {
+    menu.index = Some(index);
+    menu.action_id = layout
+        .get(index)
+        .and_then(Option::as_ref)
+        .map(app_menu_action_id);
+}
+
 impl WindowShell {
     pub(in crate::ui) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.app_menu_visible() {
@@ -403,7 +456,11 @@ impl WindowShell {
         }
         let layout = app_menu_layout(self);
         let len = layout.len();
-        let current_idx = self.overlays.app_menu.and_then(|menu| menu.index);
+        let current_idx = self
+            .overlays
+            .app_menu
+            .as_ref()
+            .and_then(|menu| app_menu_selected_index(&layout, menu));
         match key {
             "escape" => {
                 self.toggle_app_menu(window, cx);
@@ -415,7 +472,7 @@ impl WindowShell {
                     layout[i].is_some()
                 }) {
                     if let Some(menu) = self.overlays.app_menu.as_mut() {
-                        menu.index = Some(idx);
+                        set_app_menu_selection(menu, &layout, idx);
                     }
                     self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
@@ -428,7 +485,7 @@ impl WindowShell {
                     ListCursor::edge_selectable(key == "end", len, |i| layout[i].is_some())
                 {
                     if let Some(menu) = self.overlays.app_menu.as_mut() {
-                        menu.index = Some(idx);
+                        set_app_menu_selection(menu, &layout, idx);
                     }
                     self.overlays.menu_scroll.scroll_to_item(idx);
                     self.notify_ui(cx);
@@ -464,13 +521,17 @@ pub(super) fn render_app_menu(
     let menu_w = (264. * t.ui_scale).min((vw - 12.).max(180.));
     let top = f32::from(t.titlebar_h) + 2.;
     let max_h = (f32::from(vp.height) - top - 8.).clamp(96., 420.);
-    let focused_idx = m.overlays.app_menu.and_then(|menu| menu.index);
+    let layout = app_menu_layout(m);
+    let focused_idx = m
+        .overlays
+        .app_menu
+        .as_ref()
+        .and_then(|menu| app_menu_selected_index(&layout, menu));
     let active_wb_plugin = m
         .app
         .active_custom_workbench()
         .map(|wb| wb.plugin_id.as_str());
 
-    let layout = app_menu_layout(m);
     let rows: Vec<AnyElement> = layout
         .into_iter()
         .enumerate()
@@ -534,7 +595,7 @@ pub(super) fn render_app_menu(
                         UiLocale::En => format!("Workbench: {name}"),
                     };
                     (
-                        ("app-menu-workbench", idx).into(),
+                        app_menu_workbench_element_id(plugin_id),
                         if is_active { Icon::Check } else { Icon::Puzzle },
                         label.into(),
                         None,
@@ -1807,6 +1868,33 @@ fn win_controls(
 
 #[cfg(test)]
 mod tests {
+    use super::{AppMenuAction, AppMenuState, app_menu_action_id, app_menu_selected_index};
+
+    #[test]
+    fn app_menu_selection_tracks_action_when_workbench_rows_shift() {
+        let selected = AppMenuAction::SelectWorkbench {
+            plugin_id: "demo.workbench".into(),
+            name: "Demo".into(),
+        };
+        let menu = AppMenuState {
+            index: Some(2),
+            action_id: Some(app_menu_action_id(&selected)),
+        };
+        let before = vec![Some(AppMenuAction::NewWindow), None, Some(selected.clone())];
+        assert_eq!(app_menu_selected_index(&before, &menu), Some(2));
+
+        let after_insert = vec![
+            Some(AppMenuAction::NewWindow),
+            Some(AppMenuAction::OpenFile),
+            None,
+            Some(selected.clone()),
+        ];
+        assert_eq!(app_menu_selected_index(&after_insert, &menu), Some(3));
+
+        let after_remove = vec![Some(AppMenuAction::NewWindow), None];
+        assert_eq!(app_menu_selected_index(&after_remove, &menu), None);
+    }
+
     #[test]
     fn pin_rollover_is_contiguous_and_excludes_padding() {
         let hit = |x, y| super::light_hit(super::MACOS_FALLBACK_LIGHT_SLOT, x, y);

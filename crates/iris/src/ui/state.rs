@@ -84,9 +84,14 @@ pub(in crate::ui) mod settings_keys {
 }
 
 /// State of the anchored Windows in-window App Menu popup.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// `index` is only a render/navigation cache. `action_id` is the source of
+/// truth for a selected row because the menu can be rebuilt while it is open
+/// when plugins or workbenches are added or removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct AppMenuState {
     pub(in crate::ui) index: Option<usize>,
+    pub(in crate::ui) action_id: Option<String>,
 }
 
 /// Cap in-memory decoded thumbnails to keep RAM usage tiny.
