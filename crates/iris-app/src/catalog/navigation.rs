@@ -679,7 +679,9 @@ impl CatalogController {
     ) -> Option<super::QueueReturn> {
         // A private item may still be playing after exit. Do not make it a
         // return target for a subsequent public queue cut-in.
-        if self.queue_before_privacy.is_none() && self.store.playback_progress_suppressed() {
+        if self.queue_before_privacy.is_none()
+            && (self.current_media_private || self.store.playback_progress_suppressed())
+        {
             return None;
         }
         let (plugin_anchor, plugin_next) = match plugins.playlist_position(Some(anchor)) {
