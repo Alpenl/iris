@@ -143,6 +143,10 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    pub(super) fn shutdown_started(&self) -> bool {
+        self.shutdown.is_done()
+    }
+
     fn handle_root_capture_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,

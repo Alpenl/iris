@@ -375,6 +375,12 @@ fn resolve_playback_claim_winner(
         .find(|&id| still_claiming(id))
 }
 
+fn routing_occupancy(shutting_down: bool, occupancy: WindowOccupancy) -> WindowOccupancy {
+    shutting_down
+        .then_some(WindowOccupancy::Loading)
+        .unwrap_or(occupancy)
+}
+
 impl WindowManager {
     /// Initializes app-level singletons, opens the initial window asynchronously, and starts
     /// background coordinators once the first window is registered.
@@ -1172,9 +1178,13 @@ impl WindowManager {
         windows
             .iter()
             .map(|w| {
-                w.shell
-                    .upgrade()
-                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).app.window_occupancy())
+                w.shell.upgrade().map_or(WindowOccupancy::Idle, |e| {
+                    let shell = e.read(cx);
+                    // A close callback tears down the surface before GPUI removes the
+                    // managed window. Keep that shell protected during the handoff so a
+                    // concurrent external open cannot route media into a dead session.
+                    routing_occupancy(shell.shutdown_started(), shell.app.window_occupancy())
+                })
             })
             .collect()
     }
@@ -1206,7 +1216,15 @@ impl WindowManager {
         }
         let target = classify_open_paths(&paths);
         let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let current_ix = windows
+            .iter()
+            .position(|w| w.id == source_id)
+            .filter(|&ix| {
+                windows[ix]
+                    .shell
+                    .upgrade()
+                    .is_some_and(|shell| !shell.read(cx).shutdown_started())
+            });
         let occupancies = Self::collect_occupancies(&windows, cx);
         let decision = route_open_request(origin, target, current_ix, &occupancies);
         Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx).detach();
@@ -1265,7 +1283,15 @@ impl WindowManager {
             return;
         }
         let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let current_ix = windows
+            .iter()
+            .position(|w| w.id == source_id)
+            .filter(|&ix| {
+                windows[ix]
+                    .shell
+                    .upgrade()
+                    .is_some_and(|shell| !shell.read(cx).shutdown_started())
+            });
         let occupancies = Self::collect_occupancies(&windows, cx);
         let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
         match decision {
@@ -1315,7 +1341,15 @@ impl WindowManager {
             return;
         }
         let windows = Self::live_windows(cx);
-        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let current_ix = windows
+            .iter()
+            .position(|w| w.id == source_id)
+            .filter(|&ix| {
+                windows[ix]
+                    .shell
+                    .upgrade()
+                    .is_some_and(|shell| !shell.read(cx).shutdown_started())
+            });
         let occupancies = Self::collect_occupancies(&windows, cx);
         let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
         match decision {
@@ -2071,7 +2105,10 @@ impl WindowManager {
                 .iter()
                 .find(|w| w.id == id)
                 .and_then(|w| w.shell.upgrade())
-                .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim())
+                .is_some_and(|shell| {
+                    let shell = shell.read(cx);
+                    !shell.shutdown_started() && shell.app.holds_active_playback_claim()
+                })
         });
         if let Some(winner_id) = winner {
             Self::claim_active_playback(winner_id, cx);
@@ -2091,7 +2128,10 @@ impl WindowManager {
             .iter()
             .find(|w| w.id == active_window_id)
             .and_then(|w| w.shell.upgrade())
-            .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim());
+            .is_some_and(|shell| {
+                let shell = shell.read(cx);
+                !shell.shutdown_started() && shell.app.holds_active_playback_claim()
+            });
         if !still_claiming {
             return;
         }
@@ -2133,7 +2173,7 @@ impl WindowManager {
                 let m = shell.read(cx);
                 let np = m.app.current_now_playing_snapshot();
                 let st = m.playback_view().state().clone();
-                let has_media = np.is_some();
+                let has_media = !m.shutdown_started() && np.is_some();
                 let playing = has_media && m.app.holds_active_playback_claim();
                 candidates.push((w.id, has_media, playing));
                 snapshots.push((w.id, np, st));
@@ -2167,8 +2207,22 @@ impl WindowManager {
         let target_id = cx
             .global::<Self>()
             .now_playing_owner
-            .filter(|id| windows.iter().any(|w| w.id == *id))
-            .or_else(|| windows.first().map(|w| w.id));
+            .filter(|id| {
+                windows.iter().any(|w| {
+                    w.id == *id
+                        && w.shell
+                            .upgrade()
+                            .is_some_and(|shell| !shell.read(cx).shutdown_started())
+                })
+            })
+            .or_else(|| {
+                windows.iter().find_map(|w| {
+                    w.shell
+                        .upgrade()
+                        .is_some_and(|shell| !shell.read(cx).shutdown_started())
+                        .then_some(w.id)
+                })
+            });
         if let Some(shell) = target_id
             .and_then(|id| windows.iter().find(|w| w.id == id))
             .and_then(|w| w.shell.upgrade())
@@ -2350,7 +2404,11 @@ mod tests {
 
     use super::{
         CASCADE_STEP_PX, cascade_window_bounds, clamp_auxiliary_window_bounds,
-        resolve_playback_claim_winner, select_macos_now_playing_owner,
+        resolve_playback_claim_winner, routing_occupancy, select_macos_now_playing_owner,
+    };
+
+    use iris_app::{
+        OpenBatchTarget, OpenOrigin, OpenRouteDecision, WindowOccupancy, route_open_request,
     };
 
     #[test]
@@ -2448,6 +2506,22 @@ mod tests {
                 &[(3, false, false), (1, true, false), (2, true, false)]
             ),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn shutting_down_window_stays_protected_from_media_routing() {
+        let occupancy = routing_occupancy(true, WindowOccupancy::Photo);
+        assert_eq!(occupancy, WindowOccupancy::Loading);
+        assert!(occupancy.is_protected());
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[occupancy],
+            ),
+            OpenRouteDecision::OpenNewWindow
         );
     }
 
