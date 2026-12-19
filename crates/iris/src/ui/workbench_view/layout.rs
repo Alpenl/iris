@@ -1448,7 +1448,8 @@ fn item_stable_key(container_id: &str, idx: usize, it: &ItemBindContext) -> Shar
         ))
     } else if let (Some(pid), Some(sid)) = (it.source_plugin_id.as_deref(), it.source_id.as_deref())
     {
-        SharedString::from(format!("wb-src-{container_id}-{pid}:{sid}"))
+        let installation = it.source_installation_id.as_deref().unwrap_or("");
+        SharedString::from(format!("wb-src-{container_id}-{installation}:{pid}:{sid}"))
     } else {
         SharedString::from(format!("wb-item-{container_id}-{idx}"))
     }
@@ -2367,6 +2368,25 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_item_keys_include_installation_identity() {
+        let mut item = ItemBindContext {
+            item_name: "Photos".into(),
+            source_plugin_id: Some("provider".into()),
+            source_id: Some("library".into()),
+            source_installation_id: Some("install-a".into()),
+            entry_key: None,
+            thumbnail_uri: None,
+            is_folder: true,
+        };
+        let first = item_stable_key("sources", 0, &item);
+        item.source_installation_id = Some("install-b".into());
+        let second = item_stable_key("sources", 0, &item);
+        assert_ne!(first, second);
+        assert!(first.contains("install-a:provider:library"));
+        assert!(second.contains("install-b:provider:library"));
+    }
 
     #[test]
     fn flow_background_preserves_the_video_and_paints_each_other_pixel_once() {
