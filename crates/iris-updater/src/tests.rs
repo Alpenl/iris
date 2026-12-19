@@ -12,8 +12,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use zip::write::SimpleFileOptions;
 
 use super::apply::{
-    InstallTargetKind, cleanup_stale_updates, extract_zip_pure_rust, find_enclosing_mac_app_bundle,
-    inspect_exe_install_target, preflight_zip_entries,
+    InstallTargetKind, cleanup_stale_updates, download_and_stage_update, extract_zip_pure_rust,
+    find_enclosing_mac_app_bundle, inspect_exe_install_target, preflight_zip_entries,
 };
 use super::manifest::{
     LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
@@ -2872,4 +2872,38 @@ fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent(
         } if job_id == failed_job && message.contains("os thread exhaustion")
     ));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn direct_download_rejects_noncanonical_release_versions_before_staging() {
+    let dir = TestDir::new("updater-version-path");
+    let updates_root = dir.join("updates");
+    let info = super::ReleaseUpdateInfo {
+        version: "1/../../outside".into(),
+        tag: "v0.0.5".into(),
+        html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.5".into(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    };
+    let asset = super::ReleaseAssetSpec {
+        name: "Iris-0.0.5-macos-arm64.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.zip".into(),
+        sha256: "a".repeat(64),
+        size: Some(1),
+        kind: TargetAssetKind::MacAppZip,
+    };
+    let err = download_and_stage_update(
+        &updates_root,
+        &info,
+        &asset,
+        true,
+        &iris_base::rt::CancelToken::new(),
+        &mut |_, _| {},
+    )
+    .expect_err("noncanonical release version must be rejected before filesystem staging");
+    assert!(err.to_string().contains("canonical semver"));
+    assert!(!dir.join("outside").exists());
+    assert!(!updates_root.exists());
 }

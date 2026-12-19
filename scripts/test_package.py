@@ -2487,6 +2487,27 @@ class LatestManifestScriptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unsafe release asset filename"):
                 mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
 
+    def test_build_latest_manifest_rejects_malformed_checksum_rows(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_checksum_rows", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.8-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text(
+                f"{digest}  {archive.name}\ntruncated-entry\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Malformed SHA256SUMS entry"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
     def test_release_packaging_uses_clean_names_and_omits_redundant_license_tarball(self):
         pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
         self.assertIn('artifact = f"Iris-{args.version}-{manifest[\'target\']}"', pkg_src)

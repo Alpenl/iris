@@ -816,6 +816,16 @@ pub(super) fn download_and_stage_update(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
+    // `ReleaseUpdateInfo` is also accepted by the public `start_download` API and may
+    // originate from a cached UI event rather than the manifest parser.  Keep the
+    // staging directory below `updates_root` even for that entry point by requiring
+    // the same canonical stable version format used by manifest discovery.
+    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
+        return Err(StageError::InvalidArchive(
+            "update release version is not canonical semver".into(),
+        )
+        .into());
+    }
     let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
         StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
     })?;
@@ -924,6 +934,12 @@ pub(super) fn download_and_stage_delta_update(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
+    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
+        return Err(StageError::InvalidArchive(
+            "update release version is not canonical semver".into(),
+        )
+        .into());
+    }
     let expected_delta_sha = normalize_sha256_hex(&delta.sha256).ok_or_else(|| {
         StageError::InvalidArchive("delta update missing valid SHA-256 digest".into())
     })?;

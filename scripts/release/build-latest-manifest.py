@@ -93,8 +93,8 @@ def build_latest_manifest(
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 2:
-            continue
+        if len(parts) != 2:
+            raise ValueError(f"Malformed SHA256SUMS entry: {raw_line!r}")
         digest = parts[0].strip().lower()
         filename = parts[1].strip().lstrip("*")
         if not HEX64_RE.fullmatch(digest):
