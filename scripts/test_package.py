@@ -61,6 +61,10 @@ _fetch_sdk_spec = spec_from_file_location("fetch_media_sdk", RELEASE_DIR / "fetc
 fetch_media_sdk = module_from_spec(_fetch_sdk_spec)
 _fetch_sdk_spec.loader.exec_module(fetch_media_sdk)
 
+_build_media_spec = spec_from_file_location("build_media", RELEASE_DIR / "build-media.py")
+build_media = module_from_spec(_build_media_spec)
+_build_media_spec.loader.exec_module(build_media)
+
 
 class OfficialPluginVerificationTests(unittest.TestCase):
     def setUp(self):
@@ -3353,6 +3357,64 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "Unexpected symlink"):
             fetch_media_sdk.repack_test_runtime(symlinked, self.root / "out-symlink.tar.gz")
+
+    def test_zip_extract_rejects_unsafe_paths_links_and_collisions(self):
+        def make_zip(path, entries):
+            with zipfile.ZipFile(path, "w") as archive:
+                for kind, name, payload in entries:
+                    if kind == "file":
+                        archive.writestr(name, payload)
+                    elif kind == "symlink":
+                        info = zipfile.ZipInfo(name)
+                        info.create_system = 3
+                        info.external_attr = (0o120777 << 16)
+                        archive.writestr(info, payload)
+                    else:
+                        raise AssertionError(kind)
+
+        unsafe = (
+            "../escape.txt",
+            "root/../escape.txt",
+            "/absolute.txt",
+            "C:/absolute.txt",
+            r"\\server\share\escape.txt",
+            r"..\escape.txt",
+            "root//escape.txt",
+            "root/./escape.txt",
+        )
+        for index, name in enumerate(unsafe):
+            with self.subTest(name=name):
+                archive = self.root / f"unsafe-{index}.zip"
+                make_zip(archive, [("file", name, b"bad")])
+                destination = self.root / f"unsafe-{index}"
+                with self.assertRaisesRegex(RuntimeError, "Unsafe ZIP member path"):
+                    build_media.extract(archive, destination)
+                self.assertFalse((self.root / "escape.txt").exists())
+
+        symlink = self.root / "symlink.zip"
+        make_zip(symlink, [("symlink", "root/link", b"../../outside")])
+        with self.assertRaisesRegex(RuntimeError, "Unexpected symlink"):
+            build_media.extract(symlink, self.root / "symlink-out")
+
+        duplicate = self.root / "duplicate.zip"
+        make_zip(duplicate, [("file", "root/Thing", b"one"), ("file", "root/thing", b"two")])
+        with self.assertRaisesRegex(RuntimeError, "Duplicate ZIP member path"):
+            build_media.extract(duplicate, self.root / "duplicate-out")
+
+        file_parent = self.root / "file-parent.zip"
+        make_zip(file_parent, [("file", "root/bin", b"file"), ("file", "root/bin/tool", b"child")])
+        with self.assertRaisesRegex(RuntimeError, "file parent"):
+            build_media.extract(file_parent, self.root / "file-parent-out")
+
+    def test_zip_extract_preserves_root_stripping_for_valid_archive(self):
+        archive = self.root / "valid.zip"
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("toolchain/bin/compiler.exe", b"compiler")
+            zip_file.writestr("toolchain/include/", b"")
+        destination = self.root / "valid-out"
+        build_media.extract(archive, destination)
+        self.assertEqual((destination / "bin/compiler.exe").read_bytes(), b"compiler")
+        self.assertTrue((destination / "include").is_dir())
 
     def test_media_sdk_release_workflow_and_lock_contracts(self):
         root = Path(__file__).resolve().parents[1]
