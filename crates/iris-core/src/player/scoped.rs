@@ -87,6 +87,27 @@ fn has_forbidden_scoped_char(text: &str) -> bool {
     })
 }
 
+fn has_forbidden_scoped_url_char(url: &str) -> bool {
+    let memory_payload = url
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
+    url.chars().any(|ch| {
+        if memory_payload && matches!(ch, '\r' | '\n' | '\t') {
+            return false;
+        }
+        ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
 fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
     ensure!(
         attachments.len() <= MAX_SCOPED_ATTACHMENTS,
@@ -102,7 +123,7 @@ fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {
         ensure!(
             !attachment.url.is_empty()
                 && attachment.url.len() <= MAX_SCOPED_ATTACHMENT_URL_BYTES
-                && !has_forbidden_scoped_char(&attachment.url),
+                && !has_forbidden_scoped_url_char(&attachment.url),
             "invalid scoped attachment URL"
         );
         ensure!(
@@ -351,5 +372,16 @@ mod validation_tests {
             too_many.push(valid_attachment());
         }
         assert!(validate_scoped_attachments(&too_many).is_err());
+
+        let memory = valid_attachment();
+        assert!(validate_scoped_attachments(&[memory]).is_ok());
+
+        let mut nul_memory = valid_attachment();
+        nul_memory.url = "memory://WEBVTT\0".into();
+        assert!(validate_scoped_attachments(&[nul_memory]).is_err());
+
+        let mut http_newline = valid_attachment();
+        http_newline.url = "https://example.invalid/sub\n".into();
+        assert!(validate_scoped_attachments(&[http_newline]).is_err());
     }
 }
