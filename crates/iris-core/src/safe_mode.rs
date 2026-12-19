@@ -4,7 +4,6 @@
 //! `consecutive_incomplete_starts`, `in_progress`, PID, and epoch-millisecond
 //! timestamps) using atomic writes and Fail-Closed protection for corrupt files.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -138,7 +137,9 @@ impl std::fmt::Display for LoadFailure {
 
 fn read_bounded_bytes(path: &Path) -> io::Result<Vec<u8>> {
     fs_util::retry_sharing_violation(|| {
-        let file = File::open(path)?;
+        let Some(file) = fs_util::open_regular_file(path)? else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
         let mut buf = Vec::new();
         file.take((MAX_STARTUP_HEALTH_BYTES + 1) as u64)
             .read_to_end(&mut buf)?;
@@ -696,6 +697,22 @@ mod tests {
             let on_disk = std::fs::read_to_string(&path).expect("corrupt file preserved");
             assert_eq!(on_disk, payload, "{label} must preserve original file");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_startup_health_file_is_fail_closed_without_following_target() {
+        let dir = TestDir::new("safe-mode-symlink");
+        let target = dir.path().join("target.json");
+        let path = dir.path().join(STARTUP_HEALTH_FILE_NAME);
+        std::fs::write(&target, b"{}").expect("seed target");
+        std::os::unix::fs::symlink(&target, &path).expect("create symlink");
+
+        let mut store = StartupHealthStore::in_config_dir(dir.path());
+        assert!(store.is_write_blocked());
+        store.begin_normal_launch(5001, 10_000);
+        store.mark_startup_succeeded(11_000);
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
     }
 
     #[test]

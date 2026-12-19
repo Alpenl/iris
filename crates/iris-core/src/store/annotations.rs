@@ -346,9 +346,14 @@ impl AnnotationStore {
         };
         // An active writer may already have its revision but not yet published.
         // Keep the accepted view without waiting or creating files on a read.
-        let _guard = match std::fs::File::open(directory.join("annotations.lock")) {
-            Ok(file) if file.try_lock_shared().is_ok() => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let _guard = match crate::fs_util::open_regular_file(&directory.join("annotations.lock")) {
+            Ok(Some(file)) if file.try_lock_shared().is_ok() => Some(file),
+            Ok(None) => None,
+            Err(_) => {
+                self.write_blocked = true;
+                self.revision = revision;
+                return;
+            }
             _ => return,
         };
         let records = match read(&directory.join("annotations.json")) {
@@ -630,6 +635,20 @@ mod tests {
         let store = AnnotationStore::load(dir.path());
         assert!(store.write_blocked);
         assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_annotations_lock_blocks_refresh_without_following_target() {
+        let dir = TestDir::new("annotations-lock-symlink");
+        let target = dir.path().join("target.lock");
+        let path = dir.path().join("annotations.lock");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = AnnotationStore::load(dir.path());
+        assert!(store.write_blocked);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 
     #[test]

@@ -58,14 +58,16 @@ pub fn lock_file_shared_with_timeout(path: &Path, timeout: Duration) -> io::Resu
 
 fn lock_file_impl(path: &Path, timeout: Duration, shared: bool) -> io::Result<std::fs::File> {
     create_parent(path)?;
-    let lock = retry_sharing_violation(|| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    })?;
+    let lock = match retry_sharing_violation(|| open_lock_file(path)) {
+        Ok(file) => file,
+        Err(error) if is_symlink_open_error(&error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock path is a symlink",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let attempt = if shared {
@@ -236,6 +238,32 @@ fn open_without_following_symlink(path: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Reads a regular UTF-8 text file up to `max_bytes`, returning `Ok(None)` if absent.
 /// Returns `IsADirectory` / `InvalidInput` on non-regular paths and `InvalidData` on size
 /// overflow or invalid UTF-8.
@@ -393,6 +421,20 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         drop((r1, r2));
         let _w = lock_file_with_timeout(&lock_path, Duration::from_millis(50)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_rejects_symlink_without_following_target() {
+        let dir = TestDir::new("fs-lock-symlink");
+        let target = dir.join("target.lock");
+        let link = dir.join("vault.lock");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = super::lock_file(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 
     #[test]
