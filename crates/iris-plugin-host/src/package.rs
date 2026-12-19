@@ -196,7 +196,7 @@ impl Package {
     }
 
     pub(crate) fn read_zip(path: &Path, provenance: Provenance<'_>) -> Result<Self, ErrorCode> {
-        let file = std::fs::File::open(path).map_err(|_| ErrorCode::IoError)?;
+        let file = open_regular_nofollow(path)?;
         let bytes = read_bounded(file, PACKAGE_LIMIT)?;
         Self::from_zip(&bytes, provenance)
     }
