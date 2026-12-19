@@ -24,6 +24,7 @@ use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+use std::path::{Path, PathBuf};
 
 pub(super) fn render_audio_card(
     m: &WindowShell,
@@ -799,6 +800,18 @@ fn filmstrip_file_label(name: &str, budget: usize) -> String {
     )
 }
 
+/// A click can be delivered from a filmstrip row rendered before a directory refresh.
+/// Require both the same catalog generation and membership in the current photo snapshot
+/// before opening the captured path.
+fn filmstrip_path_is_current(
+    expected_generation: u64,
+    current_generation: u64,
+    photos: &[PathBuf],
+    path: &Path,
+) -> bool {
+    expected_generation == current_generation && photos.iter().any(|photo| photo == path)
+}
+
 fn filmstrip_position(
     index: usize,
     total: usize,
@@ -859,6 +872,7 @@ pub(super) fn render_photo_filmstrip(
         return None;
     }
     let cur_ix = m.app.selected_photo_index()?;
+    let strip_generation = m.catalog().dir_generation();
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = m.docked_sidebar_width(vp_w);
@@ -961,6 +975,15 @@ pub(super) fn render_photo_filmstrip(
                             .items_center()
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
+                                let catalog = this.catalog();
+                                if !filmstrip_path_is_current(
+                                    strip_generation,
+                                    catalog.dir_generation(),
+                                    catalog.photo_paths(),
+                                    p_open.as_path(),
+                                ) {
+                                    return;
+                                }
                                 let selected = this
                                     .playback()
                                     .pending_path()
@@ -988,8 +1011,11 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 
 #[cfg(test)]
 mod filmstrip_tests {
-    use super::{Annotations, UiLocale, filmstrip_file_label, filmstrip_position};
+    use super::{
+        Annotations, UiLocale, filmstrip_file_label, filmstrip_path_is_current, filmstrip_position,
+    };
     use iris_core::store::ColorLabel;
+    use std::path::PathBuf;
 
     #[test]
     fn filmstrip_position_includes_only_saved_marks_and_names_the_colour() {
@@ -1016,5 +1042,16 @@ mod filmstrip_tests {
             filmstrip_file_label("🌅e\u{301}海边的夕阳.jpg", 9),
             "🌅e\u{301}海边….jpg"
         );
+    }
+
+    #[test]
+    fn filmstrip_click_requires_current_generation_and_snapshot_membership() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        let current = vec![a.clone(), b];
+        assert!(filmstrip_path_is_current(7, 7, &current, &a));
+        assert!(!filmstrip_path_is_current(7, 8, &current, &a));
+        let old = PathBuf::from("/photos/old.jpg");
+        assert!(!filmstrip_path_is_current(7, 7, &current, &old));
     }
 }
