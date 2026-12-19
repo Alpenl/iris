@@ -383,7 +383,7 @@ fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_obje
 }
 
 #[test]
-fn retrying_pending_candidate_drops_previous_good_object_when_promoted() {
+fn retrying_pending_candidate_preserves_rollback_until_first_use() {
     let root = std::env::temp_dir().join(format!(
         "iris-v2-pending-retry-{}",
         random_identity().unwrap()
@@ -403,18 +403,15 @@ fn retrying_pending_candidate_drops_previous_good_object_when_promoted() {
         "rollback object must survive pending update"
     );
 
-    // A repeated update of the same candidate can happen before first-use
-    // confirmation. It promotes the candidate and must release the old
-    // rollback object instead of orphaning it forever.
     let mut retry = approval(&v2_bytes);
     retry.previous = Some((pending.installation_id.clone(), pending.digest));
-    let confirmed = installer.install(&v2_bytes, retry).unwrap();
-    assert_eq!(confirmed.commit_state, UpdateCommitState::Confirmed);
-    assert!(confirmed.previous_good.is_none());
-    assert!(
-        !v1_obj.exists(),
-        "dropped previous_good object must be pruned"
-    );
+    let retried = installer.install(&v2_bytes, retry).unwrap();
+    assert_eq!(retried, pending);
+    assert!(v1_obj.exists());
+    let restored = installer.rollback_failed_update(&retried).unwrap().unwrap();
+    assert_eq!(restored, v1);
+    assert!(v1_obj.exists());
+    assert!(!root.join("objects").join(&retried.object).exists());
 
     std::fs::remove_dir_all(root).unwrap();
 }

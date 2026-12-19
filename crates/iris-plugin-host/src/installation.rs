@@ -446,7 +446,8 @@ impl Installer {
             Some(prior)
                 if has_wasm
                     && prior.installation_id == installation_id
-                    && prior.digest != package.digest =>
+                    && (prior.digest != package.digest
+                        || prior.commit_state == UpdateCommitState::PendingFirstUse) =>
             {
                 let retained = if prior.commit_state == UpdateCommitState::Confirmed {
                     Some(Box::new(PreviousGoodRecord {
@@ -526,12 +527,8 @@ impl Installer {
             return Err(error);
         }
         if let Some(prior) = &state.current {
-            // A retry of the same pending candidate can promote it directly to
-            // Confirmed, dropping `previous_good` without changing
-            // `record.object`. Retain only objects still referenced by the
-            // committed record and remove both superseded references that are
-            // no longer reachable. This closes the orphan-object leak on
-            // repeated first-use updates while preserving rollback material.
+            // A superseding update may still reference the last confirmed archive.
+            // Retire only objects unreachable from the newly committed record.
             let retained = [
                 record.object.as_str(),
                 record
