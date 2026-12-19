@@ -235,15 +235,18 @@ impl MediaUri {
             let mut parts = rest.splitn(3, '/');
             let plugin_id = parts
                 .next()
-                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .and_then(|p| percent_decode_str(p).decode_utf8().ok())
+                .map(|p| p.into_owned())
                 .unwrap_or_default();
             let source_id = parts
                 .next()
-                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .and_then(|p| percent_decode_str(p).decode_utf8().ok())
+                .map(|p| p.into_owned())
                 .unwrap_or_default();
             let entry_id = parts
                 .next()
-                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .and_then(|p| percent_decode_str(p).decode_utf8().ok())
+                .map(|p| p.into_owned())
                 .unwrap_or_default();
             return MediaUri::Plugin {
                 plugin_id,
@@ -364,7 +367,9 @@ impl MediaUri {
                 plugin_id,
                 source_id,
                 entry_id,
-            } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
+            } => [plugin_id, source_id, entry_id]
+                .into_iter()
+                .all(|part| !part.is_empty() && !part.chars().any(char::is_control)),
         }
     }
 
@@ -535,7 +540,13 @@ mod tests {
 
     #[test]
     fn malformed_plugin_uri_components_cannot_be_shared_as_identity() {
-        for raw in ["iris-plugin:///source/entry", "iris-plugin://plugin//entry"] {
+        for raw in [
+            "iris-plugin:///source/entry",
+            "iris-plugin://plugin//entry",
+            "iris-plugin://plugin/source/%ff",
+            "iris-plugin://plugin/%c0%af/entry",
+            "iris-plugin://plugin/source/%00entry",
+        ] {
             assert!(
                 !MediaUri::parse(raw).may_share_identity(),
                 "malformed plugin URI must not enter persistent identity stores: {raw}"
