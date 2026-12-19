@@ -237,9 +237,13 @@ impl CatalogController {
         if private == self.queue_before_privacy.is_some() {
             return false;
         }
+        // The history store uses the same privacy gate as queue snapshots.
+        // Restore it immediately when leaving privacy mode, even before the
+        // next media-open callback runs. Otherwise progress and recent edits
+        // remain suppressed until another item is opened.
+        self.store.suppress_playback_progress(private);
         if private {
             self.queue_before_privacy = Some(self.queue.clone());
-            self.store.suppress_playback_progress(true);
         } else if let Some(queue) = self.queue_before_privacy.take() {
             self.queue = queue;
             // Previous / Next must not reinsert a private cut-in or playlist.
