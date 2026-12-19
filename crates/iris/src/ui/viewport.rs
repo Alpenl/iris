@@ -790,8 +790,14 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                     v.set_scale(scale);
                 }
                 if delta.frame_changed() {
-                    let [x, y, w, h] = r.0;
-                    v.set_frame(x, y, w, h);
+                    // A window resize may require reapplying the last frame even when this
+                    // probe delivered an invalid rectangle.  Never forward that transient
+                    // NaN/Inf rectangle to the native compositor.  `next.rect` is either the
+                    // newly accepted finite bounds or the previous finite bounds retained by
+                    // `probe_surface_delta`.
+                    if let Some(VideoRect([x, y, w, h])) = next.rect {
+                        v.set_frame(x, y, w, h);
+                    }
                 }
             }
             let weak = model_weak.clone();
@@ -1451,6 +1457,21 @@ mod tests {
         assert!(!invalid_rect.rect_changed);
         assert!(!invalid_rect.any());
         assert_eq!(next, state);
+
+        // A resize can coincide with a transient invalid probe.  Keep the resize signal so
+        // the backend re-applies its frame, but retain the previous finite rectangle for that
+        // call instead of forwarding the invalid sample.
+        let (next, invalid_resize) = probe_surface_delta(
+            state,
+            VideoRect([0.0, f64::NAN, 852.0, 480.0]),
+            [900.0, 516.0],
+            1.0,
+        );
+        assert!(!invalid_resize.rect_changed);
+        assert!(invalid_resize.window_size_changed);
+        assert!(invalid_resize.frame_changed());
+        assert_eq!(next.rect, state.rect);
+        assert_eq!(next.window_size, Some([900.0, 516.0]));
     }
 
     #[test]
