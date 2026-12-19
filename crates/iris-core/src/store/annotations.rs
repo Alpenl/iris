@@ -360,7 +360,9 @@ impl AnnotationStore {
                 // fail-closed persistence contract. The snapshot remains useful
                 // for display, while all annotation-dependent operations are
                 // disabled until a valid disk snapshot is seen again.
+                // Fence delayed snapshots from before this failed read.
                 self.write_blocked = true;
+                self.revision = revision;
                 log::warn!(
                     "could not load personal annotations; existing data will not be replaced and writes are blocked"
                 );
@@ -628,13 +630,26 @@ mod tests {
         let revision = store.revision;
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
 
+        // A newer transaction can be queued for this window while its refresh
+        // is in flight. It must not be accepted after a corrupt read fences the
+        // disk revision.
+        let newer = target
+            .transact(
+                Some((&uris, &AnnotationEdit::Rating { rating: 5 })),
+                "test",
+                noop_reserve,
+                || Ok(()),
+            )
+            .unwrap();
         let path = dir.path().join("annotations.json");
         let valid = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"broken").unwrap();
         store.refresh(dir.path());
-
-        assert_eq!(store.revision, revision);
+        assert!(store.revision > revision);
         assert!(store.loaded);
+        assert!(store.write_blocked);
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+        assert!(!store.accept(newer));
         assert!(store.write_blocked);
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
 
@@ -643,7 +658,7 @@ mod tests {
         std::fs::write(&path, valid).unwrap();
         store.refresh(dir.path());
         assert!(!store.write_blocked);
-        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(5));
     }
 
     #[test]
