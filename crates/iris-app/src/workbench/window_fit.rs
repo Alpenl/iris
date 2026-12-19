@@ -277,6 +277,14 @@ pub fn compute_fitted_window_rect(
 ) -> FitWindowRect {
     let (chrome_w, chrome_h) = sanitize_chrome(chrome);
     let (min_win_w, min_win_h) = sanitize_min_window(min_window);
+    // A transient display query can provide an invalid origin while still
+    // reporting usable dimensions. Never let that reach `clamp`, which
+    // panics when either bound is NaN and would take down the UI thread.
+    let work = WorkRect {
+        x: if work.x.is_finite() { work.x } else { 0.0 },
+        y: if work.y.is_finite() { work.y } else { 0.0 },
+        ..work
+    };
     let (vw, vh) =
         fit_video_viewport_size(video, desired_video, (chrome_w, chrome_h), work, min_window);
     let w = (vw + chrome_w).max(min_win_w);
@@ -630,6 +638,26 @@ mod tests {
                 ResizeEdge::BottomRight => assert_eq!((out.0, out.1), (dragged.0, dragged.1)),
             }
         }
+    }
+
+    #[test]
+    fn compute_fitted_rect_sanitizes_non_finite_display_origins() {
+        let rect = compute_fitted_window_rect(
+            (1920.0, 1080.0),
+            None,
+            (0.0, 0.0),
+            WorkRect {
+                x: f32::NAN,
+                y: f32::INFINITY,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            MIN_WINDOW_SIZE,
+            WindowFitAnchor::CenterInWorkArea,
+        );
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= MIN_WINDOW_SIZE.0 && rect.h >= MIN_WINDOW_SIZE.1);
     }
 
     #[test]
