@@ -59,7 +59,8 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
     if raw.len() > 1 << 20 {
         return Vec::new();
     }
-    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+    let Ok(values) = crate::bounded_json::decode::<Vec<serde_json::Value>>(raw.as_bytes(), 1 << 20)
+    else {
         return Vec::new();
     };
     values

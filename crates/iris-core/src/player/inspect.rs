@@ -9,6 +9,17 @@ use crate::media_uri::MediaUri;
 use super::Session;
 use super::model::{AudioDevice, BackendDiagnostics, Chapter, MediaStats, Track, TrackKind};
 
+const MAX_MPV_JSON_BYTES: usize = 1 << 20;
+
+fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    if raw.len() > MAX_MPV_JSON_BYTES {
+        return None;
+    }
+    let value: serde_json::Value =
+        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES).ok()?;
+    value.as_array().cloned()
+}
+
 /// Pure-data query snapshot of [`Session`] state and raw identity metadata,
 /// containing zero plugin or protocol (`iris-api`) dependencies. Identity-sharing
 /// and `ReadState` privacy filtering belong to the plugin host facade.
@@ -478,7 +489,7 @@ fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&st
 }
 
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut tracks = Vec::with_capacity(items.len().min(64));
@@ -527,7 +538,7 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
 }
 
 pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut chapters = Vec::with_capacity(items.len().min(128));
@@ -564,7 +575,7 @@ pub(super) fn audio_devices_or_auto(parsed: Vec<AudioDevice>) -> Vec<AudioDevice
 }
 
 pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut devices = Vec::with_capacity(items.len().min(64));
@@ -598,8 +609,9 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        MediaStats, Session, TrackKind, VideoColorSummary, audio_devices_or_auto,
-        parse_audio_device_list_json, parse_chapter_list_json, parse_track_list_json,
+        MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, VideoColorSummary,
+        audio_devices_or_auto, parse_audio_device_list_json, parse_chapter_list_json,
+        parse_track_list_json,
     };
 
     #[test]
@@ -745,6 +757,24 @@ mod tests {
         let fallback = audio_devices_or_auto(parse_audio_device_list_json("not json"));
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "auto");
+    }
+
+    #[test]
+    fn mpv_json_parsers_bound_input_and_reject_duplicate_or_deep_values() {
+        let oversized = format!("[{{\"name\":\"{}\"}}]", "x".repeat(MAX_MPV_JSON_BYTES));
+        assert!(parse_track_list_json(&oversized).is_empty());
+        assert!(parse_chapter_list_json(&oversized).is_empty());
+        assert!(parse_audio_device_list_json(&oversized).is_empty());
+
+        let duplicate = r#"[{"type":"audio","type":"sub"}]"#;
+        assert!(parse_track_list_json(duplicate).is_empty());
+
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1),
+            "]".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1)
+        );
+        assert!(parse_chapter_list_json(&deep).is_empty());
     }
 
     #[test]
