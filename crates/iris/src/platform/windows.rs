@@ -1097,6 +1097,28 @@ fn install_window_subclass(
     Ok(())
 }
 
+fn uninstall_window_subclass(top_hwnd: HWND) {
+    let key = top_hwnd.0 as isize;
+    let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key)
+    else {
+        return;
+    };
+    // SAFETY: The subclass was installed on this HWND by `install_window_subclass`.
+    // Restore it only while the HWND still points at our procedure. The guard also
+    // makes this safe when teardown follows `WM_NCDESTROY`, which already removed it.
+    unsafe {
+        if IsWindow(Some(top_hwnd)).as_bool()
+            && GetWindowLongPtrW(top_hwnd, GWLP_WNDPROC)
+                == window_subclass_wndproc as *const () as isize
+        {
+            let _ = SetWindowLongPtrW(top_hwnd, GWLP_WNDPROC, state.prev_wndproc_raw);
+        }
+    }
+}
+
 const UNDERLAY_CLASS_NAME: PCWSTR = windows::core::w!("IrisVideoUnderlay");
 
 unsafe extern "system" fn underlay_wndproc(
@@ -1261,6 +1283,10 @@ impl Drop for WinVideoUnderlay {
             // has been destroyed, including hosts that had already disabled transitions.
             let _ = write_window_transitions_disabled(self.top_hwnd, previous);
         }
+        // The video surface owns the host subclass. Remove it after the popup is
+        // gone so a failed attach or a later surface teardown cannot leave a stale
+        // global state entry or intercept messages without a video underlay.
+        uninstall_window_subclass(self.top_hwnd);
     }
 }
 
