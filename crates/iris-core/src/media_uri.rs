@@ -11,6 +11,26 @@ use url::Url;
 
 pub use crate::plugin_ids::WEBDAV_PLUGIN_ID;
 
+fn is_forbidden_identity_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn contains_forbidden_url_char(raw: &str) -> bool {
+    raw.chars().any(is_forbidden_identity_char)
+        || percent_decode_str(raw)
+            .decode_utf8()
+            .is_ok_and(|decoded| decoded.chars().any(is_forbidden_identity_char))
+}
+
 /// Strict component encoding set (encodes `/`, `?`, `#`, `%`, `:`, `@`, spaces, etc.).
 const COMPONENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -361,6 +381,7 @@ impl MediaUri {
                     && url.password().is_none()
                     && url.query().is_none()
                     && url.fragment().is_none()
+                    && !contains_forbidden_url_char(raw)
             }),
             Self::Local(path) => !path.as_os_str().is_empty(),
             Self::Plugin {
@@ -369,7 +390,7 @@ impl MediaUri {
                 entry_id,
             } => [plugin_id, source_id, entry_id]
                 .into_iter()
-                .all(|part| !part.is_empty() && !part.chars().any(char::is_control)),
+                .all(|part| !part.is_empty() && !part.chars().any(is_forbidden_identity_char)),
         }
     }
 
@@ -398,9 +419,13 @@ impl MediaUri {
             } => entry_id
                 .trim_end_matches('/')
                 .rsplit('/')
-                .find(|seg| !seg.is_empty())
+                .find(|seg| !seg.is_empty() && !seg.chars().any(is_forbidden_identity_char))
                 .map(String::from)
-                .unwrap_or_else(|| source_id.clone()),
+                .or_else(|| {
+                    (!source_id.is_empty() && !source_id.chars().any(is_forbidden_identity_char))
+                        .then(|| source_id.clone())
+                })
+                .unwrap_or_else(|| "Plugin stream".into()),
             MediaUri::HttpUrl(u) => {
                 let Ok(parsed) = Url::parse(u) else {
                     return "HTTP stream".into();
@@ -413,9 +438,14 @@ impl MediaUri {
                     .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
                     .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
                     .filter(|label| {
-                        !label.trim().is_empty() && !label.chars().any(char::is_control)
+                        !label.trim().is_empty() && !label.chars().any(is_forbidden_identity_char)
                     })
-                    .or_else(|| parsed.host().map(|host| host.to_string()))
+                    .or_else(|| {
+                        parsed
+                            .host()
+                            .map(|host| host.to_string())
+                            .filter(|host| !host.chars().any(is_forbidden_identity_char))
+                    })
                     .unwrap_or_else(|| "HTTP stream".into())
             }
         }
@@ -553,6 +583,34 @@ mod tests {
             );
         }
         assert!(MediaUri::parse("iris-plugin://plugin/source/entry").may_share_identity());
+        assert!(
+            !MediaUri::Plugin {
+                plugin_id: "plug\u{202e}in".into(),
+                source_id: "source".into(),
+                entry_id: "entry".into(),
+            }
+            .may_share_identity()
+        );
+        assert_eq!(
+            MediaUri::Plugin {
+                plugin_id: "plug".into(),
+                source_id: "source".into(),
+                entry_id: "entry\u{202e}".into(),
+            }
+            .display_name(),
+            "source"
+        );
+    }
+
+    #[test]
+    fn percent_encoded_url_controls_and_bidi_cannot_be_shared_or_displayed() {
+        let encoded_bidi = MediaUri::HttpUrl("https://example.com/clip%E2%80%AE.mp4".into());
+        assert!(!encoded_bidi.may_share_identity());
+        assert_eq!(encoded_bidi.display_name(), "example.com");
+
+        let encoded_control = MediaUri::HttpUrl("https://example.com/clip%0A.mp4".into());
+        assert!(!encoded_control.may_share_identity());
+        assert_eq!(encoded_control.display_name(), "example.com");
     }
 
     #[test]
