@@ -93,9 +93,8 @@ fn read_json_map<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Resul
     let Some(bytes) = bytes else {
         return Ok(T::default());
     };
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("invalid UTF-8 in vault file {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("invalid vault file {}", path.display()))
+    crate::bounded_json::decode(&bytes, MAX_VAULT_FILE_BYTES)
+        .map_err(|error| anyhow!("invalid vault file {}: {error}", path.display()))
 }
 
 fn vault_lock(path: &Path) -> Result<std::fs::File> {
