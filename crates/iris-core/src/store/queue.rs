@@ -497,7 +497,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() {
+    if !uri.may_share_identity() || media_uri_has_forbidden_char(uri) {
         return false;
     }
     match uri {
@@ -508,6 +508,20 @@ fn is_persistable_uri(uri: &MediaUri) -> bool {
             source_id,
             entry_id,
         } => !plugin_id.is_empty() && !source_id.is_empty() && !entry_id.is_empty(),
+    }
+}
+
+fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
+    match uri {
+        MediaUri::Local(path) => path.to_string_lossy().chars().any(is_forbidden_export_char),
+        MediaUri::HttpUrl(raw) => raw.chars().any(is_forbidden_export_char),
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } => [plugin_id, source_id, entry_id]
+            .into_iter()
+            .any(|part| part.chars().any(is_forbidden_export_char)),
     }
 }
 
@@ -811,6 +825,10 @@ mod tests {
                 "ssrf-url",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"http://169.254.169.254/a.mp4","title":"Meta","kind":"video"}]}"#.to_vec(),
             ),
+            (
+                "plugin-bidi-uri",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
             ("oversize", vec![b' '; MAX_QUEUE_BYTES + 1]),
         ];
 
@@ -857,6 +875,18 @@ mod tests {
             Err(QueueStoreError::WriteBlocked)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), too_many);
+
+        let unsafe_uri = MediaUri::Plugin {
+            plugin_id: "plugin".into(),
+            source_id: "source".into(),
+            entry_id: "entry\u{202e}".into(),
+        };
+        let unsafe_item = QueueItem::new(unsafe_uri, "unsafe", Kind::Video);
+        assert!(
+            super::filter_persistable_items(&[unsafe_item])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
