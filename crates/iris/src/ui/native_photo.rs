@@ -332,11 +332,17 @@ impl NativePhotos {
         self.upgrade_token
     }
 
-    fn complete_upgrade(&mut self, token: u64) -> bool {
+    fn complete_upgrade(&mut self, token: u64, retry: bool) -> bool {
         if self.upgrade_token != token {
             return false;
         }
         self.upgrading = false;
+        if retry {
+            // A generation fence discarded this request before it could
+            // publish pixels. Let the next sync issue a fresh decode instead
+            // of treating the old edge as an already-completed request.
+            self.requested = 0;
+        }
         true
     }
 
@@ -584,11 +590,11 @@ impl WindowShell {
                 // decode scope before this worker returns. Complete only the
                 // request that captured this token, so an old generation cannot
                 // clear the newer request's in-flight marker.
-                let upgrade_current = this.photos.complete_upgrade(upgrade_token);
-                if !scope.live()
-                    || generation != this.playback().load_generation()
-                    || !upgrade_current
-                {
+                let generation_current = generation == this.playback().load_generation();
+                let upgrade_current = this
+                    .photos
+                    .complete_upgrade(upgrade_token, !generation_current);
+                if !scope.live() || !generation_current || !upgrade_current {
                     this.photos.discarded += 1;
                     return;
                 }

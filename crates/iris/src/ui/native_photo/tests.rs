@@ -156,11 +156,14 @@ fn stale_upgrade_completion_cannot_clear_a_new_request() {
     let old = photos.begin_upgrade();
     photos.cancel();
     let current = photos.begin_upgrade();
+    photos.requested = 4096;
 
-    assert!(!photos.complete_upgrade(old));
+    assert!(!photos.complete_upgrade(old, false));
     assert!(photos.upgrading);
-    assert!(photos.complete_upgrade(current));
+    assert_eq!(photos.requested, 4096);
+    assert!(photos.complete_upgrade(current, true));
     assert!(!photos.upgrading);
+    assert_eq!(photos.requested, 0);
 }
 
 #[test]
