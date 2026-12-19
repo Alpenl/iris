@@ -909,29 +909,11 @@ pub(super) fn render_photo_filmstrip(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-                        let delta = ev.delta.pixel_delta(px(20.));
-                        let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                        let raw = if dx.abs() > dy.abs() { dx } else { dy };
-                        let step: isize = if ev.delta.precise() {
-                            this.chrome.scrub.wheel_accum += raw;
-                            if this.chrome.scrub.wheel_accum.abs() >= 36. {
-                                let dir = if this.chrome.scrub.wheel_accum < 0. {
-                                    1
-                                } else {
-                                    -1
-                                };
-                                this.chrome.scrub.wheel_accum = 0.;
-                                dir
-                            } else {
-                                0
-                            }
-                        } else if raw < 0. {
-                            1
-                        } else if raw > 0. {
-                            -1
-                        } else {
-                            0
-                        };
+                        let step = -this
+                            .chrome
+                            .scrub
+                            .wheel_delta(ev, super::state::WheelTarget::Filmstrip)
+                            as isize;
                         if step != 0 {
                             this.step_photo(step, cx);
                         }

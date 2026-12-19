@@ -330,7 +330,10 @@ pub(super) fn speed_button(
             }),
         );
     anchor_wrap(slot, btn).on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-        let step = this.damped_wheel_steps(ev, 36.);
+        let step =
+            this.chrome
+                .scrub
+                .wheel_delta(ev, crate::ui::state::WheelTarget::SpeedButton) as isize;
         if step != 0 {
             let out = this.app.playback_mut().step_speed(step.signum());
             this.apply_playback_action(out, cx);

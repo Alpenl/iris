@@ -565,7 +565,14 @@ impl WindowShell {
 
     fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
+        if !raw_y.is_finite() || ev.touch_phase == gpui::TouchPhase::Cancelled {
+            self.chrome.scrub.clear_wheel();
+            return;
+        }
         if raw_y == 0. {
+            if ev.touch_phase != gpui::TouchPhase::Moved {
+                self.chrome.scrub.clear_wheel();
+            }
             return;
         }
         let ctrl = ev.modifiers.control || ev.modifiers.platform;
@@ -583,6 +590,7 @@ impl WindowShell {
             Some(PointerCommand::Zoom(_))
                 if !ctrl && !shift && self.active().image.fits_width() =>
             {
+                self.chrome.scrub.clear_wheel();
                 let (viewport, media) = self.image_geometry();
                 let previous = self.active().image;
                 self.active_mut().image.pan_by([0., raw_y], viewport, media);
@@ -590,22 +598,29 @@ impl WindowShell {
                 cx.stop_propagation();
             }
             Some(PointerCommand::Zoom(delta)) => {
+                self.chrome.scrub.clear_wheel();
                 let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
                 self.zoom_at(delta * scale, Some(ev.position), cx);
                 cx.stop_propagation();
             }
             Some(PointerCommand::VolumeBy(_)) => {
-                let delta = self.damped_volume_delta(ev);
+                let delta = self
+                    .chrome
+                    .scrub
+                    .wheel_delta(ev, super::state::WheelTarget::Volume);
                 if delta.abs() >= 0.5 {
                     self.adjust_volume_by(delta, cx);
                 }
                 cx.stop_propagation();
             }
             Some(PointerCommand::SeekStep(_)) => {
-                let steps = self.damped_wheel_steps(ev, 36.);
-                if steps != 0 {
+                let steps = self
+                    .chrome
+                    .scrub
+                    .wheel_delta(ev, super::state::WheelTarget::Seek);
+                if steps != 0. {
                     self.execute_pointer_command(
-                        PointerCommand::SeekStep(steps as f64),
+                        PointerCommand::SeekStep(steps),
                         ev.position,
                         window,
                         cx,
@@ -614,10 +629,14 @@ impl WindowShell {
                 cx.stop_propagation();
             }
             Some(PointerCommand::SpeedStep(_)) => {
-                let steps = self.damped_wheel_steps(ev, 48.);
+                let steps = self
+                    .chrome
+                    .scrub
+                    .wheel_delta(ev, super::state::WheelTarget::Speed)
+                    as i32;
                 if steps != 0 {
                     self.execute_pointer_command(
-                        PointerCommand::SpeedStep(steps.signum() as i32),
+                        PointerCommand::SpeedStep(steps),
                         ev.position,
                         window,
                         cx,
