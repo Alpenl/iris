@@ -257,6 +257,7 @@ NSWindow contentView
 - `platform/windows.rs` 先为主窗口安装 `GWLP_WNDPROC`，再创建隐藏的 `video_hwnd`。主窗口登记唯一关联后才允许显示。安装、关联或首次定位失败会中止视频挂接，已创建的底层窗口随局部对象释放。
 - 位置、尺寸、显隐、激活、DPI、显示器和 DWM 合成状态变化时重新核对主窗口。主窗口隐藏、最小化、销毁或检测到 DWM 遮蔽时隐藏视频。恢复时按客户区定位并紧贴主窗口下方，取消置顶时先将底层窗口移出置顶层。重新定位失败时隐藏旧画面，下次窗口消息再同步。不得持有窗口状态锁调用 `SetWindowPos`。
 - 顶层 GPUI 窗口和底层视频窗口是两个 DWM 合成目标，系统最小化、还原和最大化动画可能只作用于顶层窗口而造成边框与视频错位。底层挂接期间按 Windows 的 `DWMWA_TRANSITIONS_FORCEDISABLED` 暂停这类非客户区过渡，销毁底层窗口时恢复原值。这项适配仅作用于存在 `WinVideoUnderlay` 的 Windows 窗口。
+- 原生 `WM_SIZING` 期间记录实时缩放状态，Fit-to-Video 和延迟 `SetWindowPos` 任务在 `WM_EXITSIZEMOVE` 后再重试，避免与系统拖动同时改写边框。异步边界任务执行时重新读取 `GetDpiForWindow`，而不是使用排队时的缩放因子，避免跨显示器 DPI 变化后按旧比例换算客户区。这两项适配只作用于 Windows 原生窗口调整路径。
 - DComp 视觉树与底层窗口均不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
 - Iris 自身 Win32/COM 绑定继续统一使用微软 `windows` / `windows-sys` `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存）；关闭时严格先停止并 join `iris-video` 线程、释放 DComp 目标与 render context，再 `DestroyWindow(video_hwnd)` 并退出 mpv。
 - `crates/iris/app.manifest` 启用 Common Controls v6、PerMonitorV2 与 `longPathAware`；通过直连 `gpui_platform_windows`（禁用默认 `gpui/windows-manifest`）避免与 GPUI 内置 `gpui.rc` 产生 MSVC `CVT1100` 重复 `RT_MANIFEST` 冲突。
