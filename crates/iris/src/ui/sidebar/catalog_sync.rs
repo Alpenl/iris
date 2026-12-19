@@ -127,6 +127,12 @@ impl WindowShell {
                         this.ensure_filmstrip_thumbnails(cx);
                         this.notify_ui(cx);
                     }
+                } else if !this.catalog().is_favorite_scan_in_flight() {
+                    // The store changed while this scan was running and no
+                    // replacement scan owns the catalog slot. Retire the
+                    // completed task handle instead of leaving stale loading
+                    // state attached to the window indefinitely.
+                    this.catalog_ui.favorite_scan = None;
                 }
             });
         }));
