@@ -571,17 +571,44 @@ pub(crate) struct DisplayWorkBounds {
 }
 
 impl DisplayWorkBounds {
+    /// Replaces transient invalid display metrics with a safe window-sized fallback before any
+    /// geometry arithmetic or `clamp` calls. GPUI can briefly report non-finite bounds while a
+    /// window crosses displays or the compositor is rebuilding a surface.
+    pub(crate) fn sanitized(self) -> Self {
+        let finite_positive = |value: f32, fallback: f32| {
+            (value.is_finite() && value > 0.0)
+                .then_some(value)
+                .unwrap_or(fallback)
+        };
+        let nonnegative = |value: f32| {
+            (value.is_finite() && value >= 0.0)
+                .then_some(value)
+                .unwrap_or(0.0)
+        };
+        Self {
+            x: self.x.is_finite().then_some(self.x).unwrap_or(0.0),
+            y: self.y.is_finite().then_some(self.y).unwrap_or(0.0),
+            w: finite_positive(self.w, iris_app::MIN_WINDOW_SIZE.0),
+            h: finite_positive(self.h, iris_app::MIN_WINDOW_SIZE.1),
+            top_inset: nonnegative(self.top_inset),
+            left_inset: nonnegative(self.left_inset),
+            right_inset: nonnegative(self.right_inset),
+            bottom_inset: nonnegative(self.bottom_inset),
+        }
+    }
+
     /// Returns the usable screen work rectangle excluding system bars (menu bar / Dock / taskbar).
     pub(crate) fn usable_work_rect(self) -> iris_app::WorkRect {
-        let left = self.left_inset.max(0.0);
-        let top = self.top_inset.max(0.0);
-        let right = self.right_inset.max(0.0);
-        let bottom = self.bottom_inset.max(0.0);
+        let display = self.sanitized();
+        let left = display.left_inset;
+        let top = display.top_inset;
+        let right = display.right_inset;
+        let bottom = display.bottom_inset;
         iris_app::WorkRect {
-            x: self.x + left,
-            y: self.y + top,
-            w: (self.w - left - right).max(iris_app::MIN_WINDOW_SIZE.0),
-            h: (self.h - top - bottom).max(iris_app::MIN_WINDOW_SIZE.1),
+            x: display.x + left,
+            y: display.y + top,
+            w: (display.w - left - right).max(iris_app::MIN_WINDOW_SIZE.0),
+            h: (display.h - top - bottom).max(iris_app::MIN_WINDOW_SIZE.1),
         }
     }
 }

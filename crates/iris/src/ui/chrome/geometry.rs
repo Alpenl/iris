@@ -181,6 +181,7 @@ pub(super) fn centered_rect_in_display(
     desired: (f32, f32),
     display: platform::DisplayWorkBounds,
 ) -> WindowRect {
+    let display = display.sanitized();
     let (w, h) = clamp_centered_size_in_display(desired, display.w, display.h, true);
     let x = display.x + (display.w - w) * 0.5;
     let min_y = display.y + display.top_inset.max(0.);
@@ -231,6 +232,7 @@ pub(super) fn resolve_custom_rect_for_fit(
     fit_video: Option<((f32, f32), (f32, f32))>,
 ) -> Option<WindowRect> {
     let custom = custom?;
+    let display = display.sanitized();
     let (cw, ch) = custom.size;
     if !cw.is_finite() || !ch.is_finite() || cw < 480. || ch < 300. {
         return None;
@@ -1344,6 +1346,28 @@ mod tests {
             size: DEFAULT_WINDOW_SIZE,
             mode: InitialWindowMode::Windowed,
         }
+    }
+
+    #[test]
+    fn invalid_display_metrics_fall_back_to_finite_centered_geometry() {
+        let invalid = DisplayWorkBounds {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            w: f32::NAN,
+            h: f32::NEG_INFINITY,
+            top_inset: f32::NAN,
+            left_inset: f32::INFINITY,
+            right_inset: -10.0,
+            bottom_inset: f32::NAN,
+        };
+        let rect = centered_rect_in_display(DEFAULT_WINDOW_SIZE, invalid);
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= 480.0 && rect.h >= 300.0);
+        assert_eq!(invalid.usable_work_rect().x, 0.0);
+        assert_eq!(invalid.usable_work_rect().y, 0.0);
+        assert!(invalid.usable_work_rect().w.is_finite());
+        assert!(invalid.usable_work_rect().h.is_finite());
     }
 
     #[test]
