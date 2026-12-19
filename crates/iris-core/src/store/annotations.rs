@@ -313,6 +313,10 @@ type Records = BTreeMap<String, Annotations>;
 pub(super) struct AnnotationStore {
     records: Arc<Records>,
     pub(super) loaded: bool,
+    /// A failed disk refresh keeps the last accepted records for display, but
+    /// blocks annotation reads that could classify missing data as unrated and
+    /// all new writes until a valid snapshot is observed.
+    pub(super) write_blocked: bool,
     revision: u64,
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -321,6 +325,8 @@ impl std::fmt::Debug for AnnotationStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnnotationStore")
             .field("records", &self.records.len())
+            .field("loaded", &self.loaded)
+            .field("write_blocked", &self.write_blocked)
             .finish()
     }
 }
@@ -351,15 +357,19 @@ impl AnnotationStore {
                 // Keep the last accepted snapshot when a refresh cannot read
                 // the new file. Replacing `self` before parsing would silently
                 // discard usable in-memory annotations and contradict the
-                // fail-closed persistence contract.
+                // fail-closed persistence contract. The snapshot remains useful
+                // for display, while all annotation-dependent operations are
+                // disabled until a valid disk snapshot is seen again.
+                self.write_blocked = true;
                 log::warn!(
-                    "could not load personal annotations; existing data will not be replaced"
+                    "could not load personal annotations; existing data will not be replaced and writes are blocked"
                 );
                 return;
             }
         };
         self.records = Arc::new(records);
         self.loaded = true;
+        self.write_blocked = false;
         self.revision = revision;
         self.lease = None;
     }
@@ -618,11 +628,21 @@ mod tests {
         let revision = store.revision;
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
 
-        std::fs::write(dir.path().join("annotations.json"), b"broken").unwrap();
+        let path = dir.path().join("annotations.json");
+        let valid = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
         store.refresh(dir.path());
 
         assert_eq!(store.revision, revision);
         assert!(store.loaded);
+        assert!(store.write_blocked);
+        assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
+
+        // Once the canonical snapshot is readable again, the retained view may
+        // safely resume writes and annotation-dependent operations.
+        std::fs::write(&path, valid).unwrap();
+        store.refresh(dir.path());
+        assert!(!store.write_blocked);
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
     }
 

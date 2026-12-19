@@ -279,9 +279,12 @@ impl Store {
     }
     /// Failed reads cannot be interpreted as an album full of unrated photos.
     pub fn annotations_available(&self) -> bool {
-        self.annotations.loaded
+        self.annotations.loaded && !self.annotations.write_blocked
     }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
+        if self.annotations.write_blocked {
+            return Err(AnnotationError::Io);
+        }
         Ok(AnnotationTarget::new(
             self.target_dir().ok_or(AnnotationError::Io)?,
         ))

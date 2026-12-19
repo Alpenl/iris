@@ -146,6 +146,9 @@ impl AnnotationStore {
         let changed = !self.loaded || self.records != snapshot.records;
         self.records = snapshot.records;
         self.loaded = true;
+        // A snapshot came from a successful transaction and therefore proves
+        // that the canonical file is readable again.
+        self.write_blocked = false;
         self.revision = snapshot.revision;
         self.lease = Some(snapshot.lease);
         changed
