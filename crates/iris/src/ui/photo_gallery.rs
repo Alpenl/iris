@@ -1,8 +1,10 @@
 //! A local contact sheet. Only Enter or a double click changes the player.
 //! GPUI retains the row offset across the trip to a full-size photo.
 
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -23,6 +25,15 @@ use crate::theme::ThemeTokens;
 
 const CELL_WIDTH: f32 = 156.;
 const ROW_HEIGHT: f32 = 144.;
+
+// The filtered photo list can be rebuilt while the gallery remains mounted.
+// An index-only ElementId would let GPUI carry pointer state onto another path
+// after that rebuild. Keep identity tied to the displayed file.
+static GALLERY_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn gallery_photo_id(path: &Path) -> gpui::ElementId {
+    gpui::ElementId::named_usize("gallery-photo", GALLERY_HASHER.hash_one(path) as usize)
+}
 
 #[derive(Default, PartialEq)]
 enum Mode {
@@ -286,7 +297,7 @@ fn gallery_row(
             let revision = grid.revision;
             slot.child(
                 div()
-                    .id(("gallery-photo", index))
+                    .id(gallery_photo_id(path))
                     .size_full()
                     .rounded(t.radius_md)
                     .bg(t.card_bg)
@@ -565,6 +576,17 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
+    use super::gallery_photo_id;
+    use std::path::PathBuf;
+
+    #[test]
+    fn gallery_photo_identity_follows_path_across_filter_rebuilds() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        assert_eq!(gallery_photo_id(&a), gallery_photo_id(&a));
+        assert_ne!(gallery_photo_id(&a), gallery_photo_id(&b));
+    }
+
     use super::{Gallery, moved};
 
     #[test]

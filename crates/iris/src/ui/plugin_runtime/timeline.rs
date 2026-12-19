@@ -1,3 +1,5 @@
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::super::{WindowShell, views::model_listener};
@@ -7,6 +9,17 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px, relative,
 };
 use iris_app::can_seek_skip_range;
+
+// Plugin timeline ranges may be replaced while the track remains mounted.
+// Keep the hit target tied to the range identity instead of its current index.
+static SKIP_RANGE_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn skip_range_id(start_ms: u64, end_ms: u64, label: &str) -> gpui::ElementId {
+    gpui::ElementId::named_usize(
+        "plugin-skip",
+        SKIP_RANGE_HASHER.hash_one((start_ms, end_ms, label)) as usize,
+    )
+}
 
 pub(in crate::ui) fn plugin_timeline_ranges(
     model: &Entity<WindowShell>,
@@ -47,7 +60,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         );
     }
     let generation = m.plugins().generation();
-    for (index, range) in skip.iter().enumerate() {
+    for range in skip.iter() {
         let (start, end) = (ratio(range.start_ms.0), ratio(range.end_ms.0));
         if end <= start {
             continue;
@@ -57,7 +70,11 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         let label = range.label.clone();
         marks.push(
             div()
-                .id(("plugin-skip", index))
+                .id(skip_range_id(
+                    range.start_ms.0,
+                    range.end_ms.0,
+                    &range.label,
+                ))
                 .absolute()
                 .top_0()
                 .left(relative(start))
@@ -127,4 +144,21 @@ pub(in crate::ui) fn plugin_timeline_ranges(
         );
     }
     marks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_range_id;
+
+    #[test]
+    fn skip_range_identity_follows_range_content() {
+        assert_eq!(
+            skip_range_id(1_000, 2_000, "intro"),
+            skip_range_id(1_000, 2_000, "intro")
+        );
+        assert_ne!(
+            skip_range_id(1_000, 2_000, "intro"),
+            skip_range_id(2_000, 3_000, "intro")
+        );
+    }
 }
