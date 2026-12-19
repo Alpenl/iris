@@ -308,7 +308,11 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             UiLocale::ZhHans => format!("目录条目 `{id}` 的 GitHub 地址无效：{e}"),
             UiLocale::En => format!("entry `{id}` has invalid github_spec: {e}"),
         })?;
-        if !seen_ids.insert(id.clone()) {
+        // Installation records are named `{plugin_id}.json` and must behave identically
+        // on case-sensitive and case-insensitive filesystems. Treat IDs that differ only
+        // by ASCII case as the same directory entry before exposing either one to the UI.
+        let id_key = id.to_ascii_lowercase();
+        if !seen_ids.insert(id_key) {
             return Err(match locale {
                 UiLocale::ZhHans => format!("插件目录包含重复的插件 ID `{id}`"),
                 UiLocale::En => format!("duplicate plugin id `{id}` in registry"),
@@ -620,6 +624,10 @@ mod tests {
         // Unknown field
         let unknown = br#"{"schema_version":1,"extra":true,"entries":[]}"#;
         assert!(parse_registry_json(unknown).is_err());
+
+        // IDs map to case-insensitive installation record filenames on macOS/Windows.
+        let case_collision = br#"{"schema_version":1,"entries":[{"id":"acme.demo","name":"One","summary":"Desc","kind":"tool","github_spec":"acme/one"},{"id":"ACME.DEMO","name":"Two","summary":"Desc","kind":"tool","github_spec":"acme/two"}]}"#;
+        assert!(parse_registry_json(case_collision).is_err());
 
         // Unicode bidi override
         let bidi = "{\"schema_version\":1,\"entries\":[{\"id\":\"acme.bidi\",\"name\":\"Hi\\u202e\",\"summary\":\"Desc\",\"kind\":\"tool\",\"github_spec\":\"iris-plugins/demo\"}]}";
