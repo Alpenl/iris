@@ -1898,6 +1898,24 @@ mod tests {
     }
 
     #[test]
+    fn canvas_transform_rejects_non_finite_bounds_and_pointer_coordinates() {
+        let bounds = gpui::Bounds::new(
+            gpui::point(px(f32::NAN), px(f32::INFINITY)),
+            gpui::size(px(f32::NAN), px(f32::INFINITY)),
+        );
+        let tx = canvas::CanvasTransform::fit(bounds, [f32::NAN, f32::INFINITY]);
+        assert!(tx.origin_x.is_finite());
+        assert!(tx.origin_y.is_finite());
+        assert!(tx.scale.is_finite());
+        assert!(tx.logical_size.iter().all(|value| value.is_finite()));
+        assert!(tx.to_logical(gpui::point(px(f32::NAN), px(20.0))).is_none());
+        assert!(
+            tx.to_logical(gpui::point(px(20.0), px(f32::INFINITY)))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn decor_clock_freezes_when_paused_and_advances_while_playing() {
         let state = WorkbenchUiState::default();
         let t0 = Instant::now();
