@@ -73,6 +73,11 @@ pub(super) fn desired_view_timers_for_ui(
     out
 }
 
+#[inline]
+fn view_timer_spec_is_current(current: Option<&(String, u32)>, expected: &(String, u32)) -> bool {
+    current == Some(expected)
+}
+
 impl WindowShell {
     pub(in crate::ui) fn is_plugin_diagnostics_open(&self, plugin_id: &str) -> bool {
         self.plugin_ui.expanded_diagnostics.as_deref() == Some(plugin_id)
@@ -197,7 +202,19 @@ impl WindowShell {
                             if this.desired_view_timers().get(&expected_slot)
                                 != Some(&expected_spec)
                             {
-                                this.plugin_ui.view_timers.remove(&expected_slot);
+                                // A dropped task may already have one callback queued. Only
+                                // remove the slot if it still owns this exact specification,
+                                // otherwise a newer timer installed in the same slot would be
+                                // deleted by the stale callback.
+                                let owns_slot =
+                                    this.plugin_ui.view_timers.get(&expected_slot).is_some_and(
+                                        |(spec, _)| {
+                                            view_timer_spec_is_current(Some(spec), &expected_spec)
+                                        },
+                                    );
+                                if owns_slot {
+                                    this.plugin_ui.view_timers.remove(&expected_slot);
+                                }
                                 return false;
                             }
                             let out = this.app.fire_view_timer_tick(
@@ -222,7 +239,7 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use super::desired_view_timers_for_ui;
+    use super::{desired_view_timers_for_ui, view_timer_spec_is_current};
     use iris_app::ViewTimerSlot;
 
     #[test]
@@ -246,5 +263,14 @@ mod tests {
             visible.get(&ViewTimerSlot::Sidebar("plugin.b".into())),
             Some(&("tick_b".to_owned(), 250))
         );
+    }
+
+    #[test]
+    fn stale_timer_callback_cannot_claim_a_replaced_slot() {
+        let old = ("tick-old".to_owned(), 250);
+        let new = ("tick-new".to_owned(), 500);
+        assert!(view_timer_spec_is_current(Some(&old), &old));
+        assert!(!view_timer_spec_is_current(Some(&new), &old));
+        assert!(!view_timer_spec_is_current(None, &old));
     }
 }
