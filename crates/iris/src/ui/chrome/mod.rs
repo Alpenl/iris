@@ -1271,6 +1271,16 @@ impl WindowShell {
     }
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
+        // Activation changes can race the detached polling task and do not always
+        // deliver a pointer-exit event. Never auto-hide fullscreen chrome while this
+        // window is inactive. The activation observer restores the visible state and
+        // native cursor before the next active frame.
+        if !window.is_window_active() {
+            self.chrome.titlebar_hover = false;
+            self.chrome.cursor_visible = true;
+            self.chrome.hide_armed = false;
+            return None;
+        }
         self.reconcile_pointer_inside_window(window, cx);
         let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),

@@ -377,9 +377,13 @@ impl WindowShell {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
                 } else {
-                    if platform::IS_MACOS {
-                        this.chrome.titlebar_hover = false;
-                    }
+                    // A deactivated window may not receive a final mouse-exit event,
+                    // especially when the pointer moves through native caption controls.
+                    // Clear the hover and fullscreen cursor state at the activation edge so
+                    // the next activation cannot resurrect stale chrome or a hidden cursor.
+                    this.chrome.titlebar_hover = false;
+                    this.chrome.cursor_visible = true;
+                    this.chrome.hide_armed = false;
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_current();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
