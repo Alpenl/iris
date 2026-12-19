@@ -4254,6 +4254,19 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         publish_job = job_block(workflow, "publish")
         self.assertIn("name: verified-rust-source", publish_job)
         self.assertIn("SHARED_RUST_SOURCE=", publish_job)
+        self.assertIn(
+            "permissions:\n      contents: write\n      id-token: write\n      attestations: write",
+            publish_job,
+        )
+        attest_idx = publish_job.find(
+            "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+        )
+        verify_idx = publish_job.find("Require the previous updater to accept the signed candidate")
+        publish_idx = publish_job.find("Publish GitHub release and verify public downloads")
+        self.assertGreater(attest_idx, verify_idx)
+        self.assertLess(attest_idx, publish_idx)
+        self.assertIn("subject-path: ${{ runner.temp }}/release-assets/*", publish_job)
+        self.assertNotIn("artifact-metadata: write", publish_job)
 
         # check.yml retains macos-15-intel (fast PR skip on ubuntu-24.04; slim native Intel runtime on main/release),
         # caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
