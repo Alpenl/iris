@@ -441,6 +441,10 @@ impl Store {
         if self.records_write_blocked
             || self.refresh_records
             || self.refresh_recent
+            // A caller must finish the current transaction before preparing
+            // another one. Replacing its cancel token would let the first
+            // receipt clear the second transaction's in-flight state.
+            || self.in_flight_abort.is_some()
             || !self.recent_pushes.is_empty()
             || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()

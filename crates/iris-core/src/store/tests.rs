@@ -515,6 +515,22 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
 }
 
 #[test]
+fn progress_flush_does_not_replace_an_existing_in_flight_transaction() {
+    let dir = TestDir::new("store-flush-single-flight");
+    let clip = MediaUri::parse("single-flight.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 12., 90., false));
+
+    let first = store.prepare_progress_flush().expect("first flush");
+    assert!(store.prepare_progress_flush().is_none());
+
+    let outcome = first.run();
+    store.finish_progress_flush(outcome);
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 12.);
+    assert!(!store.is_dirty());
+}
+
+#[test]
 fn tsv_stores_preserve_future_trailing_columns_including_long_keys() {
     let dir = TestDir::new("store-forward-compat");
     let clip_a = MediaUri::parse("https://example.test/a.mp4");
