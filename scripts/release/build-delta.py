@@ -313,6 +313,7 @@ def _read_zip_tree(zip_path: Path, root_dir: str) -> dict[str, dict]:
     """Reads all regular files & symlinks under `root_dir/` from `zip_path`."""
     prefix = root_dir.rstrip("/") + "/"
     tree: dict[str, dict] = {}
+    seen_paths: set[str] = set()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename
@@ -324,6 +325,10 @@ def _read_zip_tree(zip_path: Path, root_dir: str) -> dict[str, dict]:
             posix = PurePosixPath(rel)
             if not rel or "\\" in rel or posix.is_absolute() or ".." in posix.parts:
                 raise ValueError(f"Unsafe ZIP path in {zip_path.name}: {name!r}")
+            folded = rel.lower()
+            if folded in seen_paths:
+                raise ValueError(f"Duplicate or case-colliding ZIP path in {zip_path.name}: {name!r}")
+            seen_paths.add(folded)
             unix_attr = info.external_attr >> 16
             is_symlink = stat.S_ISLNK(unix_attr)
             raw = zf.read(info)

@@ -2696,6 +2696,17 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                     deltas=[meta],
                 )
 
+    def test_build_delta_rejects_duplicate_or_case_colliding_zip_paths(self):
+        delta_mod = self._load("build-delta.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.1-windows-x86_64.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", b"one")
+                zf.writestr("Iris/IRIS.exe", b"two")
+            with self.assertRaisesRegex(ValueError, "Duplicate or case-colliding ZIP path"):
+                delta_mod._read_zip_tree(archive, "Iris")
+
     def test_check_inno_script_unchanged_normalizes_crlf_and_detects_real_edits(self):
         delta_mod = self._load("build-delta.py")
         local_bytes = (RELEASE_DIR / "windows-installer.iss").read_bytes()
