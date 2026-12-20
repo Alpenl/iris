@@ -30,6 +30,12 @@ use super::{
 
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// Release assets are served through a redirecting CDN. A connection can be
+// closed by the CDN or by a local proxy after the headers have been received.
+// Retry the complete, hash-verified download a small bounded number of times
+// so a transient EOF does not make an otherwise valid update unusable.
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 const MACOS_WAIT_TICKS: u32 = 150; // 150 x 100 ms = 15 seconds.
 #[cfg(target_os = "windows")]
@@ -1179,9 +1185,72 @@ fn stream_download_verified(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<()> {
+    let deadline = Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
+    let mut last_error = None;
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
+        let _ = fs::remove_file(part_path);
+        match stream_download_verified_once(
+            raw_url,
+            part_path,
+            expected_sha256,
+            declared_asset_size,
+            allow_loopback_http,
+            cancel,
+            on_progress,
+            deadline,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !retryable_download_error(&err) || attempt == DOWNLOAD_ATTEMPTS {
+                    return Err(err);
+                }
+                last_error = Some(err);
+                let backoff_until = Instant::now() + DOWNLOAD_RETRY_BACKOFF;
+                while Instant::now() < backoff_until {
+                    if cancel.is_cancelled() {
+                        return Err(StageError::Cancelled.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last_error.expect("download retry loop must record a failure"))
+}
+
+fn retryable_download_error(err: &anyhow::Error) -> bool {
+    let Some(stage) = err.downcast_ref::<StageError>() else {
+        // Transport and response-header failures are transient candidates.
+        return true;
+    };
+    match stage {
+        StageError::HttpStatus(code) => *code == 408 || *code == 429 || *code >= 500,
+        StageError::ArchiveTooLarge
+        | StageError::Cancelled
+        | StageError::InvalidArchive(_)
+        | StageError::CodeSignatureInvalid => false,
+        StageError::Timeout
+        | StageError::SizeMismatch { .. }
+        | StageError::Sha256Mismatch { .. } => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_download_verified_once(
+    raw_url: &str,
+    part_path: &Path,
+    expected_sha256: &str,
+    declared_asset_size: Option<u64>,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+    deadline: Instant,
+) -> Result<()> {
     let url = parse_trusted_update_url(raw_url, allow_loopback_http)?;
     let scope = NetworkScope::new(url.clone());
-    let deadline = Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
     let mut stream = open_stream(
         Request {
             method: "GET",
@@ -2101,7 +2170,15 @@ fn spawn_windows_swap_helper(
 mod tests {
     use super::WINDOWS_SWAP_PS1;
     use iris_base::rt::CancelToken;
+    use ring::digest::{SHA256, digest};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
 
     #[test]
     fn windows_portable_swap_script_uses_stage_parent_backup_and_literal_paths() {
@@ -2171,6 +2248,64 @@ mod tests {
             super::classify_download_error(&err),
             super::UpdaterErrorKind::DownloadCancelled
         );
+    }
+
+    #[test]
+    fn transient_download_eof_retries_and_discards_partial_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-updater-download-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = (0..8192u32)
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let expected = super::hex_encode(digest(&SHA256, &body).as_ref());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let server_body = body.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                if attempt == 0 {
+                    stream
+                        .write_all(&server_body[..server_body.len() / 2])
+                        .unwrap();
+                    // Dropping the stream advertises EOF before the declared
+                    // Content-Length. The retry must discard this partial file.
+                } else {
+                    stream.write_all(&server_body).unwrap();
+                }
+            }
+        });
+
+        let part = dir.join("asset.zip.part");
+        let cancel = CancelToken::new();
+        super::stream_download_verified(
+            &format!("http://{address}/asset.zip"),
+            &part,
+            &expected,
+            Some(body.len() as u64),
+            true,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("a transient truncated response must be retried");
+        server.join().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
