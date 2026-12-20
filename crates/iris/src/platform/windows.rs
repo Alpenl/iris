@@ -1072,6 +1072,41 @@ fn sync_registered_underlay_visibility(top_hwnd: HWND) {
     }
 }
 
+fn timer_needs_underlay_reveal(host_visible: bool, underlay_visible: bool) -> bool {
+    host_visible && !underlay_visible
+}
+
+/// A virtual-desktop return can leave the host visible again without sending
+/// a geometry message or producing a GPUI frame. Complete the hidden-popup
+/// handoff directly from the polling timer in that case. The host's existing
+/// shell frame is already current after the cloak is removed, so this path is
+/// safe to reveal without waiting for a bounds probe that Windows may never
+/// generate.
+fn sync_registered_underlay_from_timer(top_hwnd: HWND) {
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    match sync_underlay_visibility(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            let underlay_visible = unsafe { IsWindowVisible(video_hwnd).as_bool() };
+            if timer_needs_underlay_reveal(true, underlay_visible) {
+                let _ = unsafe { DwmFlush() };
+                sync_registered_underlay(top_hwnd);
+            } else if let Err(err) = sync_underlay_zorder(top_hwnd, video_hwnd) {
+                hide_underlay_hwnd(video_hwnd);
+                clear_underlay_sync_needed(top_hwnd);
+                log::warn!("could not reconcile video stacking order: {err:#}");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not reconcile video visibility: {err:#}");
+        }
+    }
+}
+
 fn sync_underlay_proposed_geometry(
     top_hwnd: HWND,
     video_hwnd: HWND,
@@ -1441,7 +1476,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .map(|state| state.underlay_sync_timer_id);
             if timer_id.is_some_and(|id| wparam.0 == id) {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    sync_registered_underlay_visibility(hwnd)
+                    sync_registered_underlay_from_timer(hwnd)
                 }));
             }
             res
@@ -2885,6 +2920,13 @@ mod tests {
                 .is_some_and(|state| !state.underlay_sync_needed)
         );
         super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn desktop_return_reveals_a_hidden_underlay_without_waiting_for_geometry() {
+        assert!(super::timer_needs_underlay_reveal(true, false));
+        assert!(!super::timer_needs_underlay_reveal(true, true));
+        assert!(!super::timer_needs_underlay_reveal(false, false));
     }
 
     #[test]
