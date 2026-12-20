@@ -74,6 +74,8 @@ use super::{
 const WM_IRIS_SYNC_VIDEO_UNDERLAY: u32 = WM_APP + 0x4952;
 const WM_IRIS_VIDEO_FRAME_READY: u32 = WM_APP + 0x4953;
 
+pub(crate) type UnderlayHwnd = HWND;
+
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),

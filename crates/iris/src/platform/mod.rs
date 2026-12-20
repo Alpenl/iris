@@ -66,22 +66,17 @@ pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn underlay_handoff_generation(
-    top_hwnd: windows::Win32::Foundation::HWND,
-) -> Option<u64> {
+pub(crate) fn underlay_handoff_generation(top_hwnd: windows::UnderlayHwnd) -> Option<u64> {
     windows::underlay_handoff_generation(top_hwnd)
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn handoff_frame_ready(top_hwnd: windows::Win32::Foundation::HWND) -> bool {
+pub(crate) fn handoff_frame_ready(top_hwnd: windows::UnderlayHwnd) -> bool {
     windows::handoff_frame_ready(top_hwnd)
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn signal_video_underlay_ready(
-    top_hwnd: windows::Win32::Foundation::HWND,
-    generation: u64,
-) {
+pub(crate) fn signal_video_underlay_ready(top_hwnd: windows::UnderlayHwnd, generation: u64) {
     windows::signal_video_underlay_ready(top_hwnd, generation);
 }
 
