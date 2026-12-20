@@ -24,7 +24,7 @@ use iris_core::settings::SidebarRowDensity;
 use super::super::actions::{OpenFile, OpenFolder};
 use super::super::context_menu::{ContextMenu, ContextTarget};
 use super::super::kit::list_row::{
-    MediaRowSpec, folder_row, interactive_scrollbar, media_row, row_action_icon,
+    MediaRowSpec, folder_row, interactive_scrollbar, media_row, media_row_id, row_action_icon,
     sidebar_row_height, with_kb_focus_ring,
 };
 use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
@@ -91,6 +91,60 @@ fn source_entry<'a>(m: &'a WindowShell, uri: &MediaUri) -> Option<&'a SourceEntr
         .source_entry_for_plugin(plugin_id, source_id, entry_id)
 }
 
+/// Stable identity for an action nested inside a virtualized directory row.
+/// GPUI keeps pointer state by `ElementId`, so an index-based action id can
+/// route a delayed click to a different item after sorting or filtering.
+fn directory_action_id(prefix: &'static str, uri: &MediaUri, action_id: &str) -> ElementId {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    ElementId::named_usize(prefix, HASHER.hash_one((uri, action_id)) as usize)
+}
+
+fn directory_row_present(rows: &[DirRow], uri: &MediaUri) -> bool {
+    rows.iter()
+        .any(|row| matches!(row, DirRow::Item(item) if &item.uri == uri))
+}
+
+fn parent_row_id(
+    parent_local: Option<&PathBuf>,
+    parent_plugin: Option<&(String, String, Option<String>)>,
+) -> ElementId {
+    if let Some(path) = parent_local {
+        return media_row_id("dir-up", &MediaUri::Local(path.clone()));
+    }
+    if let Some((plugin_id, source_id, folder_id)) = parent_plugin {
+        return media_row_id(
+            "dir-up",
+            &MediaUri::Plugin {
+                plugin_id: plugin_id.clone(),
+                source_id: source_id.clone(),
+                entry_id: folder_id.clone().unwrap_or_default(),
+            },
+        );
+    }
+    // `DirRow::Up` always carries one parent, but keep the fallback stable if
+    // a future source introduces an empty parent row.
+    "dir-up-empty".into()
+}
+
+fn load_more_row_id(
+    plugin_id: &str,
+    source_id: &str,
+    folder_id: Option<&str>,
+    next_page: &str,
+) -> ElementId {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    ElementId::named_usize(
+        "dir-more",
+        HASHER.hash_one((plugin_id, source_id, folder_id, next_page)) as usize,
+    )
+}
+
 fn entry_text(text: Option<&str>) -> Option<String> {
     text.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -100,7 +154,6 @@ fn entry_text(text: Option<&str>) -> Option<String> {
 fn entry_action_buttons(
     model: &Entity<WindowShell>,
     id_prefix: &'static str,
-    ix: usize,
     uri: &MediaUri,
     m: &WindowShell,
     entry: Option<&SourceEntry>,
@@ -125,20 +178,20 @@ fn entry_action_buttons(
         .actions
         .iter()
         .take(3)
-        .enumerate()
-        .map(|(a_ix, action)| {
+        .map(|action| {
             let pid = plugin_id.clone();
             let sid = source_id.clone();
             let eid = entry_id.clone();
             let fid = folder_id.cloned();
             let aid = action.id.clone();
+            let row_uri = uri.clone();
             let svg_path = action
                 .icon
                 .as_deref()
                 .and_then(custom_icon_path)
                 .unwrap_or_else(|| icon_path(Icon::Command));
             div()
-                .id((id_prefix, ix.saturating_mul(8).saturating_add(a_ix)))
+                .id(directory_action_id(id_prefix, uri, &action.id))
                 .size(px(20.))
                 .flex_none()
                 .flex()
@@ -150,6 +203,9 @@ fn entry_action_buttons(
                 .tooltip(tip(action.label.clone(), None))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
+                    if !directory_row_present(this.catalog().rows(), &row_uri) {
+                        return;
+                    }
                     this.invoke_plugin_source_entry_action(
                         &pid,
                         &sid,
@@ -1012,7 +1068,6 @@ fn context_menu_listener(
 #[allow(clippy::too_many_arguments)]
 fn folder_item_row(
     model: &Entity<WindowShell>,
-    ix: usize,
     item: CatalogItem,
     kb_focused: bool,
     density: SidebarRowDensity,
@@ -1048,22 +1103,33 @@ fn folder_item_row(
         let sid = source_id.clone();
         let eid = entry_id.clone();
         let play_title = title.clone();
+        let play_uri = item.uri.clone();
         Some(
-            row_action_icon(("dir-folder-play", ix), Icon::Play, false, true, t)
-                .tooltip(tip(loc.pick("播放文件夹", "Play Folder"), None))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.resolve_plugin_entry(&pid, &sid, &eid, Some(play_title.clone()), None, cx);
-                    this.dismiss_floating_sidebar_if_open(cx);
-                }))
-                .into_any_element(),
+            row_action_icon(
+                directory_action_id("dir-folder-play", &item.uri, "play"),
+                Icon::Play,
+                false,
+                true,
+                t,
+            )
+            .tooltip(tip(loc.pick("播放文件夹", "Play Folder"), None))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if !directory_row_present(this.catalog().rows(), &play_uri) {
+                    return;
+                }
+                this.resolve_plugin_entry(&pid, &sid, &eid, Some(play_title.clone()), None, cx);
+                this.dismiss_floating_sidebar_if_open(cx);
+            }))
+            .into_any_element(),
         )
     } else {
         None
     };
-    let action_btns = entry_action_buttons(model, "dir-folder-act", ix, &item.uri, m, entry, t);
+    let action_btns = entry_action_buttons(model, "dir-folder-act", &item.uri, m, entry, t);
     let on_menu = context_menu_listener(model, item.uri.clone(), title.clone(), None, fid_menu);
+    let row_uri = item.uri.clone();
     folder_row(
-        ("dir-folder", ix),
+        media_row_id("dir-folder", &item.uri),
         false,
         title,
         sub,
@@ -1087,6 +1153,9 @@ fn folder_item_row(
     })
     .on_mouse_down(MouseButton::Right, on_menu)
     .on_click(model_listener(model, move |this, _, _, cx| {
+        if !directory_row_present(this.catalog().rows(), &row_uri) {
+            return;
+        }
         this.catalog_ui.sidebar_kb_active = false;
         this.open_catalog_item(item.clone(), cx);
     }))
@@ -1095,26 +1164,34 @@ fn folder_item_row(
 
 fn favorite_star(
     model: &Entity<WindowShell>,
-    ix: usize,
     uri: MediaUri,
     is_fav: bool,
     t: ThemeTokens,
 ) -> AnyElement {
     let glyph = if is_fav { Icon::StarFill } else { Icon::Star };
-    row_action_icon(("dir-fav", ix), glyph, is_fav, false, t)
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            this.app.toggle_favorite(&uri);
-            let wid = this.window_id;
-            cx.defer(move |cx| {
-                super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
-            });
-            if !this.catalog().is_favorite_scan_in_flight() {
-                this.catalog_ui.favorite_scan = None;
-            }
-            this.scan_visible_favorites(cx);
-            this.notify_ui(cx);
-        }))
-        .into_any_element()
+    row_action_icon(
+        directory_action_id("dir-fav", &uri, "favorite"),
+        glyph,
+        is_fav,
+        false,
+        t,
+    )
+    .on_click(model_listener(model, move |this, _, _, cx| {
+        if !directory_row_present(this.catalog().rows(), &uri) {
+            return;
+        }
+        this.app.toggle_favorite(&uri);
+        let wid = this.window_id;
+        cx.defer(move |cx| {
+            super::super::window_manager::WindowManager::broadcast_store_sync(wid, cx);
+        });
+        if !this.catalog().is_favorite_scan_in_flight() {
+            this.catalog_ui.favorite_scan = None;
+        }
+        this.scan_visible_favorites(cx);
+        this.notify_ui(cx);
+    }))
+    .into_any_element()
 }
 
 /// Media row; pushes the item's URI onto `missing_thumbs` when a plugin thumbnail must be fetched,
@@ -1154,15 +1231,9 @@ fn media_item_row(
     let entry = source_entry(m, &item.uri);
     let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
     let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
-    let star_btn = favorite_star(
-        model,
-        ix,
-        item.uri.clone(),
-        store.is_favorite(&item.uri),
-        ctx.t,
-    );
+    let star_btn = favorite_star(model, item.uri.clone(), store.is_favorite(&item.uri), ctx.t);
     let badge_el = entry_badge.map(|b| badge_pill(b, false, ctx.t, cx).into_any_element());
-    let action_btns = entry_action_buttons(model, "dir-media-act", ix, &item.uri, m, entry, ctx.t);
+    let action_btns = entry_action_buttons(model, "dir-media-act", &item.uri, m, entry, ctx.t);
     let trailing = if badge_el.is_none() && action_btns.is_empty() {
         star_btn
     } else {
@@ -1191,7 +1262,7 @@ fn media_item_row(
     };
     let on_menu =
         context_menu_listener(model, item.uri.clone(), item.name.clone(), Some(kind), None);
-    let row = media_row(("dir-media", ix), spec, ctx.t, cx);
+    let row = media_row(media_row_id("dir-media", &item.uri), spec, ctx.t, cx);
     // A virtualized list can prepare rows outside its viewport. Count only
     // painted rows that intersect the scroll mask and have a decoded image.
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -1215,6 +1286,9 @@ fn media_item_row(
     row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
         .on_mouse_down(MouseButton::Right, on_menu)
         .on_click(model_listener(model, move |this, _, _, cx| {
+            if !directory_row_present(this.catalog().rows(), &item.uri) {
+                return;
+            }
             this.catalog_ui.sidebar_kb_active = false;
             this.open_catalog_item(item.clone(), cx);
             this.dismiss_floating_sidebar_if_open(cx);
@@ -1236,31 +1310,47 @@ fn render_dir_row(
         DirRow::Up {
             parent_local,
             parent_plugin,
-        } => folder_row(
-            ("dir-up", ix),
-            true,
-            ctx.loc.pick(".. 返回上级", ".. Parent Folder"),
-            None,
-            kb_focused,
-            ctx.density,
-            ctx.t,
-            cx,
-        )
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            if let Some(p) = &parent_local {
-                this.clear_search_on_navigation();
-                this.open_path(p, cx);
-            } else if let Some((pid, sid, fid)) = &parent_plugin {
-                this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
-            }
-        }))
-        .into_any_element(),
+        } => {
+            let expected = DirRow::Up {
+                parent_local: parent_local.clone(),
+                parent_plugin: parent_plugin.clone(),
+            };
+            let row_id = parent_row_id(parent_local.as_ref(), parent_plugin.as_ref());
+            folder_row(
+                row_id,
+                true,
+                ctx.loc.pick(".. 返回上级", ".. Parent Folder"),
+                None,
+                kb_focused,
+                ctx.density,
+                ctx.t,
+                cx,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.catalog().rows().first() != Some(&expected) {
+                    return;
+                }
+                if let Some(p) = &parent_local {
+                    this.clear_search_on_navigation();
+                    this.open_path(p, cx);
+                } else if let Some((pid, sid, fid)) = &parent_plugin {
+                    this.browse_plugin_source(pid, sid, fid.clone(), None, None, cx);
+                }
+            }))
+            .into_any_element()
+        }
         DirRow::LoadMore {
             plugin_id,
             source_id,
             folder_id,
             next_page,
         } => {
+            let expected = DirRow::LoadMore {
+                plugin_id: plugin_id.clone(),
+                source_id: source_id.clone(),
+                folder_id: folder_id.clone(),
+                next_page: next_page.clone(),
+            };
             let t = ctx.t;
             let loading = ctx.plugin_loading;
             let has_error = ctx.plugin_has_error;
@@ -1281,7 +1371,7 @@ fn render_dir_row(
             };
             let hover_text_col = if has_error { t.danger } else { t.text };
             let row = Button::surface(
-                ("dir-more", ix),
+                load_more_row_id(&plugin_id, &source_id, folder_id.as_deref(), &next_page),
                 (!kb_focused).then(|| {
                     gpui::StyleRefinement::default()
                         .bg(t.hover)
@@ -1311,6 +1401,9 @@ fn render_dir_row(
             with_kb_focus_ring(row, kb_focused, t).on_click(model_listener(
                 model,
                 move |this, _, _, cx| {
+                    if this.catalog().rows().last() != Some(&expected) {
+                        return;
+                    }
                     if matches!(
                         this.catalog().active_source(),
                         ActiveSource::Plugin(ps) if ps.loading
@@ -1330,7 +1423,7 @@ fn render_dir_row(
             ))
         }
         DirRow::Item(item) if item.is_folder() => {
-            folder_item_row(model, ix, item, kb_focused, ctx.density, ctx.loc, ctx.t, cx)
+            folder_item_row(model, item, kb_focused, ctx.density, ctx.loc, ctx.t, cx)
         }
         DirRow::Item(item) => media_item_row(
             model,
@@ -1905,12 +1998,14 @@ pub(super) fn render_sidebar_files(
 
 #[cfg(test)]
 mod tests {
+    use iris_app::DirRow;
     use iris_core::catalog::{CatalogItem, CatalogItemKind, MediaFilter};
     use iris_core::library::Kind;
     use iris_core::media_uri::MediaUri;
 
     use super::{
-        format_tab_count, item_meta, item_meta_with_description, should_show_filter_chips,
+        directory_action_id, directory_row_present, format_tab_count, item_meta,
+        item_meta_with_description, should_show_filter_chips,
     };
 
     #[test]
@@ -2034,5 +2129,32 @@ mod tests {
             super::effective_sidebar_row_density(SidebarRowDensity::Compact, 320.0),
             SidebarRowDensity::Compact
         );
+    }
+
+    #[test]
+    fn directory_action_ids_follow_uri_and_stale_rows_are_rejected() {
+        let first = MediaUri::Local("/tmp/first.mp4".into());
+        let second = MediaUri::Local("/tmp/second.mp4".into());
+        assert_eq!(
+            directory_action_id("dir-fav", &first, "favorite"),
+            directory_action_id("dir-fav", &first, "favorite")
+        );
+        assert_ne!(
+            directory_action_id("dir-fav", &first, "favorite"),
+            directory_action_id("dir-fav", &second, "favorite")
+        );
+        let rows = vec![DirRow::Item(CatalogItem {
+            uri: second.clone(),
+            name: "second".into(),
+            kind: CatalogItemKind::Media(Kind::Video),
+            size: 0,
+            modified_secs: 0,
+            duration: None,
+            subtitle: None,
+            is_live: false,
+            variants: Vec::new(),
+        })];
+        assert!(!directory_row_present(&rows, &first));
+        assert!(directory_row_present(&rows, &second));
     }
 }

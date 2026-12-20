@@ -73,11 +73,27 @@ impl ApiCompatibility {
     }
 }
 
-/// Evaluates Cargo SemVer `^P` compatibility between a plugin's declared `api_version`
-/// and the host's `host_api`:
-/// - `P = 0.0.x`: compatible iff `H == P`
-/// - `P = 0.y.z` (`y > 0`): compatible iff `H.major == 0 && H.minor == P.minor && H >= P`
-/// - `P = x.y.z` (`x >= 1`): compatible iff `H.major == P.major && H >= P`
+/// The first stable contract was shipped with Iris 0.0.43. The 0.1 series
+/// freezes that exact wire format. Later minor/major lines start at patch zero.
+fn contract_floor(api: ApiVersion) -> ApiVersion {
+    match (api.major, api.minor) {
+        (0, 0) => api,
+        (0, 1) => ApiVersion {
+            major: 0,
+            minor: 0,
+            patch: 3,
+        },
+        (0, _) => ApiVersion { patch: 0, ..api },
+        _ => ApiVersion {
+            minor: 0,
+            patch: 0,
+            ..api
+        },
+    }
+}
+
+/// A manifest declares the first API it requires. No conversion of the wire
+/// format is performed. Only published versions within the contract may run.
 pub fn check_api_compatibility(plugin_api: Option<&str>, host_api: &str) -> ApiCompatibility {
     let Some(host) = ApiVersion::parse(host_api) else {
         return ApiCompatibility::InvalidApiVersion {
@@ -93,15 +109,7 @@ pub fn check_api_compatibility(plugin_api: Option<&str>, host_api: &str) -> ApiC
         };
     };
 
-    let compat = if plugin.major == 0 && plugin.minor == 0 {
-        host == plugin
-    } else if plugin.major == 0 {
-        host.major == 0 && host.minor == plugin.minor && host >= plugin
-    } else {
-        host.major == plugin.major && host >= plugin
-    };
-
-    if compat {
+    if plugin <= host && contract_floor(plugin) == contract_floor(host) {
         ApiCompatibility::Compatible
     } else if host < plugin {
         ApiCompatibility::HostTooOld { plugin, host }
@@ -153,7 +161,13 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_follows_cargo_caret_semver_rules() {
+    fn compatibility_respects_contract_boundaries() {
+        assert!(!check_api_compatibility(Some("0.0.4"), "0.1.0").is_compatible());
+        for host in ["0.0.3", "0.1.0", "0.1.8"] {
+            assert!(check_api_compatibility(Some("0.0.3"), host).is_compatible());
+            assert!(!check_api_compatibility(Some("0.0.2"), host).is_compatible());
+        }
+        assert!(!check_api_compatibility(Some("0.0.3"), "0.2.0").is_compatible());
         assert_eq!(
             check_api_compatibility(None, "0.0.1"),
             ApiCompatibility::MissingApiVersion

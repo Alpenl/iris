@@ -132,12 +132,53 @@ pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.chars().any(is_forbidden_sub_text_char) {
+        return None;
+    }
     if trimmed.len() <= MAX_SUB_TEXT_BYTES {
         return Some(trimmed.to_owned());
     }
     let end = trimmed.floor_char_boundary(MAX_SUB_TEXT_BYTES);
     let bounded = trimmed[..end].trim_end();
     (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+fn is_forbidden_sub_text_char(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Keeps audio-device names safe for structured mpv commands and UI labels.
+/// Device names are opaque to Iris, so any control or bidi character makes the
+/// input unusable and falls back to mpv's automatic device selection.
+pub(super) fn sanitize_audio_device(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    {
+        "auto".into()
+    } else {
+        clean.to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +262,7 @@ pub(super) fn subtitle_text(text: &str) -> Result<&str> {
     if header.is_empty()
         || text.len() > 8 * 1024 * 1024
         || text.contains('\0')
+        || text.chars().any(is_forbidden_sub_text_char)
         || ["# mpv EDL", "#EXTM3U", "[playlist]", "<asx", "<?xml"]
             .into_iter()
             .any(starts)
@@ -501,4 +543,24 @@ pub enum Command {
         path: PathBuf,
         with_subs: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_text;
+
+    #[test]
+    fn external_subtitle_text_rejects_controls_and_bidi_overrides() {
+        assert!(subtitle_text("WEBVTT\r\n\r\n00:00.000 --> 00:01.000\r\nHello").is_ok());
+        for raw in [
+            "caption\u{061c}",
+            "caption\u{200e}",
+            "caption\u{202e}",
+            "caption\u{2066}",
+            "caption\u{feff}",
+            "caption\u{001b}",
+        ] {
+            assert!(subtitle_text(raw).is_err(), "{raw:?}");
+        }
+    }
 }

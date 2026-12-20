@@ -1099,13 +1099,26 @@ mod tests {
             })
             .collect();
 
+        // Seed ep4 as a near-end record that could have been written by an older
+        // host. New samples reject this position, while the reader still needs
+        // to expose it as watched without offering it as a resume point.
+        let ep4_key = uris[3].to_uri_string();
+        let ep4_hex: String = ep4_key
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        std::fs::write(
+            data_dir.join("records.tsv"),
+            format!("{ep4_hex}\t0\t595.000\t600.000\n"),
+        )
+        .unwrap();
+
         let mut store = Store::load_from_dir(&data_dir);
         // ep2 (current anchor) has progress, ep3 has mid-video progress, ep4 is completed near-end
         // (where `Store::progress_ratio` returns None, but `Store::watched_ratio` keeps real ratio).
         store.remember(&uris[1], 40.0, 600.0, false);
         store.remember(&uris[2], 180.0, 600.0, false);
-        store.remember(&uris[3], 100.0, 600.0, false);
-        store.remember(&uris[3], 595.0, 600.0, false);
         assert!(store.progress_ratio(&uris[3]).is_none());
         assert!(store.watched_ratio(&uris[3]).is_some_and(|r| r > 0.95));
 

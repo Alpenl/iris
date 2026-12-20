@@ -588,9 +588,7 @@ impl<'a> PluginFacts<'a> {
             ),
         };
         let runtime_badge = s_ws::plugin_runtime_state_badge(loc, &info.runtime_state);
-        let api_compat = manifest.map_or(iris_api::ApiCompatibility::Compatible, |mf| {
-            mf.check_api_compatibility(iris_api::PLUGIN_API_VERSION)
-        });
+        let api_compat = info.api_compatibility();
         let has_workbench = info
             .workbench
             .as_ref()

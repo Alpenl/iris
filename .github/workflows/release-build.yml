@@ -205,6 +205,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-official-plugins
+          overwrite: true
           path: |
             ${{ runner.temp }}/official-plugins/index.json
             ${{ runner.temp }}/official-plugins/*.irisplugin
@@ -274,6 +275,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verified-rust-source
+          overwrite: true
           path: ${{ runner.temp }}/rust-source.tar
           if-no-files-found: error
           compression-level: 0
@@ -412,6 +414,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       IRIS_VERSION: ${{ needs.resolve.outputs.version }}
       IRIS_MODE: ${{ needs.resolve.outputs.mode }}
@@ -558,6 +562,34 @@ jobs:
           path: ${{ runner.temp }}/upgrade-acceptance.json
           if-no-files-found: error
           retention-days: 7
+      - name: Validate release assets and collect provenance subjects
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/publish_release.py subjects \
+            --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
+            --assets-dir "$RUNNER_TEMP/release-assets" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --sums-file "$RUNNER_TEMP/SHA256SUMS.txt" > "$RUNNER_TEMP/release-subjects.txt"
+      - name: Generate release asset provenance attestation
+        id: release-provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/release-subjects.txt
+      - name: Verify this run's release provenance bundle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          BUNDLE: ${{ steps.release-provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE"
+          gh attestation verify "$RUNNER_TEMP/release-assets/latest.json" --bundle "$BUNDLE" \
+            --repo "$GITHUB_REPOSITORY" --source-digest "$RELEASE_SHA" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml" \
+            --format json > "$RUNNER_TEMP/verified-provenance.json"
       - name: Recheck remote release tag
         shell: bash
         env:
@@ -575,35 +607,7 @@ jobs:
           set -euo pipefail
           ASSETS="$RUNNER_TEMP/release-assets"
           NOTES="$RUNNER_TEMP/release-notes.md"
-          EXPECTED_ASSETS=(
-            "Iris-${IRIS_VERSION}-macos-arm64.dmg"
-            "Iris-${IRIS_VERSION}-macos-arm64.zip"
-            "Iris-${IRIS_VERSION}-macos-x86_64.dmg"
-            "Iris-${IRIS_VERSION}-macos-x86_64.zip"
-            "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe"
-            "Iris-${IRIS_VERSION}-windows-x86_64.zip"
-            "Iris-${IRIS_VERSION}-macos-arm64.corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-macos-arm64.rust-corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-macos-arm64.iris-corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-macos-x86_64.corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-macos-x86_64.rust-corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-macos-x86_64.iris-corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-windows-x86_64.corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-windows-x86_64.rust-corresponding-source.tar.gz"
-            "Iris-${IRIS_VERSION}-windows-x86_64.iris-corresponding-source.tar.gz"
-            "latest.json"
-            "latest.json.sig"
-          )
-          while IFS= read -r delta_name; do
-            [[ -n "$delta_name" ]] && EXPECTED_ASSETS+=("$delta_name")
-          done < <(python3 -c 'import json, sys; print("\n".join(item["name"] for item in json.load(open(sys.argv[1], encoding="utf-8"))))' "$RUNNER_TEMP/deltas-meta.json")
-          ACTUAL_ASSETS="$(LC_ALL=C ls -1A "$ASSETS" | LC_ALL=C sort)"
-          EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_ASSETS[@]}" | LC_ALL=C sort)"
-          if [[ "$ACTUAL_ASSETS" != "$EXPECTED_LIST" ]]; then
-            echo "Unexpected staged release assets in $ASSETS:" >&2
-            echo "$ACTUAL_ASSETS" >&2
-            exit 1
-          fi
           python3 -B scripts/release/publish_release.py publish \
             --repo "$GITHUB_REPOSITORY" --version "$IRIS_VERSION" --sha "$RELEASE_SHA" \
-            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/SHA256SUMS.txt"
+            --assets-dir "$ASSETS" --notes-file "$NOTES" --sums-file "$RUNNER_TEMP/SHA256SUMS.txt" \
+            --verified-provenance "$RUNNER_TEMP/verified-provenance.json"

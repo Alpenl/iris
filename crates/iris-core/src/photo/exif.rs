@@ -32,6 +32,17 @@ impl ExifSummary {
     }
 }
 
+fn is_bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Orientation,
@@ -147,9 +158,10 @@ impl Entry<'_> {
         let out = scratch.get_mut(..usize::try_from(self.count).ok()?)?;
         self.read(r, out)?;
         let text = std::str::from_utf8(out.split(|&b| b == 0).next()?).ok()?;
-        if text.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
+        if text
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format(c) || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
             return None;
         }
         let text = text.trim_start_matches('\u{feff}').trim();
@@ -517,7 +529,9 @@ fn format_exposure(s: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_exposure;
+    use std::io::Cursor;
+
+    use super::{Entry, Layout, format_exposure};
 
     #[test]
     fn shutter_speed_formats_sub_second_stops_accurately() {
@@ -533,5 +547,21 @@ mod tests {
         assert_eq!(format_exposure(0.8), "0.8s");
         assert_eq!(format_exposure(1.0), "1.0s");
         assert_eq!(format_exposure(2.5), "2.5s");
+    }
+
+    #[test]
+    fn exif_text_rejects_bidi_format_controls() {
+        let bytes = [b'A', 0xd8, 0x9c, 0]; // U+061C between visible characters.
+        let entry = Entry {
+            layout: Layout {
+                little: true,
+                big: false,
+            },
+            tag: 0x010f,
+            ty: 2,
+            count: bytes.len() as u64,
+            field: &bytes,
+        };
+        assert!(entry.text(&mut Cursor::new(Vec::<u8>::new())).is_none());
     }
 }

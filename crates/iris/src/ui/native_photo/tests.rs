@@ -52,6 +52,13 @@ fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
     result
 }
 
+fn media_path_identity(path: &Path) -> PathBuf {
+    iris_core::media_uri::MediaUri::from(path)
+        .as_local_path()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn opening_a_folder_uses_the_first_photos_header_and_native_pixels() {
     let album = Album::new("open-folder");
@@ -106,6 +113,34 @@ fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour
 }
 
 #[test]
+fn completed_prefetch_never_duplicates_visible_or_cached_paths() {
+    let album = Album::new("prefetch-dedup");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 11);
+    let mut photos = NativePhotos::default();
+    let (frame_a, _) = load(&photos, &a);
+    photos.install((frame_a.clone(), false), true);
+
+    // A completion racing with navigation must not leave a neighbour copy of
+    // the frame that is already on screen.
+    photos.cached.push_back(frame_a.clone());
+    photos.cache_prefetched(frame_a.clone());
+    assert!(photos.cached.is_empty());
+
+    photos.install(load(&photos, &b), true);
+    photos.cache_prefetched(frame_a.clone());
+    photos.cache_prefetched(frame_a);
+    assert_eq!(
+        photos
+            .cached
+            .iter()
+            .filter(|frame| media_path_identity(&frame.path) == media_path_identity(&a))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
     let album = Album::new("pin");
     let mut photos = NativePhotos::default();
@@ -124,6 +159,31 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
     let next = Album::new("unrelated");
     photos.install(load(&photos, &next.add("one.png", 9)), true);
     assert!(!photos.comparing());
+}
+
+#[test]
+fn stale_upgrade_completion_cannot_clear_a_new_request() {
+    let mut photos = NativePhotos::default();
+    let old = photos.begin_upgrade();
+    photos.cancel();
+    let current = photos.begin_upgrade();
+    photos.requested = 4096;
+
+    assert!(!photos.complete_upgrade(old));
+    assert!(photos.upgrading);
+    assert_eq!(photos.requested, 4096);
+    assert!(photos.complete_upgrade(current));
+    photos.reset_upgrade_request(false);
+    assert!(!photos.upgrading);
+    assert_eq!(photos.requested, 0);
+
+    let album = Album::new("upgrade-slots");
+    let path = album.add("reference.png", 12);
+    photos.install(load(&photos, &path), true);
+    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    photos.reference.as_mut().unwrap().requested = 4096;
+    photos.reset_upgrade_request(true);
+    assert_eq!(photos.reference.as_ref().unwrap().requested, 0);
 }
 
 #[test]

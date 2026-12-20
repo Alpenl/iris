@@ -718,7 +718,10 @@ pub(in crate::ui) fn render_plugin_status_slot(
             }))
             .when_some(overflow_tip, |d, tip_str| {
                 let btn = div()
-                    .id(("plugin-st-overflow", usize::from(pop_open)))
+                    // Keep one identity while the popover toggles. Changing the
+                    // id with `pop_open` leaves GPUI's pending press attached to
+                    // a different element on the next frame.
+                    .id("plugin-st-overflow")
                     .h(t.control_h_sm)
                     .px(px(6.))
                     .flex()

@@ -4,7 +4,7 @@
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_app::UpdaterState;
 use iris_core::bookmarks::PinnedBookmark;
@@ -107,6 +107,11 @@ impl PaletteEntry {
         self.keywords = keywords.into();
         self
     }
+}
+
+#[inline]
+fn palette_entry_element_id(entry: &PaletteEntry) -> SharedString {
+    SharedString::from(format!("pal-row:{:?}", entry.target))
 }
 
 fn palette_selected_index(palette_index: usize, entry_count: usize) -> Option<usize> {
@@ -943,10 +948,11 @@ pub(super) fn render_command_palette(
                         })
                         .children(entries.into_iter().enumerate().map(|(ix, entry)| {
                             let selected = Some(ix) == active_ix;
+                            let row_id = palette_entry_element_id(&entry);
                             let target = entry.target;
                             let row = with_kb_focus_ring(
                                 div()
-                                    .id(("pal-row", ix))
+                                    .id(row_id)
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(7.))
@@ -1077,6 +1083,24 @@ mod tests {
         assert_eq!(palette_selected_index(1, 4), Some(1));
         assert_eq!(palette_selected_index(10, 3), Some(2));
         assert_eq!(palette_selected_index(3, 3), Some(2));
+    }
+
+    #[test]
+    fn palette_row_ids_follow_targets_when_filtering_reorders_entries() {
+        let first = PaletteEntry::new("Open", "Host", PaletteTarget::Action("open_file".into()));
+        let second = PaletteEntry::new(
+            "Close",
+            "Host",
+            PaletteTarget::Action("close_window".into()),
+        );
+        assert_ne!(
+            palette_entry_element_id(&first),
+            palette_entry_element_id(&second)
+        );
+        assert_eq!(
+            palette_entry_element_id(&first).as_ref(),
+            "pal-row:Action(\"open_file\")"
+        );
     }
 
     #[test]

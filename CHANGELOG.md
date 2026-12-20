@@ -6,6 +6,29 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## Unreleased
+
+- Iris accepts plugins built for API 0.0.3 throughout the 0.1 series. Source errors identify whether Iris or the plugin needs an update.
+- Release builds check the current community directory and published plugin archives against the packaged app.
+
+## [v0.0.44] — 2026-12-20
+
+### Reliability and privacy
+
+- Prevented private media progress and queue-return anchors from becoming public after leaving privacy mode.
+- Hardened fail-closed persistence when source summaries, queues, or history records are malformed or changed concurrently.
+- Propagated cancellation through updater staging, ZIP extraction, and delta reconstruction.
+
+### UI and playback
+
+- Stabilized UI identities for filmstrips, galleries, sidebar rows, menus, presets, plugin controls, and timeline ranges so refreshes cannot retarget stale clicks.
+- Bounded extreme window geometry and mpv FFI decoding, including defensive cleanup for malformed node payloads.
+
+### Plugins and release safety
+
+- Rejected case-colliding plugin IDs, duplicate official permissions, and unsafe media SDK archive paths.
+- Added release provenance checks, pinned workflow linting, package startup smoke tests, and retry-safe artifact handling.
+
 ## [v0.0.43] — 2026-12-17
 
 **Iris now requires plugin API `0.0.3`.** Third-party plugins and themes built for earlier versions need an update before they can load. Check for compatible versions in **Settings → Plugins**. The bundled WebDAV and Guides plugins are ready to use. Plugin authors can see the [updated plugin guide](https://github.com/Alpenl/iris/blob/v0.0.43/docs/PLUGINS.md).

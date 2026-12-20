@@ -475,7 +475,11 @@ fn cross_origin_referer(value: &str, next: &Url) -> Option<String> {
     {
         return None;
     }
-    let host = parsed.host_str()?;
+    let host = match parsed.host() {
+        Some(url::Host::Ipv6(addr)) => format!("[{addr}]"),
+        Some(_) => parsed.host_str()?.to_owned(),
+        None => return None,
+    };
     Some(match parsed.port() {
         Some(port) => format!("{}://{host}:{port}/", parsed.scheme()),
         None => format!("{}://{host}/", parsed.scheme()),
@@ -570,6 +574,10 @@ mod tests {
         assert_eq!(
             cross_origin_referer("http://site.example/path?a=1", &http_cdn).as_deref(),
             Some("http://site.example/")
+        );
+        assert_eq!(
+            cross_origin_referer("https://[2001:db8::1]/private", &https_cdn).as_deref(),
+            Some("https://[2001:db8::1]/")
         );
     }
 

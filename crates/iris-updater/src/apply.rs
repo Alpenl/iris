@@ -17,13 +17,14 @@ use serde::{Deserialize, Serialize};
 use super::delta::{
     DeltaReconstructExpectation, check_no_file_or_symlink_ancestors,
     compute_dir_canonical_tree_sha256, ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode,
-    reconstruct_from_delta_zip, sanitize_delete_rel_path, validate_symlink_chains,
+    reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
 };
 use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
 use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_SYMLINK_TARGET_BYTES,
     MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, StageError,
-    StagedUpdate, TargetAssetKind, UpdaterErrorKind, parse_semver, probe_dir_writable,
+    StagedUpdate, TargetAssetKind, UpdaterErrorKind, create_new_regular_file,
+    create_truncated_regular_file, open_regular_nofollow, parse_semver, probe_dir_writable,
     validate_relative_symlink_target, validate_relative_zip_path,
 };
 
@@ -815,6 +816,16 @@ pub(super) fn download_and_stage_update(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
+    // `ReleaseUpdateInfo` is also accepted by the public `start_download` API and may
+    // originate from a cached UI event rather than the manifest parser.  Keep the
+    // staging directory below `updates_root` even for that entry point by requiring
+    // the same canonical stable version format used by manifest discovery.
+    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
+        return Err(StageError::InvalidArchive(
+            "update release version is not canonical semver".into(),
+        )
+        .into());
+    }
     let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
         StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
     })?;
@@ -862,6 +873,9 @@ pub(super) fn download_and_stage_update(
     }
     iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
         .context("failed to rename verified update package")?;
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
 
     let (payload_rel, payload_sha256) = match asset.kind {
         TargetAssetKind::WindowsSetupExe => {
@@ -871,14 +885,14 @@ pub(super) fn download_and_stage_update(
         TargetAssetKind::MacAppZip => {
             let extract_dir = stage_dir.join("extracted");
             fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
-            stage_macos_zip(&archive_path, &extract_dir)?;
+            stage_macos_zip(&archive_path, &extract_dir, cancel)?;
             let _ = fs::remove_file(&archive_path);
             ("extracted/Iris.app".to_owned(), expected_sha.clone())
         }
         TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
             let extract_dir = stage_dir.join("extracted");
             fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
-            let rel = stage_windows_portable_zip(&archive_path, &extract_dir)?;
+            let rel = stage_windows_portable_zip(&archive_path, &extract_dir, cancel)?;
             let _ = fs::remove_file(&archive_path);
             let tree_sha = compute_dir_canonical_tree_sha256(&stage_dir.join(&rel))?;
             (rel, tree_sha)
@@ -923,6 +937,12 @@ pub(super) fn download_and_stage_delta_update(
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
+    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
+        return Err(StageError::InvalidArchive(
+            "update release version is not canonical semver".into(),
+        )
+        .into());
+    }
     let expected_delta_sha = normalize_sha256_hex(&delta.sha256).ok_or_else(|| {
         StageError::InvalidArchive("delta update missing valid SHA-256 digest".into())
     })?;
@@ -1001,10 +1021,13 @@ pub(super) fn download_and_stage_delta_update(
     }
     iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
         .context("failed to rename verified delta update package")?;
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
 
     let extract_dir = stage_dir.join("extracted");
     fs::create_dir_all(&extract_dir).context("failed to create delta extraction directory")?;
-    let deleted_rel_paths = reconstruct_from_delta_zip(
+    let deleted_rel_paths = reconstruct_from_delta_zip_with_cancel(
         &archive_path,
         base_dir,
         &extract_dir,
@@ -1015,6 +1038,7 @@ pub(super) fn download_and_stage_delta_update(
             root_dir,
             target_tree_sha256: &expected_tree_sha,
         },
+        cancel,
     )?;
     let _ = fs::remove_file(&archive_path);
 
@@ -1124,7 +1148,8 @@ fn stream_download_verified(
         return Err(StageError::ArchiveTooLarge.into());
     }
 
-    let mut file = File::create(part_path).context("failed to create temporary update file")?;
+    let mut file =
+        create_new_regular_file(part_path).context("failed to create temporary update file")?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut downloaded = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
@@ -1160,6 +1185,9 @@ fn stream_download_verified(
     file.sync_data()
         .context("failed to flush update package to disk")?;
     drop(file);
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
 
     if let Some(expected_len) = declared_asset_size
         && downloaded != expected_len
@@ -1183,7 +1211,7 @@ fn stream_download_verified(
 }
 
 fn verify_pe_executable_magic(path: &Path) -> Result<()> {
-    let mut f = File::open(path).context("failed to open Windows installer")?;
+    let mut f = open_regular_nofollow(path).context("failed to open Windows installer")?;
     let mut magic = [0u8; 2];
     f.read_exact(&mut magic)
         .context("failed to read Windows executable header")?;
@@ -1197,7 +1225,7 @@ fn verify_pe_executable_magic(path: &Path) -> Result<()> {
 }
 
 fn verify_macho_magic(path: &Path) -> Result<()> {
-    let mut f = File::open(path).context("failed to open macOS executable")?;
+    let mut f = open_regular_nofollow(path).context("failed to open macOS executable")?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)
         .context("failed to read macOS Mach-O header")?;
@@ -1219,7 +1247,7 @@ fn verify_macho_magic(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn preflight_zip_entries(archive_path: &Path, require_mac_app_root: bool) -> Result<()> {
-    let file = File::open(archive_path).context("failed to open update archive")?;
+    let file = open_regular_nofollow(archive_path).context("failed to open update archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("invalid ZIP update archive: {e}")))?;
     preflight_zip_archive(&mut zip, require_mac_app_root)?;
@@ -1338,8 +1366,8 @@ fn preflight_zip_archive(
     Ok(symlinks_ordered)
 }
 
-fn stage_macos_zip(archive_path: &Path, extract_dir: &Path) -> Result<()> {
-    extract_zip_pure_rust_with_root(archive_path, extract_dir, true)?;
+fn stage_macos_zip(archive_path: &Path, extract_dir: &Path, cancel: &CancelToken) -> Result<()> {
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, true, cancel)?;
     let app_bundle = extract_dir.join("Iris.app");
     prepare_staged_macos_bundle(&app_bundle)
 }
@@ -1360,9 +1388,12 @@ fn prepare_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
 fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     ensure_no_symlink_ancestors(app_bundle, Path::new("Contents/MacOS/iris"))?;
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
-    if !macos_bin.is_file() {
+    let macos_meta = fs::symlink_metadata(&macos_bin).map_err(|_| {
+        StageError::InvalidArchive("update archive is missing Iris.app/Contents/MacOS/iris".into())
+    })?;
+    if !macos_meta.file_type().is_file() {
         return Err(StageError::InvalidArchive(
-            "update archive is missing Iris.app/Contents/MacOS/iris".into(),
+            "updated macOS executable must be a regular file".into(),
         )
         .into());
     }
@@ -1405,7 +1436,7 @@ fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
 }
 
 fn verify_file_sha256_bounded(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<()> {
-    let mut file = File::open(path).context("failed to open staged update file")?;
+    let mut file = open_regular_nofollow(path).context("failed to open staged update file")?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1573,10 +1604,14 @@ impl StagedUpdate {
     }
 }
 
-fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result<String> {
-    extract_zip_pure_rust(archive_path, extract_dir)?;
+fn stage_windows_portable_zip(
+    archive_path: &Path,
+    extract_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<String> {
+    extract_zip_pure_rust_cancel(archive_path, extract_dir, cancel)?;
     let nested_exe = extract_dir.join("Iris").join("iris.exe");
-    if nested_exe.is_file() {
+    if fs::symlink_metadata(&nested_exe).is_ok_and(|meta| meta.file_type().is_file()) {
         verify_pe_executable_magic(&nested_exe)?;
         return Ok("extracted/Iris".to_owned());
     }
@@ -1586,16 +1621,43 @@ fn stage_windows_portable_zip(archive_path: &Path, extract_dir: &Path) -> Result
     .into())
 }
 
+#[cfg(test)]
 pub(super) fn extract_zip_pure_rust(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     extract_zip_pure_rust_with_root(archive_path, extract_dir, false)
 }
 
+#[cfg(test)]
 fn extract_zip_pure_rust_with_root(
     archive_path: &Path,
     extract_dir: &Path,
     require_mac_app_root: bool,
 ) -> Result<()> {
-    let file = File::open(archive_path).context("failed to open ZIP archive")?;
+    extract_zip_pure_rust_with_root_cancel(
+        archive_path,
+        extract_dir,
+        require_mac_app_root,
+        &CancelToken::new(),
+    )
+}
+
+fn extract_zip_pure_rust_cancel(
+    archive_path: &Path,
+    extract_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<()> {
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, false, cancel)
+}
+
+fn extract_zip_pure_rust_with_root_cancel(
+    archive_path: &Path,
+    extract_dir: &Path,
+    require_mac_app_root: bool,
+    cancel: &CancelToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
+    let file = open_regular_nofollow(archive_path).context("failed to open ZIP archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("failed to parse ZIP archive: {e}")))?;
     let symlinks = preflight_zip_archive(&mut zip, require_mac_app_root)?;
@@ -1604,6 +1666,9 @@ fn extract_zip_pure_rust_with_root(
 
     // Pass 1: extract all directories and regular files (deferring symlinks to pass 2).
     for i in 0..zip.len() {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         let mut entry = zip.by_index(i).context("failed to read ZIP entry")?;
         let raw_name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| StageError::InvalidArchive("ZIP entry name is not valid UTF-8".into()))?;
@@ -1621,8 +1686,11 @@ fn extract_zip_pure_rust_with_root(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&dest)?;
+        let mut out = create_new_regular_file(&dest)?;
         loop {
+            if cancel.is_cancelled() {
+                return Err(StageError::Cancelled.into());
+            }
             let n = entry.read(&mut copy_buf)?;
             if n == 0 {
                 break;
@@ -1649,6 +1717,9 @@ fn extract_zip_pure_rust_with_root(
 
     // Pass 2: create validated symlinks after all regular files and directories exist.
     for (rel, target_rel) in symlinks {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         if rel.as_os_str().is_empty() || rel.starts_with("__MACOSX") {
             continue;
         }
@@ -1697,7 +1768,12 @@ fn load_valid_ready_marker(
     {
         return None;
     }
-    let marker_bytes = fs::read(&marker_path).ok()?;
+    let marker_file = open_regular_nofollow(&marker_path).ok()?;
+    let mut marker_bytes = Vec::new();
+    marker_file
+        .take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut marker_bytes)
+        .ok()?;
     let marker: ReadyMarker =
         iris_base::bounded_json::decode(&marker_bytes, MAX_MARKER_BYTES).ok()?;
     if marker.version != version
@@ -1850,7 +1926,7 @@ pub(super) fn macos_swap_command(
 fn set_swap_stdio(cmd: &mut Command, stage_dir: &Path) -> PathBuf {
     let log_path = stage_dir.parent().unwrap_or(stage_dir).join("swap.log");
     cmd.stdin(Stdio::null());
-    match File::create(&log_path).and_then(|file| Ok((file.try_clone()?, file))) {
+    match create_truncated_regular_file(&log_path).and_then(|file| Ok((file.try_clone()?, file))) {
         Ok((stdout, stderr)) => {
             cmd.stdout(stdout).stderr(stderr);
         }
@@ -1966,6 +2042,8 @@ fn spawn_windows_swap_helper(
 #[cfg(test)]
 mod tests {
     use super::WINDOWS_SWAP_PS1;
+    use iris_base::rt::CancelToken;
+    use std::path::Path;
 
     #[test]
     fn windows_portable_swap_script_uses_stage_parent_backup_and_literal_paths() {
@@ -2016,6 +2094,22 @@ mod tests {
         // [CORE-6]: macOS swap script passes -crs to xattr (never follows symlinks).
         assert!(super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -crs "));
         assert!(!super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -cr "));
+    }
+
+    #[test]
+    fn extraction_stops_when_cancelled_after_download() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err = super::extract_zip_pure_rust_cancel(
+            Path::new("missing-update.zip"),
+            Path::new("missing-update-extract"),
+            &cancel,
+        )
+        .expect_err("cancelled extraction must stop before opening the archive");
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::DownloadCancelled
+        );
     }
 
     #[test]
@@ -2281,6 +2375,30 @@ mod tests {
             staged_portable.verify_for_handoff().unwrap_err().0,
             super::UpdaterErrorKind::InvalidArchive
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_file_helpers_reject_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "iris-updater-nofollow-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        let link = dir.join("payload");
+        symlink(&outside, &link).unwrap();
+
+        assert!(super::open_regular_nofollow(&link).is_err());
+        assert!(super::create_new_regular_file(&link).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

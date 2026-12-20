@@ -14,6 +14,21 @@ use crate::fs_util;
 
 const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
 
+fn is_bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn has_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
+}
+
 #[derive(Debug, Default)]
 struct WriteBlockFlag(AtomicBool);
 
@@ -284,7 +299,9 @@ fn parse_mod_flags(mods: Option<&str>, is_macos: bool) -> Option<ModFlags> {
 fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
     if raw.is_empty()
         || (raw.as_bytes().contains(&b'-') && raw != "-")
-        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || is_bidi_format(c))
     {
         return None;
     }
@@ -595,6 +612,9 @@ fn plugin_target(id: &str) -> Option<(&str, &str)> {
 // Unknown overrides survive a round trip, but only bindings that the UI
 // can register may displace a default or participate in reassignment.
 fn override_scope(id: &str) -> Option<u8> {
+    if has_control_or_bidi(id) {
+        return None;
+    }
     if let Some(action) = find_action(id) {
         return Some(action.scope_mask());
     }
@@ -616,7 +636,7 @@ impl PersistedKeymap {
         let mut bindings = BTreeMap::new();
         for (id, spec) in self.overrides {
             let id = id.trim();
-            if id.is_empty() || id.chars().any(char::is_control) {
+            if id.is_empty() || has_control_or_bidi(id) {
                 continue;
             }
             let spec = spec.trim();
@@ -769,7 +789,7 @@ impl Keymap {
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
         let target = target_id.trim();
-        if target.is_empty() || target.chars().any(char::is_control) {
+        if target.is_empty() || has_control_or_bidi(target) {
             return false;
         }
         let clean = if keystroke.trim().is_empty() {
@@ -799,7 +819,7 @@ impl Keymap {
     /// bindings in overlapping scopes. Returns `false` if `keystroke` is invalid, reserved or cannot be saved.
     pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
         let target = target_id.trim();
-        if target.chars().any(char::is_control) || override_scope(target).is_none() {
+        if has_control_or_bidi(target) || override_scope(target).is_none() {
             return false;
         }
         let Some(spec) = canonical_binding(&keystroke) else {
@@ -1050,10 +1070,12 @@ mod tests {
         let image = "Viewport && media == image";
         km.import_json(r#"{
             "scheme":"iris_default",
-            "overrides":{"retired_action":"2","preset:":"2","plugin:broken":"2","plugin::cmd":"2","plugin:demo:":"2"}
+            "overrides":{"retired_action":"2","preset:":"2","plugin:broken":"2","plugin::cmd":"2","plugin:demo:":"2","plugin:demo\u202e:cmd":"2","toggle_loop":"m\u202e"}
         }"#).unwrap();
         let original = km.overrides.clone();
         assert_eq!(original.len(), 5);
+        assert!(!original.keys().any(|id| id.contains('\u{202e}')));
+        assert!(!original.values().any(|spec| spec.contains('\u{202e}')));
         assert!(km.preset_bindings().is_empty() && km.plugin_bindings().is_empty());
         assert_eq!(km.effective_key("rate_photo_2"), "2");
         assert_eq!(km.find_conflict(image, "2", "rate_photo_2"), None);
@@ -1061,6 +1083,9 @@ mod tests {
         assert!(km.force_set_binding("rate_photo_2", image, "2".into()));
         km.reset_binding("rate_photo_2");
         assert_eq!(Keymap::load_from(&file).overrides, original);
+
+        assert!(!km.set_binding("plugin:demo\u{202e}:cmd", "m".into()));
+        assert!(!km.set_binding("plugin:demo:cmd", "m\u{202e}".into()));
 
         for (target, conflict) in [
             ("preset:photo", ConflictTarget::Preset("photo".into())),

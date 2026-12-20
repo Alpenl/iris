@@ -26,6 +26,7 @@ sys.path.insert(0, str(RELEASE_DIR.parent))
 sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
+import community_plugins  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
 _payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
@@ -59,6 +60,10 @@ _webp_spec.loader.exec_module(make_webp_test_media)
 _fetch_sdk_spec = spec_from_file_location("fetch_media_sdk", RELEASE_DIR / "fetch-media-sdk.py")
 fetch_media_sdk = module_from_spec(_fetch_sdk_spec)
 _fetch_sdk_spec.loader.exec_module(fetch_media_sdk)
+
+_build_media_spec = spec_from_file_location("build_media", RELEASE_DIR / "build-media.py")
+build_media = module_from_spec(_build_media_spec)
+_build_media_spec.loader.exec_module(build_media)
 
 
 class OfficialPluginVerificationTests(unittest.TestCase):
@@ -390,6 +395,12 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
         guides_manifest = self.root / "crates/iris-plugin-guides/plugin.json"
         guides_manifest.write_text(json.dumps({
             "id": "iris.guides", "version": "0.0.2", "protocol": 2, "abi": 2,
+            "entry": "plugin.wasm", "permissions": ["ui_overlay", "ui_overlay"],
+        }), encoding="utf-8", newline="\n")
+        with self.assertRaisesRegex(AssertionError, "duplicate permissions"):
+            self.invoke("--output", self.embedded)
+        guides_manifest.write_text(json.dumps({
+            "id": "iris.guides", "version": "0.0.2", "protocol": 2, "abi": 2,
             "entry": "plugin.wasm", "permissions": ["ui_overlay", "net_tcp"],
         }), encoding="utf-8", newline="\n")
         with self.assertRaisesRegex(AssertionError, "expanded permissions"):
@@ -446,6 +457,36 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
         ], package.ROOT, {}))
 
 
+class CommunityPluginTests(unittest.TestCase):
+    def test_real_archive_identity_hash_and_api_are_all_required(self):
+        entry = {"id": "test.theme", "github_spec": "community/theme", "api_version": "0.0.3"}
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("plugin.json", json.dumps({"api_version": "0.0.3"}))
+        raw = data.getvalue()
+        sums = f"{hashlib.sha256(raw).hexdigest()}  test.theme-v1.2.3.irisplugin".encode()
+        report = {"ok": True, "plugin_id": "test.theme", "version": "1.2.3", "api_version": "0.1.0"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(community_plugins, "fetch") as fetch, patch.object(
+            subprocess, "run"
+        ) as run:
+            def check(payload=raw, result=report, **changes):
+                fetch.side_effect = [sums, payload]
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(result))
+                community_plugins.check_entry({**entry, **changes}, Path("iris"), "0.0.43", Path(tmp))
+
+            check()
+            self.assertIn("--check-plugin-archive", run.call_args.args[0])
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                check(payload=raw + b"changed")
+            with self.assertRaisesRegex(ValueError, "API differ"):
+                check(api_version="0.0.2")
+            with self.assertRaisesRegex(ValueError, "newer Iris"):
+                check(min_iris_version="0.0.44")
+            for mismatch in ({"ok": False}, {"plugin_id": "other"}, {"version": "1.2.4"}):
+                with self.assertRaisesRegex(ValueError, "host rejected"):
+                    check(result={**report, **mismatch})
+
+
 class PluginRuntimeTests(unittest.TestCase):
     def current_receipt(self):
         index = json.loads((package.ROOT / "Resources/Plugins/index.json").read_text(encoding="utf-8"))
@@ -465,6 +506,9 @@ class PluginRuntimeTests(unittest.TestCase):
                     self.assertEqual(run.call_args.args[0][0], str(root / ("iris.exe" if windows else "Contents/MacOS/iris")))
                     self.assertTrue(run.call_args.kwargs["check"])
                     self.assertEqual(run.call_args.kwargs["timeout"], 180)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[0].args[0][1:], ["--version"])
+                    self.assertEqual(run.call_args_list[0].kwargs["timeout"], 30)
             run_plugin_v2_ci.verify_runtime_receipt(receipt)
             a, b = receipt["plugins"]
             record = root / "plugin-runtime-check.json"
@@ -2362,6 +2406,121 @@ class LatestManifestScriptTests(unittest.TestCase):
                     version="0.0.7",
                 )
 
+    def test_build_latest_manifest_rejects_path_like_asset_and_delta_names(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_paths", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.7-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+
+            for bad_name in (
+                "Iris-0.0.7-macos-arm64/../../outside.zip",
+                r"Iris-0.0.7-macos-arm64\\outside.zip",
+                "../Iris-0.0.7-macos-arm64.zip",
+                "/tmp/Iris-0.0.7-macos-arm64.zip",
+            ):
+                sums.write_text(f"{digest}  {bad_name}\n", encoding="utf-8")
+                with self.subTest(kind="checksum", bad_name=bad_name), self.assertRaisesRegex(
+                    ValueError, "Unsafe release asset filename"
+                ):
+                    mod.build_latest_manifest(
+                        assets_dir=root,
+                        sums_file=sums,
+                        repo="Alpenl/iris",
+                        version="0.0.7",
+                    )
+
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            delta_base = {
+                "from_version": "0.0.6",
+                "platform": "macos-arm64",
+                "target_kind": "mac_app_zip",
+                "sha256": digest,
+                "size": archive.stat().st_size,
+                "target_tree_sha256": "a" * 64,
+            }
+            for bad_name in (
+                "Iris-0.0.6-to-0.0.7-macos-arm64/../../outside.delta.zip",
+                r"Iris-0.0.6-to-0.0.7-macos-arm64\\outside.delta.zip",
+                "../Iris-0.0.6-to-0.0.7-macos-arm64.delta.zip",
+                "/tmp/Iris-0.0.6-to-0.0.7-macos-arm64.delta.zip",
+            ):
+                item = {**delta_base, "name": bad_name}
+                with self.subTest(kind="delta", bad_name=bad_name), self.assertRaisesRegex(
+                    ValueError, "Invalid or duplicate delta filename"
+                ):
+                    mod.build_latest_manifest(
+                        assets_dir=root,
+                        sums_file=sums,
+                        repo="Alpenl/iris",
+                        version="0.0.7",
+                        deltas=[item],
+                    )
+
+    def test_build_latest_manifest_rejects_mismatched_versions_duplicate_sums_and_bad_repo(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_validation", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.8-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "does not match version"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.7")
+
+            sums.write_text(
+                f"{digest}  Iris-0.0.8-macos-arm64.zip\n"
+                f"{digest}  Iris-0.0.8-macos-arm64.zip\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate SHA256SUMS entry"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
+            sums.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid GitHub repository slug"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris?x=1", "0.0.8")
+
+            sums.write_text(f"{digest}  Iris-0.0.8-macos-arm64?.zip\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsafe release asset filename"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
+    def test_build_latest_manifest_rejects_malformed_checksum_rows(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts/release/build-latest-manifest.py"
+        spec = importlib.util.spec_from_file_location("latest_manifest_checksum_rows", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.8-macos-arm64.zip"
+            archive.write_bytes(b"payload")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = root / "SHA256SUMS.txt"
+            sums.write_text(
+                f"{digest}  {archive.name}\ntruncated-entry\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Malformed SHA256SUMS entry"):
+                mod.build_latest_manifest(root, sums, "Alpenl/iris", "0.0.8")
+
     def test_release_packaging_uses_clean_names_and_omits_redundant_license_tarball(self):
         pkg_src = (RELEASE_DIR / "package.py").read_text(encoding="utf-8")
         self.assertIn('artifact = f"Iris-{args.version}-{manifest[\'target\']}"', pkg_src)
@@ -2379,17 +2538,15 @@ class LatestManifestScriptTests(unittest.TestCase):
             for target in ("macos-arm64", "macos-x86_64", "windows-x86_64")
             for kind in ("", "rust-", "iris-")
         }
-        expected_assets = expected_sources | {
+        expected_binaries = {
             "Iris-${IRIS_VERSION}-macos-arm64.dmg",
             "Iris-${IRIS_VERSION}-macos-arm64.zip",
             "Iris-${IRIS_VERSION}-macos-x86_64.dmg",
             "Iris-${IRIS_VERSION}-macos-x86_64.zip",
             "Iris-${IRIS_VERSION}-windows-x86_64-setup.exe",
             "Iris-${IRIS_VERSION}-windows-x86_64.zip",
-            "latest.json",
-            "latest.json.sig",
         }
-        for array, expected in (("EXPECTED_SOURCES", expected_sources), ("EXPECTED_ASSETS", expected_assets)):
+        for array, expected in (("EXPECTED_SOURCES", expected_sources), ("EXPECTED_BINARIES", expected_binaries)):
             with self.subTest(array=array):
                 match = re.search(rf"\b{array}=\(\s*\n(.*?)^\s*\)", workflow, re.MULTILINE | re.DOTALL)
                 self.assertIsNotNone(match)
@@ -2570,6 +2727,17 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                     version="0.0.18",
                     deltas=[meta],
                 )
+
+    def test_build_delta_rejects_duplicate_or_case_colliding_zip_paths(self):
+        delta_mod = self._load("build-delta.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "Iris-0.0.1-windows-x86_64.zip"
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", b"one")
+                zf.writestr("Iris/IRIS.exe", b"two")
+            with self.assertRaisesRegex(ValueError, "Duplicate or case-colliding ZIP path"):
+                delta_mod._read_zip_tree(archive, "Iris")
 
     def test_check_inno_script_unchanged_normalizes_crlf_and_detects_real_edits(self):
         delta_mod = self._load("build-delta.py")
@@ -3189,6 +3357,64 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "Unexpected symlink"):
             fetch_media_sdk.repack_test_runtime(symlinked, self.root / "out-symlink.tar.gz")
+
+    def test_zip_extract_rejects_unsafe_paths_links_and_collisions(self):
+        def make_zip(path, entries):
+            with zipfile.ZipFile(path, "w") as archive:
+                for kind, name, payload in entries:
+                    if kind == "file":
+                        archive.writestr(name, payload)
+                    elif kind == "symlink":
+                        info = zipfile.ZipInfo(name)
+                        info.create_system = 3
+                        info.external_attr = (0o120777 << 16)
+                        archive.writestr(info, payload)
+                    else:
+                        raise AssertionError(kind)
+
+        unsafe = (
+            "../escape.txt",
+            "root/../escape.txt",
+            "/absolute.txt",
+            "C:/absolute.txt",
+            r"\\server\share\escape.txt",
+            r"..\escape.txt",
+            "root//escape.txt",
+            "root/./escape.txt",
+        )
+        for index, name in enumerate(unsafe):
+            with self.subTest(name=name):
+                archive = self.root / f"unsafe-{index}.zip"
+                make_zip(archive, [("file", name, b"bad")])
+                destination = self.root / f"unsafe-{index}"
+                with self.assertRaisesRegex(RuntimeError, "Unsafe ZIP member path"):
+                    build_media.extract(archive, destination)
+                self.assertFalse((self.root / "escape.txt").exists())
+
+        symlink = self.root / "symlink.zip"
+        make_zip(symlink, [("symlink", "root/link", b"../../outside")])
+        with self.assertRaisesRegex(RuntimeError, "Unexpected symlink"):
+            build_media.extract(symlink, self.root / "symlink-out")
+
+        duplicate = self.root / "duplicate.zip"
+        make_zip(duplicate, [("file", "root/Thing", b"one"), ("file", "root/thing", b"two")])
+        with self.assertRaisesRegex(RuntimeError, "Duplicate ZIP member path"):
+            build_media.extract(duplicate, self.root / "duplicate-out")
+
+        file_parent = self.root / "file-parent.zip"
+        make_zip(file_parent, [("file", "root/bin", b"file"), ("file", "root/bin/tool", b"child")])
+        with self.assertRaisesRegex(RuntimeError, "file parent"):
+            build_media.extract(file_parent, self.root / "file-parent-out")
+
+    def test_zip_extract_preserves_root_stripping_for_valid_archive(self):
+        archive = self.root / "valid.zip"
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("toolchain/bin/compiler.exe", b"compiler")
+            zip_file.writestr("toolchain/include/", b"")
+        destination = self.root / "valid-out"
+        build_media.extract(archive, destination)
+        self.assertEqual((destination / "bin/compiler.exe").read_bytes(), b"compiler")
+        self.assertTrue((destination / "include").is_dir())
 
     def test_media_sdk_release_workflow_and_lock_contracts(self):
         root = Path(__file__).resolve().parents[1]
@@ -3950,6 +4176,14 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         check_wf = (root / ".github/workflows/check.yml").read_text(encoding="utf-8")
         policy_wf = (root / ".github/workflows/release-policy.yml").read_text(encoding="utf-8")
 
+        self.assertIn("Validate GitHub Actions workflows with pinned actionlint", policy_wf)
+        self.assertIn("actionlint_1.7.12_linux_amd64.tar.gz", policy_wf)
+        self.assertIn(
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+            policy_wf,
+        )
+        self.assertIn('"$RUNNER_TEMP/actionlint" -color=false -shellcheck=', policy_wf)
+
         def job_block(text: str, name: str) -> str:
             match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
             self.assertIsNotNone(match, f"Missing job {name}")
@@ -4026,6 +4260,48 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertIn("iris-inno-setup-6-", package_wf)
         self.assertIn("compression-level: 0", package_wf)
 
+        # GitHub artifact v4 rejects a second upload with the same name during a
+        # workflow rerun unless the upload explicitly replaces the prior run's
+        # artifact. Keep the stable names used by downstream jobs while making
+        # every retryable upload idempotent.
+        def assert_upload_overwrite(wf_name: str, text: str, artifact_name: str):
+            lines = text.splitlines()
+            upload_indices = []
+            for idx, line in enumerate(lines):
+                if line.strip() != f"name: {artifact_name}":
+                    continue
+                start = max(0, idx - 4)
+                prior_upload = [
+                    candidate
+                    for candidate in range(start, idx)
+                    if "actions/upload-artifact@" in lines[candidate]
+                ]
+                if prior_upload:
+                    upload_indices.append((prior_upload[-1], idx))
+            self.assertTrue(upload_indices, f"{wf_name} is missing artifact upload {artifact_name!r}")
+            upload_start, name_idx = upload_indices[-1]
+            block = "\n".join(lines[upload_start:name_idx + 12])
+            self.assertRegex(
+                block,
+                r"(?m)^\s+overwrite: true\s*$",
+                msg=f"{wf_name} artifact {artifact_name!r} must overwrite on rerun",
+            )
+
+        for wf_name, wf_text, artifact_name in (
+            ("release-build.yml", workflow, "verified-official-plugins"),
+            ("release-build.yml", workflow, "verified-rust-source"),
+            ("release-compile.yml", compile_wf, "iris-unsigned-${{ inputs.target }}"),
+            ("release-package.yml", package_wf, "Iris-${{ inputs.version }}-${{ inputs.target }}-${{ inputs.mode }}"),
+            ("release-package.yml", package_wf, "notary-diagnostics-${{ inputs.target }}"),
+            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}"),
+            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-failure-${{ inputs.target }}"),
+            ("media-sdk-release.yml", (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8"), "media-sdk-prebuilt-lock-${{ needs.resolve.outputs.tag }}"),
+            ("official-plugins-build.yml", (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8"), "official-plugins-linux-amd64"),
+            ("check.yml", check_wf, "verified-official-plugins"),
+            ("check.yml", check_wf, "v2-wasm-fixtures"),
+        ):
+            assert_upload_overwrite(wf_name, wf_text, artifact_name)
+
         # Per-target media & package jobs keep native macos-15-intel, break cross-platform barriers, require official-plugins before signing, and scope signing secrets by OS.
         self.assertIn("runner: macos-15-intel", job_block(workflow, "media-macos-x86_64"))
         win_pkg = job_block(workflow, "package-windows-x86_64")
@@ -4055,6 +4331,27 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         publish_job = job_block(workflow, "publish")
         self.assertIn("name: verified-rust-source", publish_job)
         self.assertIn("SHARED_RUST_SOURCE=", publish_job)
+        self.assertIn(
+            "permissions:\n      contents: write\n      id-token: write\n      attestations: write",
+            publish_job,
+        )
+        ordered_steps = [
+            "verify_upgrade.py verify",
+            "publish_release.py subjects",
+            "uses: actions/attest@",
+            "gh attestation verify",
+            "check-release-gate.py tag",
+            "publish_release.py publish",
+        ]
+        positions = [publish_job.index(step) for step in ordered_steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("subject-checksums: ${{ runner.temp }}/release-subjects.txt", publish_job)
+        self.assertIn("BUNDLE: ${{ steps.release-provenance.outputs.bundle-path }}", publish_job)
+        self.assertIn('--bundle "$BUNDLE"', publish_job)
+        self.assertIn('--source-digest "$RELEASE_SHA"', publish_job)
+        self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml"', publish_job)
+        self.assertIn('--verified-provenance "$RUNNER_TEMP/verified-provenance.json"', publish_job)
+        self.assertNotIn("artifact-metadata: write", publish_job)
 
         # check.yml retains macos-15-intel (fast PR skip on ubuntu-24.04; slim native Intel runtime on main/release),
         # caches relocated LGPL prebuilt libmpv with Homebrew fallback, computes external-deps hashes, and hardens cargo-deny install.
@@ -4096,6 +4393,10 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         win_job = job_block(check_wf, "windows")
         self.assertNotIn("--component rustfmt", win_job)
         self.assertIn("IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD: ${{ needs.changes.outputs.official_plugins_changed != 'true' && '1' || '0' }}", win_job)
+        # PR checks may be superseded, while each main push must finish so a
+        # release can consume a complete trusted Checks run.
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", check_wf)
+        self.assertNotIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}", check_wf)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", policy_wf)
         self.assertNotIn("iris-cargo-v3-", check_wf)
         self.assertNotIn("iris-cargo-v2-", check_wf)

@@ -448,19 +448,32 @@ impl WindowShell {
             return;
         };
         let ticket_scan = ticket.clone();
+        let refresh_generation = ticket.generation;
         let task = cx
             .background_executor()
             .spawn(async move { ticket_scan.run_scan() });
+        self.catalog_ui.directory_refresh_gen = Some(refresh_generation);
         self.catalog_ui.directory_refresh = Some(cx.spawn(async move |this, cx| {
             let scan = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !this
-                    .app
-                    .finish_local_directory_refresh(&ticket, scan, load_generation)
-                {
+                let accepted =
+                    this.app
+                        .finish_local_directory_refresh(&ticket, scan, load_generation);
+                // Only the request that installed the current UI handle may clear
+                // it. Older completions can arrive after a newer refresh starts.
+                if this.catalog_ui.directory_refresh_gen != Some(refresh_generation) {
                     return;
                 }
                 this.catalog_ui.directory_refresh = None;
+                this.catalog_ui.directory_refresh_gen = None;
+                if !accepted {
+                    return;
+                }
+                // A directory refresh can replace a file at the same path.
+                // Path-only thumbnail caches must not keep presenting pixels
+                // decoded from the previous file contents.
+                this.catalog_ui.thumbs.clear();
+                this.video_preview.clear_caches();
                 this.scroll_directory_to_current();
                 this.ensure_filmstrip_thumbnails(cx);
                 this.notify_ui(cx);

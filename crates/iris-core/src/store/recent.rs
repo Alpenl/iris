@@ -53,7 +53,12 @@ pub(super) fn sanitize_recent_title(raw: &str) -> Option<String> {
 fn is_bidi_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -83,6 +88,9 @@ pub(super) fn read_recent(
         };
         let key = uri.to_uri_string();
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
+            return RowStatus::Corrupt;
+        }
+        if super::media_uri_has_forbidden_char(&uri) {
             return RowStatus::Corrupt;
         }
         if !uri.may_share_identity() {
@@ -382,7 +390,10 @@ impl Store {
     }
 
     pub fn push_recent_with_title(&mut self, uri: &MediaUri, title: Option<&str>) {
-        if uri.may_share_identity() && uri.to_uri_string().len() <= MAX_RECORD_KEY {
+        if uri.may_share_identity()
+            && !super::media_uri_has_forbidden_char(uri)
+            && uri.to_uri_string().len() <= MAX_RECORD_KEY
+        {
             self.recent_removals.remove(uri);
             let clean = title.and_then(sanitize_recent_title);
             promote_recent(

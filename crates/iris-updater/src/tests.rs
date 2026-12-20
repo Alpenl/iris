@@ -12,8 +12,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use zip::write::SimpleFileOptions;
 
 use super::apply::{
-    InstallTargetKind, cleanup_stale_updates, extract_zip_pure_rust, find_enclosing_mac_app_bundle,
-    inspect_exe_install_target, preflight_zip_entries,
+    InstallTargetKind, cleanup_stale_updates, download_and_stage_update, extract_zip_pure_rust,
+    find_enclosing_mac_app_bundle, inspect_exe_install_target, preflight_zip_entries,
 };
 use super::manifest::{
     LatestManifestAsset, LatestManifestDoc, PlatformTarget, parse_trusted_update_url,
@@ -501,6 +501,11 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         ("/latest.json.sig".into(), sign_manifest(&key, &good_json)),
         ("/latest.json".into(), good_json.clone()),
         (
+            "/query.json.sig?channel=stable".into(),
+            sign_manifest(&key, &good_json),
+        ),
+        ("/query.json?channel=stable".into(), good_json.clone()),
+        (
             "/wrong-key.json.sig".into(),
             sign_manifest(&wrong_key, &good_json),
         ),
@@ -600,6 +605,16 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     };
     assert_eq!(info.version, "0.0.5");
     assert!(staged.payload_path.join("Contents/MacOS/iris").is_file());
+
+    // A cache/query suffix belongs to the URL, not the path. Signature lookup must
+    // append `.sig` before the query string so signed updates remain installable.
+    let UpdaterState::ReadyToRestart { info, .. } = run(UpdaterConfig {
+        latest_json_url: format!("{base}/query.json?channel=stable#ignored"),
+        ..config("latest.json", "query")
+    }) else {
+        panic!("signed manifest with query parameters must stage the update");
+    };
+    assert_eq!(info.version, "0.0.5");
 
     // 2. A signature from an untrusted key, a missing manifest (GitHub API fallback) and a
     //    build without keys all announce the release but never download it.
@@ -2857,4 +2872,38 @@ fn non_would_block_spawn_failure_emits_tagged_error_while_would_block_is_silent(
         } if job_id == failed_job && message.contains("os thread exhaustion")
     ));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn direct_download_rejects_noncanonical_release_versions_before_staging() {
+    let dir = TestDir::new("updater-version-path");
+    let updates_root = dir.join("updates");
+    let info = super::ReleaseUpdateInfo {
+        version: "1/../../outside".into(),
+        tag: "v0.0.5".into(),
+        html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.5".into(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    };
+    let asset = super::ReleaseAssetSpec {
+        name: "Iris-0.0.5-macos-arm64.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.zip".into(),
+        sha256: "a".repeat(64),
+        size: Some(1),
+        kind: TargetAssetKind::MacAppZip,
+    };
+    let err = download_and_stage_update(
+        &updates_root,
+        &info,
+        &asset,
+        true,
+        &iris_base::rt::CancelToken::new(),
+        &mut |_, _| {},
+    )
+    .expect_err("noncanonical release version must be rejected before filesystem staging");
+    assert!(err.to_string().contains("canonical semver"));
+    assert!(!dir.join("outside").exists());
+    assert!(!updates_root.exists());
 }

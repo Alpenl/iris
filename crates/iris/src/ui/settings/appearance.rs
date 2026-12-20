@@ -155,6 +155,10 @@ fn is_active_theme(theme_id: &str, th: &BuiltinThemeInfo) -> bool {
     builtin_theme_id(theme_id).unwrap_or("graphite") == th.id
 }
 
+fn plugin_theme_chip_id(plugin_id: &str) -> String {
+    format!("plugin-theme-chip:{plugin_id}")
+}
+
 fn theme_section(
     model: &Entity<WindowShell>,
     theme_id: &str,
@@ -216,22 +220,23 @@ fn theme_section(
         )
         .child(vstack(6.).w_full().children(theme_rows))
         .when(!plugin_themes.is_empty(), |d| {
-            let chips = plugin_themes.into_iter().enumerate().map(|(pi, opt)| {
+            let chips = plugin_themes.into_iter().map(|opt| {
                 let active =
                     active_plugin_id.is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.plugin_id));
                 let target_id = opt.theme_id;
                 let toast_name = opt.display_name.clone();
-                chip_button(("plugin-theme-chip", pi), opt.display_name, active, t).on_click(
-                    model_listener(model, move |this, _, w, cx| {
-                        if this.select_theme_id(&target_id, Some(w), cx) {
-                            let cur = this.ui_locale();
-                            this.show_toast(
-                                s_str::plugin_theme_switched_toast(cur, &toast_name),
-                                cx,
-                            );
-                        }
-                    }),
+                chip_button(
+                    plugin_theme_chip_id(&opt.plugin_id),
+                    opt.display_name,
+                    active,
+                    t,
                 )
+                .on_click(model_listener(model, move |this, _, w, cx| {
+                    if this.select_theme_id(&target_id, Some(w), cx) {
+                        let cur = this.ui_locale();
+                        this.show_toast(s_str::plugin_theme_switched_toast(cur, &toast_name), cx);
+                    }
+                }))
             });
             d.child(
                 vstack(4.)
@@ -700,7 +705,7 @@ pub(super) fn settings_appearance(
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILTIN_THEMES, is_active_theme};
+    use super::{BUILTIN_THEMES, is_active_theme, plugin_theme_chip_id};
 
     #[test]
     fn exactly_the_rendered_theme_card_is_marked_active() {
@@ -716,5 +721,17 @@ mod tests {
         }
         assert_eq!(active("unknown-theme"), ["graphite"]);
         assert!(active("plugin:demo.theme").is_empty());
+    }
+
+    #[test]
+    fn plugin_theme_chip_ids_follow_plugin_identity() {
+        assert_eq!(
+            plugin_theme_chip_id("vendor.dark-room"),
+            "plugin-theme-chip:vendor.dark-room"
+        );
+        assert_ne!(
+            plugin_theme_chip_id("vendor.dark-room"),
+            plugin_theme_chip_id("vendor.daylight")
+        );
     }
 }

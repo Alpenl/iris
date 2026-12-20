@@ -321,3 +321,56 @@ fn operation_cancel_preserves_slots_and_discards_undelivered_handles() {
     assert_eq!(bridge.close(operation), Err(ErrorCode::StaleHandle));
     shared.stop();
 }
+
+#[test]
+fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
+    struct Noop;
+    impl Executor for Noop {
+        fn prepare(
+            &self,
+            _: Task,
+            _: &BTreeMap<u64, Arc<Blob>>,
+            _: TaskContext,
+        ) -> Result<Operation, ErrorCode> {
+            Ok(Operation::blocking(|| {
+                Ok(IoOutcome::new(serde_json::json!({"ok": true}), None))
+            }))
+        }
+        fn close(&self, _: u64) -> Result<(), ErrorCode> {
+            Err(ErrorCode::StaleHandle)
+        }
+        fn stop(&self) {}
+    }
+
+    let shared = Arc::new(
+        Mailbox::new(
+            "cancelled-submit".into(),
+            Role::Control,
+            Generation::default(),
+            BTreeSet::new(),
+            Ledger::default(),
+            Arc::new(Noop),
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let request_cancel = HttpCancel::default();
+    request_cancel.cancel();
+    let mut bridge = Bridge {
+        shared: shared.clone(),
+        io: IoPool::new().unwrap(),
+        generation: Generation::default(),
+        read: None,
+        window: None,
+        request_cancel: Some(request_cancel),
+    };
+
+    assert_eq!(
+        bridge.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
+        Err(ErrorCode::Cancelled)
+    );
+    assert_eq!(shared.outstanding.load(Ordering::Acquire), 0);
+    assert!(shared.operations.lock().unwrap().is_empty());
+    assert_eq!(shared.ledger.used(None, Resource::Task), 0);
+    shared.stop();
+}

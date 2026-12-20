@@ -15,7 +15,7 @@ use iris_core::fs_util;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     net::{IpAddr, ToSocketAddrs},
     path::PathBuf,
     sync::mpsc,
@@ -88,21 +88,20 @@ impl OriginStore {
         })
     }
     fn read(&self) -> Result<Record, ErrorCode> {
-        let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(&self.path)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Record {
-                    schema: 1,
-                    installation: self.owner.clone(),
-                    entries: BTreeMap::new(),
-                });
-            }
-            Err(_) => return Err(ErrorCode::IoError),
+        let Some(bytes) =
+            fs_util::read_regular_file_bounded(&self.path, MAX_RECORD).map_err(|err| match err
+                .kind()
+            {
+                ErrorKind::InvalidData => ErrorCode::QuotaExceeded,
+                _ => ErrorCode::IoError,
+            })?
+        else {
+            return Ok(Record {
+                schema: 1,
+                installation: self.owner.clone(),
+                entries: BTreeMap::new(),
+            });
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_RECORD as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ErrorCode::IoError)?;
         let record: Record = bounded_json::decode(&bytes, MAX_RECORD).map_err(json_error)?;
         if record.schema != 1
             || record.installation != self.owner

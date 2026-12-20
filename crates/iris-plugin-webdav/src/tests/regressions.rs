@@ -2,6 +2,98 @@ use super::*;
 use iris_plugin_sdk::api::{SourceManageAction, is_valid_id};
 
 #[test]
+fn propfind_closes_response_handle_on_url_and_read_errors() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+
+    plugin.event(scoped(1, browse(210)), &mut host).unwrap();
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let commands = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    http,
+                    json!({
+                        "ok": {
+                            "state": "response",
+                            "stream_handle": "2101",
+                            "status": 207,
+                            "url": "https://evil.example/dav/",
+                            "headers": [],
+                            "written": null
+                        }
+                    }),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [HostCommand::SourceError { .. }]
+    ));
+    assert!(host.closed.contains(&Id(2101)));
+
+    plugin.event(scoped(1, browse(211)), &mut host).unwrap();
+    let http = authorize(&mut plugin, &mut host, 1, "https://nas.example");
+    let (read_op, task) = {
+        let commands = plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        http,
+                        json!({
+                            "ok": {
+                                "state": "response",
+                                "stream_handle": "2102",
+                                "status": 207,
+                                "url": "https://nas.example/dav/",
+                                "headers": [],
+                                "written": null
+                            }
+                        }),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        let (read_op, task) = host.pop();
+        assert!(commands.is_empty());
+        (read_op, task)
+    };
+    assert!(matches!(
+        task,
+        Task::HttpRead {
+            handle: Id(2102),
+            ..
+        }
+    ));
+    let commands = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    read_op,
+                    json!({
+                        "error": {
+                            "code": iris_plugin_sdk::api::v2::ErrorCode::IoError as i32,
+                            "message": "read failed"
+                        }
+                    }),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [HostCommand::SourceError { .. }]
+    ));
+    assert!(host.closed.contains(&Id(2102)));
+}
+
+#[test]
 fn browse_pages_echo_implicit_explicit_and_normalized_folder_identities() {
     for folder in [None, Some("/"), Some("/folder/")] {
         let (mut plugin, mut host) = fixture("https://nas.example/dav/");
@@ -631,8 +723,14 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
         "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{deep_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
     );
     let deep_listing = parse_listing(&deep_xml, &deep_url, &deep_path).unwrap();
-    let deep_cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(deep_listing), Id(10), None).unwrap();
+    let deep_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(deep_listing),
+        Id(10),
+        None,
+        None,
+    )
+    .unwrap();
     let deep_cmds = deep_cache.first_page(Id(10), Some(&deep_path)).unwrap();
     let [HostCommand::ProvideSourcePage { page, .. }] = deep_cmds.as_slice() else {
         panic!("expected ProvideSourcePage");
@@ -654,8 +752,14 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
         "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav{wide_path}/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>"
     );
     let wide_listing = parse_listing(&wide_xml, &wide_url, &wide_path).unwrap();
-    let wide_cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(wide_listing), Id(11), None).unwrap();
+    let wide_cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(wide_listing),
+        Id(11),
+        None,
+        None,
+    )
+    .unwrap();
     let wide_cmds = wide_cache.first_page(Id(11), Some(&wide_path)).unwrap();
     let [
         HostCommand::ProvideSourcePage {

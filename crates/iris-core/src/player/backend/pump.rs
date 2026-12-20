@@ -87,6 +87,7 @@ impl Drop for DispatchTimer {
 
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
+const EVENT_WAIT_TIMEOUT_SECS: f64 = 0.1;
 
 pub(super) mod prop {
     pub const TIME_POS: u64 = 1;
@@ -288,6 +289,7 @@ impl EventPump {
             }
             mpv.wakeup();
             let _ = thread.join();
+            self.recovery.on_shutdown();
         }
     }
 }
@@ -334,14 +336,14 @@ pub(in crate::player) fn spawn_event_pump(
         let mut pending_hooks: VecDeque<PendingLoadHook> = VecDeque::new();
         let mut last_decode_burst: Option<Instant> = None;
         let mut suppressed_decode_errors: u32 = 0;
-        while !stopped.is_cancelled() {
+        while !stopped.is_cancelled() && !shutting_down.is_cancelled() {
             drain_ready_load_hooks(
                 &mpv,
                 &mut pending_hooks,
                 &mut hls,
                 shutting_down.is_cancelled(),
             );
-            let Some(raw) = mpv.wait_event(-1.0) else {
+            let Some(raw) = mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
                 continue;
             };
             let _dispatch_timer = DispatchTimer::new(&raw);
@@ -781,6 +783,30 @@ mod timing_tests {
         assert!(bounded.len() <= crate::player::MAX_SUB_TEXT_BYTES);
         assert_eq!(bounded.len(), (crate::player::MAX_SUB_TEXT_BYTES / 3) * 3);
         assert!(bounded.chars().all(|c| c == '字'));
+    }
+
+    #[test]
+    fn sub_text_property_rejects_terminal_controls_and_bidi_overrides() {
+        for unsafe_text in ["safe\u{1b}[31m", "safe\u{202e}cue", "safe\0cue"] {
+            assert_eq!(
+                SessionEvent::from_backend(Event::PropertyChange {
+                    id: prop::SUB_TEXT,
+                    name: "sub-text".into(),
+                    value: Value::Str(unsafe_text.into()),
+                }),
+                Some(SessionEvent::SubTextChanged(None))
+            );
+        }
+        assert_eq!(
+            SessionEvent::from_backend(Event::PropertyChange {
+                id: prop::SUB_TEXT,
+                name: "sub-text".into(),
+                value: Value::Str("first\nsecond\tline".into()),
+            }),
+            Some(SessionEvent::SubTextChanged(Some(
+                "first\nsecond\tline".into()
+            )))
+        );
     }
 }
 

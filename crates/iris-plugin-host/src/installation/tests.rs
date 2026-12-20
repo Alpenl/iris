@@ -51,6 +51,28 @@ fn bundled_digest(bytes: &[u8]) -> [u8; 32] {
     hash.finish().as_ref().try_into().unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn read_candidate_rejects_symlinked_archives() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "iris-read-candidate-{}",
+        random_identity().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("target.irisplugin");
+    let alias = root.join("alias.irisplugin");
+    std::fs::write(&target, archive("")).unwrap();
+    symlink(&target, &alias).unwrap();
+
+    assert_eq!(
+        Installer::read_candidate(&alias),
+        Err(ErrorCode::Unsupported)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn bundled_names_require_the_host_index_at_install_and_reload() {
     let root = std::env::temp_dir().join(format!("iris-v2-bundle-{}", random_identity().unwrap()));
@@ -356,6 +378,40 @@ fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_obje
         !v2_obj.exists(),
         "previous object must be pruned once update is Confirmed"
     );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn retrying_pending_candidate_preserves_rollback_until_first_use() {
+    let root = std::env::temp_dir().join(format!(
+        "iris-v2-pending-retry-{}",
+        random_identity().unwrap()
+    ));
+    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let v1_bytes = archive(r#", "description":"v1""#);
+    let v1 = installer.install(&v1_bytes, approval(&v1_bytes)).unwrap();
+    let v1_obj = root.join("objects").join(&v1.object);
+
+    let v2_bytes = archive(r#", "description":"v2""#);
+    let mut first_update = approval(&v2_bytes);
+    first_update.previous = Some((v1.installation_id.clone(), v1.digest));
+    let pending = installer.install(&v2_bytes, first_update).unwrap();
+    assert_eq!(pending.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(
+        v1_obj.exists(),
+        "rollback object must survive pending update"
+    );
+
+    let mut retry = approval(&v2_bytes);
+    retry.previous = Some((pending.installation_id.clone(), pending.digest));
+    let retried = installer.install(&v2_bytes, retry).unwrap();
+    assert_eq!(retried, pending);
+    assert!(v1_obj.exists());
+    let restored = installer.rollback_failed_update(&retried).unwrap().unwrap();
+    assert_eq!(restored, v1);
+    assert!(v1_obj.exists());
+    assert!(!root.join("objects").join(&retried.object).exists());
 
     std::fs::remove_dir_all(root).unwrap();
 }

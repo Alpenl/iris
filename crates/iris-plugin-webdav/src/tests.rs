@@ -580,12 +580,25 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
     // `SourceResolve`, which resolves individual media entries + sibling playlists).
     let folder_xml = "<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/Season1/</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/dav/ep1.mp4</d:href><d:prop/></d:response></d:multistatus>";
     let folder_listing = parse_listing(folder_xml, &url, "/").unwrap();
-    let cache =
-        browse::Cache::new(conn.clone(), std::rc::Rc::new(folder_listing), Id(1), None).unwrap();
+    let cache = browse::Cache::new(
+        conn.clone(),
+        std::rc::Rc::new(folder_listing),
+        Id(1),
+        None,
+        None,
+    )
+    .unwrap();
     let page_cmds = cache.first_page(Id(1), None).unwrap();
     let [HostCommand::ProvideSourcePage { page, .. }] = page_cmds.as_slice() else {
         panic!("expected ProvideSourcePage");
     };
+    assert_eq!(
+        cache
+            .page(Id(1), "nas", Some("/"), None, "1:1")
+            .unwrap_err(),
+        ErrorCode::StaleHandle,
+        "root cursor from None must not cross into Some(\"/\") browse identity"
+    );
     assert_eq!(page.entries.len(), 2);
     assert!(!page.entries[0].playable_folder);
     assert!(!page.entries[1].playable_folder);
@@ -600,6 +613,7 @@ fn xml_and_modal_reject_scope_escape_and_dtd() {
         std::rc::Rc::new(sub_folder_listing),
         Id(2),
         None,
+        Some("/Movies/4K".into()),
     )
     .unwrap();
     let sub_cmds = sub_cache.first_page(Id(2), Some("/Movies/4K")).unwrap();
@@ -1333,18 +1347,23 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         }
         let (http_op, task) = host.pop();
         assert!(matches!(task, Task::HttpStart { .. }));
-        plugin
+        let commands = plugin
             .event(
                 scoped(
                     1,
                     done(
                         http_op,
-                        json!({"ok":{"state":"response","stream_handle":"900","status":status,"url":url,"headers":headers,"written":null}}),
+                        json!({"ok":{"state":"response","stream_handle":(900 + req).to_string(),"status":status,"url":url,"headers":headers,"written":null}}),
                     ),
                 ),
                 host,
             )
-            .unwrap()
+            .unwrap();
+        assert!(
+            host.closed.contains(&Id(900 + req)),
+            "HTTP response handle must close on status {status}"
+        );
+        commands
     };
 
     // Basic auth 401 -> SourceErrorKind::Auth + focus_field = Some("password").

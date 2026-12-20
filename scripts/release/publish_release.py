@@ -294,9 +294,17 @@ class Release:
                 return found, newest
         raise ReleaseError("Release list truncated")
 
-    def publish(self, directory, notes, sums):
+    def publish(self, directory, notes, sums, verified_provenance):
         require(self.key[:2] == (0, 0), "Only 0.0.x releases are authorized")
         staged = self.stage(directory, notes, sums)
+        # gh has verified this run's bundle against latest.json and the workflow identity.
+        # Bind every upload, including source archives and the signature, to that statement.
+        require(isinstance(verified_provenance, list) and len(verified_provenance) == 1,
+                "Expected one verified provenance statement")
+        subjects = verified_provenance[0]["verificationResult"]["statement"]["subject"]
+        require(isinstance(subjects, list) and len(subjects) == len(staged) and
+                {item["name"]: item["digest"]["sha256"] for item in subjects} ==
+                {name: sha for name, (_, sha) in staged.items()}, "Provenance subjects differ from staging")
         # A draft can be interrupted even before the first upload. Bind it to the complete set.
         identity = hashlib.sha256(json.dumps(staged, sort_keys=True).encode()).hexdigest()
         draft_body = notes + f"\n\n<!-- iris-sha256:{identity} -->"
@@ -352,24 +360,32 @@ class Release:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("audit", "publish"):
+    for name in ("audit", "subjects", "publish"):
         command = commands.add_parser(name)
         command.add_argument("--repo", required=True)
         command.add_argument("--version", required=True)
         command.add_argument("--sha", required=True)
         command.add_argument("--openssl", default="openssl")
-        if name == "publish":
+        if name != "audit":
             command.add_argument("--assets-dir", type=Path, required=True)
             command.add_argument("--notes-file", type=Path, required=True)
             command.add_argument("--sums-file", type=Path, required=True)
+        if name == "publish":
+            command.add_argument("--verified-provenance", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         release = Release(args.repo, args.version, args.sha, args.openssl)
-        if args.action == "publish":
-            release.publish(args.assets_dir, args.notes_file.read_text(encoding="utf-8").strip(),
-                            args.sums_file.read_text(encoding="utf-8"))
-        else:
+        if args.action == "audit":
             release.audit()
+        else:
+            notes = args.notes_file.read_text(encoding="utf-8").strip()
+            sums = args.sums_file.read_text(encoding="utf-8")
+            if args.action == "subjects":
+                for name, (_, digest) in sorted(release.stage(args.assets_dir, notes, sums).items()):
+                    print(f"{digest}  {name}")
+            else:
+                verified = json.loads(args.verified_provenance.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+                release.publish(args.assets_dir, notes, sums, verified)
     except ReleaseError as exc:
         print(f"Release check failed: {exc}", file=sys.stderr)
         return 1

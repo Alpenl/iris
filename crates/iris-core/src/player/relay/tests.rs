@@ -79,6 +79,17 @@ fn playlist_routes_bind_urls_extensions_and_playback_keys() {
         ]
     );
     assert!(rewrite_playlist("#EXTM3U\nfile:///local/file.ts\n", &base, &key).is_err());
+    for bidi in ['\u{061c}', '\u{200e}', '\u{202e}', '\u{2066}'] {
+        assert!(
+            rewrite_playlist(
+                &format!("#EXTM3U\n#EXT-X-MEDIA:NAME=\"bad{bidi}\",URI=\"sub.m3u8\"\n"),
+                &base,
+                &key,
+            )
+            .is_err(),
+            "bidi format control {bidi:?} must not reach the HLS relay"
+        );
+    }
     assert!(valid_range("bytes=0-"));
     assert!(valid_range("bytes=128-255"));
     assert!(!valid_range("bytes=3-4,10-20"));

@@ -20,7 +20,7 @@ pub use connection::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use url::Url;
+use url::{Host, Url};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -77,6 +77,13 @@ fn is_managed_wire_header(name: &str) -> bool {
         17 => name.eq_ignore_ascii_case("transfer-encoding"),
         19 => name.eq_ignore_ascii_case("proxy-authorization"),
         _ => false,
+    }
+}
+
+fn host_header(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Ipv6(address)) => format!("[{address}]"),
+        _ => url.host_str().unwrap_or("localhost").to_owned(),
     }
 }
 
@@ -571,7 +578,7 @@ fn open_stream_with_credentials(
         let (mut transport, registration, proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         let target = http_request_target(&cur_url, &proxy_mode);
-        let host = cur_url.host_str().unwrap_or("localhost");
+        let host = host_header(&cur_url);
         let mut wire = String::with_capacity(256 + target.len());
         let _ = write!(wire, "{cur_method} {target} HTTP/1.1\r\nHost: {host}");
         match (cur_url.scheme(), cur_url.port()) {
@@ -849,8 +856,9 @@ mod tests {
     mod url_check;
 
     use super::{
-        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, open_stream,
-        origin_headers, read_bounded, validate_request_headers, validate_stream_url,
+        CONNECT_TIMEOUT, HttpCancel, IO_TIMEOUT, NetworkScope, Request, fetch_range, host_header,
+        open_stream, origin_headers, read_bounded, validate_parsed_stream_url,
+        validate_request_headers, validate_stream_url,
     };
     use anyhow::{Result, bail};
     use std::collections::BTreeMap;
@@ -859,6 +867,38 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Instant;
+    use url::Url;
+
+    #[test]
+    fn host_header_brackets_ipv6_literals() {
+        assert_eq!(
+            host_header(&Url::parse("http://[::1]:9010/video").unwrap()),
+            "[::1]"
+        );
+        assert_eq!(
+            host_header(&Url::parse("https://media.example/video").unwrap()),
+            "media.example"
+        );
+    }
+
+    #[test]
+    fn stream_urls_reject_literal_and_percent_encoded_controls_and_bidi() {
+        for raw in [
+            "https://example.com/clip\u{202e}.mp4",
+            "https://example.com/clip%E2%80%AE.mp4",
+            "https://example.com/clip%0a.mp4",
+            "https://example.com/clip%ZZ.mp4",
+            "https://example.com/clip%0.mp4",
+        ] {
+            assert!(
+                validate_stream_url(raw).is_err(),
+                "accepted forbidden URL: {raw:?}"
+            );
+        }
+
+        let encoded = Url::parse("https://example.com/clip%E2%80%AE.mp4").unwrap();
+        assert!(validate_parsed_stream_url(encoded).is_err());
+    }
 
     #[test]
     fn request_headers_are_rejected_instead_of_rewritten() {

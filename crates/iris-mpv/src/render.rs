@@ -89,10 +89,19 @@ impl RenderContext {
         let mut ctx = ptr::null_mut();
         // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
         // and the caller guarantees a current GL context matching `get_proc_address`.
-        check(
-            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) },
-            || "mpv_render_context_create(opengl)".into(),
-        )?;
+        let code =
+            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
+        if code < 0 {
+            if !ctx.is_null() {
+                // Defensive cleanup for implementations that return a context together with an
+                // error. The normal libmpv contract leaves it null on failure.
+                unsafe { sys::mpv_render_context_free(ctx) };
+            }
+            return Err(Error {
+                code,
+                context: "mpv_render_context_create(opengl)".into(),
+            });
+        }
         if ctx.is_null() {
             return Err(Error {
                 code: -1,
@@ -135,10 +144,17 @@ impl RenderContext {
         let mut ctx = ptr::null_mut();
         // SAFETY: `mpv.0` holds a live `mpv_handle`, `params` is `MPV_RENDER_PARAM_INVALID`-terminated,
         // and the caller guarantees `device` is a valid multi-thread-safe ID3D11Device.
-        check(
-            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) },
-            || "mpv_render_context_create(d3d11)".into(),
-        )?;
+        let code =
+            unsafe { sys::mpv_render_context_create(&mut ctx, mpv.0.raw(), params.as_mut_ptr()) };
+        if code < 0 {
+            if !ctx.is_null() {
+                unsafe { sys::mpv_render_context_free(ctx) };
+            }
+            return Err(Error {
+                code,
+                context: "mpv_render_context_create(d3d11)".into(),
+            });
+        }
         if ctx.is_null() {
             return Err(Error {
                 code: -1,

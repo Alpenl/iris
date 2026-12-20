@@ -187,11 +187,23 @@ impl PropfindOp {
 
     fn read(&mut self, host: &mut impl Host) -> Result<Id, ErrorCode> {
         self.phase = Phase::Read;
-        ops::http_read(
+        match ops::http_read(
             host,
             self.handle.ok_or(ErrorCode::BadState)?,
             protocol::PROPFIND_READ_BYTES,
-        )
+        ) {
+            Ok(operation) => Ok(operation),
+            Err(error) => {
+                self.close_handle(host);
+                Err(error)
+            }
+        }
+    }
+
+    fn close_handle(&mut self, host: &mut impl Host) {
+        if let Some(handle) = self.handle.take() {
+            host.close(handle);
+        }
     }
 
     pub fn complete(
@@ -270,7 +282,7 @@ impl PropfindOp {
                             focus_field: None,
                         })
                     } else if matches!(status, 401 | 403) {
-                        return Err(ErrorCode::AuthFailed);
+                        None
                     } else if matches!(status, 301 | 302 | 303 | 307 | 308) {
                         Some(PropfindHttpError {
                             message: "服务器把地址跳转到了别处。请填 WebDAV 的最终地址再试一次。",
@@ -293,21 +305,52 @@ impl PropfindOp {
                         None
                     };
                     if let Some(err) = http_err {
-                        host.close(self.handle.take().unwrap());
+                        self.close_handle(host);
                         return Ok(PropfindStep::HttpError(err));
+                    }
+                    self.close_handle(host);
+                    if matches!(status, 401 | 403) {
+                        return Err(ErrorCode::AuthFailed);
                     }
                     return Err(ErrorCode::IoError);
                 }
-                if url::Url::parse(&url).map_err(|_| ErrorCode::InvalidArgument)? != self.url {
+                let response_url = match url::Url::parse(&url) {
+                    Ok(url) => url,
+                    Err(_) => {
+                        self.close_handle(host);
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                };
+                if response_url != self.url {
+                    self.close_handle(host);
                     return Err(ErrorCode::Denied);
                 }
                 self.read(host)?
             }
             Phase::Read => {
-                let response: ReadResult = completed(value)?;
-                let bytes = host.take_blob(response.blob)?;
-                if let Some(listing) = self.propfind.push(&self.url, &bytes, response.eof)? {
-                    host.close(self.handle.take().ok_or(ErrorCode::BadState)?);
+                let response: ReadResult = match completed(value) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.close_handle(host);
+                        return Err(error);
+                    }
+                };
+                let bytes = match host.take_blob(response.blob) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.close_handle(host);
+                        return Err(error);
+                    }
+                };
+                let listing = match self.propfind.push(&self.url, &bytes, response.eof) {
+                    Ok(listing) => listing,
+                    Err(error) => {
+                        self.close_handle(host);
+                        return Err(error);
+                    }
+                };
+                if let Some(listing) = listing {
+                    self.close_handle(host);
                     return Ok(PropfindStep::Listing(listing));
                 }
                 self.read(host)?
@@ -436,6 +479,10 @@ impl Job {
             self.request,
             match &self.intent {
                 Intent::Browse { query, .. } => query.clone(),
+                _ => None,
+            },
+            match &self.intent {
+                Intent::Browse { folder_id, .. } => folder_id.clone(),
                 _ => None,
             },
         )?;

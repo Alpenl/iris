@@ -112,6 +112,15 @@ struct ManagedWindow {
     root: WeakEntity<IrisWindow>,
     shell: WeakEntity<WindowShell>,
     pending_workbench_edits: usize,
+    shutdown: iris_app::WindowShutdownCoordinator,
+}
+
+impl ManagedWindow {
+    // Synchronous broadcasts can run inside a WindowShell update. Reading the
+    // initiating entity again would panic, even to inspect a single flag.
+    fn is_live(&self) -> bool {
+        !self.shutdown.is_done() && self.shell.upgrade().is_some()
+    }
 }
 
 pub(crate) struct WindowManager {
@@ -573,6 +582,7 @@ impl WindowManager {
         };
         for win in &mgr.windows {
             if win.id != exclude_window_id
+                && win.is_live()
                 && let Some(shell) = win.shell.upgrade()
             {
                 active.extend(shell.read(cx).app.active_playing_plugin_ids());
@@ -610,7 +620,7 @@ impl WindowManager {
         let Some(parent) = mgr
             .windows
             .iter()
-            .find(|w| w.id == parent_window_id)
+            .find(|w| w.id == parent_window_id && w.is_live())
             .cloned()
         else {
             return;
@@ -843,20 +853,18 @@ impl WindowManager {
 
     /// Returns whether any window other than `window_id` is currently registered and alive.
     pub(super) fn has_other_windows(window_id: u64, cx: &App) -> bool {
-        cx.try_global::<Self>().is_some_and(|mgr| {
-            mgr.windows
-                .iter()
-                .any(|w| w.id != window_id && w.shell.upgrade().is_some())
-        })
+        cx.try_global::<Self>()
+            .is_some_and(|mgr| mgr.windows.iter().any(|w| w.id != window_id && w.is_live()))
     }
 
-    fn live_windows(cx: &mut App) -> Vec<ManagedWindow> {
-        if !cx.has_global::<Self>() {
-            return Vec::new();
-        }
-        let mgr = cx.global_mut::<Self>();
-        mgr.windows.retain(|w| w.shell.upgrade().is_some());
-        mgr.windows.clone()
+    fn live_windows(cx: &App) -> Vec<ManagedWindow> {
+        // on_window_closed owns removal and the associated child and claim cleanup.
+        cx.try_global::<Self>()
+            .into_iter()
+            .flat_map(|mgr| &mgr.windows)
+            .filter(|w| w.is_live())
+            .cloned()
+            .collect()
     }
 
     fn build_window_options(
@@ -933,7 +941,7 @@ impl WindowManager {
                         cx.global::<Self>()
                             .windows
                             .iter()
-                            .any(|w| w.handle == handle),
+                            .any(|w| w.handle == handle && w.is_live()),
                         "window was closed or failed to initialize before activation"
                     );
                     handle.update(cx, |_, window, _| window.activate_window())?;
@@ -967,7 +975,12 @@ impl WindowManager {
         let plugin_updater = mgr.plugin_updater.as_ref().map(Arc::clone);
         let current_updater_state = mgr.updater.state().clone();
         let initial_gh_mirror = (!launch_mode.is_safe_mode())
-            .then(|| mgr.windows.first().and_then(|w| w.shell.upgrade()))
+            .then(|| {
+                mgr.windows
+                    .iter()
+                    .find(|w| w.is_live())
+                    .and_then(|w| w.shell.upgrade())
+            })
             .flatten();
         let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).app.export_plugin_github_mirror());
 
@@ -1042,6 +1055,7 @@ impl WindowManager {
                 .window_handle()
                 .downcast::<IrisWindow>()
                 .expect("GPUI created this window with an IrisWindow root");
+            let shutdown = shell.read(cx).shutdown.clone();
             cx.global_mut::<Self>().windows.insert(
                 0,
                 ManagedWindow {
@@ -1050,6 +1064,7 @@ impl WindowManager {
                     root: view.downgrade(),
                     shell: shell.downgrade(),
                     pending_workbench_edits: 0,
+                    shutdown,
                 },
             );
             view
@@ -1592,7 +1607,7 @@ impl WindowManager {
         let siblings: Vec<_> = mgr
             .windows
             .iter()
-            .filter(|win| win.id != source_id)
+            .filter(|win| win.id != source_id && win.is_live())
             .filter_map(|win| win.shell.upgrade())
             .collect();
         for sibling in siblings {

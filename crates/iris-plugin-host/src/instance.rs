@@ -198,7 +198,7 @@ impl Instance {
                 .check_live()
                 .err()
                 .unwrap_or(ErrorCode::InvalidArgument)
-        })? != 2
+        })? != iris_api::v2::ABI_VERSION as i32
         {
             return Err(ErrorCode::Unsupported);
         }

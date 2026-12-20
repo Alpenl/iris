@@ -151,6 +151,7 @@ pub(super) struct Scene {
     request: Weak<[PhotoPlane]>,
     rect: [f64; 4],
     scale: f64,
+    viewport: (u32, u32),
     uploads: Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
 }
 
@@ -313,8 +314,13 @@ impl Renderer {
         planes: &Arc<[PhotoPlane]>,
     ) -> Result<()> {
         let request = Arc::downgrade(planes);
+        let (_, _, viewport) =
+            physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
         if self.photos.as_ref().is_some_and(|s| {
-            s.request.ptr_eq(&request) && s.rect == layout.rect && s.scale == layout.scale
+            s.request.ptr_eq(&request)
+                && s.rect == layout.rect
+                && s.scale == layout.scale
+                && s.viewport == viewport
         }) {
             // Re-attach the DComp visual if a prior zero-area frame detached it.
             // SAFETY: Only this render worker owns the DComp visual tree.
@@ -393,6 +399,7 @@ impl Renderer {
                 request,
                 rect: layout.rect,
                 scale: layout.scale,
+                viewport,
                 uploads,
             });
             self.visual.SetContent(None::<&IUnknown>)?;

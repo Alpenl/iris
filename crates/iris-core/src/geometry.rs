@@ -46,10 +46,18 @@ impl ImageView {
 
     pub fn displayed(&self, viewport: [f64; 2], media: [f64; 2]) -> [f64; 2] {
         let scale = fit(viewport, media) * self.zoom_factor();
-        if scale <= 0. {
+        if !scale.is_finite() || scale <= 0. {
             return [0., 0.];
         }
-        [media[0] * scale, media[1] * scale]
+        let displayed = [media[0] * scale, media[1] * scale];
+        if displayed
+            .into_iter()
+            .all(|value| value.is_finite() && value > 0.)
+        {
+            displayed
+        } else {
+            [0., 0.]
+        }
     }
 
     /// Physical screen pixels per image pixel; 1.0 is actual size.
@@ -59,7 +67,12 @@ impl ImageView {
         } else {
             1.
         };
-        fit(viewport, media) * self.zoom_factor() * bs
+        let scale = fit(viewport, media) * self.zoom_factor() * bs;
+        if scale.is_finite() && scale > 0. {
+            scale
+        } else {
+            0.
+        }
     }
 
     pub fn is_actual_size(&self, viewport: [f64; 2], media: [f64; 2], backing_scale: f64) -> bool {
@@ -212,6 +225,9 @@ impl ImageView {
     }
 
     pub fn flip_pan(&mut self, axis: usize) {
+        if axis >= self.pan.len() {
+            return;
+        }
         self.pan[axis] *= -1.;
         if axis == 1
             && let PhotoScale::Width(progress) = &mut self.photo_scale
@@ -320,7 +336,12 @@ fn fit(viewport: [f64; 2], media: [f64; 2]) -> f64 {
     {
         return 0.;
     }
-    (viewport[0] / media[0]).min(viewport[1] / media[1])
+    let scale = (viewport[0] / media[0]).min(viewport[1] / media[1]);
+    if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        0.
+    }
 }
 
 fn actual_zoom(viewport: [f64; 2], media: [f64; 2], backing_scale: f64) -> Option<f64> {
@@ -508,10 +529,26 @@ impl RectF64 {
         if self.is_empty() || other.is_empty() {
             return Self::ZERO;
         }
+        let self_x1 = self.x + self.w;
+        if !self_x1.is_finite() {
+            return Self::ZERO;
+        }
+        let self_y1 = self.y + self.h;
+        if !self_y1.is_finite() {
+            return Self::ZERO;
+        }
+        let other_x1 = other.x + other.w;
+        if !other_x1.is_finite() {
+            return Self::ZERO;
+        }
+        let other_y1 = other.y + other.h;
+        if !other_y1.is_finite() {
+            return Self::ZERO;
+        }
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
-        let x1 = (self.x + self.w).min(other.x + other.w);
-        let y1 = (self.y + self.h).min(other.y + other.h);
+        let x1 = self_x1.min(other_x1);
+        let y1 = self_y1.min(other_y1);
         if x1 <= x0 || y1 <= y0 {
             Self::ZERO
         } else {
@@ -589,12 +626,13 @@ impl PhotoViewportTransform {
         } else {
             0.0
         };
-        RectF64 {
+        let rect = RectF64 {
             x: viewport[0] * 0.5 + pan_x * displayed[0] - displayed[0] * 0.5,
             y: viewport[1] * 0.5 + pan_y * displayed[1] - displayed[1] * 0.5,
             w: displayed[0],
             h: displayed[1],
-        }
+        };
+        if rect.is_empty() { RectF64::ZERO } else { rect }
     }
 
     /// Maps a logical viewport coordinate back to unrotated source pixel coordinates `[sx, sy]`.
@@ -614,7 +652,11 @@ impl PhotoViewportTransform {
         let ox = (point[0] - rect.x) / rect.w;
         let oy = (point[1] - rect.y) / rect.h;
         let [u, v] = self.orientation.unmap_oriented_norm(ox, oy);
-        Some([u * source_size[0], v * source_size[1]])
+        let source_point = [u * source_size[0], v * source_size[1]];
+        source_point
+            .into_iter()
+            .all(|value| value.is_finite())
+            .then_some(source_point)
     }
 
     /// Computes the visible sub-rectangle in unrotated source pixel coordinates `[0..src_w, 0..src_h]`.
@@ -656,12 +698,13 @@ impl PhotoViewportTransform {
         if max_u <= min_u || max_v <= min_v {
             RectF64::ZERO
         } else {
-            RectF64 {
+            let crop = RectF64 {
                 x: min_u * source_size[0],
                 y: min_v * source_size[1],
                 w: (max_u - min_u) * source_size[0],
                 h: (max_v - min_v) * source_size[1],
-            }
+            };
+            if crop.is_empty() { RectF64::ZERO } else { crop }
         }
     }
 }
@@ -750,6 +793,16 @@ mod tests {
         assert!(view.zoomed() && !view.fits_width());
         view.reset();
         assert_eq!(view, ImageView::default());
+    }
+
+    #[test]
+    fn flip_pan_ignores_invalid_axis_without_panicking() {
+        let mut view = ImageView {
+            pan: [0.25, -0.5],
+            ..ImageView::default()
+        };
+        view.flip_pan(2);
+        assert_eq!(view.pan, [0.25, -0.5]);
     }
 
     #[test]
@@ -1061,6 +1114,33 @@ mod tests {
             xform
                 .viewport_to_source_point(vp, src, [f64::NAN, 0.0])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn extreme_finite_geometry_never_emits_non_finite_values() {
+        let view = ImageView {
+            zoom: MAX_ABS_ZOOM,
+            pan: [f64::MAX, f64::MAX],
+            photo_scale: PhotoScale::Window,
+        };
+        let viewport = [f64::MAX, f64::MAX];
+        let media = [f64::MIN_POSITIVE, f64::MIN_POSITIVE];
+        let displayed = view.displayed(viewport, media);
+        assert!(displayed.into_iter().all(|value| value.is_finite()));
+        assert!(view.pixel_scale(viewport, media, f64::MAX).is_finite());
+
+        let transform = PhotoViewportTransform::new(view, OrientationTransform::IDENTITY);
+        let rect = transform.source_to_viewport_rect(viewport, [f64::MAX, f64::MAX]);
+        assert!(
+            [rect.x, rect.y, rect.w, rect.h]
+                .into_iter()
+                .all(|value| value.is_finite())
+        );
+        assert!(
+            transform
+                .viewport_to_source_point(viewport, [f64::MAX, f64::MAX], viewport)
+                .is_none_or(|point| point.into_iter().all(|value| value.is_finite()))
         );
     }
 }

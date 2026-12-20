@@ -4,6 +4,7 @@
 use serde_json::json;
 
 use crate::logging;
+use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
 use super::model::SessionEvent;
@@ -59,7 +60,7 @@ impl Session {
         }
         if matches!(event, SessionEvent::QueueOverflow) {
             self.resync_after_overflow();
-            self.finish_photo_refit();
+            self.finish_photo_refit(None);
             return;
         }
 
@@ -95,7 +96,7 @@ impl Session {
             event,
             SessionEvent::Reconfigured | SessionEvent::Width(_) | SessionEvent::Height(_)
         ) {
-            self.finish_photo_refit();
+            self.finish_photo_refit(Some(event));
         }
         if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
             self.apply_restored_photo_vf_if_needed();
@@ -384,7 +385,7 @@ impl Session {
             self.machine.state.time_pos = v.max(0.);
         }
         if let Some(v) = f64_prop("duration") {
-            self.machine.state.duration = v;
+            self.machine.state.duration = v.max(0.);
         }
         let queried_seekable = flag_prop("seekable");
         if let Some(v) = flag_prop("pause") {
@@ -400,13 +401,14 @@ impl Session {
             }
         }
         if let Some(v) = f64_prop("volume") {
-            self.machine.state.volume = v;
+            let max = self.machine.state.max_volume.max(DEFAULT_MAX_VOLUME);
+            self.machine.state.volume = v.clamp(0., max);
         }
         if let Some(v) = flag_prop("mute") {
             self.machine.state.muted = v;
         }
         if let Some(v) = f64_prop("speed") {
-            self.machine.state.speed = v;
+            self.machine.state.speed = v.clamp(MIN_SPEED, MAX_SPEED);
         }
         if let Some(v) = flag_prop("paused-for-cache") {
             self.machine.state.buffering = v;

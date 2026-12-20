@@ -53,6 +53,37 @@ fn valid_extra_tail(tail: &str) -> bool {
     tail.len() <= MAX_EXTRA_COLUMNS_BYTES && !tail.chars().any(|c| c.is_control() && c != '\t')
 }
 
+/// Checks URI components before their canonical serialization can percent-encode
+/// display controls. Local paths are hex/percent encoded in TSV and may legally
+/// contain tabs or newlines on Unix, so they remain supported.
+pub(super) fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
+    let has_forbidden = |text: &str| {
+        text.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    };
+    match uri {
+        MediaUri::Local(_) => false,
+        MediaUri::HttpUrl(raw) => has_forbidden(raw),
+        MediaUri::Plugin {
+            plugin_id,
+            source_id,
+            entry_id,
+        } => [plugin_id, source_id, entry_id]
+            .into_iter()
+            .any(|part| has_forbidden(part)),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
     favorite: Option<bool>,
@@ -279,12 +310,20 @@ impl Store {
     }
     /// Failed reads cannot be interpreted as an album full of unrated photos.
     pub fn annotations_available(&self) -> bool {
-        self.annotations.loaded
+        self.annotations.loaded && !self.annotations.write_blocked
     }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
+        if self.annotations.write_blocked {
+            return Err(AnnotationError::Io);
+        }
         Ok(AnnotationTarget::new(
             self.target_dir().ok_or(AnnotationError::Io)?,
         ))
+    }
+    /// Fences annotation operations after a background transaction reports a
+    /// canonical-file I/O failure. A later successful refresh can clear it.
+    pub fn block_annotation_writes(&mut self) {
+        self.annotations.block_writes();
     }
     pub fn apply_annotation_snapshot(
         &mut self,
@@ -333,6 +372,9 @@ impl Store {
             }
             let key = uri.to_uri_string();
             if key.is_empty() || key.len() > MAX_RECORD_KEY {
+                return RowStatus::Corrupt;
+            }
+            if media_uri_has_forbidden_char(&uri) {
                 return RowStatus::Corrupt;
             }
             if !uri.may_share_identity() {
@@ -433,6 +475,10 @@ impl Store {
         if self.records_write_blocked
             || self.refresh_records
             || self.refresh_recent
+            // A caller must finish the current transaction before preparing
+            // another one. Replacing its cancel token would let the first
+            // receipt clear the second transaction's in-flight state.
+            || self.in_flight_abort.is_some()
             || !self.recent_pushes.is_empty()
             || !self.recent_removals.is_empty()
             || !self.recent_title_updates.is_empty()
@@ -670,7 +716,7 @@ impl Store {
     }
 
     pub fn toggle_favorite(&mut self, uri: &MediaUri) -> bool {
-        if !uri.may_share_identity() {
+        if media_uri_has_forbidden_char(uri) || !uri.may_share_identity() {
             return false;
         }
         let key = uri.to_uri_string();
@@ -691,6 +737,9 @@ impl Store {
     }
 
     pub fn remove_favorite(&mut self, uri: &MediaUri) -> bool {
+        if media_uri_has_forbidden_char(uri) || !uri.may_share_identity() {
+            return false;
+        }
         let key = uri.to_uri_string();
         if let Some(mut r) = self.fast_records.get(&key).copied()
             && r.favorite
@@ -765,6 +814,7 @@ impl Store {
 
     pub fn remember(&mut self, uri: &MediaUri, position: f64, duration: f64, eof: bool) -> bool {
         if self.suppress_playback_progress
+            || media_uri_has_forbidden_char(uri)
             || !uri.may_share_identity()
             || !position.is_finite()
             || !duration.is_finite()
@@ -803,11 +853,17 @@ impl Store {
             return true;
         }
         let next_pos = position.max(0.);
-        if let Some(r) = previous {
-            if (r.position - next_pos).abs() < 0.25 && (r.duration - duration).abs() < 0.01 {
-                return false;
-            }
-        } else if next_pos < 5. || next_pos >= duration - 5. {
+        // A sample at or beyond the final five seconds is an EOF-adjacent
+        // tick, even when a prior record exists. Applying this guard to both
+        // first-play and existing records prevents stale progress from being
+        // advanced past the reported duration.
+        if next_pos < 5. || next_pos >= duration - 5. {
+            return false;
+        }
+        if let Some(r) = previous
+            && (r.position - next_pos).abs() < 0.25
+            && (r.duration - duration).abs() < 0.01
+        {
             return false;
         }
         self.edits

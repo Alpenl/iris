@@ -181,6 +181,7 @@ pub(super) fn centered_rect_in_display(
     desired: (f32, f32),
     display: platform::DisplayWorkBounds,
 ) -> WindowRect {
+    let display = display.sanitized();
     let (w, h) = clamp_centered_size_in_display(desired, display.w, display.h, true);
     let x = display.x + (display.w - w) * 0.5;
     let min_y = display.y + display.top_inset.max(0.);
@@ -231,6 +232,7 @@ pub(super) fn resolve_custom_rect_for_fit(
     fit_video: Option<((f32, f32), (f32, f32))>,
 ) -> Option<WindowRect> {
     let custom = custom?;
+    let display = display.sanitized();
     let (cw, ch) = custom.size;
     if !cw.is_finite() || !ch.is_finite() || cw < 480. || ch < 300. {
         return None;
@@ -344,6 +346,11 @@ struct FitTracker {
     last_enabled: bool,
     last_aspect_lock: Option<platform::WindowAspectLock>,
     settle_task: Option<gpui::Task<()>>,
+    /// Re-runs Fit-to-Video after the native window finishes an interactive
+    /// edge resize. The final WM_SIZE/windowDidResize callback can arrive
+    /// before the platform clears its live-resize flag, so one deferred retry
+    /// is kept separate from the macOS chrome-aspect settle task.
+    resize_settle_task: Option<gpui::Task<()>>,
     /// Target bounds of an in-flight async `schedule_set_window_bounds` call that has not yet
     /// executed `apply()`. Rapid toggles (e.g. double-Tab) derive from this target and cancel
     /// superseded tasks instead of computing from stale pre-resize `window.bounds()`.
@@ -537,6 +544,21 @@ impl WindowGeometryState {
         self.fit.settle_task = Some(task);
     }
 
+    #[inline]
+    pub(super) fn has_resize_settle_task(&self) -> bool {
+        self.fit.resize_settle_task.is_some()
+    }
+
+    #[inline]
+    pub(super) fn clear_resize_settle_task(&mut self) {
+        self.fit.resize_settle_task = None;
+    }
+
+    #[inline]
+    pub(super) fn set_resize_settle_task(&mut self, task: gpui::Task<()>) {
+        self.fit.resize_settle_task = Some(task);
+    }
+
     fn is_pending_startup(&self) -> bool {
         matches!(self.transition, WindowTransition::PendingStartup(_))
     }
@@ -714,6 +736,11 @@ impl WindowGeometryState {
             if !input.enabled || input.fullscreen || input.maximized || input.active_video.is_none()
             {
                 self.fit.settle_task = None;
+                // A previously planned native resize belongs to the old fit state.  If fit is
+                // disabled, the window enters a managed mode, or the media disappears, let the
+                // current state supersede that request before its async task can apply stale
+                // geometry.
+                self.cancel_pending_bounds_apply();
             }
             return WindowFitPlan {
                 aspect_lock,
@@ -1327,6 +1354,48 @@ mod tests {
     }
 
     #[test]
+    fn invalid_display_metrics_fall_back_to_finite_centered_geometry() {
+        let invalid = DisplayWorkBounds {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            w: f32::NAN,
+            h: f32::NEG_INFINITY,
+            top_inset: f32::NAN,
+            left_inset: f32::INFINITY,
+            right_inset: -10.0,
+            bottom_inset: f32::NAN,
+        };
+        let rect = centered_rect_in_display(DEFAULT_WINDOW_SIZE, invalid);
+        assert!(rect.x.is_finite() && rect.y.is_finite());
+        assert!(rect.w.is_finite() && rect.h.is_finite());
+        assert!(rect.w >= 480.0 && rect.h >= 300.0);
+        assert_eq!(invalid.usable_work_rect().x, 0.0);
+        assert_eq!(invalid.usable_work_rect().y, 0.0);
+        assert!(invalid.usable_work_rect().w.is_finite());
+        assert!(invalid.usable_work_rect().h.is_finite());
+    }
+
+    #[test]
+    fn extreme_display_insets_keep_work_rect_finite() {
+        let display = DisplayWorkBounds {
+            x: f32::MAX,
+            y: f32::MAX,
+            w: f32::MAX,
+            h: f32::MAX,
+            top_inset: f32::MAX,
+            left_inset: f32::MAX,
+            right_inset: f32::MAX,
+            bottom_inset: f32::MAX,
+        };
+        let work = display.usable_work_rect();
+        assert!(
+            [work.x, work.y, work.w, work.h]
+                .into_iter()
+                .all(|value| value.is_finite())
+        );
+    }
+
+    #[test]
     fn window_size_cycle_deduplicates_and_excludes_maximized() {
         let display = DisplayWorkBounds {
             x: 0.,
@@ -1621,6 +1690,49 @@ mod tests {
             resolve_window_bounds_apply(actual, None, true),
             WindowBoundsApplyAction::Keep
         );
+    }
+
+    #[test]
+    fn disabling_fit_cancels_an_inflight_resize_before_it_can_apply() {
+        let now = Instant::now();
+        let display = macos_desktop_display();
+        let mut geom = WindowGeometryState::new(2.0, initial_normal(), false);
+        let input = WindowFitInput {
+            enabled: true,
+            fullscreen: false,
+            maximized: false,
+            resizing_sidebar: false,
+            chrome_insets: (0., 60.),
+            active_video: Some(ActiveVideoFit {
+                size: (1920., 1080.),
+                key: (7, 1920, 1080),
+            }),
+            actual_bounds: WindowRect {
+                x: 100.,
+                y: 100.,
+                w: 960.,
+                h: 700.,
+            },
+        };
+        let target = geom
+            .plan_window_fit(input, || display, None, now)
+            .schedule_bounds
+            .expect("non-fitting viewport should schedule a correction");
+        let seq = geom.register_bounds_apply_target(target);
+
+        // Turning the preference off before the async native call runs must revoke that target.
+        let disabled = geom.plan_window_fit(
+            WindowFitInput {
+                enabled: false,
+                ..input
+            },
+            || display,
+            None,
+            now,
+        );
+        assert_eq!(disabled.schedule_bounds, None);
+        assert!(!geom.claim_bounds_apply(seq));
+        assert!(geom.fit.pending_bounds_target.is_none());
     }
 
     #[test]

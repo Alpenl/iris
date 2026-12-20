@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{OsdAnchor, Side};
@@ -278,46 +278,6 @@ impl WindowShell {
         let out = self.app.playback_mut().set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
-    }
-
-    pub(in crate::ui) fn damped_volume_delta(&mut self, ev: &ScrollEvent) -> f64 {
-        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-        if ev.delta.precise() {
-            self.chrome.scrub.wheel_accum += raw_y * 0.14;
-            let whole = self.chrome.scrub.wheel_accum.trunc();
-            if whole.abs() >= 1. {
-                self.chrome.scrub.wheel_accum -= whole;
-                whole.clamp(-8., 8.)
-            } else {
-                0.
-            }
-        } else {
-            (raw_y / 10.).clamp(-10., 10.)
-        }
-    }
-
-    pub(in crate::ui) fn damped_wheel_steps(&mut self, ev: &ScrollEvent, threshold: f64) -> isize {
-        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-        if ev.delta.precise() {
-            self.chrome.scrub.wheel_accum += raw_y;
-            if self.chrome.scrub.wheel_accum.abs() >= threshold {
-                let dir = if self.chrome.scrub.wheel_accum > 0. {
-                    1
-                } else {
-                    -1
-                };
-                self.chrome.scrub.wheel_accum = 0.;
-                dir
-            } else {
-                0
-            }
-        } else if raw_y > 0. {
-            1
-        } else if raw_y < 0. {
-            -1
-        } else {
-            0
-        }
     }
 
     fn directory_hover_allowed(&self, window: &Window) -> bool {

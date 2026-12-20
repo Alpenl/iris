@@ -51,12 +51,12 @@ On macOS, check the release notes for the signing method. When you first switch 
 
 ## Features
 
-- **[Playback](https://iris-plugins.github.io/iris-website/en/guide/playback/)**: hardware decoding with a software fallback, chapters, A-B loop, frame stepping, 0.25×–4× speed, resume where you left off, picture equalizer, screenshots, and media keys on both systems. Starting playback in one window pauses the others.
+- **[Playback](https://iris-plugins.github.io/iris-website/en/guide/playback/)**: hardware decoding with a software fallback, chapters, A-B loop, frame stepping, 0.25×–4× speed, resume where you left off, picture equalizer, screenshots, and media keys on both systems.
 - **[Subtitles and audio](https://iris-plugins.github.io/iris-website/en/guide/subtitles-audio/)**: two subtitles at once, custom subtitle styles, jumping line by line, delay adjustment, sound presets and output device switching.
 - **[Photos](https://iris-plugins.github.io/iris-website/en/guide/photos/)**: browse a contact sheet, compare and mark shots, copy a selection to a folder, or loop an animation. Remote photos load only what they need.
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
-- **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, optional precision controls in the dock, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
-- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or any GitHub repository. You review the permissions first. A plugin can also bring its own workbench, a complete window layout you can leave at any time. If a plugin stops Iris from starting, launch with `--safe-mode`.
+- **[Your own setup](https://iris-plugins.github.io/iris-website/en/guide/appearance/)**: six built-in themes, four interface sizes, workspace presets, and shortcut schemes for [Iris, mpv, PotPlayer and IINA](https://iris-plugins.github.io/iris-website/en/guide/shortcuts/).
+- **[Plugins](https://iris-plugins.github.io/iris-website/en/guide/plugins/)**: install from the built-in directory or any GitHub repository. You review the permissions first.
 - **[Privacy](https://iris-plugins.github.io/iris-website/en/guide/privacy/)**: Iris never modifies your media. Privacy mode stops recording history, passwords stay in the system keychain, and settings can be backed up to a file.
 
 The interface is available in English and Simplified Chinese.
@@ -100,11 +100,10 @@ See [all shortcuts](https://iris-plugins.github.io/iris-website/en/guide/shortcu
 
 ## Write a plugin or theme
 
-A theme or a custom workbench needs only JSON files and icons. Other plugins are written in Rust and run in a [Wasmtime](https://wasmtime.dev) sandbox with only the permissions the user grants.
+A theme is a single JSON file. Plugins are written in Rust and run in a [Wasmtime](https://wasmtime.dev) sandbox with only the permissions the user grants.
 
 - [Make a theme](https://iris-plugins.github.io/iris-website/en/plugins/theme-quickstart/) · [theme template](https://github.com/iris-plugins/iris-theme-template)
 - [Write a Rust plugin](https://iris-plugins.github.io/iris-website/en/plugins/rust-quickstart/) · [plugin template](https://github.com/iris-plugins/iris-plugin-template)
-- [Build a custom workbench](https://iris-plugins.github.io/iris-website/en/plugins/workbench/)
 - [Add it to the community directory](https://iris-plugins.github.io/iris-website/en/plugins/publish/)
 
 Community plugins live in the [iris-plugins](https://github.com/iris-plugins) organization.
@@ -153,8 +152,8 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, plugin API 0.0.3)
-├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (0.0.3 on crates.io)
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.0)
+├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (API 0.1 series)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
 examples/plugins/          Host regression fixtures (themes and SDK examples)
@@ -166,7 +165,7 @@ Dependencies point one way: `iris` → `iris-app` → `iris-plugin-host` → `ir
 
 </details>
 
-Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.0.3 upgrade guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
+Design documents, currently in Chinese: [Architecture](docs/ARCHITECTURE.md) · [Decisions and roadmap](docs/DECISIONS.md) · [Design discussions](docs/DISCUSSIONS.md) · [Plugin contract](docs/PLUGINS.md) · [Plugin API 0.1 guide](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [Plugin registry](docs/PLUGIN_REGISTRY.md) · [Plugin V2 architecture](docs/PLUGIN_V2_ARCHITECTURE.md) and [decisions](docs/PLUGIN_V2_DECISIONS.md) · [Testing](docs/TESTING.md) · [Changelog](CHANGELOG.md) (in English)
 
 ## License
 

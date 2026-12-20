@@ -181,6 +181,20 @@ impl AnnotationJobState {
                     false,
                 );
             }
+            Err(ErrorCode::IoError) => {
+                // The canonical file may have become unreadable after startup.
+                // Preserve the last in-memory snapshot, but block annotation
+                // reads and writes until a valid disk refresh is observed.
+                store.block_annotation_writes();
+                let prefix = locale.pick("个人标记未更新", "Annotations not updated");
+                out.push_toast(
+                    format!(
+                        "{prefix} · {}",
+                        crate::i18n::error_code_label(locale, ErrorCode::IoError)
+                    ),
+                    false,
+                );
+            }
             Err(error) => {
                 let prefix = locale.pick("个人标记未更新", "Annotations not updated");
                 out.push_toast(

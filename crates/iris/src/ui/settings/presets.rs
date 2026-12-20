@@ -21,6 +21,11 @@ use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::theme::ThemeTokens;
 
+#[inline]
+fn preset_action_element_id(kind: &str, preset_id: &str) -> SharedString {
+    SharedString::from(format!("{kind}:{preset_id}"))
+}
+
 fn render_active_card(
     model: &Entity<WindowShell>,
     m: &WindowShell,
@@ -121,7 +126,6 @@ fn render_preset_card(
     model: &Entity<WindowShell>,
     m: &WindowShell,
     preset: &WorkspacePreset,
-    card_ix: usize,
     modified: bool,
     t: ThemeTokens,
     cx: &App,
@@ -146,7 +150,7 @@ fn render_preset_card(
         let switch_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-switch-{card_ix}")),
+                preset_action_element_id("preset-switch", &switch_id),
                 p_str::switch_btn(loc),
                 false,
                 t,
@@ -160,7 +164,7 @@ fn render_preset_card(
         let upd_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-update-{card_ix}")),
+                preset_action_element_id("preset-update", &upd_id),
                 p_str::update_btn(loc),
                 false,
                 t,
@@ -172,7 +176,7 @@ fn render_preset_card(
         let edit_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-edit-{card_ix}")),
+                preset_action_element_id("preset-edit", &edit_id),
                 p_str::edit_btn(loc),
                 false,
                 t,
@@ -185,7 +189,7 @@ fn render_preset_card(
         let del_key = format!("delete-preset:{id}");
         actions = actions.child(
             Button::text(
-                SharedString::from(format!("preset-delete-{card_ix}")),
+                preset_action_element_id("preset-delete", &del_id),
                 if confirming_delete {
                     s_str::confirm_again(loc)
                 } else {
@@ -210,7 +214,7 @@ fn render_preset_card(
         let dup_id = id.clone();
         actions = actions.child(
             chip_button(
-                SharedString::from(format!("preset-dup-{card_ix}")),
+                preset_action_element_id("preset-dup", &dup_id),
                 p_str::duplicate_btn(loc),
                 false,
                 t,
@@ -321,14 +325,9 @@ pub(super) fn render_presets_page(
         }
     }
 
-    let mut card_ix = 0usize;
-    let mut build_cards = |list: Vec<&WorkspacePreset>| -> Vec<AnyElement> {
+    let build_cards = |list: Vec<&WorkspacePreset>| -> Vec<AnyElement> {
         list.into_iter()
-            .map(|p| {
-                let ix = card_ix;
-                card_ix += 1;
-                render_preset_card(model, m, p, ix, modified, t, cx)
-            })
+            .map(|p| render_preset_card(model, m, p, modified, t, cx))
             .collect()
     };
 
@@ -386,4 +385,17 @@ pub(super) fn render_presets_page(
                 .children(builtin_cards),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preset_action_element_id;
+
+    #[test]
+    fn preset_action_ids_follow_preset_identity_instead_of_card_position() {
+        let first = preset_action_element_id("preset-edit", "custom.first");
+        let second = preset_action_element_id("preset-edit", "custom.second");
+        assert_ne!(first, second);
+        assert_eq!(first.as_ref(), "preset-edit:custom.first");
+    }
 }

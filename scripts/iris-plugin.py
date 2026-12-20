@@ -33,7 +33,7 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.0.3"
+PLUGIN_API_VERSION = "0.1.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -284,14 +284,35 @@ def _has_disallowed_single_line_char(text: str) -> bool:
     return False
 
 
+def compatible_api(required, host=PLUGIN_API_VERSION):
+    """Mirror iris_api::check_api_compatibility for standalone, Rust-free packaging."""
+    def parse(raw):
+        if not isinstance(raw, str) or len(raw) > 32 or not re.fullmatch(
+                r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", raw):
+            return None
+        parts = tuple(map(int, raw.split(".")))
+        return parts if max(parts) < 2**64 else None
+
+    def floor(api):
+        major, minor, _ = api
+        if major:
+            return (major, 0, 0)
+        if minor == 1:
+            return (0, 0, 3)
+        return (0, minor, 0) if minor else api
+
+    plugin, current = parse(required), parse(host)
+    return bool(plugin and current and plugin <= current and floor(plugin) == floor(current))
+
+
 def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("plugin.json must be a JSON object")
     if (type(manifest.get("protocol")) is not int or manifest["protocol"] != PROTOCOL_VERSION
             or type(manifest.get("abi")) is not int or manifest["abi"] != ABI_VERSION):
         raise ValueError(f"manifest must declare protocol={PROTOCOL_VERSION} and abi={ABI_VERSION}")
-    if manifest.get("api_version") != PLUGIN_API_VERSION:
-        raise ValueError(f"manifest must declare api_version={PLUGIN_API_VERSION}")
+    if not compatible_api(manifest.get("api_version")):
+        raise ValueError(f"manifest must declare api_version compatible with {PLUGIN_API_VERSION}")
     _validate_manifest_fields(manifest)
     validate_plugin_id(manifest.get("id", ""), allow_official=allow_official)
     name = manifest.get("name")

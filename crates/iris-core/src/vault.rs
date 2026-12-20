@@ -18,6 +18,9 @@ pub const MAX_SECRET_BYTES: usize = 2048;
 pub const MAX_SECRETS_PER_SCOPE: usize = 64;
 
 const MAX_KEY_BYTES: usize = 256;
+/// Bound credential persistence before parsing so a damaged or replaced file
+/// cannot force an unbounded allocation on every vault operation.
+const MAX_VAULT_FILE_BYTES: usize = 8 << 20;
 const VAULT_WRITE_LOCK_TIMEOUT: Duration = Duration::from_millis(1200);
 const VAULT_READ_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -85,12 +88,13 @@ fn validate_id_part<'a>(label: &str, val: &'a str) -> Result<&'a str> {
 }
 
 fn read_json_map<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match fs_util::retry_sharing_violation(|| std::fs::read_to_string(path)) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("invalid vault file {}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(e).with_context(|| format!("failed reading vault file {}", path.display())),
-    }
+    let bytes = fs_util::read_regular_file_bounded(path, MAX_VAULT_FILE_BYTES)
+        .with_context(|| format!("failed reading vault file {}", path.display()))?;
+    let Some(bytes) = bytes else {
+        return Ok(T::default());
+    };
+    crate::bounded_json::decode(&bytes, MAX_VAULT_FILE_BYTES)
+        .map_err(|error| anyhow!("invalid vault file {}: {error}", path.display()))
 }
 
 fn vault_lock(path: &Path) -> Result<std::fs::File> {
@@ -579,8 +583,8 @@ fn apply_secret_edit(map: &mut ScopedSecrets, scope: &str, key: &str, secret: Op
 mod tests {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     use super::{
-        CredentialIndex, VaultBackend, VaultError, VaultErrorKind, read_json_map, test_file_lock,
-        test_file_lock_path, try_vault_read_lock,
+        CredentialIndex, MAX_VAULT_FILE_BYTES, VaultBackend, VaultError, VaultErrorKind,
+        read_json_map, test_file_lock, test_file_lock_path, try_vault_read_lock,
     };
     use super::{CredentialVault, MAX_SECRET_BYTES, MAX_SECRETS_PER_SCOPE, windows_target_name};
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -621,6 +625,11 @@ mod tests {
         assert!(vault.set_secret("scope", "key", None).is_err());
         assert!(vault.delete_scope("scope").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"broken JSON");
+
+        let oversized = vec![b' '; MAX_VAULT_FILE_BYTES + 1];
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(vault.try_get_secret("scope", "key").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), oversized);
 
         let previous = br#"{"scope":{"old_key":"saved"}}"#;
         std::fs::write(&path, previous).unwrap();

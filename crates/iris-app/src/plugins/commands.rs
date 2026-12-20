@@ -146,6 +146,15 @@ impl PluginController {
         out.domain.playback_changed = true;
     }
 
+    fn source_api_error(&self, plugin_id: &str) -> Option<String> {
+        let info = self
+            .window
+            .list()
+            .iter()
+            .find(|p| p.id == plugin_id && p.enabled)?;
+        iris_plugin_host::format_api_incompatibility(&info.api_compatibility(), self.locale)
+    }
+
     fn can_lazy_wake_media_source(&self, plugin_id: &str) -> bool {
         self.window.list().iter().any(|info| {
             info.id == plugin_id
@@ -264,6 +273,10 @@ impl PluginController {
                 ),
                 false,
             );
+            return (false, out);
+        }
+        if let Some(message) = self.source_api_error(plugin_id) {
+            out.push_toast(message, true);
             return (false, out);
         }
         let media_source = self
@@ -465,6 +478,11 @@ impl PluginController {
         now: Instant,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
+        if let Some(message) = self.source_api_error(plugin_id) {
+            out.push_toast(message, true);
+            out.effects.push(PluginSideEffect::MediaLoadCancelled);
+            return out;
+        }
         if !validate_resolve_args(source_id, entry_id, variant.as_deref()) {
             log::warn!("resolve precheck rejected for {plugin_id}: InvalidArgument");
             self.push_rejected_toast(

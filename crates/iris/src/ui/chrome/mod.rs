@@ -838,6 +838,14 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_window_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Native live resizing owns each intermediate frame. A fit-to-video
+        // correction would compete with AppKit/Win32 while the border is still
+        // moving, so wait for the settled resize event before planning bounds.
+        if platform::is_window_resizing(window) {
+            self.schedule_sync_window_fit_after_resize(cx);
+            return;
+        }
+        self.chrome.geometry.clear_resize_settle_task();
         let fs = window.is_fullscreen();
         let max = !fs
             && (window.is_maximized()
@@ -870,6 +878,28 @@ impl WindowShell {
         if let Some(target) = plan.schedule_bounds {
             self.schedule_set_window_bounds(window, target, cx);
         }
+    }
+
+    /// Retries Fit-to-Video after native live resize ends. On both platforms the
+    /// final layout callback can run while the native resize flag is still set,
+    /// leaving the last correction without a later bounds notification.
+    fn schedule_sync_window_fit_after_resize(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.geometry.has_resize_settle_task() {
+            return;
+        }
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.geometry.clear_resize_settle_task();
+                    this.sync_window_fit(window, cx);
+                });
+            });
+        });
+        self.chrome.geometry.set_resize_settle_task(task);
     }
 
     /// On macOS, when non-zero chrome insets (docked sidebar or docked titlebar/dock) prevent
@@ -955,6 +985,14 @@ impl WindowShell {
         target: WindowRect,
         cx: &mut Context<Self>,
     ) {
+        // Native live resize owns every intermediate frame. A fit-to-video task
+        // queued before the gesture can otherwise snap the border while GPUI is
+        // still laying out the old viewport, leaving the native video surface
+        // one frame behind the shell.
+        if platform::is_window_resizing(window) {
+            self.chrome.geometry.cancel_pending_bounds_apply();
+            return;
+        }
         if self
             .chrome
             .geometry
@@ -1233,6 +1271,16 @@ impl WindowShell {
     }
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
+        // Activation changes can race the detached polling task and do not always
+        // deliver a pointer-exit event. Never auto-hide fullscreen chrome while this
+        // window is inactive. The activation observer restores the visible state and
+        // native cursor before the next active frame.
+        if !window.is_window_active() {
+            self.chrome.titlebar_hover = false;
+            self.chrome.cursor_visible = true;
+            self.chrome.hide_armed = false;
+            return None;
+        }
         self.reconcile_pointer_inside_window(window, cx);
         let over_dock = match (self.chrome.mouse_pos, self.chrome.probes.dock_bounds.get()) {
             (Some(p), Some(b)) => b.contains(&p),

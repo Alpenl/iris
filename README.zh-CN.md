@@ -51,12 +51,12 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 
 ## 功能
 
-- **[播放](https://iris-plugins.github.io/iris-website/guide/playback/)**：硬件解码，不支持时自动改用软件解码；章节、A-B 循环、逐帧、0.25×–4× 倍速、续播、画面调整、截图，以及系统媒体键。一个窗口开始播放时，其他窗口自动暂停。
+- **[播放](https://iris-plugins.github.io/iris-website/guide/playback/)**：硬件解码，不支持时自动改用软件解码；章节、A-B 循环、逐帧、0.25×–4× 倍速、续播、画面调整、截图，以及系统媒体键。
 - **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
 - **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：从图库总览到并排比较，按标记筛选并复制原图，也能循环看动图。远程照片只读取需要的部分。
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
-- **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设、可选的控制栏精修工具，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
-- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。插件还能提供自定义工作台，换掉整个窗口的布局，随时可以退出。插件导致 Iris 打不开时，用 `--safe-mode` 启动。
+- **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
+- **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
 - **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。
 
 界面支持简体中文和英文。
@@ -100,11 +100,10 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 
 ## 写插件和主题
 
-主题和自定义工作台只需要 JSON 文件和图标。其他插件用 Rust 编写，在 [Wasmtime](https://wasmtime.dev) 沙箱里运行，只有用户允许的权限。
+主题只是一个 JSON 文件。插件用 Rust 编写，在 [Wasmtime](https://wasmtime.dev) 沙箱里运行，只有用户允许的权限。
 
 - [做一个主题](https://iris-plugins.github.io/iris-website/plugins/theme-quickstart/) · [主题模板](https://github.com/iris-plugins/iris-theme-template)
 - [写一个 Rust 插件](https://iris-plugins.github.io/iris-website/plugins/rust-quickstart/) · [插件模板](https://github.com/iris-plugins/iris-plugin-template)
-- [做一个自定义工作台](https://iris-plugins.github.io/iris-website/plugins/workbench/)
 - [收录到社区目录](https://iris-plugins.github.io/iris-website/plugins/publish/)
 
 社区插件都在 [iris-plugins](https://github.com/iris-plugins) 组织里。
@@ -153,8 +152,8 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，插件接口 0.0.3，仅依赖 serde）
-├── iris-plugin-sdk/       Wasm 插件开发 SDK（crates.io 上为 0.0.3）
+├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.0，仅依赖 serde）
+├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
 ├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.1）
 └── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
 examples/
@@ -165,10 +164,6 @@ examples/
     ├── nordic-glass/      纯声明式冰蓝暗色 Theme v2 + 圆润 SVG 图标包示例
     ├── pot-studio/        纯声明式紧凑暗色 Theme v2 + 锐利几何 SVG 图标包示例
     ├── cinema-ui/         纯声明式暗琥珀主题示例（不含 Wasm 代码）
-    ├── amber-dial/        纯声明式圆形唱盘工作台示例
-    ├── amber-dial-marks/  同一唱盘工作台，用 Wasm 补画章节刻度
-    ├── deep-cinema/       纯声明式多页影院工作台示例
-    ├── subtitle-translator/ 由宿主代发请求的字幕翻译 Rust Wasm 插件示例
     ├── watch-stats/       观影计时与富播放快照 Rust Wasm 插件示例
     └── virtual-audio/     虚拟音频流与 SDK 构建器 Rust Wasm 插件示例
 docs/                      架构、决策与插件规范
@@ -179,7 +174,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.0.3 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.1 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

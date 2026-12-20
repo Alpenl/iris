@@ -59,7 +59,8 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
     if raw.len() > 1 << 20 {
         return Vec::new();
     }
-    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+    let Ok(values) = crate::bounded_json::decode::<Vec<serde_json::Value>>(raw.as_bytes(), 1 << 20)
+    else {
         return Vec::new();
     };
     values
@@ -67,12 +68,32 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
         .take(1024)
         .filter_map(|v| {
             let url = v["external-filename"].as_str()?.to_owned();
+            if url.is_empty()
+                || url.len() > 4 * 1024
+                || url.chars().any(|ch| {
+                    ch == '\0'
+                        || matches!(
+                            ch,
+                            '\u{061C}'
+                                | '\u{200E}'
+                                | '\u{200F}'
+                                | '\u{202A}'..='\u{202E}'
+                                | '\u{2066}'..='\u{2069}'
+                                | '\u{FEFF}'
+                        )
+                })
+            {
+                return None;
+            }
             let is_audio = match v["type"].as_str()? {
                 "audio" => true,
                 "sub" => false,
                 _ => return None,
             };
             let id = v["id"].as_i64()?;
+            if id <= 0 {
+                return None;
+            }
             Some((url, is_audio, id))
         })
         .collect()
@@ -83,6 +104,53 @@ fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
         .into_iter()
         .find(|(url, is_audio, _)| *is_audio == track.is_audio() && url == track.url())
         .map(|(_, _, id)| id)
+}
+
+fn is_forbidden_track_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn validate_external_track(track: &dyn ExternalTrack) -> Result<()> {
+    ensure!(
+        !track.owner().is_empty()
+            && track.owner().len() <= 256
+            && !track.owner().chars().any(is_forbidden_track_char),
+        "invalid attachment owner"
+    );
+    ensure!(
+        !track.id().is_empty()
+            && track.id().len() <= 256
+            && !track.id().chars().any(is_forbidden_track_char),
+        "invalid attachment id"
+    );
+    ensure!(
+        track.label().len() <= 256 && !track.label().chars().any(is_forbidden_track_char),
+        "invalid attachment label"
+    );
+    if let Some(lang) = track.lang() {
+        ensure!(
+            lang.len() <= 48
+                && lang
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "invalid attachment language"
+        );
+    }
+    ensure!(
+        !track.url().is_empty()
+            && track.url().len() <= 16 * 1024
+            && !track.url().chars().any(is_forbidden_track_char),
+        "invalid attachment URL"
+    );
+    Ok(())
 }
 
 impl TrackState {
@@ -183,6 +251,7 @@ impl TrackState {
         let Some(pending) = self.pending.remove(&id) else {
             return false;
         };
+        let mut current_entry_reply = true;
         match pending {
             Pending::Add {
                 track,
@@ -191,6 +260,11 @@ impl TrackState {
                 stopping,
             } => {
                 let same_entry = entry_id.is_some() && entry_id == current_entry;
+                // The receipt remains globally scoped in the mpv event pump,
+                // so an add from a previous media item can arrive after a
+                // switch. It may still be retired below, but must not trigger
+                // a track refresh on the newly loaded item.
+                current_entry_reply = same_entry;
                 if error >= 0
                     && wanted
                     && same_entry
@@ -265,7 +339,7 @@ impl TrackState {
             }
             _ => {}
         }
-        true
+        current_entry_reply
     }
     pub fn revoke(&mut self, mpv: &Mpv, owner: &str) {
         for pending in self.pending.values_mut() {
@@ -419,6 +493,7 @@ impl TrackState {
 
 impl Session {
     pub fn attach_plugin_track(&mut self, track: Arc<dyn ExternalTrack>) -> Result<()> {
+        validate_external_track(track.as_ref())?;
         ensure!(
             matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
                 && self.machine.state.loaded
@@ -661,6 +736,60 @@ mod tests {
     }
 
     #[test]
+    fn stale_track_add_reply_does_not_dirty_the_new_media() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.machine.begin_load(
+            1,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///old.mp4".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = session.machine.promote_opening_to_loaded();
+        let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
+            owner: "plug",
+            id: "stale",
+            url: "memory://stale",
+        });
+        session.enhancements.tracks.pending.insert(
+            700,
+            super::Pending::Add {
+                track,
+                entry_id: Some(1),
+                wanted: true,
+                stopping: false,
+            },
+        );
+
+        session.machine.begin_load(
+            2,
+            MediaIdentity {
+                local_path: None,
+                uri: "file:///new.mp4".into(),
+                title: None,
+                private_identity: false,
+                kind: Kind::Video,
+                photo: None,
+            },
+            false,
+            OpeningTransport::Local,
+            false,
+        );
+        let _ = session.machine.promote_opening_to_loaded();
+        let _ = session.machine.take_deferred_refresh_ops();
+        session.apply(&SessionEvent::CommandReply { id: 700, error: 0 });
+        assert!(session.machine.take_deferred_refresh_ops().is_empty());
+        session.shutdown();
+    }
+
+    #[test]
     fn error_event_retires_active_lut_until_vf_clear_reply() {
         let mut session = Session::new_headless(true).unwrap();
         let lut: Arc<dyn MonitorLutFilter> = Arc::new(StubLut);
@@ -702,6 +831,36 @@ mod tests {
         owner: &'static str,
         id: &'static str,
         url: &'static str,
+    }
+
+    #[test]
+    fn external_track_metadata_rejects_controls_and_bidi_before_mpv_commands() {
+        struct UnsafeTrack;
+        impl super::ExternalTrack for UnsafeTrack {
+            fn owner(&self) -> &str {
+                "plugin"
+            }
+            fn id(&self) -> &str {
+                "sub"
+            }
+            fn label(&self) -> &str {
+                "bad\u{202e}label"
+            }
+            fn lang(&self) -> Option<&str> {
+                Some("en")
+            }
+            fn is_audio(&self) -> bool {
+                false
+            }
+            fn url(&self) -> &str {
+                "memory://subtitle"
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(super::validate_external_track(&UnsafeTrack).is_err());
     }
 
     impl super::ExternalTrack for StubTrack {

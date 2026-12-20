@@ -1092,6 +1092,16 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
     );
     assert_eq!(machine.state.speed, 4.0);
 
+    let audio_device = machine
+        .reduce_pure_command(&Command::SetAudioDevice("BuiltIn\u{202e}Speaker".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.audio_device, "auto");
+    assert_eq!(
+        audio_device,
+        vec![MpvOp::cmd_async(&["set", "audio-device", "auto"])]
+    );
+
     // 5. Command::SubDelayBy & SetSubDelay synchronously update, clamp [-60, 60], and reject NaN.
     let sub_ops_1 = machine
         .reduce_pure_command(&Command::SubDelayBy(0.1))
@@ -1161,6 +1171,17 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             .unwrap()
             .is_empty()
     );
+
+    machine.state.duration = 0.;
+    machine.state.time_pos = f64::MAX;
+    assert!(
+        machine
+            .reduce_pure_command(&Command::SeekRelative(1e308))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(machine.state.time_pos, f64::MAX);
 
     // 7. MediaSourceState::is_failed() reflects Failed transition and clears on Idle.
     assert!(!machine.source.is_failed());
@@ -1255,6 +1276,45 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
             .iter()
             .any(|op| matches!(op, MpvOp::InstallTimelineOwner(_)))
     );
+}
+
+#[test]
+fn backend_property_events_keep_numeric_state_finite_and_bounded() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.state.volume = 42.0;
+    machine.state.max_volume = 150.0;
+    machine.state.speed = 1.0;
+    machine.state.video_size = (640, 360);
+    machine.state.sub_delay = 2.0;
+    machine.state.audio_delay = 1.0;
+
+    machine.reduce_event(&SessionEvent::Duration(-5.0), EnhancementView::default());
+    assert_eq!(machine.state.duration, 0.0);
+    machine.reduce_event(&SessionEvent::Volume(f64::NAN), EnhancementView::default());
+    assert_eq!(machine.state.volume, 42.0);
+    machine.reduce_event(&SessionEvent::Volume(999.0), EnhancementView::default());
+    assert_eq!(machine.state.volume, 150.0);
+    machine.reduce_event(
+        &SessionEvent::Speed(f64::INFINITY),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.speed, 1.0);
+    machine.reduce_event(&SessionEvent::Speed(-1.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 0.25);
+    machine.reduce_event(&SessionEvent::Speed(99.0), EnhancementView::default());
+    assert_eq!(machine.state.speed, 4.0);
+    machine.reduce_event(&SessionEvent::Width(-1), EnhancementView::default());
+    machine.reduce_event(&SessionEvent::Height(0), EnhancementView::default());
+    assert_eq!(machine.state.video_size, (640, 360));
+    machine.reduce_event(&SessionEvent::SubDelay(999.0), EnhancementView::default());
+    machine.reduce_event(
+        &SessionEvent::AudioDelay(-999.0),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.sub_delay, 60.0);
+    assert_eq!(machine.state.audio_delay, -10.0);
+    machine.reduce_event(&SessionEvent::Chapter(-99), EnhancementView::default());
+    assert_eq!(machine.state.current_chapter, -1);
 }
 
 #[test]

@@ -12,7 +12,9 @@ use crate::photo::MAX_SIDE;
 use crate::settings::{Hwdec, MAX_SUB_SCALE, MIN_SUB_SCALE, OnEof, Settings, SubLang};
 
 use super::machine::{FailedTransport, LoadedTransport, MediaSourceState, OpeningTransport};
-use super::model::{AspectMode, Command, PlayerActionError, RemoteMediaRequest};
+use super::model::{
+    AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent, sanitize_audio_device,
+};
 use super::scoped::ScopedPlayback;
 use super::{MonitorLutFilter, PhotoResolution, Session};
 mod commands;
@@ -262,13 +264,11 @@ impl Session {
         let _ = self.execute(Command::SetAudioPitchCorrection(
             settings.audio_pitch_correction,
         ));
-        let dev = settings.audio_device.trim();
-        if !dev.is_empty() && !dev.chars().any(char::is_control) {
-            Self::log_mpv_err(
-                "set audio-device",
-                self.mpv.command_async(&["set", "audio-device", dev]),
-            );
-        }
+        let dev = sanitize_audio_device(&settings.audio_device);
+        Self::log_mpv_err(
+            "set audio-device",
+            self.mpv.command_async(&["set", "audio-device", &dev]),
+        );
     }
 
     pub(super) fn retire_active_lut(&mut self) {
@@ -361,6 +361,8 @@ impl Session {
                     detail_edge: w.max(h),
                     zoom,
                     pan,
+                    width_event: false,
+                    height_event: false,
                 }
             } else {
                 PhotoResolution::Fit
@@ -386,19 +388,36 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn finish_photo_refit(&mut self) {
+    pub(super) fn finish_photo_refit(&mut self, event: Option<&SessionEvent>) {
         // VIDEO_RECONFIG can still report the previous output. Wait for
         // a smaller valid surface. The two dimension events arrive separately.
-        let (w, h) = self.machine.state.video_size;
-        if let PhotoResolution::Refitting {
+        let PhotoResolution::Refitting {
             detail_edge,
             zoom,
             pan,
-        } = self.visual.photo_resolution
-            && w > 0
-            && h > 0
-            && w.max(h) < detail_edge
-        {
+            width_event,
+            height_event,
+        } = &mut self.visual.photo_resolution
+        else {
+            return;
+        };
+        match event {
+            Some(SessionEvent::Width(value)) if *value > 0 => *width_event = true,
+            Some(SessionEvent::Height(value)) if *value > 0 => *height_event = true,
+            // Queue overflow is followed by `resync_after_overflow`, which reads
+            // the complete output-parameter pair in one pass. Treat that snapshot
+            // as both dimension notifications so a pending refit cannot remain
+            // stuck after the event stream recovers.
+            None => {
+                *width_event = true;
+                *height_event = true;
+            }
+            Some(_) => {}
+        }
+        let (w, h) = self.machine.state.video_size;
+        if *width_event && *height_event && w > 0 && h > 0 && w.max(h) < *detail_edge {
+            let zoom = *zoom;
+            let pan = *pan;
             self.visual.photo_resolution = PhotoResolution::Fit;
             Self::log_mpv_err("fit photo", self.set_mpv_transform(zoom, pan));
         }
@@ -412,11 +431,13 @@ impl Session {
     }
 
     pub fn subtitle_inset(&mut self, logical_inset: f64, viewport_height: f64) {
-        let offset = if viewport_height > 0. {
-            logical_inset * 720. / viewport_height
-        } else {
-            0.
-        };
+        let offset =
+            if logical_inset.is_finite() && viewport_height.is_finite() && viewport_height > 0. {
+                let scaled = logical_inset * 720. / viewport_height;
+                if scaled.is_finite() { scaled } else { 0. }
+            } else {
+                0.
+            };
         if (offset - self.visual.subtitle_inset).abs() < 0.1 {
             return;
         }
@@ -865,6 +886,8 @@ mod tests {
             detail_edge: from.0,
             zoom: 0.,
             pan: [0.; 2],
+            width_event: false,
+            height_event: false,
         };
         session.visual.photo_resolution = pending;
         session.transform(-0.5, [0.; 2]).unwrap();
@@ -873,6 +896,13 @@ mod tests {
             PhotoResolution::Refitting { zoom: -0.5, .. }
         ));
         session.apply(&SessionEvent::Reconfigured);
+        // A width notification can arrive while height still describes the old
+        // detail surface. It must not complete the refit by itself.
+        session.apply(&SessionEvent::Width(2364));
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Refitting { .. }
+        ));
         session.apply(&SessionEvent::Height(0));
         session.apply(&SessionEvent::Width(2364));
         assert!(matches!(
@@ -887,6 +917,20 @@ mod tests {
 
         session.visual.photo_resolution = pending;
         session.prepare_enhancements_for_load();
+        assert!(matches!(
+            session.visual.photo_resolution,
+            PhotoResolution::Fit
+        ));
+
+        session.machine.state.video_size = (2364, 1774);
+        session.visual.photo_resolution = PhotoResolution::Refitting {
+            detail_edge: from.0,
+            zoom: -0.5,
+            pan: [0.; 2],
+            width_event: false,
+            height_event: false,
+        };
+        session.finish_photo_refit(None);
         assert!(matches!(
             session.visual.photo_resolution,
             PhotoResolution::Fit
@@ -988,6 +1032,16 @@ mod tests {
         assert_eq!(session.effective_hwdec_str(), "auto-copy");
         session.stop().unwrap();
         assert_eq!(session.effective_hwdec_str(), "auto-safe");
+        session.shutdown();
+    }
+
+    #[test]
+    fn subtitle_inset_rejects_non_finite_viewport_inputs() {
+        let mut session = Session::new_headless(true).unwrap();
+        session.subtitle_inset(f64::NAN, 900.);
+        session.subtitle_inset(132., f64::INFINITY);
+        session.subtitle_inset(f64::INFINITY, 900.);
+        assert_eq!(session.visual.subtitle_inset, 0.);
         session.shutdown();
     }
 

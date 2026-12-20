@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use mio::{Events, Interest, Poll, Token, Waker};
+use percent_encoding::percent_decode_str;
 use rustls_pki_types::ServerName;
 use url::{Host, Url};
 
@@ -145,7 +146,7 @@ fn is_loopback_url(url: &Url) -> bool {
 
 /// Validates an already-parsed remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
 pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
-    if parsed.as_str().bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if contains_forbidden_url_char(parsed.as_str()) {
         bail!("URL is empty or contains forbidden control characters");
     }
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -171,10 +172,41 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
     Ok(parsed)
 }
 
+fn is_bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn contains_forbidden_url_char(raw: &str) -> bool {
+    has_malformed_percent_escape(raw)
+        || raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
+        || percent_decode_str(raw).decode_utf8().is_ok_and(|decoded| {
+            decoded
+                .chars()
+                .any(|ch| ch.is_control() || is_bidi_format(ch))
+        })
+}
+
+fn has_malformed_percent_escape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        byte == b'%'
+            && (index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit())
+    })
+}
+
 /// Validates a remote media or bridge URL (`http`/`https` only; loopback requires port `>= 1024`).
 pub fn validate_stream_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if trimmed.is_empty() || contains_forbidden_url_char(trimmed) {
         bail!("URL is empty or contains forbidden control characters");
     }
     let parsed = Url::parse(trimmed).context("invalid stream URL")?;

@@ -2,6 +2,9 @@
 //! or from a plugin location's settings gear.
 
 use crate::ui::kit::IconSize;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div,
@@ -28,6 +31,15 @@ use super::super::views::model_listener;
 use super::super::window_manager::WindowManager;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+
+// Dynamic home rows must keep their identity when a plugin/bookmark is inserted or removed.
+// GPUI keeps pending pointer state by ElementId, so an index-only id can deliver a press meant
+// for the previous row to whichever item moves into that slot after a rescan.
+static HOME_ROW_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn stable_home_row_id(prefix: &'static str, key: &str) -> gpui::ElementId {
+    gpui::ElementId::named_usize(prefix, HOME_ROW_HASHER.hash_one(key) as usize)
+}
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
 /// vs `+ 添加百度网盘`).
@@ -335,8 +347,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             BrowseLocation::Standalone { plugin_id, .. } => m.app.plugin_surface_visible(plugin_id),
             BrowseLocation::PluginGroup(g) => m.app.plugin_surface_visible(g.plugin_id),
         })
-        .enumerate()
-        .map(|(i, loc_item)| match loc_item {
+        .map(|loc_item| match loc_item {
             BrowseLocation::Standalone {
                 plugin_id,
                 source: descriptor,
@@ -365,30 +376,37 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 let pid_menu = pid.clone();
                 let sid_menu = sid.clone();
                 let sname_menu = sname.clone();
-                home_row(("home-loc-src", i), glyph, sname, is_active, row_h, t)
-                    .children(health_dot)
-                    .child(chevron(t))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                            this.overlays.open_context_menu(ContextMenu {
-                                pos: ev.position,
-                                target: ContextTarget::PluginSource {
-                                    plugin_id: pid_menu.clone(),
-                                    source_id: sid_menu.clone(),
-                                    source_name: sname_menu.clone(),
-                                    configurable,
-                                    removable,
-                                },
-                            });
-                            this.reconcile_input_focus(w, cx);
-                            cx.stop_propagation();
-                            this.notify_ui(cx);
-                        }),
-                    )
-                    .on_click(model_listener(model, move |this, _, _, cx| {
-                        this.open_plugin_source(&pid, &sid, cx);
-                    }))
+                home_row(
+                    stable_home_row_id("home-loc-src", &format!("{pid}:{sid}")),
+                    glyph,
+                    sname,
+                    is_active,
+                    row_h,
+                    t,
+                )
+                .children(health_dot)
+                .child(chevron(t))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
+                        this.overlays.open_context_menu(ContextMenu {
+                            pos: ev.position,
+                            target: ContextTarget::PluginSource {
+                                plugin_id: pid_menu.clone(),
+                                source_id: sid_menu.clone(),
+                                source_name: sname_menu.clone(),
+                                configurable,
+                                removable,
+                            },
+                        });
+                        this.reconcile_input_focus(w, cx);
+                        cx.stop_propagation();
+                        this.notify_ui(cx);
+                    }),
+                )
+                .on_click(model_listener(model, move |this, _, _, cx| {
+                    this.open_plugin_source(&pid, &sid, cx);
+                }))
             }
             BrowseLocation::PluginGroup(g) => {
                 let pid = g.plugin_id.to_owned();
@@ -397,7 +415,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                     .as_ref()
                     .is_some_and(|(p, _)| p == g.plugin_id);
                 home_row(
-                    ("home-loc-plugin", i),
+                    stable_home_row_id("home-loc-plugin", &pid),
                     glyph,
                     g.plugin_name.to_owned(),
                     is_active,
@@ -422,7 +440,7 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
         .collect();
 
     let bookmarks: Vec<PinnedBookmark> = m.catalog().bookmarks().to_vec();
-    let bookmark_rows = bookmarks.into_iter().enumerate().map(|(i, bm)| {
+    let bookmark_rows = bookmarks.into_iter().map(|bm| {
         let confirming = m.is_confirming_parts(&["rm-bm:", &bm.id]);
         let glyph = match &bm.uri {
             MediaUri::Local(_) => Icon::Bookmark,
@@ -433,18 +451,18 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             } => m.plugin_source_icon(plugin_id, source_id),
             MediaUri::HttpUrl(_) => Icon::Link,
         };
-        bookmark_card(model, i, bm, glyph, confirming, loc, t)
+        bookmark_card(model, bm, glyph, confirming, loc, t)
     });
 
     let providers = m.plugins().source_providers();
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let single_provider = providers.len() == 1;
-    let provider_buttons = providers.into_iter().enumerate().map(|(i, (pid, spec))| {
+    let provider_buttons = providers.into_iter().map(|(pid, spec)| {
         let short_name = spec.display_short_name().to_owned();
         let cmd = spec.add_command_id;
         let label = format_add_provider_label(loc, &short_name);
         let add = Button::text(
-            ("src-provider-add", i),
+            stable_home_row_id("src-provider-add", &pid),
             label,
             ButtonVariant::Secondary,
             ButtonSize::Sm,
@@ -509,19 +527,25 @@ fn panels_section(
         .visible_sidebar_panels()
         .into_iter()
         .filter(|(pid, _)| !m.plugin_has_sources(pid))
-        .enumerate()
-        .map(|(i, (pid, panel))| {
+        .map(|(pid, panel)| {
             let pid = pid.to_owned();
             let title = if panel.title.trim().is_empty() {
                 pid.clone()
             } else {
                 panel.title.clone()
             };
-            home_row(("home-panel", i), Icon::Puzzle, title, false, row_h, t)
-                .child(chevron(t))
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
-                }))
+            home_row(
+                stable_home_row_id("home-panel", &pid),
+                Icon::Puzzle,
+                title,
+                false,
+                row_h,
+                t,
+            )
+            .child(chevron(t))
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                this.show_browse_page(BrowsePage::PluginPanel(pid.clone()), cx);
+            }))
         })
         .collect();
     (!rows.is_empty()).then(|| {
@@ -943,7 +967,6 @@ fn recent_history_section(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App)
 
 fn bookmark_card(
     model: &Entity<WindowShell>,
-    i: usize,
     bm: PinnedBookmark,
     glyph: Icon,
     confirming: bool,
@@ -951,6 +974,8 @@ fn bookmark_card(
     t: ThemeTokens,
 ) -> Stateful<Div> {
     let confirm_key = format!("rm-bm:{}", bm.id);
+    let row_id = stable_home_row_id("bm-card", &bm.id);
+    let remove_id = stable_home_row_id("bm-del", &bm.id);
     let bm_id = bm.id.clone();
     let on_remove = model_listener(model, move |this, _, _, cx| {
         if this.confirm_destructive(confirm_key.clone(), cx) {
@@ -959,7 +984,7 @@ fn bookmark_card(
     });
     let remove_el = if confirming {
         Button::text(
-            ("bm-del", i),
+            remove_id.clone(),
             loc.pick("确认移除", "Confirm"),
             ButtonVariant::Danger,
             ButtonSize::Xs,
@@ -967,14 +992,14 @@ fn bookmark_card(
         )
         .on_click_in_row(on_remove)
     } else {
-        Button::compact_icon(("bm-del", i), Icon::Close, t)
+        Button::compact_icon(remove_id, Icon::Close, t)
             .tooltip(tip(loc.pick("移除书签", "Remove Bookmark"), None))
             .stop_mouse_down(MouseButton::Left)
             .on_click_in_row(on_remove)
     };
     let title = bm.name.clone();
     div()
-        .id(("bm-card", i))
+        .id(row_id)
         .w_full()
         .min_h(t.row_h)
         .px(px(8.))
@@ -1036,5 +1061,16 @@ mod tests {
             format_add_provider_label(UiLocale::En, "WebDAV Storage"),
             "+ Add WebDAV Storage"
         );
+    }
+
+    #[test]
+    fn dynamic_home_row_ids_follow_stable_keys_instead_of_positions() {
+        let first = super::stable_home_row_id("home-loc-src", "plugin:source-a");
+        let same = super::stable_home_row_id("home-loc-src", "plugin:source-a");
+        let moved = super::stable_home_row_id("home-loc-src", "plugin:source-b");
+        let other_kind = super::stable_home_row_id("home-panel", "plugin:source-a");
+        assert_eq!(first, same);
+        assert_ne!(first, moved);
+        assert_ne!(first, other_kind);
     }
 }

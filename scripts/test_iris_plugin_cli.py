@@ -520,6 +520,12 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertIn("theme.mode", result.stderr)
                 self.assertFalse((project / "dist").exists())
 
+    def test_minimum_api_is_independent_of_app_and_sdk_patch_versions(self):
+        for required in ("0.0.3", "0.1.0", "0.1.1"):
+            self.assertTrue(iris_plugin.compatible_api(required, "0.1.1"))
+        for required in ("0.0.2", "0.0.4", "0.1.2", "0.2.0", "0.01.0", None):
+            self.assertFalse(iris_plugin.compatible_api(required, "0.1.1"))
+
     def test_validate_manifest_allows_declarative_preset_only_package(self):
         preset_only = {
             "id": "vendor.study-presets",
@@ -796,7 +802,7 @@ class IrisPluginCliTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, sys\n"
             "assert sys.argv[1] == '--dir'\n"
-            "print(json.dumps({'ok': False, 'api_version': '0.0.3', 'diagnostics': [{'file': 'plugin.json',"
+            "print(json.dumps({'ok': False, 'api_version': '0.1.0', 'diagnostics': [{'file': 'plugin.json',"
             " 'object_id': None, 'field': 'name', 'code': 'fake', 'reason': 'fake rejection', 'hint': 'h'}]}))\n"
             "sys.exit(1)\n",
             encoding="utf-8",
@@ -814,7 +820,7 @@ class IrisPluginCliTests(unittest.TestCase):
             "assert sys.argv[1] == '--check-plugin-archive'\n"
             "names = zipfile.ZipFile(sys.argv[2]).namelist()\n"
             "assert 'plugin.json' in names and 'assets/player.json' in names, names\n"
-            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            "print(json.dumps({'ok': True, 'api_version': '0.1.0', 'derived_scope': None}))\n",
             encoding="utf-8",
         )
         fake_iris.chmod(0o755)
@@ -1086,7 +1092,7 @@ class IrisPluginCliTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import json, sys\n"
             "assert sys.argv[1] == '--dir'\n"
-            "print(json.dumps({'ok': True, 'api_version': '0.0.3', 'derived_scope': None}))\n",
+            "print(json.dumps({'ok': True, 'api_version': '0.1.0', 'derived_scope': None}))\n",
             encoding="utf-8",
         )
         fake_val.chmod(0o755)

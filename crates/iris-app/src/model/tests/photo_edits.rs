@@ -190,6 +190,51 @@ fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
 }
 
 #[test]
+fn annotation_io_failure_blocks_until_disk_refresh_repairs_the_file() {
+    let dir = TempAppDir::new("annotation-io-failure");
+    let mut app = album(&dir);
+    rate(&mut app, 2);
+    let path = dir.join("store/annotations.json");
+    let valid = std::fs::read(&path).unwrap();
+
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 3 }))
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let error = run(job);
+    assert!(matches!(&error, Err(ErrorCode::IoError)));
+    app.finish_host_annotation(true, error);
+    assert!(!app.catalog.store().annotations_available());
+    assert!(
+        app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+            .is_err()
+    );
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, &valid).unwrap();
+    app.refresh_shared_stores();
+    assert!(app.catalog.store().annotations_available());
+
+    // A file can become malformed after startup too. The transaction must
+    // classify the disk read failure as I/O and fence the in-memory snapshot.
+    let job = app
+        .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
+        .unwrap()
+        .unwrap();
+    std::fs::write(&path, b"broken").unwrap();
+    let error = run(job);
+    assert!(matches!(&error, Err(ErrorCode::IoError)));
+    app.finish_host_annotation(true, error);
+    assert!(!app.catalog.store().annotations_available());
+
+    std::fs::write(&path, valid).unwrap();
+    app.refresh_shared_stores();
+    assert!(app.catalog.store().annotations_available());
+}
+
+#[test]
 fn photo_auto_advance_cannot_retarget_a_slow_save_to_a_new_selection() {
     for changed in ["search", "category", "sort", "queue", "peer"] {
         let dir = TempAppDir::new("photo-auto-retarget");

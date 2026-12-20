@@ -554,6 +554,17 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
 }
 
 #[test]
+fn leaving_privacy_mode_reopens_history_writes_before_the_next_media_open() {
+    let mut rig = CatalogRig::new("catalog-privacy-toggle-gate");
+
+    assert!(!rig.catalog.store().playback_progress_suppressed());
+    assert!(rig.catalog.sync_queue_privacy(true));
+    assert!(rig.catalog.store().playback_progress_suppressed());
+    assert!(rig.catalog.sync_queue_privacy(false));
+    assert!(!rig.catalog.store().playback_progress_suppressed());
+}
+
+#[test]
 fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
     let mut rig = CatalogRig::new("catalog-bookmarks-save-failure");
     let uri = MediaUri::Local(rig.dir.0.join("Movies"));

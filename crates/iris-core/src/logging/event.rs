@@ -176,7 +176,8 @@ fn generate_session_id() -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0u128, |d| d.as_nanos());
-        raw = nanos.to_be_bytes();
+        let counter = FALLBACK_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        raw = fallback_session_id_bytes(nanos, std::process::id(), counter);
     }
     let mut hex = String::with_capacity(32);
     for b in raw {
@@ -184,4 +185,30 @@ fn generate_session_id() -> String {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+static FALLBACK_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fallback_session_id_bytes(nanos: u128, pid: u32, counter: u64) -> [u8; 16] {
+    let mut seed = [0u8; 32];
+    seed[..16].copy_from_slice(&nanos.to_be_bytes());
+    seed[16..20].copy_from_slice(&pid.to_be_bytes());
+    seed[24..].copy_from_slice(&counter.to_be_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &seed);
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&digest.as_ref()[..16]);
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallback_session_id_bytes;
+
+    #[test]
+    fn fallback_session_ids_are_distinct_without_exposing_clock_bytes() {
+        let first = fallback_session_id_bytes(123, 456, 0);
+        let second = fallback_session_id_bytes(123, 456, 1);
+        assert_ne!(first, second);
+        assert_ne!(first, 123u128.to_be_bytes());
+    }
 }

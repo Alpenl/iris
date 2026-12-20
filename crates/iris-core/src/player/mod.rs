@@ -49,7 +49,7 @@ pub use preview::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE, PreviewEvent, PreviewFrame, VideoPreviewService,
     quantize_preview_secs, thumbnail_target_secs,
 };
-pub use recovery::{ActiveVideoTrack, VideoRecoveryHandle};
+pub use recovery::{ActiveVideoTrack, ActiveVideoTrackRequest, VideoRecoveryHandle};
 #[doc(hidden)]
 pub use relay::fuzz_hls;
 pub use scoped::{ScopedAttachment, ScopedPlayback, ScopedStream, StreamProfile};
@@ -115,6 +115,12 @@ enum PhotoResolution {
         detail_edge: i64,
         zoom: f64,
         pan: [f64; 2],
+        // mpv reports output width and height as separate property events. Keep
+        // the pending transform until both events from this reconfiguration have
+        // arrived, so a stale dimension cannot make the old detail surface look
+        // ready for the fit transform.
+        width_event: bool,
+        height_event: bool,
     },
 }
 

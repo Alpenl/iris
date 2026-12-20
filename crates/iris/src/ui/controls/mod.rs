@@ -235,7 +235,10 @@ pub(super) fn render_volume(
         .items_center()
         .gap(px(if compact { 2. } else { 4. }))
         .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-            let delta = this.damped_volume_delta(ev);
+            let delta = this
+                .chrome
+                .scrub
+                .wheel_delta(ev, crate::ui::state::WheelTarget::Volume);
             if delta.abs() >= 0.5 {
                 this.adjust_volume_by(delta, cx);
             }

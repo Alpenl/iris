@@ -811,8 +811,10 @@ impl PlayQueue {
         self.removed_shuffle.clear();
     }
 
+    // A restored queue initially has no cached plan. Materialize it against
+    // the original indices before any edit changes their identity.
     fn ensure_shuffle_plan(&mut self) {
-        if self.shuffle_plan.len() != self.items.len() {
+        if self.order == QueueOrder::Shuffle && self.shuffle_plan.len() != self.items.len() {
             self.rebuild_shuffle_plan();
         }
     }
@@ -887,15 +889,12 @@ impl PlayQueue {
         if !self.removed_shuffle.is_empty() {
             self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         }
+        self.ensure_shuffle_plan();
         let new_ix = self.items.len();
         self.items.push(item);
         self.uri_index.insert_unique(&self.items, new_ix);
         if self.order == QueueOrder::Shuffle {
-            if self.shuffle_plan.len() == new_ix {
-                self.shuffle_plan.push(new_ix);
-            } else {
-                self.rebuild_shuffle_plan();
-            }
+            self.shuffle_plan.push(new_ix);
         }
         true
     }
@@ -903,6 +902,7 @@ impl PlayQueue {
     /// Appends multiple `QueueItem`s, deduplicating by `uri`. Returns count inserted.
     pub fn extend(&mut self, extra: impl IntoIterator<Item = QueueItem>) -> usize {
         self.ensure_uri_index();
+        self.ensure_shuffle_plan();
         let start = self.items.len();
         let iter = extra.into_iter();
         let (lower, _) = iter.size_hint();
@@ -928,7 +928,7 @@ impl PlayQueue {
                     .retain(|(u, _)| !added_uris.contains(u));
             }
             if self.order == QueueOrder::Shuffle {
-                if start == 0 || self.shuffle_plan.len() != start {
+                if start == 0 {
                     self.rebuild_shuffle_plan();
                 } else {
                     let mut suffix_plan =
@@ -964,6 +964,7 @@ impl PlayQueue {
         if from >= len || to >= len || from == to {
             return false;
         }
+        self.ensure_shuffle_plan();
         let item = self.items.remove(from);
         self.items.insert(to, item);
         if self.uri_index.len() == len {
@@ -1008,6 +1009,7 @@ impl PlayQueue {
     /// Inserts (or moves) `item` so it plays immediately after `current` ("Play Next").
     /// Returns the item's resulting base index in the queue.
     pub fn insert_next(&mut self, current: Option<&MediaUri>, item: QueueItem) -> usize {
+        self.ensure_shuffle_plan();
         self.removed.retain(|(u, _)| u != &item.uri);
         self.removed_shuffle.retain(|(u, _)| u != &item.uri);
         if let Some(existing) = self.position_of(&item.uri) {
@@ -1048,7 +1050,6 @@ impl PlayQueue {
                 *saved_ix = target_base;
             }
             if self.order == QueueOrder::Shuffle {
-                self.ensure_shuffle_plan();
                 self.place_in_shuffle_after(current, target_base);
             }
             return target_base;
@@ -1081,24 +1082,19 @@ impl PlayQueue {
             }
         }
         if self.order == QueueOrder::Shuffle {
-            if self.shuffle_plan.len() + 1 == self.items.len() {
-                for ix in &mut self.shuffle_plan {
-                    if *ix >= insert_base {
-                        *ix += 1;
-                    }
+            for ix in &mut self.shuffle_plan {
+                if *ix >= insert_base {
+                    *ix += 1;
                 }
-                let insert_slot = self.shuffle_insert_slot_after(current);
-                self.shuffle_plan.insert(insert_slot, insert_base);
-                for (u, saved_slot) in &mut self.removed_shuffle {
-                    if Some(&*u) == current {
-                        *saved_slot = insert_slot;
-                    } else if *saved_slot >= insert_slot {
-                        *saved_slot += 1;
-                    }
+            }
+            let insert_slot = self.shuffle_insert_slot_after(current);
+            self.shuffle_plan.insert(insert_slot, insert_base);
+            for (u, saved_slot) in &mut self.removed_shuffle {
+                if Some(&*u) == current {
+                    *saved_slot = insert_slot;
+                } else if *saved_slot >= insert_slot {
+                    *saved_slot += 1;
                 }
-            } else {
-                self.rebuild_shuffle_plan();
-                self.place_in_shuffle_after(current, insert_base);
             }
         }
         insert_base
@@ -1115,6 +1111,7 @@ impl PlayQueue {
         if index >= self.items.len() {
             return None;
         }
+        self.ensure_shuffle_plan();
         let had_index = self.uri_index.len() == self.items.len();
         if had_index {
             self.uri_index.remove_existing(&self.items, index);
@@ -1511,6 +1508,52 @@ mod tests {
             queue.insert_next(Some(&uri(8)), QueueItem::new(uri(18), "Next", Kind::Photo));
             assert_eq!(queue.step_photo(&uri(8), 1).unwrap().uri, uri(18));
             check(&queue, &uri(8));
+        }
+    }
+
+    #[test]
+    fn restored_shuffle_edits_preserve_the_existing_order_and_removed_slot() {
+        let item = |n: usize| {
+            QueueItem::new(
+                MediaUri::Local(PathBuf::from(format!("{n}.mp4"))),
+                "",
+                Kind::Video,
+            )
+        };
+        let mut original = PlayQueue::new();
+        original.extend((0..12).map(item));
+        original.set_order_with_seed(QueueOrder::Shuffle, 0);
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let current = original.items()[original.shuffle_plan[3]].uri.clone();
+        for edit in 0..5 {
+            let mut restored: PlayQueue = serde_json::from_slice(&bytes).unwrap();
+            let mut expected = original.clone();
+            for queue in [&mut expected, &mut restored] {
+                match edit {
+                    0 => {
+                        assert!(queue.remove(&current));
+                    }
+                    1 => {
+                        assert!(queue.move_item(0, 9));
+                    }
+                    2 => {
+                        assert!(queue.push(item(12)));
+                    }
+                    3 => {
+                        queue.extend((12..16).map(item));
+                    }
+                    _ => {
+                        queue.insert_next(Some(&current), item(12));
+                    }
+                }
+            }
+            for delta in [-1, 1] {
+                assert_eq!(
+                    restored.step_with_order(&current, delta, false),
+                    expected.step_with_order(&current, delta, false)
+                );
+            }
+            assert_eq!(restored, expected);
         }
     }
 

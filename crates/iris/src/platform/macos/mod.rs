@@ -488,8 +488,6 @@ pub(crate) fn sync_app_menus() {
     if !APP_MENUS_SYNC_NEEDED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    static POLISHED_KEY: u8 = 0;
-    const RETAIN_NONATOMIC: usize = 1;
     const NS_COMMAND_KEY_MASK: usize = 1 << 20;
 
     objc::rc::autoreleasepool(|| unsafe {
@@ -501,13 +499,9 @@ pub(crate) fn sync_app_menus() {
         if main_menu == nil {
             return;
         }
-        let key = (&raw const POLISHED_KEY).cast();
-        if objc_getAssociatedObject(main_menu, key) != nil {
-            APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
-            return;
-        }
-        let marker: id = msg_send![class!(NSNumber), numberWithBool: YES];
-        objc_setAssociatedObject(main_menu, key, marker, RETAIN_NONATOMIC);
+        // `mark_app_menus_dirty` is the single repaint fence. The main menu is
+        // replaced by `cx.set_menus`, so an associated "already polished" bit
+        // would survive the replacement and skip sanitizing every later menu.
         APP_MENUS_SYNC_NEEDED.store(false, std::sync::atomic::Ordering::Release);
 
         let services_menu: id = msg_send![app, servicesMenu];
@@ -1020,6 +1014,17 @@ pub(crate) fn begin_window_drag(window: &gpui::Window) {
     }
 }
 
+/// Returns whether AppKit is currently running the native live-resize loop.
+///
+/// Fit-to-video must not issue a competing `setFrame:` while the user is dragging
+/// the window edge. AppKit owns the intermediate frames until the gesture ends.
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    ns_window(window).is_some_and(|win| unsafe {
+        let resizing: BOOL = msg_send![win, inLiveResize];
+        resizing == YES
+    })
+}
+
 pub(crate) fn toggle_maximize(window: &gpui::Window) {
     if window.is_fullscreen() {
         window.toggle_fullscreen();
@@ -1090,7 +1095,8 @@ pub(crate) fn prepare_set_window_bounds(
             const NS_FULL_SCREEN_WINDOW_MASK: usize = 1 << 14;
             let win = *retained_win;
             let visible: BOOL = msg_send![win, isVisible];
-            if visible == NO {
+            let resizing: BOOL = msg_send![win, inLiveResize];
+            if visible == NO || resizing == YES {
                 return;
             }
             let style_mask: usize = msg_send![win, styleMask];

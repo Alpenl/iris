@@ -20,13 +20,14 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
+use iris_base::rt::CancelToken;
 use ring::digest::{Context as ShaContext, SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::normalize_sha256_hex;
 use super::{
-    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, validate_relative_symlink_target,
-    validate_relative_zip_path,
+    MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
+    open_regular_nofollow, validate_relative_symlink_target, validate_relative_zip_path,
 };
 
 pub const DELTA_MANIFEST_SCHEMA: u32 = 1;
@@ -278,13 +279,34 @@ pub(super) struct DeltaReconstructExpectation<'a> {
 ///
 /// Returns the validated list of obsolete relative POSIX paths to delete during Windows in-place
 /// directory replacement.
+#[cfg(test)]
 pub(super) fn reconstruct_from_delta_zip(
     delta_zip_path: &Path,
     base_dir: &Path,
     out_root: &Path,
     expected: &DeltaReconstructExpectation<'_>,
 ) -> Result<Vec<String>> {
-    let file = File::open(delta_zip_path).context("failed to open delta update archive")?;
+    reconstruct_from_delta_zip_with_cancel(
+        delta_zip_path,
+        base_dir,
+        out_root,
+        expected,
+        &CancelToken::new(),
+    )
+}
+
+pub(super) fn reconstruct_from_delta_zip_with_cancel(
+    delta_zip_path: &Path,
+    base_dir: &Path,
+    out_root: &Path,
+    expected: &DeltaReconstructExpectation<'_>,
+    cancel: &CancelToken,
+) -> Result<Vec<String>> {
+    if cancel.is_cancelled() {
+        return Err(StageError::Cancelled.into());
+    }
+    let file =
+        open_regular_nofollow(delta_zip_path).context("failed to open delta update archive")?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| StageError::InvalidArchive(format!("invalid delta ZIP archive: {e}")))?;
     if zip.is_empty() || zip.len() > MAX_ZIP_ENTRIES {
@@ -299,6 +321,7 @@ pub(super) fn reconstruct_from_delta_zip(
         &mut zip,
         "delta-manifest.json",
         DELTA_MANIFEST_MAX_BYTES as u64,
+        cancel,
     )?;
     let doc: DeltaManifestDoc =
         iris_base::bounded_json::decode(&manifest_bytes, DELTA_MANIFEST_MAX_BYTES).map_err(
@@ -423,6 +446,9 @@ pub(super) fn reconstruct_from_delta_zip(
 
     // Pass 1: reconstruct all regular files before creating any symlinks.
     for (rel_posix, rel, entry) in planned_files {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         ensure_no_symlink_ancestors(&target_root, &rel)?;
         let dest = target_root.join(&rel);
         if let Some(parent) = dest.parent() {
@@ -451,6 +477,7 @@ pub(super) fn reconstruct_from_delta_zip(
                     &expected_sha,
                     &rel_posix,
                     &mut io_buf,
+                    cancel,
                 )?;
                 apply_unix_mode(&dest, *mode);
             }
@@ -483,21 +510,25 @@ pub(super) fn reconstruct_from_delta_zip(
                     .into());
                 }
                 let src = base_dir.join(&rel);
-                let old_bytes = read_verified_regular_file(&src, &expected_base, &rel_posix)?;
+                let old_bytes =
+                    read_verified_regular_file(&src, &expected_base, &rel_posix, cancel)?;
                 let ctrl = read_zip_entry_bounded(
                     &mut zip,
                     &format!("patches/{patch_id}.ctrl"),
                     MAX_PATCH_FILE_BYTES,
+                    cancel,
                 )?;
                 let diff = read_zip_entry_bounded(
                     &mut zip,
                     &format!("patches/{patch_id}.diff"),
                     MAX_PATCH_FILE_BYTES,
+                    cancel,
                 )?;
                 let extra = read_zip_entry_bounded(
                     &mut zip,
                     &format!("patches/{patch_id}.extra"),
                     MAX_PATCH_FILE_BYTES,
+                    cancel,
                 )?;
                 let new_bytes =
                     apply_binary_patch(&old_bytes, &ctrl, &diff, &extra, *target_size as usize)?;
@@ -509,7 +540,7 @@ pub(super) fn reconstruct_from_delta_zip(
                     }
                     .into());
                 }
-                let mut out = File::create(&dest)?;
+                let mut out = create_new_regular_file(&dest)?;
                 out.write_all(&new_bytes)?;
                 drop(out);
                 apply_unix_mode(&dest, *mode);
@@ -534,12 +565,15 @@ pub(super) fn reconstruct_from_delta_zip(
                 }
                 extract_verified_zip_blob(
                     &mut zip,
-                    &format!("blobs/{blob_id}"),
-                    &dest,
-                    *size,
-                    &expected_sha,
-                    &rel_posix,
+                    ExtractZipBlobSpec {
+                        zip_name: &format!("blobs/{blob_id}"),
+                        dest: &dest,
+                        expected_size: *size,
+                        expected_sha256: &expected_sha,
+                        rel_label: &rel_posix,
+                    },
                     &mut io_buf,
+                    cancel,
                 )?;
                 apply_unix_mode(&dest, *mode);
             }
@@ -549,6 +583,9 @@ pub(super) fn reconstruct_from_delta_zip(
 
     // Pass 2: create validated symlinks after all regular files are in place.
     for (rel_posix, rel, target_rel) in planned_symlinks {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         ensure_no_symlink_ancestors(&target_root, &rel)?;
         let dest = target_root.join(&rel);
         if fs::symlink_metadata(&dest).is_ok() {
@@ -611,6 +648,7 @@ fn copy_verified_regular_file(
     expected_sha256: &str,
     rel_label: &str,
     buf: &mut [u8],
+    cancel: &CancelToken,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|_| {
         StageError::InvalidArchive(format!(
@@ -630,11 +668,14 @@ fn copy_verified_regular_file(
         }
         .into());
     }
-    let mut input = File::open(src)?;
-    let mut output = File::create(dest)?;
+    let mut input = open_regular_nofollow(src)?;
+    let mut output = create_new_regular_file(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     loop {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         let n = input.read(buf)?;
         if n == 0 {
             break;
@@ -672,6 +713,7 @@ fn read_verified_regular_file(
     src: &Path,
     expected_sha256: &str,
     rel_label: &str,
+    cancel: &CancelToken,
 ) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(src).map_err(|_| {
         StageError::InvalidArchive(format!(
@@ -690,11 +732,25 @@ fn read_verified_regular_file(
         ))
         .into());
     }
-    let mut input = File::open(src)?;
+    let mut input = open_regular_nofollow(src)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    (&mut input)
-        .take(MAX_PATCH_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if bytes.len() as u64 > MAX_PATCH_FILE_BYTES {
+            return Err(StageError::InvalidArchive(
+                "installed base file exceeds 256 MiB patch limit".into(),
+            )
+            .into());
+        }
+    }
     if bytes.len() as u64 > MAX_PATCH_FILE_BYTES {
         return Err(StageError::InvalidArchive(format!(
             "installed base file exceeds 256 MiB patch limit: {rel_label}"
@@ -716,6 +772,7 @@ fn read_zip_entry_bounded(
     zip: &mut zip::ZipArchive<File>,
     name: &str,
     max_bytes: u64,
+    cancel: &CancelToken,
 ) -> Result<Vec<u8>> {
     let mut entry = zip.by_name(name).map_err(|_| {
         StageError::InvalidArchive(format!("missing required entry in delta ZIP: {name}"))
@@ -727,7 +784,23 @@ fn read_zip_entry_bounded(
         .into());
     }
     let mut out = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
-    (&mut entry).take(max_bytes + 1).read_to_end(&mut out)?;
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
+        let n = entry.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() as u64 > max_bytes {
+            return Err(StageError::InvalidArchive(format!(
+                "delta ZIP entry exceeded size limit while reading: {name}"
+            ))
+            .into());
+        }
+    }
     if out.len() as u64 > max_bytes {
         return Err(StageError::InvalidArchive(format!(
             "delta ZIP entry exceeded size limit while reading: {name}"
@@ -737,15 +810,27 @@ fn read_zip_entry_bounded(
     Ok(out)
 }
 
+struct ExtractZipBlobSpec<'a> {
+    zip_name: &'a str,
+    dest: &'a Path,
+    expected_size: u64,
+    expected_sha256: &'a str,
+    rel_label: &'a str,
+}
+
 fn extract_verified_zip_blob(
     zip: &mut zip::ZipArchive<File>,
-    zip_name: &str,
-    dest: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-    rel_label: &str,
+    spec: ExtractZipBlobSpec<'_>,
     buf: &mut [u8],
+    cancel: &CancelToken,
 ) -> Result<()> {
+    let ExtractZipBlobSpec {
+        zip_name,
+        dest,
+        expected_size,
+        expected_sha256,
+        rel_label,
+    } = spec;
     let mut entry = zip.by_name(zip_name).map_err(|_| {
         StageError::InvalidArchive(format!(
             "missing replacement blob {zip_name} for {rel_label}"
@@ -757,10 +842,13 @@ fn extract_verified_zip_blob(
         ))
         .into());
     }
-    let mut output = File::create(dest)?;
+    let mut output = create_new_regular_file(dest)?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     loop {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled.into());
+        }
         let n = entry.read(buf)?;
         if n == 0 {
             break;
@@ -883,7 +971,7 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     parts.push(seg_str);
                 }
                 let rel_posix = normalize_manifest_rel_path(&parts.join("/"))?;
-                let mut file = File::open(&path)?;
+                let mut file = open_regular_nofollow(&path)?;
                 let mut hasher = ShaContext::new(&SHA256);
                 let mut file_size = 0u64;
                 loop {

@@ -77,6 +77,30 @@ fn rejects_size_bombs_and_duplicate_manifest_keys_before_execution() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn read_zip_rejects_symlinked_archives() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("iris-package-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("target.irisplugin");
+    let alias = root.join("alias.irisplugin");
+    std::fs::write(
+        &target,
+        archive(&[("plugin.json", MANIFEST), ("plugin.wasm", b"wasm")]),
+    )
+    .unwrap();
+    symlink(&target, &alias).unwrap();
+
+    assert!(matches!(
+        Package::read_zip(&alias, Provenance::User),
+        Err(ErrorCode::Unsupported)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn preview_and_rejected_reserved_package_do_not_register_redaction() {
     for (id, field) in [

@@ -27,7 +27,7 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute},
         Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromWindow, ScreenToClient,
@@ -585,6 +585,7 @@ struct WinWindowState {
     scale_factor: f64,
     is_fullscreen: bool,
     restore_maximized: bool,
+    live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
     touch_zoom: Option<super::TouchZoom>,
@@ -600,6 +601,46 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
         .get(&top_key)
         .and_then(|st| st.underlay_hwnd)
         .map(|raw| HWND(raw as *mut _))
+}
+
+/// Windows renders the GPUI client and Iris video in separate composition surfaces.
+/// DWM normally animates the top-level window independently during minimize, restore,
+/// and maximize, which leaves the video underlay at its old geometry for part of the
+/// transition. Disable only those non-client transitions while the underlay is alive so
+/// the border and video surface always move as one atomic window.
+fn write_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
+    let value = i32::from(disabled);
+    // SAFETY: `value` is valid storage for the documented BOOL-sized DWM attribute,
+    // and `hwnd` is owned by the current UI thread.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32,
+            (&raw const value).cast(),
+            std::mem::size_of::<i32>() as u32,
+        ) >= 0
+    }
+}
+
+fn disable_window_transitions(hwnd: HWND) -> Option<bool> {
+    let mut previous = 0i32;
+    // SAFETY: `previous` is writable storage for the BOOL-sized DWM attribute.
+    if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw mut previous).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    }
+    .is_err()
+    {
+        // Do not change a policy whose previous value cannot be read. This keeps
+        // teardown from accidentally enabling transitions that the host had
+        // disabled before Iris created its video underlay.
+        return None;
+    }
+    write_window_transitions_disabled(hwnd, true).then_some(previous != 0)
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {
@@ -893,6 +934,16 @@ unsafe extern "system" fn window_subclass_wndproc(
             res
         }
         WM_SIZING => {
+            // Mark the native live-resize gesture before evaluating the aspect
+            // lock. Fit-to-video reads this flag on the next GPUI frame and
+            // leaves the user's intermediate geometry untouched.
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.live_resize = true;
+            }
             let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
                 handle_wm_sizing(hwnd, key, wparam, lparam)
             }))
@@ -902,6 +953,17 @@ unsafe extern "system" fn window_subclass_wndproc(
             } else {
                 unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
             }
+        }
+        WM_EXITSIZEMOVE => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.live_resize = false;
+            }
+            res
         }
         WM_WINDOWPOSCHANGED
         | WM_DPICHANGED
@@ -1021,6 +1083,7 @@ fn install_window_subclass(
                 scale_factor,
                 is_fullscreen,
                 restore_maximized: false,
+                live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
                 touch_zoom: None,
@@ -1030,6 +1093,28 @@ fn install_window_subclass(
         fit_maximized_to_work_area(top_hwnd);
     }
     Ok(())
+}
+
+fn uninstall_window_subclass(top_hwnd: HWND) {
+    let key = top_hwnd.0 as isize;
+    let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key)
+    else {
+        return;
+    };
+    // SAFETY: The subclass was installed on this HWND by `install_window_subclass`.
+    // Restore it only while the HWND still points at our procedure. The guard also
+    // makes this safe when teardown follows `WM_NCDESTROY`, which already removed it.
+    unsafe {
+        if IsWindow(Some(top_hwnd)).as_bool()
+            && GetWindowLongPtrW(top_hwnd, GWLP_WNDPROC)
+                == window_subclass_wndproc as *const () as isize
+        {
+            let _ = SetWindowLongPtrW(top_hwnd, GWLP_WNDPROC, state.prev_wndproc_raw);
+        }
+    }
 }
 
 const UNDERLAY_CLASS_NAME: PCWSTR = windows::core::w!("IrisVideoUnderlay");
@@ -1082,17 +1167,13 @@ fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
 pub(crate) struct WinVideoUnderlay {
     top_hwnd: HWND,
     video_hwnd: HWND,
+    previous_transitions_disabled: Option<bool>,
 }
 
 impl WinVideoUnderlay {
     pub(crate) fn create(window: &gpui::Window) -> anyhow::Result<Self> {
         let top_hwnd = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))?;
         disable_window_composition_accent(top_hwnd);
-        install_window_subclass(
-            top_hwnd,
-            f64::from(window.scale_factor()).max(1.0),
-            window.is_fullscreen(),
-        )?;
 
         // SAFETY: Runs on GPUI's UI thread; `GetModuleHandleW(null)` yields the executable module.
         let module = unsafe {
@@ -1125,10 +1206,28 @@ impl WinVideoUnderlay {
                 None,
             )?
         };
+        // Install the host subclass only after all class and popup creation steps
+        // succeed. If subclassing fails, release the popup immediately instead of
+        // leaving a hidden HWND behind with no owning surface.
+        if let Err(error) = install_window_subclass(
+            top_hwnd,
+            f64::from(window.scale_factor()).max(1.0),
+            window.is_fullscreen(),
+        ) {
+            // SAFETY: The popup was created on this UI thread and has no owner.
+            unsafe {
+                let _ = DestroyWindow(video_hwnd);
+            }
+            return Err(error);
+        }
         // Own the popup before any fallible operation. Drop also undoes a partial registration.
+        // Set the transition policy only after every operation above that can fail, so a
+        // failed surface creation never leaves the host window with animation disabled.
+        let previous_transitions_disabled = disable_window_transitions(top_hwnd);
         let underlay = Self {
             top_hwnd,
             video_hwnd,
+            previous_transitions_disabled,
         };
         {
             let mut guard = WIN_WINDOW_STATES
@@ -1177,6 +1276,15 @@ impl Drop for WinVideoUnderlay {
                 let _ = DestroyWindow(self.video_hwnd);
             }
         }
+        if let Some(previous) = self.previous_transitions_disabled {
+            // Restore the shell's prior policy only after the separate video surface
+            // has been destroyed, including hosts that had already disabled transitions.
+            let _ = write_window_transitions_disabled(self.top_hwnd, previous);
+        }
+        // The video surface owns the host subclass. Remove it after the popup is
+        // gone so a failed attach or a later surface teardown cannot leave a stale
+        // global state entry or intercept messages without a video underlay.
+        uninstall_window_subclass(self.top_hwnd);
     }
 }
 
@@ -1748,6 +1856,17 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     window.toggle_fullscreen();
 }
 
+/// Returns whether the native window is in a live edge-resize gesture.
+pub(crate) fn is_window_resizing(window: &gpui::Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| {
+        WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(hwnd.0 as isize))
+            .is_some_and(|state| state.live_resize)
+    })
+}
+
 /// Updates the `WM_SIZING` aspect-ratio lock on the subclassed main HWND.
 pub(crate) fn sync_window_aspect_lock(
     window: &gpui::Window,
@@ -1778,18 +1897,18 @@ pub(crate) fn prepare_set_window_bounds(
         return None;
     }
     let handle = hwnd(window)?.0 as isize;
-    let scale = window.scale_factor().max(0.5);
+    let fallback_scale = window.scale_factor().max(0.5);
     Some(Box::new(move || unsafe {
         let hwnd = HWND(handle as *mut _);
         if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
             return;
         }
-        let is_fs = WIN_WINDOW_STATES
+        let busy = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&handle)
-            .is_some_and(|st| st.is_fullscreen);
-        if is_fs {
+            .is_some_and(|st| st.is_fullscreen || st.live_resize);
+        if busy {
             return;
         }
         if IsZoomed(hwnd).as_bool() {
@@ -1804,6 +1923,13 @@ pub(crate) fn prepare_set_window_bounds(
         {
             return;
         }
+        // The bounds task can run after the window crossed to a monitor with a
+        // different DPI. Resolve the scale at execution time so the outer-frame
+        // conversion uses the same physical scale as the current client rect.
+        let scale = match GetDpiForWindow(hwnd) {
+            0 => fallback_scale,
+            dpi => (dpi as f32 / 96.0).max(0.5),
+        };
         let (wx, wy, ww, wh) = super::win32_outer_rect_for_client(
             (x, y, w, h),
             scale,

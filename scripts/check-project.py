@@ -1192,8 +1192,8 @@ def main():
             reg_id = reg_entry.get("id", "")
             _require(bool(reg_id) and not reg_id.lower().startswith("iris."), f"{registry_path}: reserved id `{reg_id}`")
             _require(
-                reg_entry.get("api_version") == plugin_api_version,
-                f"{registry_path}: entry `{reg_id}` api_version `{reg_entry.get('api_version')}` != PLUGIN_API_VERSION `{plugin_api_version}`",
+                bool(reg_entry.get("api_version")),
+                f"{registry_path}: entry `{reg_id}` missing api_version (compatibility tested by iris-plugin-host)",
             )
             raw_spec = str(reg_entry.get("github_spec", "")).strip()
             _require(bool(raw_spec), f"{registry_path}: entry `{reg_id}` missing github_spec")

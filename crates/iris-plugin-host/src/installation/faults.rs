@@ -6,7 +6,7 @@ use iris_api::v2::{ErrorCode, MESSAGE_LIMIT};
 use iris_core::{bounded_json, fs_util};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -119,17 +119,17 @@ impl FaultStore {
 
     pub(crate) fn read(&self, installation_id: &str) -> Result<FaultIsolationRecord, ErrorCode> {
         let path = self.path_for(installation_id)?;
-        let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(&path)) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(FaultIsolationRecord::empty(installation_id));
-            }
-            Err(_) => return Err(ErrorCode::IoError),
+        let Some(bytes) =
+            fs_util::read_regular_file_bounded(&path, MESSAGE_LIMIT).map_err(|err| {
+                if err.kind() == ErrorKind::InvalidData {
+                    ErrorCode::QuotaExceeded
+                } else {
+                    ErrorCode::IoError
+                }
+            })?
+        else {
+            return Ok(FaultIsolationRecord::empty(installation_id));
         };
-        let mut bytes = Vec::new();
-        file.take(MESSAGE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ErrorCode::IoError)?;
         let record: FaultIsolationRecord =
             bounded_json::decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
         if record.schema != FAULT_SCHEMA_VERSION
@@ -313,4 +313,36 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn symlinked_fault_record_fails_closed_without_overwrite() {
+        let root = std::env::temp_dir().join(format!("iris-fault-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("faults")).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let store = FaultStore::new(&root);
+        let path = store.path_for(id).unwrap();
+        let outside = root.join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+        symlink(&outside, &path).unwrap();
+        assert_eq!(store.read(id), Err(ErrorCode::IoError));
+        assert_eq!(
+            store.record_init_failure(
+                id,
+                Some("1.0.0"),
+                [1; 32],
+                InitFailureCause::WasmFault(ErrorCode::BadState),
+                false,
+            ),
+            Err(ErrorCode::IoError)
+        );
+        assert!(path.is_symlink());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

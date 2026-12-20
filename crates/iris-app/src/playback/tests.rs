@@ -1303,11 +1303,19 @@ fn window_shutdown_coordinator_enforces_video_surface_before_session_across_clos
         let log: Rc<RefCell<Vec<&'static str>>> = Rc::default();
         let surface_alive = Rc::new(Cell::new(true));
         let mut coord = WindowShutdownCoordinator::default();
+        let registration = coord.clone();
+        assert!(!registration.is_done());
         let ctrl = PlaybackOrchestrator::new(FakeSession::default(), Instant::now());
 
         let mut invoke = || {
             coord.run_once(
-                || log.borrow_mut().push("1:sleep_preventer_off"),
+                || {
+                    assert!(
+                        registration.is_done(),
+                        "window must be excluded before teardown"
+                    );
+                    log.borrow_mut().push("1:sleep_preventer_off");
+                },
                 || log.borrow_mut().push("2:media_keys_released"),
                 || log.borrow_mut().push("3:plugins_and_host_shutdown"),
                 || log.borrow_mut().push("4:state_persisted"),

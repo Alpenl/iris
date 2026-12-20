@@ -279,7 +279,7 @@ pub fn route_key_for_url(url: &Url, bypass_proxy: bool) -> ProxyRouteKey {
 
 pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() || trimmed.len() > 256 || contains_forbidden_proxy_char(trimmed) {
         return None;
     }
     let with_scheme = if trimmed.contains("://") {
@@ -357,6 +357,26 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
         port,
         auth,
     })
+}
+
+fn contains_forbidden_proxy_char(raw: &str) -> bool {
+    raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
+        || percent_decode_str(raw).decode_utf8().is_ok_and(|decoded| {
+            decoded
+                .chars()
+                .any(|ch| ch.is_control() || is_bidi_format(ch))
+        })
+}
+
+fn is_bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 #[inline]

@@ -204,6 +204,10 @@ pub fn export_profile_bundle(
     if !selection.any() {
         return Err(BackupError::EmptyBundle);
     }
+    let app_version = app_version.trim();
+    if app_version.is_empty() || app_version.len() > 64 || has_control_or_bidi(app_version) {
+        return Err(BackupError::InvalidJson);
+    }
     let settings_conf = if selection.settings {
         let mut portable = baseline_settings.clone();
         portable.screenshot_dir.clear();
@@ -226,10 +230,9 @@ pub fn export_profile_bundle(
         let list: Vec<PinnedBookmark> = bookmarks
             .iter()
             .filter(|bm| bm.uri.may_share_identity())
-            .take(MAX_BACKUP_BOOKMARKS)
             .cloned()
             .collect();
-        Some(list)
+        Some(validate_bookmarks(&list)?)
     } else {
         None
     };
@@ -240,7 +243,7 @@ pub fn export_profile_bundle(
             .filter(|p| p.is_custom())
             .cloned()
             .collect();
-        Some(list)
+        Some(validate_custom_presets_list(list).map_err(BackupError::InvalidPresets)?)
     } else {
         None
     };
@@ -262,7 +265,7 @@ pub fn export_profile_bundle(
 
     Ok(ProfileBundle {
         schema_version: BACKUP_SCHEMA_VERSION,
-        app_version: app_version.trim().to_owned(),
+        app_version: app_version.to_owned(),
         exported_unix_secs,
         sections,
     })
@@ -365,7 +368,10 @@ pub fn inspect_selected_backup(
     if bundle.schema_version != BACKUP_SCHEMA_VERSION {
         return Err(BackupError::UnsupportedSchemaVersion(bundle.schema_version));
     }
-    if has_control_or_bidi(&bundle.app_version) || bundle.app_version.len() > 64 {
+    if bundle.app_version.is_empty()
+        || has_control_or_bidi(&bundle.app_version)
+        || bundle.app_version.len() > 64
+    {
         return Err(BackupError::InvalidJson);
     }
     if selection.presets
@@ -614,6 +620,50 @@ mod tests {
         let priv_bm = br#"{"schema_version":1,"app_version":"0.0.40","sections":{"bookmarks":[{"id":"bm-1","name":"Secret","uri":"https://a.test/v.mp4?token=123"}]}}"#;
         assert!(matches!(
             inspect_backup_bundle(priv_bm),
+            Err(BackupError::InvalidBookmarks(_))
+        ));
+    }
+
+    #[test]
+    fn export_rejects_metadata_and_sections_that_import_would_reject() {
+        let settings = Settings::default();
+        let keymap = Keymap::default();
+        let selection = BackupSelection {
+            settings: false,
+            keymap: false,
+            bookmarks: true,
+            presets: false,
+        };
+        let bookmark = |id: String, name: String| PinnedBookmark {
+            id,
+            name,
+            uri: MediaUri::Local(PathBuf::from("/media/movies")),
+            folder_id: None,
+        };
+
+        assert_eq!(
+            export_profile_bundle(
+                "0.0.11\u{202e}",
+                selection,
+                &settings,
+                &keymap,
+                &[bookmark("bm-1".into(), "Movies".into())],
+                &[],
+            ),
+            Err(BackupError::InvalidJson)
+        );
+
+        let too_many = (0..=super::MAX_BACKUP_BOOKMARKS)
+            .map(|ix| bookmark(format!("bm-{ix}"), "Movies".into()))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            export_profile_bundle("0.0.11", selection, &settings, &keymap, &too_many, &[],),
+            Err(BackupError::InvalidBookmarks(_))
+        ));
+
+        let invalid_name = [bookmark("bm-1".into(), "Movies\n".into())];
+        assert!(matches!(
+            export_profile_bundle("0.0.11", selection, &settings, &keymap, &invalid_name, &[],),
             Err(BackupError::InvalidBookmarks(_))
         ));
     }

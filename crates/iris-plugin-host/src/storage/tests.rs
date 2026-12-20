@@ -487,3 +487,48 @@ fn json_string_encoded_len_matches_serde_json_exactly() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_state_is_never_read_or_replaced_as_missing() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new(BTreeSet::new());
+    let cancel = HttpCancel::default();
+    f.storage
+        .write_state("key", Some("value"), &cancel)
+        .unwrap();
+    let original = f.root.join("original");
+    std::fs::rename(&f.storage.path, &original).unwrap();
+    symlink(&original, &f.storage.path).unwrap();
+    assert_eq!(
+        f.storage.read_state("key", &cancel),
+        Err(ErrorCode::IoError)
+    );
+    std::fs::remove_file(&original).unwrap();
+    assert_eq!(
+        f.storage.write_state("key", None, &cancel),
+        Err(ErrorCode::IoError)
+    );
+    assert!(f.storage.path.is_symlink());
+    std::fs::remove_file(&f.storage.path).unwrap();
+
+    let candidate = Storage::new_with_staging(
+        f.root.clone(),
+        OWNER.into(),
+        [7; 32],
+        f.vault.clone(),
+        f.ledger.clone(),
+        true,
+    )
+    .unwrap();
+    symlink(&original, &candidate.staged_path).unwrap();
+    assert_eq!(candidate.verify_staged(), Err(ErrorCode::IoError));
+    assert_eq!(candidate.commit_staged(), Err(ErrorCode::IoError));
+    assert_eq!(
+        candidate.write_state("key", None, &cancel),
+        Err(ErrorCode::IoError)
+    );
+    assert!(candidate.staged_path.is_symlink());
+    assert!(!candidate.path.exists());
+}

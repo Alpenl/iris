@@ -43,16 +43,18 @@ pub(super) struct CanvasTransform {
 
 impl CanvasTransform {
     pub(super) fn fit(bounds: Bounds<Pixels>, logical_size: [f32; 2]) -> Self {
-        let bw = f32::from(bounds.size.width).max(0.0);
-        let bh = f32::from(bounds.size.height).max(0.0);
-        let lw = logical_size[0].max(1.0);
-        let lh = logical_size[1].max(1.0);
-        let scale = (bw / lw).min(bh / lh).max(0.0);
+        let origin_x = finite_or(f32::from(bounds.origin.x), 0.0);
+        let origin_y = finite_or(f32::from(bounds.origin.y), 0.0);
+        let bw = finite_or(f32::from(bounds.size.width), 0.0).max(0.0);
+        let bh = finite_or(f32::from(bounds.size.height), 0.0).max(0.0);
+        let lw = finite_or(logical_size[0], 1.0).max(1.0);
+        let lh = finite_or(logical_size[1], 1.0).max(1.0);
+        let scale = finite_or((bw / lw).min(bh / lh), 0.0).max(0.0);
         let fitted_w = lw * scale;
         let fitted_h = lh * scale;
         Self {
-            origin_x: f32::from(bounds.origin.x) + (bw - fitted_w) * 0.5,
-            origin_y: f32::from(bounds.origin.y) + (bh - fitted_h) * 0.5,
+            origin_x: origin_x + (bw - fitted_w) * 0.5,
+            origin_y: origin_y + (bh - fitted_h) * 0.5,
             scale,
             logical_size: [lw, lh],
         }
@@ -66,14 +68,27 @@ impl CanvasTransform {
     }
 
     pub(super) fn to_logical(self, screen: Point<Pixels>) -> Option<[f32; 2]> {
-        if !self.scale.is_finite() || self.scale <= 1e-6 {
+        let screen_x = f32::from(screen.x);
+        let screen_y = f32::from(screen.y);
+        if !self.scale.is_finite()
+            || self.scale <= 1e-6
+            || !self.origin_x.is_finite()
+            || !self.origin_y.is_finite()
+            || !screen_x.is_finite()
+            || !screen_y.is_finite()
+        {
             return None;
         }
         Some([
-            (f32::from(screen.x) - self.origin_x) / self.scale,
-            (f32::from(screen.y) - self.origin_y) / self.scale,
+            (screen_x - self.origin_x) / self.scale,
+            (screen_y - self.origin_y) / self.scale,
         ])
     }
+}
+
+#[inline]
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
 }
 
 /// Pre-extracted paint commands for a single `ViewNode::Canvas` frame.

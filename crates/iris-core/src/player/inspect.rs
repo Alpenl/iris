@@ -9,6 +9,47 @@ use crate::media_uri::MediaUri;
 use super::Session;
 use super::model::{AudioDevice, BackendDiagnostics, Chapter, MediaStats, Track, TrackKind};
 
+const MAX_MPV_JSON_BYTES: usize = 1 << 20;
+/// Bound individual strings copied from mpv metadata so one malformed track or
+/// device cannot retain the entire JSON budget in UI state.
+const MAX_METADATA_FIELD_BYTES: usize = 4 * 1024;
+
+fn bounded_metadata_string(raw: &str) -> String {
+    if has_forbidden_metadata_char(raw) {
+        return String::new();
+    }
+    if raw.len() <= MAX_METADATA_FIELD_BYTES {
+        return raw.to_owned();
+    }
+    raw[..raw.floor_char_boundary(MAX_METADATA_FIELD_BYTES)].to_owned()
+}
+
+fn has_forbidden_metadata_char(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
+}
+
+fn has_forbidden_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    if raw.len() > MAX_MPV_JSON_BYTES {
+        return None;
+    }
+    let value: serde_json::Value =
+        crate::bounded_json::decode(raw.as_bytes(), MAX_MPV_JSON_BYTES).ok()?;
+    value.as_array().cloned()
+}
+
 /// Pure-data query snapshot of [`Session`] state and raw identity metadata,
 /// containing zero plugin or protocol (`iris-api`) dependencies. Identity-sharing
 /// and `ReadState` privacy filtering belong to the plugin host facade.
@@ -477,12 +518,32 @@ fn is_text_subtitle_codec(codec: &str, external: bool, external_path: Option<&st
     }
 }
 
+fn valid_external_filename(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_METADATA_FIELD_BYTES {
+        return false;
+    }
+    let memory_payload = path
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
+    if memory_payload {
+        // Inline subtitle payloads intentionally contain line breaks. NUL and
+        // bidi controls remain forbidden because they can corrupt parsing or UI.
+        !path
+            .chars()
+            .any(|ch| ch == '\0' || has_forbidden_bidi_char(ch))
+    } else {
+        !path
+            .chars()
+            .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
+    }
+}
+
 pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut tracks = Vec::with_capacity(items.len().min(64));
-    for (i, item) in items.iter().take(64).enumerate() {
+    for item in items.iter().take(64) {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -491,15 +552,16 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
             Some("sub") => TrackKind::Sub,
             _ => continue,
         };
-        let id = obj
-            .get("id")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(i as i64 + 1);
+        let Some(id) = obj.get("id").and_then(|v| v.as_i64()).filter(|id| *id > 0) else {
+            // Track commands address mpv tracks by this id. Inventing an id for
+            // malformed metadata can target a different track after selection.
+            continue;
+        };
         let str_field = |k: &str| {
             obj.get(k)
                 .and_then(|v| v.as_str())
+                .map(bounded_metadata_string)
                 .unwrap_or_default()
-                .to_string()
         };
         let bool_field = |k: &str| obj.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
         let codec = str_field("codec");
@@ -507,7 +569,7 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
         let external_path = obj
             .get("external-filename")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| valid_external_filename(s))
             .map(str::to_owned);
         let is_text_codec = kind == TrackKind::Sub
             && is_text_subtitle_codec(&codec, external, external_path.as_deref());
@@ -527,25 +589,35 @@ pub(super) fn parse_track_list_json(raw: &str) -> Vec<Track> {
 }
 
 pub(super) fn parse_chapter_list_json(raw: &str) -> Vec<Chapter> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
-    let mut chapters = Vec::with_capacity(items.len().min(128));
+    let mut chapters: Vec<Chapter> = Vec::with_capacity(items.len().min(128));
     for item in items.iter().take(128) {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let time = obj
+        let Some(time) = obj
             .get("time")
             .and_then(|v| v.as_f64())
-            .filter(|t| t.is_finite())
-            .unwrap_or(0.);
+            .filter(|t| t.is_finite() && *t >= 0.)
+        else {
+            // A missing, negative, or non-finite timestamp cannot identify a
+            // chapter safely. Drop the malformed entry instead of turning it
+            // into chapter zero and corrupting chapter navigation.
+            continue;
+        };
         let title = obj
             .get("title")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
+            .map(bounded_metadata_string)
+            .unwrap_or_default();
+        // mpv reports chapter-list in timeline order. Keep the invariant used
+        // by chapter_index_at even when a malformed backend response is not.
+        if chapters.last().is_some_and(|previous| time < previous.time) {
+            continue;
+        }
         chapters.push(Chapter { title, time });
     }
     chapters
@@ -564,7 +636,7 @@ pub(super) fn audio_devices_or_auto(parsed: Vec<AudioDevice>) -> Vec<AudioDevice
 }
 
 pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(items) = parse_mpv_json_array(raw) else {
         return Vec::new();
     };
     let mut devices = Vec::with_capacity(items.len().min(64));
@@ -575,19 +647,20 @@ pub(super) fn parse_audio_device_list_json(raw: &str) -> Vec<AudioDevice> {
         let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if name.trim().is_empty() {
+        if name.trim().is_empty()
+            || has_forbidden_metadata_char(name)
+            || name.len() > MAX_METADATA_FIELD_BYTES
+        {
             continue;
         }
+        let name = name.to_owned();
         let description = obj
             .get("description")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name)
-            .to_string();
-        devices.push(AudioDevice {
-            name: name.to_string(),
-            description,
-        });
+            .filter(|s| !s.trim().is_empty() && !has_forbidden_metadata_char(s))
+            .map(bounded_metadata_string)
+            .unwrap_or_else(|| name.clone());
+        devices.push(AudioDevice { name, description });
     }
     devices
 }
@@ -598,8 +671,9 @@ mod tests {
     use crate::player::machine::{MediaIdentity, OpeningTransport};
 
     use super::{
-        MediaStats, Session, TrackKind, VideoColorSummary, audio_devices_or_auto,
-        parse_audio_device_list_json, parse_chapter_list_json, parse_track_list_json,
+        MAX_MPV_JSON_BYTES, MediaStats, Session, TrackKind, VideoColorSummary,
+        audio_devices_or_auto, parse_audio_device_list_json, parse_chapter_list_json,
+        parse_track_list_json,
     };
 
     #[test]
@@ -745,6 +819,78 @@ mod tests {
         let fallback = audio_devices_or_auto(parse_audio_device_list_json("not json"));
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "auto");
+    }
+
+    #[test]
+    fn mpv_json_parsers_bound_input_and_reject_duplicate_or_deep_values() {
+        let oversized = format!("[{{\"name\":\"{}\"}}]", "x".repeat(MAX_MPV_JSON_BYTES));
+        assert!(parse_track_list_json(&oversized).is_empty());
+        assert!(parse_chapter_list_json(&oversized).is_empty());
+        assert!(parse_audio_device_list_json(&oversized).is_empty());
+
+        let duplicate = r#"[{"type":"audio","type":"sub"}]"#;
+        assert!(parse_track_list_json(duplicate).is_empty());
+
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1),
+            "]".repeat(crate::bounded_json::JSON_DEPTH_LIMIT + 1)
+        );
+        assert!(parse_chapter_list_json(&deep).is_empty());
+    }
+
+    #[test]
+    fn mpv_metadata_parsers_drop_invalid_timeline_ids_and_bound_fields() {
+        let tracks = parse_track_list_json(&format!(
+            r#"[
+                {{"type":"audio","codec":"aac"}},
+                {{"id":0,"type":"audio","codec":"aac"}},
+                {{"id":1,"type":"audio","title":"{}","external-filename":"{}"}},
+                {{"id":2,"type":"sub","title":"bad\u202e","external":true,"external-filename":"memory://ok\u202e"}},
+                {{"id":3,"type":"sub","title":"control path","external":true,"external-filename":"/tmp/sub\n.srt"}},
+                {{"id":4,"type":"sub","title":"memory cue","external":true,"external-filename":"memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi"}}
+            ]"#,
+            "title".repeat(2_000),
+            "subtitle.srt".repeat(1_000),
+        ));
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(tracks[0].id, 1);
+        assert!(tracks[0].title.len() <= 4 * 1024);
+        assert!(tracks[0].external_path.is_none());
+        assert_eq!(tracks[1].title, "");
+        assert!(tracks[1].external_path.is_none());
+        assert!(tracks[2].external_path.is_none());
+        assert_eq!(
+            tracks[3].external_path.as_deref(),
+            Some("memory://WEBVTT\n\n00:00.000 --> 00:01.000\nHi")
+        );
+
+        let chapters = parse_chapter_list_json(
+            r#"[
+                {"title":"bad","time":-1},
+                {"title":"ok","time":5},
+                {"title":"bad","time":3},
+                {"title":"nan","time":null},
+                {"title":"later","time":9}
+            ]"#,
+        );
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "ok");
+        assert_eq!(chapters[1].title, "later");
+        assert_eq!(chapters[1].time, 9.);
+
+        let devices = parse_audio_device_list_json(
+            r#"[
+                {"name":"\n","description":"bad"},
+                {"name":"dac","description":"ok"},
+                {"name":"bidi\u202e","description":"hidden"},
+                {"name":"clean","description":"shown\u202e"}
+            ]"#,
+        );
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].name, "dac");
+        assert_eq!(devices[1].name, "clean");
+        assert_eq!(devices[1].description, "clean");
     }
 
     #[test]

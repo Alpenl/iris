@@ -2,7 +2,7 @@
 //!
 //! Validates an unpacked plugin directory with the exact `iris-api` contracts the host
 //! loader uses: strict exact JSON decoding (duplicate keys, nesting, unknown keys),
-//! `Manifest::validate`, exact `api_version`, Wasm entry magic, declarative workbench
+//! `Manifest::validate`, compatible `api_version`, Wasm entry magic, declarative workbench
 //! views (`validate_workbench_view`), auxiliary views, component slot views, packaged
 //! locale catalogs, and safe static SVG assets.
 //!

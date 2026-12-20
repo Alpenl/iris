@@ -51,7 +51,16 @@ impl AnnotationTarget {
             }
         })?;
         let path = self.directory.join("annotations.json");
-        let mut records = read(&path)?;
+        // Errors while reading the canonical file describe on-disk corruption
+        // or an unreadable replacement. Keep those distinct from validation of
+        // the caller's edit below so the application can enter its fail-closed
+        // state when a transaction discovers damage after startup.
+        let mut records = read(&path).map_err(|error| match error {
+            AnnotationError::InvalidArgument | AnnotationError::QuotaExceeded => {
+                AnnotationError::Io
+            }
+            other => other,
+        })?;
         if let Some((uris, edit)) = mutation {
             if uris.is_empty() || uris.len() > 1000 {
                 return Err(AnnotationError::InvalidArgument);
@@ -146,6 +155,9 @@ impl AnnotationStore {
         let changed = !self.loaded || self.records != snapshot.records;
         self.records = snapshot.records;
         self.loaded = true;
+        // A snapshot came from a successful transaction and therefore proves
+        // that the canonical file is readable again.
+        self.write_blocked = false;
         self.revision = snapshot.revision;
         self.lease = Some(snapshot.lease);
         changed

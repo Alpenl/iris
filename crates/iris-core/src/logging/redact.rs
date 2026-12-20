@@ -84,6 +84,7 @@ where
 /// Tracks an active credential value observed by `CredentialVault` so bare occurrences
 /// without a recognizable key name are still scrubbed from logs and structured events.
 pub(crate) fn record_secret_value(secret: &str) {
+    let secret = strip_log_controls(secret);
     let trimmed = secret.trim();
     if trimmed.len() < MIN_TRACKED_SECRET_LEN
         || trimmed.len() > 2048
@@ -210,6 +211,12 @@ pub(super) fn redact_url(raw: &str) -> String {
     match Url::parse(raw.trim()) {
         Ok(url) => {
             let scheme = url.scheme();
+            // mpv's pseudo-URLs carry opaque user/media data in the authority
+            // slot.  Treat that slot as payload instead of exposing its first
+            // token as a host in diagnostics.
+            if matches!(scheme, "iris-plugin" | "lavfi" | "memory") {
+                return format!("{scheme}://{REDACTED}");
+            }
             match (url.host_str(), url.port()) {
                 (Some(host), Some(port)) => format!("{scheme}://{host}:{port}/{REDACTED}"),
                 (Some(host), None) => format!("{scheme}://{host}/{REDACTED}"),
@@ -221,22 +228,19 @@ pub(super) fn redact_url(raw: &str) -> String {
 }
 
 fn redact_text_cow(raw: &str) -> Cow<'_, str> {
-    let without_urls = redact_embedded_urls_cow(raw);
-    let without_homes = match without_urls {
-        Cow::Borrowed(s) => redact_home_paths_cow(s),
-        Cow::Owned(s) => match redact_home_paths_cow(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(next) => Cow::Owned(next),
-        },
-    };
-    let without_assignments = match without_homes {
-        Cow::Borrowed(s) => redact_secret_assignments_cow(s),
-        Cow::Owned(s) => match redact_secret_assignments_cow(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(next) => Cow::Owned(next),
-        },
-    };
-    redact_tracked_secrets_cow(without_assignments)
+    // Filtering after secret detection could reconstruct a previously split
+    // URL, field name, or credential in the resulting diagnostic.
+    let mut text = strip_log_controls(raw);
+    for redact in [
+        redact_embedded_urls_cow,
+        redact_home_paths_cow,
+        redact_secret_assignments_cow,
+    ] {
+        if let Cow::Owned(redacted) = redact(&text) {
+            text = Cow::Owned(redacted);
+        }
+    }
+    redact_tracked_secrets_cow(text)
 }
 
 /// Sanitizes arbitrary diagnostic text by removing user home directory names,
@@ -270,18 +274,37 @@ fn redact_tracked_secrets_cow(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(owned)
 }
 
+fn strip_log_controls(text: &str) -> Cow<'_, str> {
+    let unsafe_control = |c: char| {
+        (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    if text.chars().any(unsafe_control) {
+        Cow::Owned(text.chars().filter(|&c| !unsafe_control(c)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn redact_owned(text: String) -> String {
+    match redact_text_cow(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(redacted) => redacted,
+    }
+}
+
 /// Recursively sanitizes all strings and sensitive field keys inside structured JSON payloads.
 pub fn redact_json(value: Value) -> Value {
     match value {
-        Value::String(s) => match redact_text_cow(&s) {
-            Cow::Borrowed(_) => Value::String(s),
-            Cow::Owned(redacted) => Value::String(redacted),
-        },
+        Value::String(s) => Value::String(redact_owned(s)),
         Value::Array(items) => Value::Array(items.into_iter().map(redact_json).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, v)| {
-                    if is_sensitive_key_ci(&k) {
+                    // Decide whether to hide the value before masking the key itself.
+                    let sensitive = is_sensitive_key_ci(&strip_log_controls(&k));
+                    let k = redact_owned(k);
+                    if sensitive {
                         (k, Value::String(REDACTED.to_owned()))
                     } else {
                         (k, redact_json(v))
@@ -523,27 +546,24 @@ fn redact_embedded_urls_cow(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-const URL_SCHEMES: &[&[u8]] = &[
-    b"webdavs", b"webdav", b"socks5h", b"socks5", b"socks4a", b"socks4", b"https", b"rtsps",
-    b"rtmps", b"http", b"rtsp", b"rtmp", b"ftps", b"sftp", b"davs", b"file", b"wss", b"ftp",
-    b"dav", b"smb", b"ws",
-];
-
 fn find_url_scheme(s: &str) -> Option<usize> {
     let b = s.as_bytes();
-    let mut i = 2;
+    let mut i = 0;
     while i + 3 <= b.len() {
         if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
-            for &scheme in URL_SCHEMES {
-                let len = scheme.len();
-                if i >= len
-                    && b[i - len..i].eq_ignore_ascii_case(scheme)
-                    && (i == len
-                        || !(b[i - len - 1].is_ascii_alphanumeric()
-                            || matches!(b[i - len - 1], b'+' | b'-' | b'.')))
-                {
-                    return Some(i - len);
-                }
+            // URI schemes are ASCII and begin with a letter, followed by
+            // letters, digits, `+`, `-`, or `.`.  Keep this syntactic check
+            // generic so plugin and mpv-private schemes cannot bypass the
+            // single URL redaction path merely because they are new.
+            let mut start = i;
+            while start > 0
+                && (b[start - 1].is_ascii_alphanumeric()
+                    || matches!(b[start - 1], b'+' | b'-' | b'.'))
+            {
+                start -= 1;
+            }
+            if start < i && b[start].is_ascii_alphabetic() {
+                return Some(start);
             }
         }
         i += 1;
@@ -863,5 +883,52 @@ mod tests {
             redact_text(r"Failed opening C:\Users\alice from D:\media\a.mp4"),
             r"Failed opening <USER_HOME> from D:\media\a.mp4"
         );
+    }
+
+    #[test]
+    fn redaction_covers_project_private_and_unknown_uri_schemes() {
+        use super::redact_text;
+
+        // Plugin source identities can contain private paths or query tokens.
+        assert_eq!(
+            redact_text("open iris-plugin://provider/private/source?token=secret"),
+            "open iris-plugin://<redacted>"
+        );
+        // mpv pseudo-URLs put their payload in what URL parsers call the host.
+        assert_eq!(
+            redact_text("subtitle memory://WEBVTT-secret-content"),
+            "subtitle memory://<redacted>"
+        );
+        assert_eq!(
+            redact_text("filter lavfi://movie=private-filter"),
+            "filter lavfi://<redacted>"
+        );
+        // A newly introduced or plugin-defined scheme must use the same path.
+        assert_eq!(
+            redact_text("fetch x://user:password@private.example/path?token=secret"),
+            "fetch x://private.example/<redacted>"
+        );
+    }
+
+    #[test]
+    fn redaction_removes_terminal_and_bidirectional_controls() {
+        use super::redact_text;
+
+        let clean = redact_text("before\x1b[2J\x00middle\u{202E}rtl\u{2066}after\tline\nnext");
+        assert_eq!(clean, "before[2Jmiddlertlafter\tline\nnext");
+        assert_eq!(
+            redact_text("to\x00ken=hidden ht\u{2066}tps://cdn.test/a?ticket=private"),
+            "token=<redacted> https://cdn.test/<redacted>"
+        );
+        let fields = super::redact_json(serde_json::json!({
+            "pass\u{202E}word": "hidden",
+            "https://cdn.test/a?ticket=private": "safe"
+        }));
+        assert_eq!(fields["password"], "<redacted>");
+        assert_eq!(fields["https://cdn.test/<redacted>"], "safe");
+        assert!(!clean.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }));
     }
 }

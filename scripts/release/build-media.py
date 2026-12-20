@@ -12,10 +12,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from pathlib import PureWindowsPath
 import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -89,8 +91,50 @@ def download(pin, destination):
 def extract(archive, destination, strip_root=True):
     destination.mkdir(parents=True)
     if zipfile.is_zipfile(archive):
+        destination = destination.resolve()
         with zipfile.ZipFile(archive) as z:
-            z.extractall(destination)
+            entries = []
+            seen = {}
+            for info in z.infolist():
+                name = info.filename
+                if not name or "\x00" in name or "\\" in name:
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                is_directory = info.is_dir() or name.endswith("/")
+                path_name = name[:-1] if is_directory else name
+                if not path_name or path_name.startswith("/"):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                windows_name = PureWindowsPath(path_name)
+                if windows_name.drive or windows_name.is_absolute():
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                parts = path_name.split("/")
+                if any(part in ("", ".", "..") for part in parts):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise RuntimeError(f"Unexpected symlink in ZIP member: {name!r}")
+                if strip_root:
+                    parts = parts[1:]
+                if not parts:
+                    continue
+                target = (destination / Path(*parts)).resolve()
+                if not target.is_relative_to(destination):
+                    raise RuntimeError(f"Unsafe ZIP member path: {name!r}")
+                key = "/".join(part.casefold() for part in parts)
+                if key in seen:
+                    raise RuntimeError(f"Duplicate ZIP member path: {name!r}")
+                if any(key.startswith(prefix + "/") for prefix, is_dir in seen.items() if not is_dir):
+                    raise RuntimeError(f"ZIP member has a file parent: {name!r}")
+                if not is_directory and any(existing.startswith(key + "/") for existing in seen):
+                    raise RuntimeError(f"ZIP member is a file parent: {name!r}")
+                seen[key] = is_directory
+                entries.append((info, target, is_directory))
+            for info, target, is_directory in entries:
+                if is_directory:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
         return
     with tarfile.open(archive) as tar:
         members = tar.getmembers()

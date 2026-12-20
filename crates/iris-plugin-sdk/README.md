@@ -18,7 +18,9 @@ crate-type = ["cdylib", "rlib"]
 iris-plugin-sdk = { path = "../iris/crates/iris-plugin-sdk" }
 ```
 
-Once both crates are published at 0.0.2, you can use `iris-plugin-sdk = "0.0.2"`. Build with `cargo build --release --target wasm32-unknown-unknown`, then package `plugin.json` plus the module into an `.irisplugin` (the template ships `pack.py` for this).
+Use `iris-plugin-sdk = "=0.0.3"` for Iris 0.0.43. The 0.1 series accepts that same wire contract. Set `api_version` to the minimum API your binary actually requires. Opt in to additive events via `subscribe_events`. For an optional operation, check both its introduction version and permission with `init.supports("0.1.0", Capability::ReadState)`. Keep the base behavior when the check returns false. This check never grants a permission.
+
+Build with `cargo build --release --target wasm32-unknown-unknown`, then package `plugin.json` plus the module into an `.irisplugin` (the template ships `pack.py` for this).
 
 ## Versions
 

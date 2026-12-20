@@ -541,6 +541,31 @@ fn base_row(id: impl Into<gpui::ElementId>, row_h: f32) -> gpui::Stateful<Div> {
         .gap(px(8.))
 }
 
+fn playlist_target_uri(target: &PlaylistTarget) -> MediaUri {
+    match target {
+        PlaylistTarget::PluginEntry { plugin_id, entry } => MediaUri::Plugin {
+            plugin_id: plugin_id.clone(),
+            source_id: entry.source_id.clone(),
+            entry_id: entry.entry_id.clone(),
+        },
+        PlaylistTarget::Catalog(item) => item.uri.clone(),
+    }
+}
+
+fn playlist_target_row_id(target: &PlaylistTarget) -> gpui::ElementId {
+    media_row_id("pl-src", &playlist_target_uri(target))
+}
+
+fn playlist_section_id(section: PlaylistSection) -> gpui::ElementId {
+    let name = match section {
+        PlaylistSection::NowPlaying => "pl-sec-now",
+        PlaylistSection::Queue => "pl-sec-queue",
+        PlaylistSection::Upcoming => "pl-sec-upcoming",
+        PlaylistSection::Played => "pl-sec-played",
+    };
+    name.into()
+}
+
 fn queue_row_matches(queue: &PlayQueue, index: usize, expected: &MediaUri) -> bool {
     queue.get(index).is_some_and(|item| &item.uri == expected)
 }
@@ -572,7 +597,7 @@ fn render_row(
                 PlaylistSection::Played => loc.pick("已播放", "Played"),
             };
             let expanded = m.catalog_ui.played_expanded;
-            let mut d = base_row(("pl-sec", ix), row_h)
+            let mut d = base_row(playlist_section_id(section), row_h)
                 .pt(px(if row_h <= COMPACT_PLAYLIST_ROW_H {
                     3.
                 } else {
@@ -694,7 +719,8 @@ fn render_row(
             let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
             let title = r.title.clone();
             let target = r.target;
-            base_row(("pl-src", ix), row_h)
+            let row_id = playlist_target_row_id(&target);
+            base_row(row_id, row_h)
                 .mx(px(4.))
                 .rounded(t.radius_sm)
                 .when(kb_focused, |d| {
@@ -715,6 +741,14 @@ fn render_row(
                         }),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
+                    if this
+                        .app
+                        .playlist_view()
+                        .source_row(six)
+                        .is_none_or(|row| row.target != target)
+                    {
+                        return;
+                    }
                     this.open_playlist_target(target.clone(), title.clone(), cx);
                 }))
                 .into_any_element()
@@ -739,9 +773,10 @@ fn render_row(
                     .into();
                 let title = r.title;
                 let target = r.target;
+                let cell_id = playlist_target_row_id(&target);
                 Some(
                     div()
-                        .id(("pl-cell", six))
+                        .id(cell_id)
                         .relative()
                         .overflow_hidden()
                         .flex_1()
@@ -784,12 +819,26 @@ fn render_row(
                             )
                         })
                         .on_click(model_listener(model, move |this, _, _, cx| {
+                            if this
+                                .app
+                                .playlist_view()
+                                .source_row(six)
+                                .is_none_or(|row| row.target != target)
+                            {
+                                return;
+                            }
                             this.open_playlist_target(target.clone(), title.clone(), cx);
                         })),
                 )
             });
             let pad = NUMBER_GRID_COLUMNS.saturating_sub(end - start);
-            base_row(("pl-grid", ix), row_h)
+            let row_id = (start..end)
+                .find_map(|six| {
+                    view.source_row(six)
+                        .map(|row| playlist_target_row_id(&row.target))
+                })
+                .unwrap_or_else(|| ("pl-grid", start).into());
+            base_row(row_id, row_h)
                 .gap(px(4.))
                 .children(cells)
                 .children((0..pad).map(|_| div().flex_1()))
@@ -801,7 +850,8 @@ fn render_row(
             };
             let uri = item.uri.clone();
             let title = item.title.clone();
-            base_row(("pl-played-q", ix), row_h)
+            let row_id = media_row_id("pl-played-q", &uri);
+            base_row(row_id, row_h)
                 .mx(px(4.))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
@@ -813,6 +863,10 @@ fn render_row(
                         .text_color(t.text_faint),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
+                    let current = this.app.playlist_view().played_queue_item(played_index);
+                    if current.is_none_or(|item| item.uri != uri) {
+                        return;
+                    }
                     this.catalog_ui.sidebar_kb_active = false;
                     this.open_media_uri(&uri, Some(title.clone()), cx);
                     this.dismiss_floating_sidebar_if_open(cx);
@@ -1271,5 +1325,39 @@ mod tests {
     fn compact_header_uses_28px_playlist_rows() {
         assert_eq!(playlist_row_height(true), 28.);
         assert_eq!(playlist_row_height(false), 32.);
+    }
+
+    #[test]
+    fn playlist_target_row_ids_follow_media_identity() {
+        let first = PlaylistTarget::Catalog(iris_core::catalog::CatalogItem {
+            uri: MediaUri::Local("/tmp/first.mp4".into()),
+            name: "first".into(),
+            kind: iris_core::catalog::CatalogItemKind::Media(iris_core::library::Kind::Video),
+            size: 0,
+            modified_secs: 0,
+            duration: None,
+            subtitle: None,
+            is_live: false,
+            variants: Vec::new(),
+        });
+        let second = PlaylistTarget::Catalog(iris_core::catalog::CatalogItem {
+            uri: MediaUri::Local("/tmp/second.mp4".into()),
+            name: "second".into(),
+            kind: iris_core::catalog::CatalogItemKind::Media(iris_core::library::Kind::Video),
+            size: 0,
+            modified_secs: 0,
+            duration: None,
+            subtitle: None,
+            is_live: false,
+            variants: Vec::new(),
+        });
+        assert_eq!(
+            playlist_target_row_id(&first),
+            playlist_target_row_id(&first)
+        );
+        assert_ne!(
+            playlist_target_row_id(&first),
+            playlist_target_row_id(&second)
+        );
     }
 }

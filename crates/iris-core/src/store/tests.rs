@@ -106,6 +106,64 @@ fn session_only_links_never_become_records_or_history() {
 }
 
 #[test]
+fn recent_rejects_bidi_uri_components_before_hex_roundtrip() {
+    let dir = TestDir::new("store-recent-uri-controls");
+    let mut store = Store::load_from_dir(dir.path());
+    let bidi = MediaUri::Plugin {
+        plugin_id: "plugin".into(),
+        source_id: "source".into(),
+        entry_id: "entry\u{202e}".into(),
+    };
+    store.push_recent(&bidi);
+    assert!(store.recent().is_empty());
+    assert!(!dir.join("recent.tsv").exists());
+
+    let encoded = hex_str("iris-plugin://plugin/source/entry%E2%80%AE");
+    std::fs::write(dir.join("recent.tsv"), format!("{encoded}\n")).unwrap();
+    let loaded = Store::load_from_dir(dir.path());
+    assert!(loaded.is_recent_write_blocked());
+    assert!(loaded.recent().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("recent.tsv")).unwrap(),
+        format!("{encoded}\n")
+    );
+
+    let records_dir = TestDir::new("store-record-uri-controls");
+    let record = format!("{encoded}\t1\t10.000\t100.000\n");
+    std::fs::write(records_dir.join("records.tsv"), &record).unwrap();
+    let mut records_store = Store::load_from_dir(records_dir.path());
+    assert!(records_store.is_records_write_blocked());
+    assert!(records_store.records().is_empty());
+    assert!(!records_store.toggle_favorite(&bidi));
+    assert!(!records_store.remember(&bidi, 10., 100., false));
+    assert_eq!(
+        std::fs::read_to_string(records_dir.join("records.tsv")).unwrap(),
+        record
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_tsv_files_are_rejected_without_following_targets() {
+    let dir = TestDir::new("store-symlinked-tsv");
+    let record_target = dir.join("records-target.tsv");
+    let recent_target = dir.join("recent-target.tsv");
+    let record = hex_str("https://example.com/clip.mp4");
+    let record_bytes = format!("{record}\t1\t10\t100\n").into_bytes();
+    let recent_bytes = format!("{record}\n").into_bytes();
+    std::fs::write(&record_target, &record_bytes).unwrap();
+    std::fs::write(&recent_target, &recent_bytes).unwrap();
+    std::os::unix::fs::symlink(&record_target, dir.join("records.tsv")).unwrap();
+    std::os::unix::fs::symlink(&recent_target, dir.join("recent.tsv")).unwrap();
+
+    let store = Store::load_from_dir(dir.path());
+    assert!(store.is_records_write_blocked());
+    assert!(store.is_recent_write_blocked());
+    assert_eq!(std::fs::read(&record_target).unwrap(), record_bytes);
+    assert_eq!(std::fs::read(&recent_target).unwrap(), recent_bytes);
+}
+
+#[test]
 fn scrub_existing_files_before_clear() {
     let dir = TestDir::new("store-scrub");
     let unsafe_key = hex_str("https://a.test/1?ticket=private");
@@ -163,6 +221,25 @@ fn failed_flush_retains_edits_and_preserves_previous_data() {
     assert!(reopened.is_favorite(&first));
     assert_eq!(reopened.resume(&second), 45.);
     assert_eq!(reopened.recent(), &[second, first]);
+}
+
+#[test]
+fn remember_rejects_out_of_duration_samples_after_existing_progress() {
+    let dir = TestDir::new("store-progress-range");
+    let clip = MediaUri::parse("range.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 20., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+
+    // Existing records used to bypass the near-EOF guard and accept positions
+    // beyond duration, which could poison the persisted resume point.
+    assert!(!store.remember(&clip, 200., 100., false));
+    assert!(!store.remember(&clip, 96., 100., false));
+    assert_eq!(store.resume(&clip), 20.);
+    assert_eq!(
+        store.records().get(&clip.to_uri_string()).unwrap().position,
+        20.
+    );
 }
 
 #[test]
@@ -491,6 +568,22 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     assert_eq!(store.resume(&first_play), 0.);
     assert!(store.in_flight.is_empty());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
+}
+
+#[test]
+fn progress_flush_does_not_replace_an_existing_in_flight_transaction() {
+    let dir = TestDir::new("store-flush-single-flight");
+    let clip = MediaUri::parse("single-flight.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 12., 90., false));
+
+    let first = store.prepare_progress_flush().expect("first flush");
+    assert!(store.prepare_progress_flush().is_none());
+
+    let outcome = first.run();
+    store.finish_progress_flush(outcome);
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 12.);
+    assert!(!store.is_dirty());
 }
 
 #[test]

@@ -82,6 +82,7 @@ enum PendingDropReason {
     Expired,
     StaleGeneration,
     PluginUnavailable(Option<ErrorCode>),
+    Incompatible(String),
     Invalidated,
 }
 
@@ -674,6 +675,7 @@ impl PluginController {
                             .pick("数据源请求超时", "Source request timed out");
                         out.push_toast(format!("{prefix} · {detail}"), true);
                     }
+                    PendingDropReason::Incompatible(message) => out.push_toast(message, true),
                     PendingDropReason::PluginUnavailable(Some(code)) => {
                         self.push_rejected_toast(
                             out,
@@ -702,6 +704,9 @@ impl PluginController {
                                 .to_owned(),
                             SourceErrorKind::Network,
                         )),
+                        PendingDropReason::Incompatible(message) => {
+                            Some((message, SourceErrorKind::Config))
+                        }
                         PendingDropReason::PluginUnavailable(Some(code)) => Some((
                             crate::i18n::error_code_label(self.locale, code).to_owned(),
                             SourceErrorKind::Network,
@@ -818,6 +823,10 @@ impl PluginController {
             };
             let unavailable_reason = if !info.enabled || info.status == PluginStatus::Disabled {
                 Some(PendingDropReason::PluginUnavailable(None))
+            } else if let Some(message) =
+                iris_plugin_host::format_api_incompatibility(&info.api_compatibility(), self.locale)
+            {
+                Some(PendingDropReason::Incompatible(message))
             } else if let PluginStatus::Failed(code) = info.status {
                 Some(PendingDropReason::PluginUnavailable(Some(code)))
             } else if info.status == PluginStatus::FaultSuspended {

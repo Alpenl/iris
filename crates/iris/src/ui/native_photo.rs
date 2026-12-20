@@ -190,6 +190,10 @@ pub(super) struct NativePhotos {
     pub(super) direction: isize,
     requested: u32,
     upgrading: bool,
+    // Identity of the current high-resolution upgrade. A foreground install
+    // can retire an older worker while its decode is still running, and that
+    // worker must not clear a newer request's in-flight marker.
+    upgrade_token: u64,
     hits: u64,
     misses: u64,
     cancelled: u64,
@@ -244,7 +248,7 @@ impl NativePhotos {
         if self.scope.cancel() {
             self.cancelled += 1;
         }
-        self.upgrading = false;
+        self.invalidate_upgrade();
         self.requested = 0;
     }
 
@@ -285,6 +289,7 @@ impl NativePhotos {
 
     pub(super) fn install(&mut self, (frame, hit): (Frame, bool), reusable: bool) {
         self.animation = None;
+        self.invalidate_upgrade();
         if hit {
             self.hits += 1;
         } else {
@@ -314,7 +319,39 @@ impl NativePhotos {
         self.reusable = reusable;
         self.rejected = None;
         self.requested = 0;
+    }
+
+    fn invalidate_upgrade(&mut self) {
+        self.upgrade_token = self.upgrade_token.wrapping_add(1);
         self.upgrading = false;
+    }
+
+    fn begin_upgrade(&mut self) -> u64 {
+        self.upgrade_token = self.upgrade_token.wrapping_add(1);
+        self.upgrading = true;
+        self.upgrade_token
+    }
+
+    fn complete_upgrade(&mut self, token: u64) -> bool {
+        if self.upgrade_token != token {
+            return false;
+        }
+        self.upgrading = false;
+        true
+    }
+
+    fn reset_upgrade_request(&mut self, pinned: bool) {
+        // A generation fence discarded this request before it could publish
+        // pixels. Let the next sync issue a fresh decode instead of treating
+        // the old edge as an already-completed request. The comparison pane
+        // owns a separate request marker from the current frame.
+        if pinned {
+            if let Some(reference) = &mut self.reference {
+                reference.requested = 0;
+            }
+        } else {
+            self.requested = 0;
+        }
     }
 
     fn cached_entries(&self) -> Vec<CachedPhotoEntry> {
@@ -328,6 +365,25 @@ impl NativePhotos {
                 last_used_seq: index as u64,
             })
             .collect()
+    }
+
+    /// Commit one completed neighbour decode without allowing a navigation
+    /// race to retain the same path twice. A path that became the visible
+    /// frame or comparison reference no longer belongs in the neighbour cache.
+    fn cache_prefetched(&mut self, frame: Frame) {
+        self.cached.retain(|old| old.path != frame.path);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.path == frame.path)
+            || self
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.frame.path == frame.path)
+        {
+            return;
+        }
+        self.cached.push_back(frame);
     }
 }
 
@@ -526,7 +582,7 @@ impl WindowShell {
         }
         let generation = self.playback().load_generation();
         let scope = self.photos.scope.clone();
-        self.photos.upgrading = true;
+        let upgrade_token = self.photos.begin_upgrade();
         cx.spawn(async move |this, cx| {
             let worker = scope.clone();
             let result = cx
@@ -538,11 +594,19 @@ impl WindowShell {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !scope.live() || generation != this.playback().load_generation() {
+                // A foreground install can start another upgrade on the same
+                // decode scope before this worker returns. Complete only the
+                // request that captured this token, so an old generation cannot
+                // clear the newer request's in-flight marker.
+                let generation_current = generation == this.playback().load_generation();
+                let upgrade_current = this.photos.complete_upgrade(upgrade_token);
+                if upgrade_current && !generation_current {
+                    this.photos.reset_upgrade_request(pinned);
+                }
+                if !scope.live() || !generation_current || !upgrade_current {
                     this.photos.discarded += 1;
                     return;
                 }
-                this.photos.upgrading = false;
                 let slot = if pinned {
                     this.photos.reference.as_mut().map(|pin| &mut pin.frame)
                 } else {
@@ -633,7 +697,7 @@ impl WindowShell {
                         return false;
                     }
                     if let Some(frame) = result {
-                        this.photos.cached.push_back(frame);
+                        this.photos.cache_prefetched(frame);
                         this.trim_photo_cache();
                     }
                     true

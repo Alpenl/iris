@@ -195,9 +195,9 @@ fn fetch_from_latest_json(
     cancel: &CancelToken,
 ) -> Result<ReleaseUpdateInfo> {
     let url = parse_trusted_update_url(&config.latest_json_url, config.allow_loopback_http)?;
-    let sig_url_raw = format!("{}.sig", config.latest_json_url.trim());
+    let sig_url = signature_url(&url);
     let bytes = fetch_bounded_bytes(&url, &BTreeMap::new(), cancel)?;
-    let signed = match verify_latest_json_at(config, &bytes, &sig_url_raw, cancel) {
+    let signed = match verify_latest_json_at_url(config, &bytes, &sig_url, cancel) {
         Ok(()) => true,
         Err(err) => {
             if cancel.is_cancelled() {
@@ -208,6 +208,14 @@ fn fetch_from_latest_json(
         }
     };
     parse_manifest_release_info(config, &bytes, signed)
+}
+
+fn signature_url(manifest_url: &Url) -> Url {
+    let mut signature = manifest_url.clone();
+    let path = signature.path();
+    signature.set_path(&format!("{path}.sig"));
+    signature.set_fragment(None);
+    signature
 }
 
 fn parse_manifest_release_info(
@@ -296,11 +304,20 @@ fn verify_latest_json_at(
     sig_url_raw: &str,
     cancel: &CancelToken,
 ) -> Result<()> {
+    let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
+    verify_latest_json_at_url(config, manifest, &sig_url, cancel)
+}
+
+fn verify_latest_json_at_url(
+    config: &UpdaterConfig,
+    manifest: &[u8],
+    sig_url: &Url,
+    cancel: &CancelToken,
+) -> Result<()> {
     if config.manifest_keys.is_empty() {
         bail!("no update signing public key configured");
     }
-    let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
-    let sig = fetch_bounded_bytes(&sig_url, &BTreeMap::new(), cancel)?;
+    let sig = fetch_bounded_bytes(sig_url, &BTreeMap::new(), cancel)?;
     verify_manifest_signature(&config.manifest_keys, manifest, &sig)
 }
 

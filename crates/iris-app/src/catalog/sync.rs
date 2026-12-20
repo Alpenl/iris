@@ -975,6 +975,15 @@ impl CatalogController {
         Some(LocalRefreshTicket { generation, folder })
     }
 
+    /// Returns whether a local folder scan is still the current refresh request.
+    ///
+    /// A completed scan can be rejected because media loading started while it was in
+    /// flight. The caller uses this state to release its UI task handle without
+    /// accidentally clearing a newer refresh request.
+    pub fn is_local_directory_refresh_in_flight(&self) -> bool {
+        self.active_local_refresh.is_some()
+    }
+
     /// Commits a completed background folder scan if and only if its `ticket` still matches
     /// the current `dir_generation`, active local folder, and non-pending media state.
     /// Late/stale scans are silently discarded (`false`).
@@ -988,18 +997,23 @@ impl CatalogController {
         current_uri: Option<&MediaUri>,
         current_local: Option<&Path>,
     ) -> bool {
+        let ticket_is_current = self
+            .active_local_refresh
+            .as_ref()
+            .is_some_and(|(g, f)| *g == ticket.generation && f == &ticket.folder);
+        // A matching scan has reached a terminal state even when media loading
+        // fences its result. Release the request slot so a later refresh can start.
+        if ticket_is_current {
+            self.active_local_refresh = None;
+        }
         let valid = !media_load_pending
             && self.dir_generation == ticket.generation
             && self.active_source.is_local()
             && self.local_dir.folder() == Some(ticket.folder.as_path())
-            && self
-                .active_local_refresh
-                .as_ref()
-                .is_some_and(|(g, f)| *g == ticket.generation && f == &ticket.folder);
+            && ticket_is_current;
         if !valid {
             return false;
         }
-        self.active_local_refresh = None;
         self.local_dir = Arc::new(LocalDirectory {
             folder: Some(ticket.folder.clone()),
             entries: scan.entries,

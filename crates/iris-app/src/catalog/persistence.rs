@@ -138,7 +138,12 @@ impl CatalogController {
         if now.saturating_duration_since(self.last_save) < SAVE_EVERY {
             return None;
         }
-        self.record_progress(progress, resume_playback, scoped_released, privacy_mode);
+        self.record_progress(
+            progress,
+            resume_playback,
+            scoped_released,
+            privacy_mode || self.current_media_private,
+        );
         self.last_save = now;
         self.begin_store_flush()
     }
@@ -237,9 +242,13 @@ impl CatalogController {
         if private == self.queue_before_privacy.is_some() {
             return false;
         }
+        // The history store uses the same privacy gate as queue snapshots.
+        // Restore it immediately when leaving privacy mode, even before the
+        // next media-open callback runs. Otherwise progress and recent edits
+        // remain suppressed until another item is opened.
+        self.store.suppress_playback_progress(private);
         if private {
             self.queue_before_privacy = Some(self.queue.clone());
-            self.store.suppress_playback_progress(true);
         } else if let Some(queue) = self.queue_before_privacy.take() {
             self.queue = queue;
             // Previous / Next must not reinsert a private cut-in or playlist.
@@ -295,7 +304,12 @@ impl CatalogController {
         now: Instant,
         save: fn(&mut Store),
     ) {
-        self.record_progress(progress, resume_playback, scoped_released, privacy_mode);
+        self.record_progress(
+            progress,
+            resume_playback,
+            scoped_released,
+            privacy_mode || self.current_media_private,
+        );
         self.flush_state.in_flight_id = None;
         self.flush_state.mutated_during_flush = false;
         if self.store.is_dirty() {
@@ -315,6 +329,7 @@ impl CatalogController {
         current_title: Option<&str>,
         privacy_mode: bool,
     ) {
+        self.current_media_private = privacy_mode;
         if current_uri
             .as_ref()
             .is_none_or(|uri| !self.queue.contains(uri))

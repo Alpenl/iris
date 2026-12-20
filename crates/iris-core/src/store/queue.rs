@@ -288,6 +288,18 @@ impl QueueStore {
             return Err(QueueStoreError::WriteBlocked);
         }
         let items = filter_persistable_items(queue.items())?;
+        // Keep this explicit persistence entry point fail-closed as well.  A
+        // caller can pass a path that was never loaded by this store, so the
+        // store-local `write_blocked` bit does not protect a corrupt target.
+        // Validate the current snapshot while holding the same sibling lock
+        // used by `sync_from_queue`, then replace it atomically.  This avoids
+        // clobbering an unreadable queue (or a file with an unknown schema)
+        // merely because the caller requested a direct save.
+        let _lock =
+            fs_util::lock_file(&path.with_extension("lock")).map_err(|_| QueueStoreError::Io)?;
+        if read_queue_file(path).is_err() {
+            return Err(QueueStoreError::WriteBlocked);
+        }
         write_persisted_queue(path, &items, queue.order()).map(|_| ())
     }
 }
@@ -302,10 +314,8 @@ impl super::Store {
 type ReadQueueSnapshot = (Vec<QueueItem>, QueueOrder, Option<FileVersion>);
 
 fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreError> {
-    let file = match fs_util::retry_sharing_violation(|| std::fs::File::open(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(QueueStoreError::Io),
+    let Some(file) = fs_util::open_regular_file(path).map_err(|_| QueueStoreError::Io)? else {
+        return Ok(None);
     };
     let meta = file.metadata().map_err(|_| QueueStoreError::Io)?;
     if !meta.is_file() {
@@ -499,7 +509,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() {
+    if !uri.may_share_identity() || super::media_uri_has_forbidden_char(uri) {
         return false;
     }
     match uri {
@@ -567,6 +577,28 @@ mod tests {
         assert_eq!(restored.get(1).map(|i| &i.uri), Some(&public_http));
         assert_eq!(restored.get(2).map(|i| &i.uri), Some(&plugin_uri));
         assert_eq!(restored.get(2).map(|i| i.kind), Some(Kind::Audio));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_queue_file_is_rejected_without_following_target() {
+        let dir = TestDir::new("queue-store-symlink");
+        let target = dir.join("target.json");
+        let path = dir.join("queue.json");
+        let mut target_store = QueueStore::load_from(&target);
+        let mut queue = PlayQueue::new();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
+            "episode",
+            Kind::Video,
+        ));
+        target_store.sync_from_queue(&queue).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let store = QueueStore::load_from(&path);
+        assert!(store.is_write_blocked());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 
     #[test]
@@ -682,6 +714,30 @@ mod tests {
     }
 
     #[test]
+    fn direct_save_to_preserves_a_corrupt_existing_snapshot() {
+        let dir = TestDir::new("queue-store-direct-save-fail-closed");
+        let path = dir.join("queue.json");
+        let corrupt = br#"{"version":1,"items":[}"#;
+        std::fs::write(&path, corrupt).unwrap();
+
+        // This store was loaded from a different, clean path. Its local state
+        // therefore cannot tell save_to that the destination is unreadable.
+        let store = QueueStore::load_from(&dir.join("other.json"));
+        let mut queue = PlayQueue::new();
+        queue.push(QueueItem::new(
+            MediaUri::HttpUrl("https://example.com/episode.mp4".into()),
+            "episode",
+            Kind::Video,
+        ));
+
+        assert_eq!(
+            store.save_to(&path, &queue),
+            Err(QueueStoreError::WriteBlocked)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[test]
     fn independent_play_next_edits_survive_both_save_orders() {
         let dir = TestDir::new("queue-play-next");
         let item = |name: char| {
@@ -791,6 +847,10 @@ mod tests {
                 "ssrf-url",
                 br#"{"version":1,"order":"sequential","items":[{"uri":"http://169.254.169.254/a.mp4","title":"Meta","kind":"video"}]}"#.to_vec(),
             ),
+            (
+                "plugin-bidi-uri",
+                br#"{"version":1,"order":"sequential","items":[{"uri":"iris-plugin://plugin/source/%E2%80%AEentry","title":"Bidi","kind":"video"}]}"#.to_vec(),
+            ),
             ("oversize", vec![b' '; MAX_QUEUE_BYTES + 1]),
         ];
 
@@ -837,6 +897,18 @@ mod tests {
             Err(QueueStoreError::WriteBlocked)
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), too_many);
+
+        let unsafe_uri = MediaUri::Plugin {
+            plugin_id: "plugin".into(),
+            source_id: "source".into(),
+            entry_id: "entry\u{202e}".into(),
+        };
+        let unsafe_item = QueueItem::new(unsafe_uri, "unsafe", Kind::Video);
+        assert!(
+            super::filter_persistable_items(&[unsafe_item])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -3,6 +3,9 @@
 
 use super::kit::{IconSize, icon_px};
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
@@ -24,6 +27,19 @@ use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{ThemeFonts, ThemeTokens};
+use std::path::{Path, PathBuf};
+
+// The filmstrip window is recentered on every photo change. An index-based
+// ElementId would therefore reuse GPUI pointer state for a different path when
+// `start` moves. Keep identity tied to the media path instead.
+static FILMSTRIP_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
+    gpui::ElementId::named_usize(
+        "photo-filmstrip-thumb",
+        FILMSTRIP_HASHER.hash_one(path) as usize,
+    )
+}
 
 pub(super) fn render_audio_card(
     m: &WindowShell,
@@ -799,6 +815,18 @@ fn filmstrip_file_label(name: &str, budget: usize) -> String {
     )
 }
 
+/// A click can be delivered from a filmstrip row rendered before a directory refresh.
+/// Require both the same catalog generation and membership in the current photo snapshot
+/// before opening the captured path.
+fn filmstrip_path_is_current(
+    expected_generation: u64,
+    current_generation: u64,
+    photos: &[PathBuf],
+    path: &Path,
+) -> bool {
+    expected_generation == current_generation && photos.iter().any(|photo| photo == path)
+}
+
 fn filmstrip_position(
     index: usize,
     total: usize,
@@ -859,6 +887,7 @@ pub(super) fn render_photo_filmstrip(
         return None;
     }
     let cur_ix = m.app.selected_photo_index()?;
+    let strip_generation = m.catalog().dir_generation();
     let vp_w = f32::from(window.viewport_size().width);
     let pres = m.shell_presentation();
     let sidebar_w = m.docked_sidebar_width(vp_w);
@@ -909,29 +938,11 @@ pub(super) fn render_photo_filmstrip(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll(model_listener(model, |this, ev: &ScrollEvent, _, cx| {
-                        let delta = ev.delta.pixel_delta(px(20.));
-                        let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                        let raw = if dx.abs() > dy.abs() { dx } else { dy };
-                        let step: isize = if ev.delta.precise() {
-                            this.chrome.scrub.wheel_accum += raw;
-                            if this.chrome.scrub.wheel_accum.abs() >= 36. {
-                                let dir = if this.chrome.scrub.wheel_accum < 0. {
-                                    1
-                                } else {
-                                    -1
-                                };
-                                this.chrome.scrub.wheel_accum = 0.;
-                                dir
-                            } else {
-                                0
-                            }
-                        } else if raw < 0. {
-                            1
-                        } else if raw > 0. {
-                            -1
-                        } else {
-                            0
-                        };
+                        let step = -this
+                            .chrome
+                            .scrub
+                            .wheel_delta(ev, super::state::WheelTarget::Filmstrip)
+                            as isize;
                         if step != 0 {
                             this.step_photo(step, cx);
                         }
@@ -962,7 +973,7 @@ pub(super) fn render_photo_filmstrip(
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let label = filmstrip_file_label(&name, budget);
                         div()
-                            .id(("thumb", start + offset))
+                            .id(filmstrip_thumb_id(path))
                             .relative()
                             .w(px(56.))
                             .h(px(38.))
@@ -979,6 +990,15 @@ pub(super) fn render_photo_filmstrip(
                             .items_center()
                             .justify_center()
                             .on_click(model_listener(model, move |this, _, _, cx| {
+                                let catalog = this.catalog();
+                                if !filmstrip_path_is_current(
+                                    strip_generation,
+                                    catalog.dir_generation(),
+                                    catalog.photo_paths(),
+                                    p_open.as_path(),
+                                ) {
+                                    return;
+                                }
                                 let selected = this
                                     .playback()
                                     .pending_path()
@@ -1006,8 +1026,12 @@ fn button_title(loc: iris_core::locale::UiLocale, id: &str) -> &'static str {
 
 #[cfg(test)]
 mod filmstrip_tests {
-    use super::{Annotations, UiLocale, filmstrip_file_label, filmstrip_position};
+    use super::{
+        Annotations, UiLocale, filmstrip_file_label, filmstrip_path_is_current, filmstrip_position,
+        filmstrip_thumb_id,
+    };
     use iris_core::store::ColorLabel;
+    use std::path::PathBuf;
 
     #[test]
     fn filmstrip_position_includes_only_saved_marks_and_names_the_colour() {
@@ -1034,5 +1058,24 @@ mod filmstrip_tests {
             filmstrip_file_label("🌅e\u{301}海边的夕阳.jpg", 9),
             "🌅e\u{301}海边….jpg"
         );
+    }
+
+    #[test]
+    fn filmstrip_click_requires_current_generation_and_snapshot_membership() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        let current = vec![a.clone(), b];
+        assert!(filmstrip_path_is_current(7, 7, &current, &a));
+        assert!(!filmstrip_path_is_current(7, 8, &current, &a));
+        let old = PathBuf::from("/photos/old.jpg");
+        assert!(!filmstrip_path_is_current(7, 7, &current, &old));
+    }
+
+    #[test]
+    fn filmstrip_thumb_identity_follows_path_when_window_recenters() {
+        let a = PathBuf::from("/photos/a.jpg");
+        let b = PathBuf::from("/photos/b.jpg");
+        assert_eq!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&a));
+        assert_ne!(filmstrip_thumb_id(&a), filmstrip_thumb_id(&b));
     }
 }

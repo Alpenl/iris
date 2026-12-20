@@ -8,11 +8,11 @@
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
 > drives the Wasm examples end to end, and the theme tests parse the theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare `"api_version": "0.0.3"` matching `PLUGIN_API_VERSION`.
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare `"api_version": "0.1.0"` matching `PLUGIN_API_VERSION`.
 
-All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.0.3"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.0"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
 
-## Declarative Workbenches (Plugin API 0.0.3)
+## Declarative Workbenches (Plugin API 0.1.0)
 
 - `amber-dial` (`example.amber-dial`, zero Wasm, zero permissions): circular turntable workbench. A responsive `flow` (`compact_below: 560`) holds a 240×240 `canvas` with a host-clocked `svg_decor` groove ring (`effective_playback_time`, 4 s period), a `region` named `marks` with static fallback ticks, a 270° `range` arc bound to `playback.position` (`seek_absolute`, `step: 5`, `hit_width: 28`), and a circular `toggle_playback` button with a packaged `assets/play.svg` icon. The side column shows `media.title`, a `time`-formatted position, and opens the `lyrics` auxiliary window (`assets/lyrics.json`, `lyrics.current_line`). Strings come from `zh-Hans` / `en` / `ja` locale catalogs.
 - `amber-dial-marks` (`example.amber-dial-marks`, Cargo package `iris-example-amber-dial-marks`, permission `read_chapters`): the same workbench plus an optional Wasm enhancement that answers only `WorkbenchRegionRequest` for `marks` with sorted, non-interactive `DecorNode::Line` chapter ticks (`SetWorkbenchRegion`). It never reacts to `Tick`; chapters come from `PlaybackSnapshot.chapters`.

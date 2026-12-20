@@ -98,6 +98,7 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 ```
 
 - `audit` 对照标签、发布说明、签名清单和 GitHub 附件清单，匿名下载核对长度和 SHA-256。三个完整 ZIP 内的源码摘要也必须对应同版本附件。
+- 已启用来源证明的发行版可用 `gh attestation verify "$ASSET" --repo Alpenl/iris --signer-workflow Alpenl/iris/.github/workflows/release-build.yml --source-digest "$(git rev-parse "$TAG^{commit}")"` 验证。先把 `ASSET` 设为下载的附件路径，`TAG` 设为对应的版本标签。发布任务会验证本次生成的证明，并在上传前逐一比对所有附件的文件名和 SHA-256。
 - `replay` 在临时目录里编译前一标签中的更新器，验证两个签名清单、四种安装类型的选包和所有已声明的增量。对照完整包核对重建后的路径、内容、删除清单和 Mac 可执行位。Windows 安装版另测安装目录不可用时选择完整安装程序。此项不替换本机应用。
 - Windows Checks 复用插件测试生成的 `target/debug/iris.exe`，用打包脚本递归检查普通和延迟加载的 DLL。仅调试主程序允许动态导入 `VCRUNTIME140.dll`，此例外不适用于媒体 DLL 和静态链接 CRT 的发行包。新增系统库时对照实际导入的 Windows API 核实来源，媒体 DLL 必须匹配锁定的 SDK 摘要。正式打包会对 release 可执行文件再检查一次。
 - 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。
@@ -457,6 +458,12 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 3. Windows 分别用触摸屏与精确式触控板在不同 DPI 下捏合照片。确认以手势中心缩放，单次手势不重复缩放，控件和弹层遮挡区域不会穿透。
 
 以上调试构建的结果不用于评估性能。GPUI 0.3.0 和 0.2.2 的发布构建仍待同机对照测量。
+
+### 社区插件升级与接口冻结（2026-12-17）
+
+- 发布前用 `python3 -B scripts/release/community_plugins.py /path/to/iris APP_VERSION` 核对[线上目录](https://github.com/iris-plugins/.github/blob/main/registry.json)与真实 GitHub 最新发布包。正式发版在签名材料清理后、产物上传前，用每个平台打包的 Iris 检查。网络异常、目录缺项、最低宿主不满足、摘要不符、身份或版本不符、宿主拒绝均会中断。签名作业不执行社区 Wasm。
+- 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
+- Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
 
 ### 插件生态与工作台契约验证（Issue #269 / API 0.0.3）
 

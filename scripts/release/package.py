@@ -913,6 +913,16 @@ def check_plugin_runtime(payload, windows, output):
     record.unlink(missing_ok=True)
     env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
     with tempfile.TemporaryDirectory() as run_dir:
+        # Exercise the signed host entry point before the deeper Wasm probe.
+        # This catches missing loader dependencies and malformed app staging
+        # even when the plugin-runtime subcommand itself would be skipped.
+        launch = subprocess.run(
+            [str(executable), "--version"], cwd=run_dir, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", timeout=30, check=True,
+        )
+        if not launch.stdout.strip():
+            raise RuntimeError("staged Iris host returned an empty --version response")
         smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", timeout=180, check=True)

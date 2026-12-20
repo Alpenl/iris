@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::library::Kind;
 use crate::player::machine::{MpvOp, PlayerMachine};
-use crate::player::model::{AspectMode, Command, PlayerActionError};
+use crate::player::model::{AspectMode, Command, PlayerActionError, sanitize_audio_device};
 use crate::player::mpv_path;
 use crate::settings::{
     BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_SHADOW_OFFSET,
@@ -129,7 +129,11 @@ impl PlayerMachine {
                     return Some(Ok(Vec::new()));
                 }
                 if self.state.loaded && !self.state.is_live {
-                    let next = (self.state.time_pos + s).max(0.);
+                    let raw_next = self.state.time_pos + s;
+                    if !raw_next.is_finite() {
+                        return Some(Ok(Vec::new()));
+                    }
+                    let next = raw_next.max(0.);
                     self.state.time_pos = if self.state.duration > 0. {
                         next.min(self.state.duration)
                     } else {
@@ -393,11 +397,7 @@ impl PlayerMachine {
                 if *enable { "yes" } else { "no" },
             ])])),
             Command::SetAudioDevice(dev) => {
-                let clean = if dev.trim().is_empty() || dev.chars().any(char::is_control) {
-                    "auto".into()
-                } else {
-                    dev.trim().to_string()
-                };
+                let clean = sanitize_audio_device(dev);
                 self.state.audio_device.clone_from(&clean);
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "audio-device", &clean])]))
             }

@@ -84,9 +84,14 @@ pub(in crate::ui) mod settings_keys {
 }
 
 /// State of the anchored Windows in-window App Menu popup.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// `index` is only a render/navigation cache. `action_id` is the source of
+/// truth for a selected row because the menu can be rebuilt while it is open
+/// when plugins or workbenches are added or removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui) struct AppMenuState {
     pub(in crate::ui) index: Option<usize>,
+    pub(in crate::ui) action_id: Option<String>,
 }
 
 /// Cap in-memory decoded thumbnails to keep RAM usage tiny.
@@ -307,6 +312,9 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
     pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
     pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
+    /// Catalog generation owning `directory_refresh`. A stale completion must not
+    /// clear a newer refresh task that replaced this handle.
+    pub(in crate::ui) directory_refresh_gen: Option<u64>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
     pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
@@ -756,6 +764,15 @@ pub(in crate::ui) struct ScrollbarDrag {
     pub(in crate::ui) grab_offset: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WheelTarget {
+    Seek,
+    Speed,
+    SpeedButton,
+    Filmstrip,
+    Volume,
+}
+
 /// Timeline scrubbing, volume/scrollbar dragging, wheel damping, and double-click debounce.
 pub(super) struct ScrubState {
     pub(super) timeline_hover: bool,
@@ -766,7 +783,7 @@ pub(super) struct ScrubState {
     pub(super) last_seek_drag: Instant,
     pub(super) dragging_volume: bool,
     pub(in crate::ui) scrollbar_drag: Option<ScrollbarDrag>,
-    pub(super) wheel_accum: f64,
+    wheel: Option<(WheelTarget, f64)>,
     pub(super) click_seq: u64,
 }
 
@@ -781,9 +798,81 @@ impl Default for ScrubState {
             last_seek_drag: Instant::now(),
             dragging_volume: false,
             scrollbar_drag: None,
-            wheel_accum: 0.,
+            wheel: None,
             click_seq: 0,
         }
+    }
+}
+
+impl ScrubState {
+    pub(super) fn clear_wheel(&mut self) {
+        self.wheel = None;
+    }
+
+    /// Trackpad steps use pixel thresholds, while volume uses fractional
+    /// percentage points. A new action must never inherit the previous units.
+    pub(super) fn wheel_delta(&mut self, ev: &gpui::ScrollEvent, target: WheelTarget) -> f64 {
+        use gpui::TouchPhase;
+        let old = self.wheel.take();
+        if ev.touch_phase == TouchPhase::Cancelled {
+            return 0.;
+        }
+        let delta = ev.delta.pixel_delta(gpui::px(20.));
+        let (x, y) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
+        let raw = if target == WheelTarget::Filmstrip && x.abs() > y.abs() {
+            x
+        } else {
+            y
+        };
+        if !raw.is_finite() {
+            return 0.;
+        }
+        if !ev.delta.precise() {
+            return if target == WheelTarget::Volume {
+                (raw / 10.).clamp(-10., 10.)
+            } else if raw == 0. {
+                0.
+            } else {
+                raw.signum()
+            };
+        }
+        let remainder = old
+            .filter(|(kind, _)| *kind == target && ev.touch_phase != TouchPhase::Started)
+            .map_or(0., |(_, n)| n);
+        let (result, rest) = if target == WheelTarget::Volume {
+            let sum = remainder + raw * 0.14;
+            (sum.trunc().clamp(-8., 8.), sum.fract())
+        } else {
+            let sum = remainder + raw;
+            let threshold = if target == WheelTarget::Speed {
+                48.
+            } else {
+                36.
+            };
+            if sum.abs() >= threshold {
+                (sum.signum(), 0.)
+            } else {
+                (0., sum)
+            }
+        };
+        if rest != 0. && ev.touch_phase != TouchPhase::Ended {
+            self.wheel = Some((target, rest));
+        }
+        result
+    }
+
+    /// Media changes invalidate every pointer interaction tied to the previous source.  A
+    /// keyboard or side-button navigation can happen without a matching mouse-up, so leave no
+    /// drag capture, hover debounce, or wheel remainder attached to the next media item.
+    pub(super) fn reset_for_media_change(&mut self) {
+        self.timeline_hover = false;
+        self.seeking = false;
+        self.seek_dragged = false;
+        self.seek_preview_ratio = None;
+        self.seek_preview_timeout = None;
+        self.dragging_volume = false;
+        self.scrollbar_drag = None;
+        self.wheel = None;
     }
 }
 
@@ -1245,12 +1334,64 @@ pub(in crate::ui) fn preview_frame_to_render_image(
 #[cfg(test)]
 mod tests {
     use super::{
-        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, TextInputBuffers, ThumbCache,
-        VideoPreviewUiState,
+        BuiltinDialog, MAX_THUMB_CONCURRENT, OverlayState, ScrollbarDrag, ScrollbarTarget,
+        ScrubState, TextInputBuffers, ThumbCache, VideoPreviewUiState,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn wheel_remainders_stay_with_one_action_and_one_gesture() {
+        use super::WheelTarget::*;
+        use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
+        let sample = |v| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(v))),
+            ..Default::default()
+        };
+        let mut scrub = ScrubState::default();
+        assert_eq!(scrub.wheel_delta(&sample(35.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(1.), Volume), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(7.), Volume), 1.);
+        assert_eq!(scrub.wheel_delta(&sample(35.), Filmstrip), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(1.), SpeedButton), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(46.), Speed), 0.);
+        let cancelled = ScrollEvent {
+            touch_phase: TouchPhase::Cancelled,
+            ..sample(2.)
+        };
+        assert_eq!(scrub.wheel_delta(&cancelled, Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(2.), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(f32::NAN), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&sample(48.), Speed), 1.);
+    }
+
+    #[test]
+    fn media_change_reset_releases_all_pointer_capture_state() {
+        let mut scrub = ScrubState {
+            timeline_hover: true,
+            seeking: true,
+            seek_dragged: true,
+            seek_preview_ratio: Some(0.5),
+            dragging_volume: true,
+            scrollbar_drag: Some(ScrollbarDrag {
+                target: ScrollbarTarget::Files,
+                grab_offset: 12.,
+            }),
+            wheel: Some((super::WheelTarget::Seek, 24.)),
+            ..Default::default()
+        };
+
+        scrub.reset_for_media_change();
+
+        assert!(!scrub.timeline_hover);
+        assert!(!scrub.seeking);
+        assert!(!scrub.seek_dragged);
+        assert!(scrub.seek_preview_ratio.is_none());
+        assert!(!scrub.dragging_volume);
+        assert!(scrub.scrollbar_drag.is_none());
+        assert!(scrub.wheel.is_none());
+    }
 
     #[test]
     fn closing_a_dialog_only_releases_its_own_active_field() {

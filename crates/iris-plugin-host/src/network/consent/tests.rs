@@ -440,3 +440,23 @@ fn origin_store_supports_up_to_64_origins_and_enforces_cap_on_65th() {
             .is_ok()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_origin_record_fails_closed_without_replacing_link() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let cancel = HttpCancel::default();
+    std::fs::create_dir_all(f.store.path.parent().unwrap()).unwrap();
+    let target = f.root.join("outside.json");
+    std::fs::write(&target, b"{}").unwrap();
+    symlink(&target, &f.store.path).unwrap();
+    assert!(f.store.restore(&f.grant, &cancel).is_err());
+    assert!(
+        f.store
+            .review(&f.grant, "http://192.168.1.50:5244/", &cancel)
+            .is_err()
+    );
+    assert!(f.store.path.is_symlink());
+}

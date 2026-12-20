@@ -356,7 +356,11 @@ fn render_global_search_results(
                     let sub_view = entry.sub_view;
                     let title = entry.title(loc);
                     surface_card(4., t)
-                        .id(("settings-search-hit", ix))
+                        // The query can change between mouse-down and mouse-up. Keep the
+                        // element identity tied to the immutable search entry so GPUI cannot
+                        // deliver a pending click for the old row to a different result that
+                        // moved into the same visible index.
+                        .id(settings_search_entry_element_id(entry))
                         .cursor_pointer()
                         .when(kb_focused, |d| d.bg(t.hover).border_color(t.accent))
                         .when(!kb_focused, |d| {
@@ -391,6 +395,13 @@ fn render_global_search_results(
         );
     }
     items
+}
+
+fn settings_search_entry_element_id(entry: &SettingsSearchEntry) -> SharedString {
+    SharedString::from(format!(
+        "settings-search-hit:{:?}:{}",
+        entry.tab, entry.title_en
+    ))
 }
 
 impl WindowShell {
