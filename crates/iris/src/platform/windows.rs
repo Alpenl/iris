@@ -615,7 +615,7 @@ fn write_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
+            DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32,
             (&raw const value).cast(),
             std::mem::size_of::<i32>() as u32,
         ) >= 0
