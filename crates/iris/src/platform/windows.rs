@@ -593,7 +593,9 @@ struct WinWindowState {
     live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
-    underlay_video_visible: Option<Arc<AtomicBool>>,
+    // Shared with the render worker. False detaches only its video visual and
+    // leaves the popup's opaque DComp backdrop in place during handoff.
+    underlay_video_visible: Arc<AtomicBool>,
     underlay_wake: Option<SyncSender<()>>,
     underlay_sync_timer_id: usize,
     underlay_sync_needed: bool,
@@ -634,7 +636,7 @@ fn set_underlay_video_visible(top_hwnd: HWND, visible: bool) {
             .get(&(top_hwnd.0 as isize))
             .map(|state| {
                 (
-                    state.underlay_video_visible.clone(),
+                    Some(state.underlay_video_visible.clone()),
                     state.underlay_wake.clone(),
                 )
             })
@@ -653,7 +655,7 @@ pub(crate) fn underlay_video_visible(top_hwnd: isize) -> Option<Arc<AtomicBool>>
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&top_hwnd)
-        .and_then(|state| state.underlay_video_visible.clone())
+        .map(|state| state.underlay_video_visible.clone())
 }
 
 pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: SyncSender<()>) {
@@ -807,6 +809,12 @@ fn request_underlay_frame(top_hwnd: HWND) {
         // The render worker detaches only the video visual, so the desktop can
         // never show through the transparent GPUI host during this handoff.
         set_underlay_video_visible(top_hwnd, false);
+        if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
+            && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd)
+        {
+            hide_underlay_hwnd(video_hwnd);
+            log::warn!("could not position covered video window: {error:#}");
+        }
         // Ensure a bounds probe runs even when GPUI reports the same logical
         // viewport size after a native frame change.
         unsafe {
@@ -874,9 +882,23 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     if !sync_underlay_visibility(top_hwnd, video_hwnd)? {
         return Ok(());
     }
+    sync_underlay_cover_geometry(top_hwnd, video_hwnd)?;
+    set_underlay_video_visible(top_hwnd, true);
+    clear_underlay_sync_needed(top_hwnd);
+    Ok(())
+}
+
+/// Move the popup while its video visual is covered. The black DComp backdrop
+/// then covers the host's new client rectangle during the frame handoff, so a
+/// maximization cannot expose the desktop around the old popup bounds.
+fn sync_underlay_cover_geometry(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
     // SetWindowPos, which may synchronously re-enter our window procedure.
     unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
         let rect = client_screen_rect(top_hwnd)
             .ok_or_else(|| anyhow::anyhow!("missing video host bounds"))?;
         let w = rect.right - rect.left;
@@ -907,8 +929,6 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
         )?;
     }
-    set_underlay_video_visible(top_hwnd, true);
-    clear_underlay_sync_needed(top_hwnd);
     Ok(())
 }
 
@@ -1397,7 +1417,7 @@ fn install_window_subclass(
                 live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
-                underlay_video_visible: Some(Arc::new(AtomicBool::new(true))),
+                underlay_video_visible: Arc::new(AtomicBool::new(true)),
                 underlay_wake: None,
                 underlay_sync_timer_id,
                 underlay_sync_needed: false,
@@ -2630,7 +2650,7 @@ mod tests {
                             live_resize: false,
                             aspect_lock: None,
                             underlay_hwnd: None,
-                            underlay_video_visible: Some(Arc::new(AtomicBool::new(true))),
+                            underlay_video_visible: Arc::new(AtomicBool::new(true)),
                             underlay_wake: None,
                             underlay_sync_timer_id: 1,
                             underlay_sync_needed: false,
@@ -2672,7 +2692,7 @@ mod tests {
                     live_resize: false,
                     aspect_lock: None,
                     underlay_hwnd: None,
-                    underlay_video_visible: Some(visible.clone()),
+                    underlay_video_visible: visible.clone(),
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
