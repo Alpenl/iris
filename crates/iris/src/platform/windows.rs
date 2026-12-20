@@ -3190,7 +3190,7 @@ mod tests {
         assert!(super::is_pure_window_move(&moved));
 
         let resized = super::WINDOWPOS {
-            flags: super::SET_WINDOW_POS_FLAGS(0),
+            flags: Default::default(),
             ..Default::default()
         };
         assert!(!super::is_pure_window_move(&resized));
