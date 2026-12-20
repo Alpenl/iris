@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.48] — 2026-12-21
+
+### Windows playback and updates
+
+- Reveal the Windows video underlay only after the matching shell frame is presented, and flush DWM after resize presents to keep borders and video aligned after sustained playback.
+- Retry transient release-manifest and signature transport failures within a bounded budget while preserving fail-closed behavior for limits, cancellations, client errors, and integrity failures.
+
 ## [v0.0.47] — 2026-12-20
 
 ### Updates
