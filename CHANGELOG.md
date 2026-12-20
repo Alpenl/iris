@@ -2,6 +2,12 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.50] — 2026-12-21
+
+### Maintenance
+
+- Rebuild the Windows package after the updater transport hardening for end-to-end incremental-update verification.
+
 ## [v0.0.49] — 2026-12-21
 
 ### Update transport
