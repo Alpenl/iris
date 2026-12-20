@@ -1237,7 +1237,15 @@ fn reveal_registered_underlay_if_ready(top_hwnd: HWND) {
     match underlay_host_visible(top_hwnd, video_hwnd) {
         Ok(true) => {
             if let Err(err) = sync_underlay_cover_geometry(top_hwnd, video_hwnd) {
+                // Consume the ready token and request another presented frame.
+                // Keeping `frame_ready` set here would leave the popup covered
+                // forever because the one-shot WM_FRAME_READY was already
+                // handled and no later worker signal would be posted.
+                clear_underlay_ready(top_hwnd);
                 set_underlay_cover(top_hwnd, true);
+                unsafe {
+                    let _ = InvalidateRect(Some(top_hwnd), None, false);
+                }
                 log::warn!("could not reveal rendered video window: {err:#}");
             } else {
                 clear_underlay_ready(top_hwnd);
