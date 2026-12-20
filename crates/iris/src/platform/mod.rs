@@ -35,6 +35,27 @@ pub(crate) use file_associations::{
     unregister_file_associations,
 };
 
+/// Synchronize a Windows video underlay after GPUI has presented the matching
+/// shell frame. Other platforms keep their video surface in the same window.
+pub(crate) fn sync_video_underlay_after_frame(window: &gpui::Window) {
+    #[cfg(target_os = "windows")]
+    windows::sync_video_underlay_after_frame(window);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+}
+
+pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::video_underlay_needs_frame(window);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     MediaKeyBridge, SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized,

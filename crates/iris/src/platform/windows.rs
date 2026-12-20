@@ -29,7 +29,7 @@ use windows::Win32::{
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute},
         Gdi::{
-            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromWindow, ScreenToClient,
         },
         Imaging::{
@@ -533,7 +533,7 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        sync_registered_underlay(top_hwnd);
+        sync_registered_underlay_visibility(top_hwnd);
     }
 }
 
@@ -589,6 +589,7 @@ struct WinWindowState {
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
     underlay_sync_timer_id: usize,
+    underlay_sync_needed: bool,
     touch_zoom: Option<super::TouchZoom>,
 }
 
@@ -729,9 +730,56 @@ fn hide_underlay_hwnd(video_hwnd: HWND) {
     }
 }
 
-fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
-    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
-    // SetWindowPos, which may synchronously re-enter our window procedure.
+fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(state) = states.get_mut(&(top_hwnd.0 as isize)) else {
+        return false;
+    };
+    let was_needed = state.underlay_sync_needed;
+    state.underlay_sync_needed = true;
+    !was_needed
+}
+
+fn request_underlay_frame(top_hwnd: HWND) {
+    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
+        // Ensure a bounds probe runs even when GPUI reports the same logical
+        // viewport size after a native frame change.
+        unsafe {
+            let _ = InvalidateRect(Some(top_hwnd), None, false);
+        }
+    }
+}
+
+fn clear_underlay_sync_needed(top_hwnd: HWND) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&(top_hwnd.0 as isize))
+    {
+        state.underlay_sync_needed = false;
+    }
+}
+
+pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
+    let Some(top_hwnd) = hwnd(window) else {
+        return false;
+    };
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| state.underlay_sync_needed)
+}
+
+/// Reconcile visibility and virtual-desktop membership without moving the
+/// underlay. Native resize messages can arrive before GPUI has rendered the
+/// matching shell frame, so visible geometry is committed by the next-frame
+/// callback instead of from the window procedure.
+fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold
+    // `WIN_WINDOW_STATES` across a windowing call that may re-enter us.
     unsafe {
         anyhow::ensure!(
             IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
@@ -743,8 +791,27 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
             || sync_virtual_desktop(top_hwnd, video_hwnd) == Some(false)
         {
             hide_underlay_hwnd(video_hwnd);
-            return Ok(());
+            clear_underlay_sync_needed(top_hwnd);
+            return Ok(false);
         }
+        if !IsWindowVisible(video_hwnd).as_bool() && mark_underlay_sync_needed(top_hwnd) {
+            // A desktop return can leave both HWNDs otherwise unchanged, so
+            // GPUI would not naturally schedule a bounds probe. Invalidate the
+            // host to obtain one frame, then show the underlay from the
+            // `on_next_frame` callback after the shell has been presented.
+            let _ = InvalidateRect(Some(top_hwnd), None, false);
+        }
+    }
+    Ok(true)
+}
+
+fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    if !sync_underlay_visibility(top_hwnd, video_hwnd)? {
+        return Ok(());
+    }
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
+    // SetWindowPos, which may synchronously re-enter our window procedure.
+    unsafe {
         let rect = client_screen_rect(top_hwnd)
             .ok_or_else(|| anyhow::anyhow!("missing video host bounds"))?;
         let w = rect.right - rect.left;
@@ -775,6 +842,40 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
         )?;
     }
+    clear_underlay_sync_needed(top_hwnd);
+    Ok(())
+}
+
+fn sync_underlay_zorder(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    // Reconcile only stacking order from native callbacks and the periodic
+    // desktop check. Geometry remains owned by the presented-frame path.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
+        let topmost = |hwnd| (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+        if !topmost(top_hwnd) && topmost(video_hwnd) {
+            SetWindowPos(
+                video_hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )?;
+        }
+        SetWindowPos(
+            video_hwnd,
+            Some(top_hwnd),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )?;
+    }
     Ok(())
 }
 
@@ -784,7 +885,37 @@ fn sync_registered_underlay(top_hwnd: HWND) {
     {
         // Never leave the last frame visible at an obsolete desktop position.
         hide_underlay_hwnd(video_hwnd);
+        clear_underlay_sync_needed(top_hwnd);
         log::warn!("could not position video window: {err:#}");
+    }
+}
+
+fn sync_registered_underlay_visibility(top_hwnd: HWND) {
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    match sync_underlay_visibility(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            if let Err(err) = sync_underlay_zorder(top_hwnd, video_hwnd) {
+                hide_underlay_hwnd(video_hwnd);
+                clear_underlay_sync_needed(top_hwnd);
+                log::warn!("could not reconcile video stacking order: {err:#}");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not reconcile video visibility: {err:#}");
+        }
+    }
+}
+
+/// Commit native video geometry directly after GPUI has rendered its matching
+/// shell frame. This is the normal visible-path geometry synchronisation.
+pub(crate) fn sync_video_underlay_after_frame(window: &gpui::Window) {
+    if let Some(top_hwnd) = hwnd(window) {
+        sync_registered_underlay(top_hwnd);
     }
 }
 
@@ -1019,11 +1150,12 @@ unsafe extern "system" fn window_subclass_wndproc(
             {
                 state.live_resize = false;
             }
-            // The final WM_WINDOWPOSCHANGED can be delivered before the shell
-            // finishes its resize transaction. Re-read the client rectangle
-            // after the gesture so the independent video HWND ends on exactly
-            // the same bounds as the host window.
-            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            // Keep only visibility in the native callback. Geometry is moved
+            // by the next-frame hook after GPUI presents the resized shell.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_visibility(hwnd)
+            }));
+            request_underlay_frame(hwnd);
             res
         }
         WM_WINDOWPOSCHANGED
@@ -1032,7 +1164,10 @@ unsafe extern "system" fn window_subclass_wndproc(
         | WM_DISPLAYCHANGE
         | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_visibility(hwnd)
+            }));
+            request_underlay_frame(hwnd);
             res
         }
         WM_TIMER => {
@@ -1043,7 +1178,9 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .get(&key)
                 .map(|state| state.underlay_sync_timer_id);
             if timer_id.is_some_and(|id| wparam.0 == id) {
-                let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    sync_registered_underlay_visibility(hwnd)
+                }));
             }
             res
         }
@@ -1054,8 +1191,10 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
+                    clear_underlay_sync_needed(hwnd);
                 } else {
-                    sync_registered_underlay(hwnd);
+                    sync_registered_underlay_visibility(hwnd);
+                    request_underlay_frame(hwnd);
                 }
             }));
             res
@@ -1067,8 +1206,10 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
+                    clear_underlay_sync_needed(hwnd);
                 } else {
-                    sync_registered_underlay(hwnd);
+                    sync_registered_underlay_visibility(hwnd);
+                    request_underlay_frame(hwnd);
                 }
             }));
             res
@@ -1168,6 +1309,7 @@ fn install_window_subclass(
                 aspect_lock: None,
                 underlay_hwnd: None,
                 underlay_sync_timer_id,
+                underlay_sync_needed: false,
                 touch_zoom: None,
             },
         );
@@ -2367,6 +2509,46 @@ mod tests {
         assert!(super::install_window_subclass(missing, 1., false).is_err());
         assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
         assert!(super::sync_video_underlay(missing, missing).is_err());
+    }
+
+    #[test]
+    fn underlay_frame_request_is_idempotent_until_the_presented_frame_consumes_it() {
+        let key = isize::MAX - 0x4952;
+        let top = super::HWND(key as *mut _);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            assert!(
+                states
+                    .insert(
+                        key,
+                        super::WinWindowState {
+                            prev_wndproc: None,
+                            prev_wndproc_raw: 0,
+                            scale_factor: 1.,
+                            is_fullscreen: false,
+                            restore_maximized: false,
+                            live_resize: false,
+                            aspect_lock: None,
+                            underlay_hwnd: None,
+                            underlay_sync_timer_id: 1,
+                            underlay_sync_needed: false,
+                            touch_zoom: None,
+                        },
+                    )
+                    .is_none()
+            );
+        }
+        assert!(super::mark_underlay_sync_needed(top));
+        assert!(!super::mark_underlay_sync_needed(top));
+        super::clear_underlay_sync_needed(top);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| !state.underlay_sync_needed)
+        );
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
     }
 
     #[test]

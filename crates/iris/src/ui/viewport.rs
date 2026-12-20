@@ -795,7 +795,8 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 scale: last_scale.get(),
             };
             let (next, delta) = probe_surface_delta(prev, r, win_size, scale);
-            if !delta.any() && !layout_height_changed {
+            let underlay_needs_frame = platform::video_underlay_needs_frame(window);
+            if !delta.any() && !layout_height_changed && !underlay_needs_frame {
                 return;
             }
             if delta.rect_changed {
@@ -824,6 +825,11 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
+                // The Windows video surface is a separate top-level DWM target.
+                // Move it only after this GPUI frame has been presented so a
+                // native resize cannot expose a new video rectangle alongside
+                // the previous shell frame.
+                platform::sync_video_underlay_after_frame(w);
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
                     // The dock was rendered before this frame's bounds probe.
