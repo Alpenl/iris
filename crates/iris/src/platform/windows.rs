@@ -639,6 +639,12 @@ struct WinWindowState {
     underlay_wake: Option<SyncSender<()>>,
     underlay_sync_timer_id: usize,
     underlay_sync_needed: bool,
+    // `DWMWA_CLOAKED` changes during a virtual-desktop switch without
+    // necessarily producing a geometry or show message. Keep the transition
+    // explicit so the timer can reveal a popup only after a desktop return,
+    // instead of racing ordinary minimize/restore frame handoffs.
+    host_was_cloaked: bool,
+    desktop_return_pending: bool,
     touch_zoom: Option<super::TouchZoom>,
 }
 
@@ -886,6 +892,39 @@ fn clear_underlay_sync_needed(top_hwnd: HWND) {
     }
 }
 
+fn update_host_cloak_state(top_hwnd: HWND, host_cloaked: bool) {
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(state) = states.get_mut(&(top_hwnd.0 as isize)) else {
+        return;
+    };
+    if host_cloaked {
+        state.host_was_cloaked = true;
+    } else if state.host_was_cloaked {
+        state.host_was_cloaked = false;
+        state.desktop_return_pending = true;
+    }
+}
+
+fn desktop_return_pending(top_hwnd: HWND) -> bool {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| state.desktop_return_pending)
+}
+
+fn clear_desktop_return_pending(top_hwnd: HWND) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&(top_hwnd.0 as isize))
+    {
+        state.desktop_return_pending = false;
+    }
+}
+
 pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
     let Some(top_hwnd) = hwnd(window) else {
         return false;
@@ -918,9 +957,11 @@ fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<
             IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
             "video window or its host was destroyed"
         );
+        let host_cloaked = is_window_cloaked(top_hwnd);
+        update_host_cloak_state(top_hwnd, host_cloaked);
         if IsIconic(top_hwnd).as_bool()
             || !IsWindowVisible(top_hwnd).as_bool()
-            || is_window_cloaked(top_hwnd)
+            || host_cloaked
             // The video target is a separate top-level HWND. If the virtual
             // desktop manager cannot prove that it follows the host, keep the
             // target hidden. Continuing on `None` leaves a click-through
@@ -1072,8 +1113,8 @@ fn sync_registered_underlay_visibility(top_hwnd: HWND) {
     }
 }
 
-fn timer_needs_underlay_reveal(host_visible: bool, underlay_visible: bool) -> bool {
-    host_visible && !underlay_visible
+fn timer_needs_underlay_reveal(desktop_return_pending: bool, underlay_visible: bool) -> bool {
+    desktop_return_pending && !underlay_visible
 }
 
 /// A virtual-desktop return can leave the host visible again without sending
@@ -1089,13 +1130,19 @@ fn sync_registered_underlay_from_timer(top_hwnd: HWND) {
     match sync_underlay_visibility(top_hwnd, video_hwnd) {
         Ok(true) => {
             let underlay_visible = unsafe { IsWindowVisible(video_hwnd).as_bool() };
-            if timer_needs_underlay_reveal(true, underlay_visible) {
+            if timer_needs_underlay_reveal(desktop_return_pending(top_hwnd), underlay_visible) {
                 let _ = unsafe { DwmFlush() };
                 sync_registered_underlay(top_hwnd);
             } else if let Err(err) = sync_underlay_zorder(top_hwnd, video_hwnd) {
                 hide_underlay_hwnd(video_hwnd);
                 clear_underlay_sync_needed(top_hwnd);
                 log::warn!("could not reconcile video stacking order: {err:#}");
+            } else if underlay_visible {
+                // Keep the pending bit through the first reveal. The desktop
+                // assignment and DWM visibility update can settle on separate
+                // ticks after `MoveWindowToDesktop`; clear it only after a
+                // later timer has observed the popup visible and reconciled.
+                clear_desktop_return_pending(top_hwnd);
             }
         }
         Ok(false) => {}
@@ -1611,6 +1658,8 @@ fn install_window_subclass(
                 underlay_wake: None,
                 underlay_sync_timer_id,
                 underlay_sync_needed: false,
+                host_was_cloaked: false,
+                desktop_return_pending: false,
                 touch_zoom: None,
             },
         );
@@ -2903,6 +2952,8 @@ mod tests {
                             underlay_wake: None,
                             underlay_sync_timer_id: 1,
                             underlay_sync_needed: false,
+                            host_was_cloaked: false,
+                            desktop_return_pending: false,
                             touch_zoom: None,
                         },
                     )
@@ -2927,6 +2978,51 @@ mod tests {
         assert!(super::timer_needs_underlay_reveal(true, false));
         assert!(!super::timer_needs_underlay_reveal(true, true));
         assert!(!super::timer_needs_underlay_reveal(false, false));
+
+        let key = isize::MAX - 0x4955;
+        let top = super::HWND(key as *mut _);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            states.insert(
+                key,
+                super::WinWindowState {
+                    prev_wndproc: None,
+                    prev_wndproc_raw: 0,
+                    scale_factor: 1.,
+                    is_fullscreen: false,
+                    restore_maximized: false,
+                    live_resize: false,
+                    aspect_lock: None,
+                    underlay_hwnd: None,
+                    underlay_cover: Arc::new(AtomicBool::new(false)),
+                    underlay_wake: None,
+                    underlay_sync_timer_id: 1,
+                    underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
+                    touch_zoom: None,
+                },
+            );
+        }
+        super::update_host_cloak_state(top, true);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| state.host_was_cloaked && !state.desktop_return_pending)
+        );
+        super::update_host_cloak_state(top, false);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| !state.host_was_cloaked && state.desktop_return_pending)
+        );
+        super::clear_desktop_return_pending(top);
+        assert!(!super::desktop_return_pending(top));
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
     }
 
     #[test]
@@ -2952,6 +3048,8 @@ mod tests {
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
                     touch_zoom: None,
                 },
             );
@@ -2987,6 +3085,8 @@ mod tests {
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
                     touch_zoom: None,
                 },
             );
