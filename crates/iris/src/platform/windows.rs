@@ -2748,7 +2748,7 @@ mod tests {
                     restore_maximized: false,
                     live_resize: false,
                     aspect_lock: None,
-                    underlay_hwnd: Some((key - 1) as isize),
+                    underlay_hwnd: Some(key - 1),
                     underlay_cover: cover.clone(),
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,

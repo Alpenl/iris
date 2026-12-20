@@ -47,7 +47,7 @@ pub(crate) fn sync_video_underlay_after_frame(window: &gpui::Window) {
 pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return windows::video_underlay_needs_frame(window);
+        windows::video_underlay_needs_frame(window)
     }
     #[cfg(not(target_os = "windows"))]
     {
