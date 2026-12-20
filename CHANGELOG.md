@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.51] — 2026-12-21
+
+### Windows playback
+
+- Synchronize the video underlay with the window during resize, restore, virtual desktop return, and pure window moves.
+- Avoid detaching the video layer during a pure drag, removing the repeated black flashes.
+
 ## [v0.0.50] — 2026-12-21
 
 ### Maintenance
