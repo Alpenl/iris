@@ -857,24 +857,17 @@ fn begin_underlay_frame(top_hwnd: HWND) -> bool {
 
 fn request_underlay_frame(top_hwnd: HWND) {
     if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
-        // Keep the popup and its opaque black DComp backdrop alive while the
-        // host is between native geometry and its next presented shell frame.
-        // The render worker detaches only the video visual, so the desktop can
-        // never show through the transparent GPUI host during this handoff.
-        // Move the popup before asking the worker to detach the visual. WM_SIZE
-        // has already committed the host's new client bounds, and moving first
-        // keeps the old presented frame in the correct screen location while
-        // the next GPUI frame is being queued. Reversing these two operations
-        // exposes the opaque backdrop for one compositor tick during maximize
-        // and restore, which is visible as a black window before the video
-        // catches up after playback has started.
+        // WM_SIZE has already committed the host's new client bounds. Move the
+        // popup immediately while keeping its last presented visual attached.
+        // A native maximize/restore changes only the host window geometry. The
+        // render worker can then resize the swapchain from the new bounds
+        // without exposing the opaque backdrop for a compositor tick.
         if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
             && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd, false)
         {
             hide_underlay_hwnd(video_hwnd);
             log::warn!("could not position covered video window: {error:#}");
         }
-        set_underlay_cover(top_hwnd, true);
         // Ensure a bounds probe runs even when GPUI reports the same logical
         // viewport size after a native frame change.
         unsafe {
@@ -1077,6 +1070,69 @@ fn sync_registered_underlay_visibility(top_hwnd: HWND) {
             log::warn!("could not reconcile video visibility: {err:#}");
         }
     }
+}
+
+fn sync_underlay_proposed_geometry(
+    top_hwnd: HWND,
+    video_hwnd: HWND,
+    position: &WINDOWPOS,
+) -> anyhow::Result<()> {
+    // WINDOWPOS contains the outer rectangle that Windows is about to commit.
+    // Convert it to a client rectangle using the current non-client insets so
+    // the independent popup reaches the target bounds before DWM presents the
+    // host's new frame.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
+        let outer = {
+            let mut rect = RECT::default();
+            GetWindowRect(top_hwnd, &mut rect).ok()?;
+            rect
+        };
+        let client = client_screen_rect(top_hwnd)
+            .ok_or_else(|| anyhow::anyhow!("missing current video host bounds"))?;
+        let left_inset = client.left - outer.left;
+        let top_inset = client.top - outer.top;
+        let right_inset = outer.right - client.right;
+        let bottom_inset = outer.bottom - client.bottom;
+        let x = if position.flags & SWP_NOMOVE.0 != 0 {
+            outer.left
+        } else {
+            position.x
+        };
+        let y = if position.flags & SWP_NOMOVE.0 != 0 {
+            outer.top
+        } else {
+            position.y
+        };
+        let outer_width = if position.flags & SWP_NOSIZE.0 != 0 {
+            outer.right - outer.left
+        } else {
+            position.cx
+        };
+        let outer_height = if position.flags & SWP_NOSIZE.0 != 0 {
+            outer.bottom - outer.top
+        } else {
+            position.cy
+        };
+        let width = outer_width - left_inset - right_inset;
+        let height = outer_height - top_inset - bottom_inset;
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+        SetWindowPos(
+            video_hwnd,
+            None,
+            x + left_inset,
+            y + top_inset,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        )?;
+    }
+    Ok(())
 }
 
 /// Commit native video geometry directly after GPUI has rendered its matching
@@ -1346,6 +1402,23 @@ unsafe extern "system" fn window_subclass_wndproc(
             }));
             request_underlay_frame(hwnd);
             res
+        }
+        WM_WINDOWPOSCHANGING => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if lparam.0 != 0
+                    && let Some(video_hwnd) = registered_underlay_hwnd(key)
+                    && let Err(error) = unsafe {
+                        sync_underlay_proposed_geometry(
+                            hwnd,
+                            video_hwnd,
+                            &*(lparam.0 as *const WINDOWPOS),
+                        )
+                    }
+                {
+                    log::warn!("could not pre-position video window: {error:#}");
+                }
+            }));
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
         WM_WINDOWPOSCHANGED
         | WM_DPICHANGED
