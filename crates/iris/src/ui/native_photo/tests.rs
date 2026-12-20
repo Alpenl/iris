@@ -52,6 +52,13 @@ fn load(photos: &NativePhotos, path: &Path) -> (Frame, bool) {
     result
 }
 
+fn media_path_identity(path: &Path) -> PathBuf {
+    iris_core::media_uri::MediaUri::from(path)
+        .as_local_path()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn opening_a_folder_uses_the_first_photos_header_and_native_pixels() {
     let album = Album::new("open-folder");
@@ -124,7 +131,11 @@ fn completed_prefetch_never_duplicates_visible_or_cached_paths() {
     photos.cache_prefetched(frame_a.clone());
     photos.cache_prefetched(frame_a);
     assert_eq!(
-        photos.cached.iter().filter(|frame| frame.path == a).count(),
+        photos
+            .cached
+            .iter()
+            .filter(|frame| media_path_identity(&frame.path) == media_path_identity(&a))
+            .count(),
         1
     );
 }
