@@ -1,6 +1,6 @@
 # 媒体增强实现约束
 
-本页记录 `0.0.2`（`protocol: 2 / ABI: 2`）媒体增强子系统的实现约束与边界（原零调用方的 `export_files` / `external_tool` 导出模块已于 `0.0.2` 移除）。
+本页记录 `protocol: 2 / ABI: 2` 媒体增强子系统的实现约束与边界（原零调用方的 `export_files` / `external_tool` 导出模块已于 `0.0.2` 移除）。
 
 ## 私有字节产物
 
