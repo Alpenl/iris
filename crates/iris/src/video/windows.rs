@@ -776,10 +776,13 @@ impl Renderer {
         reset: &UnboundedSender<VideoReset>,
     ) -> Result<()> {
         if self.underlay_cover.load(Ordering::Acquire) {
-            if self.visual_attached {
-                unsafe { self.detach_visual()? };
-            }
-            self.layout = None;
+            // A visible resize or logical viewport handoff already has a
+            // presented frame. Keep that visual attached while the shell and
+            // popup are moving. Detaching it exposes the opaque backdrop for
+            // a compositor tick, which is the black frame seen at the start
+            // of maximize/restore. The host/underlay visibility paths hide
+            // the HWND before setting this flag, and invalid geometry still
+            // detaches below once the cover is released.
             self.has_frame |= skip_render_update(&self.render)?;
             return Ok(());
         }
