@@ -515,7 +515,7 @@ fn viewport_context_entries(
     let st = session.state();
     let cur_uri = session.current_media_uri();
     let cur_local = session.current().map(std::path::Path::to_path_buf);
-    let pinned = m.settings().always_on_top;
+    let pinned = m.always_on_top_target();
 
     let mut out = Vec::new();
     if matches!(kind, Some(Kind::Video | Kind::Audio)) {

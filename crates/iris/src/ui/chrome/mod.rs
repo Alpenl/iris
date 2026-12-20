@@ -1060,7 +1060,7 @@ impl WindowShell {
             }
             WindowCyclePlan::EnterFullscreen => {
                 platform::sync_window_aspect_lock(window, None);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
         }
     }
@@ -1127,7 +1127,7 @@ impl WindowShell {
         self.chrome.cursor_visible = true;
         let now = Instant::now();
         self.chrome.last_cursor_activity = now;
-        platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
+        platform::sync_fullscreen_shell(window, fs, self.always_on_top_target());
         if platform::IS_MACOS {
             self.sync_macos_traffic_lights(window, cx);
         }
@@ -1244,7 +1244,9 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let needs_timer = self.chrome.dock_revealed
+        let dock_pinned =
+            self.settings().timeline_visibility == iris_core::settings::TimelineVisibility::Always;
+        let needs_timer = (self.chrome.dock_revealed && !dock_pinned)
             || (self.is_fullscreen() && self.chrome.cursor_visible)
             || self.titlebar_hover_poll_active();
         if needs_timer && !self.chrome.hide_armed {

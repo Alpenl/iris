@@ -720,13 +720,13 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
             .is_empty()
     );
 
-    // 3. Sub-pos clamping [0, 100].
+    // 3. Sub-pos clamping [0, 150], matching mpv's lower-letterbox range.
     let sp_ops = machine
         .reduce_pure_command(&Command::SetSubPos(140))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.sub_pos, 100);
-    assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "100"])]);
+    assert_eq!(machine.state.sub_pos, 140);
+    assert_eq!(sp_ops, vec![MpvOp::cmd_async(&["set", "sub-pos", "140"])]);
     let sp_ops_2 = machine
         .reduce_pure_command(&Command::SetSubPos(-5))
         .unwrap()
@@ -784,7 +784,12 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
         vec![MpvOp::cmd_async(&["set", "audio-pitch-correction", "no"])]
     );
 
-    // 6. New load resets per-file audio_delay and secondary_sub.
+    // 6. New load resets per-file audio_delay and secondary_sub while keeping
+    // the session-wide video EQ tuple for restoration after mpv's loadfile.
+    machine.state.eq_brightness = 12;
+    machine.state.eq_contrast = -8;
+    machine.state.eq_saturation = 25;
+    machine.state.eq_gamma = -4;
     machine.state.secondary_sub = "2".into();
     machine.state.audio_delay = 0.5;
     machine.begin_load(
@@ -796,6 +801,15 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     );
     assert!(machine.state.secondary_sub.is_empty());
     assert_eq!(machine.state.audio_delay, 0.0);
+    assert_eq!(
+        (
+            machine.state.eq_brightness,
+            machine.state.eq_contrast,
+            machine.state.eq_saturation,
+            machine.state.eq_gamma,
+        ),
+        (12, -8, 25, -4)
+    );
 }
 
 #[test]

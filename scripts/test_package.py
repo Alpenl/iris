@@ -480,8 +480,12 @@ class CommunityPluginTests(unittest.TestCase):
                 check(payload=raw + b"changed")
             with self.assertRaisesRegex(ValueError, "API differ"):
                 check(api_version="0.0.2")
+            with self.assertRaisesRegex(ValueError, "must declare api_version"):
+                check(api_version=None)
             with self.assertRaisesRegex(ValueError, "newer Iris"):
                 check(min_iris_version="0.0.44")
+            with self.assertRaisesRegex(ValueError, "invalid min_iris_version"):
+                check(min_iris_version="not-semver")
             for mismatch in ({"ok": False}, {"plugin_id": "other"}, {"version": "1.2.4"}):
                 with self.assertRaisesRegex(ValueError, "host rejected"):
                     check(result={**report, **mismatch})
@@ -4326,6 +4330,17 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         self.assertGreater(win_import_idx, finalize_idx)
         self.assertGreater(mac_import_idx, finalize_idx)
         self.assertIn("IRIS_VERIFIED_OFFICIAL_PLUGINS:", package_wf)
+        # The public release gate must exercise the live community registry for
+        # both signed and local/ad-hoc packages. A local package is still
+        # published and must not bypass the compatibility check merely because
+        # code-signing credentials are unavailable.
+        community_idx = package_wf.find("Validate live community releases with the packaged application")
+        sidecar_idx = package_wf.find("Verify source sidecars", community_idx)
+        self.assertGreaterEqual(community_idx, 0)
+        self.assertGreater(sidecar_idx, community_idx)
+        community_block = package_wf[community_idx:sidecar_idx]
+        self.assertIn("community_plugins.py", community_block)
+        self.assertNotIn("if: inputs.mode == 'release'", community_block)
         # Per-target package upload omits the shared rust-corresponding-source tarball; publish fetches it once.
         self.assertNotIn("rust-corresponding-source.tar.gz", package_wf)
         publish_job = job_block(workflow, "publish")

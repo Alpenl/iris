@@ -260,7 +260,7 @@ impl WorkbenchController {
         result.map_err(|cause| protect_failure(cause, self, locations))?;
 
         let prev_locale = self.settings.locale;
-        let prev_on_top = self.settings.always_on_top;
+        let prev_on_top = self.settings.always_on_top_mode;
         let mut changes = WorkbenchDomainChanges::empty();
         let mut summary = BackupSummary::default();
         let mut settings_changed = false;
@@ -281,8 +281,9 @@ impl WorkbenchController {
             if self.settings.locale != prev_locale {
                 changes.locale_changed = true;
             }
-            if self.settings.always_on_top != prev_on_top {
-                changes.always_on_top_changed = Some(self.settings.always_on_top);
+            if self.settings.always_on_top_mode != prev_on_top {
+                changes.always_on_top_changed =
+                    Some(self.settings.always_on_top_mode.should_pin(false));
             }
         }
 

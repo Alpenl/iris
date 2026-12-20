@@ -218,8 +218,7 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/signing.p12"
           if [[ -f "$RUNNER_TEMP/iris-signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/iris-signing.keychain-db"; fi
-      - name: Validate live community releases with the signed application
-        if: inputs.mode == 'release'
+      - name: Validate live community releases with the packaged application
         shell: bash
         run: |
           set -euo pipefail

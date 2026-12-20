@@ -395,7 +395,8 @@ pub(super) fn render_eq_section(
                 .hover(|s| s.text_color(t.text))
                 .child(loc.pick("重置均衡", "Reset EQ"))
                 .on_click(model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().reset_video_eq();
+                    let (out, changes) = this.app.reset_video_eq();
+                    this.apply_workbench_changes(changes, None, cx);
                     this.apply_video_eq(out, cx);
                 })),
         );
@@ -415,7 +416,8 @@ pub(super) fn render_eq_section(
                 .px(px(6.))
                 .text_size(t.text_xs)
                 .on_click(model_listener(model, move |this, _, _, cx| {
-                    let out = this.app.playback_mut().apply_video_eq_profile(profile);
+                    let (out, changes) = this.app.apply_video_eq_profile(profile);
+                    this.apply_workbench_changes(changes, None, cx);
                     this.apply_video_eq(out, cx);
                 }))
             }),
@@ -449,15 +451,18 @@ pub(super) fn render_eq_section(
                     t,
                     cx,
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, -5);
+                        let (out, changes) = this.app.step_video_eq(ch, -5);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().step_video_eq(ch, 5);
+                        let (out, changes) = this.app.step_video_eq(ch, 5);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                     model_listener(model, move |this, _, _, cx| {
-                        let out = this.app.playback_mut().set_video_eq(ch, 0);
+                        let (out, changes) = this.app.set_video_eq(ch, 0);
+                        this.apply_workbench_changes(changes, None, cx);
                         this.apply_video_eq(out, cx);
                     }),
                 ))

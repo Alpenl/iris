@@ -17,6 +17,7 @@ use super::super::WindowShell;
 use super::super::kit::form::{StepAvailability, chip_button, segmented, stepper_for};
 use super::super::kit::list_row::{select_row, with_kb_focus_ring};
 use super::super::kit::tip;
+use super::super::strings::settings::media as settings_media;
 use super::super::views::model_listener;
 use super::{
     FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header,
@@ -203,6 +204,7 @@ pub(super) fn render_sub_popover(
     let delay = state.sub_delay;
     let sub_pos = m.settings().sub_pos;
     let sub_scale = m.settings().sub_scale;
+    let (_, subtitle_geometry_hint) = settings_media::sub_scale_copy(loc);
     let focused_ix = m.overlays.popover_index;
     let scroll_handle = m.overlays.menu_scroll.clone();
     let sub_hint = m.key_hint("cycle_sub");
@@ -459,6 +461,17 @@ pub(super) fn render_sub_popover(
                     this.notify_ui(cx);
                 }),
             )),
+        )
+        .child(
+            div()
+                .id("sub-geometry-hint")
+                .w_full()
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .child(subtitle_geometry_hint),
         )
         .child(
             div()

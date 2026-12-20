@@ -98,10 +98,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub fn cycle_ab_loop(&mut self) -> PlaybackActionOutcome {
         let st = self.session.state();
-        let osd = match (st.ab_start, st.ab_end) {
+        let (command, osd) = match (st.ab_start, st.ab_end) {
             (None, _) => {
                 let label = self.locale.pick("A-B 起点", "A-B Set A");
-                format!("{label} · {}", format_time(st.time_pos))
+                (
+                    Command::CycleAbLoop,
+                    format!("{label} · {}", format_time(st.time_pos)),
+                )
             }
             (Some(a), None) => {
                 let (start, end) = if a <= st.time_pos {
@@ -110,14 +113,48 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     (st.time_pos, a)
                 };
                 let label = self.locale.pick("A-B 循环", "A-B Loop");
-                format!("{label} · {} – {}", format_time(start), format_time(end))
+                (
+                    Command::CycleAbLoop,
+                    format!("{label} · {} – {}", format_time(start), format_time(end)),
+                )
             }
-            (Some(_), Some(_)) => self
-                .locale
-                .pick("A-B 循环已清除", "A-B Loop Cleared")
-                .into(),
+            (Some(a), Some(b)) => {
+                // Once a loop exists, the same shortcut is an endpoint adjustment.  This
+                // keeps a seek followed by the shortcut from destroying a carefully selected
+                // loop.  `clear_ab_loop` remains the explicit way to remove the range.
+                let position = st.time_pos;
+                let finite_position = position.is_finite()
+                    && position >= 0.
+                    && (st.duration <= 0. || position <= st.duration);
+                if finite_position && a.is_finite() && b.is_finite() {
+                    let (start, end) = if (position - a).abs() <= (position - b).abs() {
+                        (position.min(b), position.max(b))
+                    } else {
+                        (a.min(position), a.max(position))
+                    };
+                    if start < end {
+                        let label = self.locale.pick("A-B 已调整", "A-B Adjusted");
+                        (
+                            Command::SetAbLoop { start, end },
+                            format!("{label} · {} – {}", format_time(start), format_time(end)),
+                        )
+                    } else {
+                        let label = self.locale.pick("A-B 未改变", "A-B Unchanged");
+                        return PlaybackActionOutcome {
+                            osd: Some(format!("{label} · {}", format_time(position))),
+                            ..Default::default()
+                        };
+                    }
+                } else {
+                    let label = self.locale.pick("A-B 未改变", "A-B Unchanged");
+                    return PlaybackActionOutcome {
+                        osd: Some(label.into()),
+                        ..Default::default()
+                    };
+                }
+            }
         };
-        self.execute_with_osd(Command::CycleAbLoop, Some(osd))
+        self.execute_with_osd(command, Some(osd))
     }
 
     pub fn clear_ab_loop(&mut self) -> PlaybackActionOutcome {

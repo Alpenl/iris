@@ -11,11 +11,11 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc::SyncSender};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::RenderImage;
+use gpui::{DisplayId, RenderImage};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
@@ -27,10 +27,10 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute},
+        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute},
         Gdi::{
-            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            ClientToScreen, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromWindow, ScreenToClient,
         },
         Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -66,6 +66,11 @@ use super::{
     MediaKey, NowPlaying, SafeModePromptChoice, apply_exif_orientation, valid_thumbnail_source,
     win32_messagebox_result_to_choice,
 };
+
+// `Window::on_next_frame` runs before GPUI draws the frame. Queueing a private
+// native message lets the frame request return through `Window::present` before
+// the independent video HWND is moved to its new bounds.
+const WM_IRIS_SYNC_VIDEO_UNDERLAY: u32 = WM_APP + 0x4952;
 
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -481,30 +486,70 @@ fn disable_window_composition_accent(hwnd: HWND) {
     }
 }
 
+/// Applies the Windows 11 rounded-corner policy to the independent video
+/// underlay. The underlay is a separate top-level DComp target, so leaving its
+/// client rectangle square exposes the opaque backdrop through the host's
+/// rounded corners. DWM owns the actual radius and keeps it aligned with the
+/// host across DPI and theme changes.
+fn round_video_underlay_corners(hwnd: HWND) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity.
 ///
 /// Retained on Windows because `gpui_platform_windows` 0.3.0 leaves
 /// `Platform::set_window_appearance` as a no-op and re-applies system dark mode in
 /// `ImmersiveColorSet` (`events.rs`).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, _cx: &gpui::App) {
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpui::App) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     let Some(hwnd) = hwnd(window) else { return };
     let enabled: i32 = i32::from(dark);
+    // GPUI owns a borderless client surface, but DWM still paints a one-pixel
+    // window border on Windows 11. Match it to the resolved surface color so
+    // rounded corners remain a clean curve instead of a black outline.
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    let bg = crate::theme::ThemeTokens::of(cx).window_bg;
+    let border_color = ((bg.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
+        | ((bg.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
+        | (bg.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // The video surface is an independent top-level DComp window. Apply the
+    // same DWM attributes to it as the GPUI host, otherwise Windows 11 can
+    // leave a black one-pixel outline visible at the host's rounded corners.
+    let underlay = registered_underlay_hwnd(hwnd.0 as isize);
     let size = std::mem::size_of::<i32>() as u32;
     unsafe {
-        let hr = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const enabled).cast(),
-            size,
-        );
-        if hr < 0 {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+        for target in [Some(hwnd), underlay] {
+            let Some(target) = target else { continue };
+            let hr = DwmSetWindowAttribute(
+                target,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const enabled).cast(),
                 size,
+            );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    target,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const enabled).cast(),
+                    size,
+                );
+            }
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_color).cast(),
+                std::mem::size_of::<u32>() as u32,
             );
         }
         let _ = SetWindowPos(
@@ -533,7 +578,7 @@ pub(crate) fn set_always_on_top(window: &gpui::Window, on: bool) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        sync_registered_underlay(top_hwnd);
+        sync_registered_underlay_visibility(top_hwnd);
     }
 }
 
@@ -588,7 +633,12 @@ struct WinWindowState {
     live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
+    // Shared with the render worker. True detaches only its video visual and
+    // leaves the popup's opaque DComp backdrop in place during handoff.
+    underlay_cover: Arc<AtomicBool>,
+    underlay_wake: Option<SyncSender<()>>,
     underlay_sync_timer_id: usize,
+    underlay_sync_needed: bool,
     touch_zoom: Option<super::TouchZoom>,
 }
 
@@ -615,6 +665,57 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
         .get(&top_key)
         .and_then(|st| st.underlay_hwnd)
         .map(|raw| HWND(raw as *mut _))
+}
+
+fn set_underlay_cover(top_hwnd: HWND, covered: bool) {
+    let (cover, wake) = {
+        let guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(&(top_hwnd.0 as isize))
+            .map(|state| {
+                (
+                    Some(state.underlay_cover.clone()),
+                    state.underlay_wake.clone(),
+                )
+            })
+            .unwrap_or((None, None))
+    };
+    if let Some(cover) = cover {
+        cover.store(covered, Ordering::Release);
+    }
+    if let Some(wake) = wake {
+        let _ = wake.try_send(());
+    }
+}
+
+pub(crate) fn underlay_cover(top_hwnd: isize) -> Option<Arc<AtomicBool>> {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&top_hwnd)
+        .map(|state| state.underlay_cover.clone())
+}
+
+pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: SyncSender<()>) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&top_hwnd)
+    {
+        state.underlay_wake = Some(wake);
+    }
+}
+
+pub(crate) fn unregister_video_underlay_wake(top_hwnd: isize) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&top_hwnd)
+    {
+        state.underlay_wake = None;
+    }
 }
 
 /// Windows renders the GPUI client and Iris video in separate composition surfaces.
@@ -729,9 +830,89 @@ fn hide_underlay_hwnd(video_hwnd: HWND) {
     }
 }
 
-fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
-    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
-    // SetWindowPos, which may synchronously re-enter our window procedure.
+fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(state) = states.get_mut(&(top_hwnd.0 as isize)) else {
+        return false;
+    };
+    let was_needed = state.underlay_sync_needed;
+    state.underlay_sync_needed = true;
+    !was_needed
+}
+
+/// Begin a shell/video handoff without invalidating the host. This is used when
+/// GPUI changes only the logical video rectangle while the native host HWND
+/// keeps the same client geometry. The worker must stay behind the old shell
+/// frame until the next presented frame exposes the new rectangle.
+fn begin_underlay_frame(top_hwnd: HWND) -> bool {
+    if registered_underlay_hwnd(top_hwnd.0 as isize).is_none() {
+        return false;
+    }
+    let first = mark_underlay_sync_needed(top_hwnd);
+    set_underlay_cover(top_hwnd, true);
+    first
+}
+
+fn request_underlay_frame(top_hwnd: HWND) {
+    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && begin_underlay_frame(top_hwnd) {
+        // Keep the popup and its opaque black DComp backdrop alive while the
+        // host is between native geometry and its next presented shell frame.
+        // The render worker detaches only the video visual, so the desktop can
+        // never show through the transparent GPUI host during this handoff.
+        set_underlay_cover(top_hwnd, true);
+        if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
+            && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd)
+        {
+            hide_underlay_hwnd(video_hwnd);
+            log::warn!("could not position covered video window: {error:#}");
+        }
+        // Ensure a bounds probe runs even when GPUI reports the same logical
+        // viewport size after a native frame change.
+        unsafe {
+            let _ = InvalidateRect(Some(top_hwnd), None, false);
+        }
+    }
+}
+
+fn clear_underlay_sync_needed(top_hwnd: HWND) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&(top_hwnd.0 as isize))
+    {
+        state.underlay_sync_needed = false;
+    }
+}
+
+pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
+    let Some(top_hwnd) = hwnd(window) else {
+        return false;
+    };
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| state.underlay_sync_needed)
+}
+
+/// Cover the video target before a GPUI frame changes its logical rectangle.
+/// The matching `sync_video_underlay_after_frame` call clears the cover only
+/// after the shell has been presented.
+pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
+    if let Some(top_hwnd) = hwnd(window) {
+        let _ = begin_underlay_frame(top_hwnd);
+    }
+}
+
+/// Reconcile visibility and virtual-desktop membership without moving the
+/// underlay. Native resize messages can arrive before GPUI has rendered the
+/// matching shell frame, so visible geometry is committed by the next-frame
+/// callback instead of from the window procedure.
+fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold
+    // `WIN_WINDOW_STATES` across a windowing call that may re-enter us.
     unsafe {
         anyhow::ensure!(
             IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
@@ -743,8 +924,43 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
             || sync_virtual_desktop(top_hwnd, video_hwnd) == Some(false)
         {
             hide_underlay_hwnd(video_hwnd);
-            return Ok(());
+            set_underlay_cover(top_hwnd, true);
+            clear_underlay_sync_needed(top_hwnd);
+            return Ok(false);
         }
+        if !IsWindowVisible(video_hwnd).as_bool() && mark_underlay_sync_needed(top_hwnd) {
+            set_underlay_cover(top_hwnd, true);
+            // A desktop return can leave both HWNDs otherwise unchanged, so
+            // GPUI would not naturally schedule a bounds probe. Invalidate the
+            // host to obtain one frame, then show the underlay from the
+            // `on_next_frame` callback after the shell has been presented.
+            let _ = InvalidateRect(Some(top_hwnd), None, false);
+        }
+    }
+    Ok(true)
+}
+
+fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    if !sync_underlay_visibility(top_hwnd, video_hwnd)? {
+        return Ok(());
+    }
+    sync_underlay_cover_geometry(top_hwnd, video_hwnd)?;
+    set_underlay_cover(top_hwnd, false);
+    clear_underlay_sync_needed(top_hwnd);
+    Ok(())
+}
+
+/// Move the popup while its video visual is covered. The black DComp backdrop
+/// then covers the host's new client rectangle during the frame handoff, so a
+/// maximization cannot expose the desktop around the old popup bounds.
+fn sync_underlay_cover_geometry(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
+    // SetWindowPos, which may synchronously re-enter our window procedure.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
         let rect = client_screen_rect(top_hwnd)
             .ok_or_else(|| anyhow::anyhow!("missing video host bounds"))?;
         let w = rect.right - rect.left;
@@ -778,13 +994,88 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sync_underlay_zorder(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+    // Reconcile only stacking order from native callbacks and the periodic
+    // desktop check. Geometry remains owned by the presented-frame path.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
+        let topmost = |hwnd| (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+        if !topmost(top_hwnd) && topmost(video_hwnd) {
+            SetWindowPos(
+                video_hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )?;
+        }
+        SetWindowPos(
+            video_hwnd,
+            Some(top_hwnd),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )?;
+    }
+    Ok(())
+}
+
 fn sync_registered_underlay(top_hwnd: HWND) {
     if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
         && let Err(err) = sync_video_underlay(top_hwnd, video_hwnd)
     {
         // Never leave the last frame visible at an obsolete desktop position.
         hide_underlay_hwnd(video_hwnd);
+        clear_underlay_sync_needed(top_hwnd);
         log::warn!("could not position video window: {err:#}");
+    }
+}
+
+fn sync_registered_underlay_visibility(top_hwnd: HWND) {
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    match sync_underlay_visibility(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            if let Err(err) = sync_underlay_zorder(top_hwnd, video_hwnd) {
+                hide_underlay_hwnd(video_hwnd);
+                clear_underlay_sync_needed(top_hwnd);
+                log::warn!("could not reconcile video stacking order: {err:#}");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not reconcile video visibility: {err:#}");
+        }
+    }
+}
+
+/// Commit native video geometry directly after GPUI has rendered its matching
+/// shell frame. This is the normal visible-path geometry synchronisation.
+pub(crate) fn sync_video_underlay_after_frame(window: &gpui::Window) {
+    if let Some(top_hwnd) = hwnd(window) {
+        // Do not call SetWindowPos from the GPUI frame callback. That callback
+        // is invoked before the shell's draw/present pair, so moving the
+        // underlay there recreates the one-frame border/video mismatch this
+        // path is intended to prevent. PostMessage is delivered after the
+        // request-frame callback returns, which is after GPUI presents.
+        unsafe {
+            let _ = PostMessageW(
+                Some(top_hwnd),
+                WM_IRIS_SYNC_VIDEO_UNDERLAY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -976,6 +1267,15 @@ unsafe extern "system" fn window_subclass_wndproc(
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
     match msg {
+        WM_IRIS_SYNC_VIDEO_UNDERLAY => {
+            // GPUI's present has returned before this posted message is
+            // dispatched, but DWM may still be holding the new shell frame in
+            // its queue. Flush that frame before exposing the matching video
+            // popup so the two composition targets become visible together.
+            let _ = unsafe { DwmFlush() };
+            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            LRESULT(0)
+        }
         WM_GESTURE
             if catch_unwind(AssertUnwindSafe(|| handle_touch_zoom(hwnd, lparam)))
                 .unwrap_or(false) =>
@@ -1019,11 +1319,12 @@ unsafe extern "system" fn window_subclass_wndproc(
             {
                 state.live_resize = false;
             }
-            // The final WM_WINDOWPOSCHANGED can be delivered before the shell
-            // finishes its resize transaction. Re-read the client rectangle
-            // after the gesture so the independent video HWND ends on exactly
-            // the same bounds as the host window.
-            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            // Keep only visibility in the native callback. Geometry is moved
+            // by the next-frame hook after GPUI presents the resized shell.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_visibility(hwnd)
+            }));
+            request_underlay_frame(hwnd);
             res
         }
         WM_WINDOWPOSCHANGED
@@ -1032,7 +1333,10 @@ unsafe extern "system" fn window_subclass_wndproc(
         | WM_DISPLAYCHANGE
         | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_visibility(hwnd)
+            }));
+            request_underlay_frame(hwnd);
             res
         }
         WM_TIMER => {
@@ -1043,7 +1347,9 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .get(&key)
                 .map(|state| state.underlay_sync_timer_id);
             if timer_id.is_some_and(|id| wparam.0 == id) {
-                let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    sync_registered_underlay_visibility(hwnd)
+                }));
             }
             res
         }
@@ -1054,8 +1360,11 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
+                    set_underlay_cover(hwnd, true);
+                    clear_underlay_sync_needed(hwnd);
                 } else {
-                    sync_registered_underlay(hwnd);
+                    sync_registered_underlay_visibility(hwnd);
+                    request_underlay_frame(hwnd);
                 }
             }));
             res
@@ -1067,8 +1376,11 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
+                    set_underlay_cover(hwnd, true);
+                    clear_underlay_sync_needed(hwnd);
                 } else {
-                    sync_registered_underlay(hwnd);
+                    sync_registered_underlay_visibility(hwnd);
+                    request_underlay_frame(hwnd);
                 }
             }));
             res
@@ -1167,7 +1479,10 @@ fn install_window_subclass(
                 live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
+                underlay_cover: Arc::new(AtomicBool::new(false)),
+                underlay_wake: None,
                 underlay_sync_timer_id,
+                underlay_sync_needed: false,
                 touch_zoom: None,
             },
         );
@@ -1275,6 +1590,7 @@ fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
 pub(crate) struct WinVideoUnderlay {
     top_hwnd: HWND,
     video_hwnd: HWND,
+    underlay_cover: Arc<AtomicBool>,
     previous_transitions_disabled: Option<bool>,
     previous_video_transitions_disabled: Option<bool>,
 }
@@ -1315,6 +1631,7 @@ impl WinVideoUnderlay {
                 None,
             )?
         };
+        round_video_underlay_corners(video_hwnd);
         // Install the host subclass only after all class and popup creation steps
         // succeed. If subclassing fails, release the popup immediately instead of
         // leaving a hidden HWND behind with no owning surface.
@@ -1340,6 +1657,8 @@ impl WinVideoUnderlay {
         let underlay = Self {
             top_hwnd,
             video_hwnd,
+            underlay_cover: underlay_cover(top_hwnd.0 as isize)
+                .ok_or_else(|| anyhow::anyhow!("video host cover state missing"))?,
             previous_transitions_disabled,
             previous_video_transitions_disabled,
         };
@@ -1366,6 +1685,10 @@ impl WinVideoUnderlay {
 
     pub(crate) fn video_hwnd(&self) -> isize {
         self.video_hwnd.0 as isize
+    }
+
+    pub(crate) fn underlay_cover(&self) -> Arc<AtomicBool> {
+        self.underlay_cover.clone()
     }
 }
 
@@ -1956,6 +2279,64 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
     window.toggle_fullscreen();
 }
 
+/// Moves a window to a specific Windows display. Iris fullscreen is a borderless
+/// native rectangle rather than a separate OS mode, so moving the HWND is enough
+/// to move an already-fullscreen window and keeps the GPUI fullscreen state intact.
+/// For a windowed presentation, preserve the outer frame size and center it on
+/// the requested display. The caller enters fullscreen after this move.
+pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: DisplayId) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let monitor = HMONITOR(u64::from(display_id) as *mut _);
+    if monitor.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return false;
+        }
+        let fullscreen = window.is_fullscreen();
+        let (x, y, w, h) = if fullscreen {
+            let rect = mi.rcMonitor;
+            (
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            )
+        } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut current = RECT::default();
+            if GetWindowRect(hwnd, &mut current).is_err() {
+                return false;
+            }
+            let w = (current.right - current.left).max(1);
+            let h = (current.bottom - current.top).max(1);
+            let work = mi.rcWork;
+            let x = work.left + ((work.right - work.left - w) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+            (x, y, w, h)
+        };
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        .is_ok()
+    }
+}
+
 pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     if !window.is_fullscreen() {
         return;
@@ -2360,6 +2741,8 @@ pub(crate) mod pipe {
 mod tests {
     use super::{decode_thumbnail_wic, smtc_playback_rate, timeline_ticks};
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
 
     #[test]
     fn invalid_video_host_cannot_register_a_subclass_or_position_a_popup() {
@@ -2367,6 +2750,122 @@ mod tests {
         assert!(super::install_window_subclass(missing, 1., false).is_err());
         assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
         assert!(super::sync_video_underlay(missing, missing).is_err());
+    }
+
+    #[test]
+    fn underlay_frame_request_is_idempotent_until_the_presented_frame_consumes_it() {
+        let key = isize::MAX - 0x4952;
+        let top = super::HWND(key as *mut _);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            assert!(
+                states
+                    .insert(
+                        key,
+                        super::WinWindowState {
+                            prev_wndproc: None,
+                            prev_wndproc_raw: 0,
+                            scale_factor: 1.,
+                            is_fullscreen: false,
+                            restore_maximized: false,
+                            live_resize: false,
+                            aspect_lock: None,
+                            underlay_hwnd: None,
+                            underlay_cover: Arc::new(AtomicBool::new(false)),
+                            underlay_wake: None,
+                            underlay_sync_timer_id: 1,
+                            underlay_sync_needed: false,
+                            touch_zoom: None,
+                        },
+                    )
+                    .is_none()
+            );
+        }
+        assert!(super::mark_underlay_sync_needed(top));
+        assert!(!super::mark_underlay_sync_needed(top));
+        super::clear_underlay_sync_needed(top);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| !state.underlay_sync_needed)
+        );
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn underlay_cover_keeps_the_popup_backdrop_and_wakes_the_renderer() {
+        let key = isize::MAX - 0x4953;
+        let top = super::HWND(key as *mut _);
+        let cover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wake, rx) = mpsc::sync_channel(1);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            states.insert(
+                key,
+                super::WinWindowState {
+                    prev_wndproc: None,
+                    prev_wndproc_raw: 0,
+                    scale_factor: 1.,
+                    is_fullscreen: false,
+                    restore_maximized: false,
+                    live_resize: false,
+                    aspect_lock: None,
+                    underlay_hwnd: None,
+                    underlay_cover: cover.clone(),
+                    underlay_wake: Some(wake),
+                    underlay_sync_timer_id: 1,
+                    underlay_sync_needed: false,
+                    touch_zoom: None,
+                },
+            );
+        }
+        super::set_underlay_cover(top, true);
+        assert!(cover.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok());
+        super::set_underlay_cover(top, false);
+        assert!(!cover.load(Ordering::Acquire));
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn logical_frame_handoff_covers_registered_underlay_until_present() {
+        let key = isize::MAX - 0x4954;
+        let top = super::HWND(key as *mut _);
+        let cover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wake, rx) = mpsc::sync_channel(1);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            states.insert(
+                key,
+                super::WinWindowState {
+                    prev_wndproc: None,
+                    prev_wndproc_raw: 0,
+                    scale_factor: 1.,
+                    is_fullscreen: false,
+                    restore_maximized: false,
+                    live_resize: false,
+                    aspect_lock: None,
+                    underlay_hwnd: Some(key - 1),
+                    underlay_cover: cover.clone(),
+                    underlay_wake: Some(wake),
+                    underlay_sync_timer_id: 1,
+                    underlay_sync_needed: false,
+                    touch_zoom: None,
+                },
+            );
+        }
+
+        assert!(super::begin_underlay_frame(top));
+        assert!(cover.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok());
+        assert!(!super::begin_underlay_frame(top));
+        super::clear_underlay_sync_needed(top);
+        assert!(cover.load(Ordering::Acquire));
+        super::set_underlay_cover(top, false);
+        assert!(!cover.load(Ordering::Acquire));
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
     }
 
     #[test]

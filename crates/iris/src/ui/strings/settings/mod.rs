@@ -10,7 +10,8 @@ pub(in crate::ui) use system::*;
 
 use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::settings::{
-    DockStyle, FitWindowToVideoPreference, OsdAnchor, Side, SidebarRowDensity, WindowFrame,
+    DockStyle, FitWindowToVideoPreference, OsdAnchor, Side, SidebarRowDensity, TimelineVisibility,
+    WindowFrame,
 };
 
 use crate::ui::state::{
@@ -160,6 +161,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         title_zh: "控制栏精修工具（逐帧步进与 A-B 循环）",
         title_en: "Dock Precision Controls (Frame-Step & A-B Loop)",
         keywords: "逐帧 上一帧 下一帧 ab A-B 循环 精修 工作台 控制栏 frame step loop precision dock",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
+        title_zh: "进度条显示（悬停 / 始终 / 隐藏）",
+        title_en: "Timeline Visibility (On Hover / Always / Never)",
+        keywords: "进度条 时间轴 显示 隐藏 悬停 常驻 timeline progress seekbar show hide hover always never",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -401,8 +409,12 @@ l10n! {
         window_layout_section_hint => ("无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。", "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.");
         window_frame_label => ("窗口", "Window");
         dock_style_label => ("控制栏", "Controls");
+        timeline_visibility_label => ("进度条显示", "Timeline Visibility");
+        timeline_visibility_hint => ("选择进度条跟随悬停、始终显示或完全隐藏", "Show the timeline on hover, always, or never");
         dock_precision_controls_label => ("控制栏精修工具", "Dock Precision Controls");
         dock_precision_controls_hint => ("在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock");
+        always_on_top_label => ("窗口置顶", "Always on Top");
+        always_on_top_hint => ("选择窗口置顶的时机", "Choose when the window stays above other apps");
     }
 }
 
@@ -417,6 +429,35 @@ pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, 
     [
         (loc.pick("贴底", "Bottom Bar"), DockStyle::Standard),
         (loc.pick("悬浮胶囊", "Floating"), DockStyle::Floating),
+    ]
+}
+
+pub(in crate::ui) const fn timeline_visibility_options(
+    loc: UiLocale,
+) -> [(&'static str, TimelineVisibility); 3] {
+    [
+        (loc.pick("悬停", "On Hover"), TimelineVisibility::Auto),
+        (loc.pick("始终", "Always"), TimelineVisibility::Always),
+        (loc.pick("隐藏", "Never"), TimelineVisibility::Never),
+    ]
+}
+
+pub(in crate::ui) const fn always_on_top_options(
+    loc: UiLocale,
+) -> [(&'static str, iris_core::settings::AlwaysOnTopMode); 3] {
+    [
+        (
+            loc.pick("从不", "Never"),
+            iris_core::settings::AlwaysOnTopMode::Never,
+        ),
+        (
+            loc.pick("始终", "Always"),
+            iris_core::settings::AlwaysOnTopMode::Always,
+        ),
+        (
+            loc.pick("仅播放时", "While Playing"),
+            iris_core::settings::AlwaysOnTopMode::WhilePlaying,
+        ),
     ]
 }
 
@@ -680,7 +721,8 @@ mod tests {
         locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
         search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
         sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
-        tab_label, update_idle_desc, window_frame_options, window_startup_copy,
+        tab_label, timeline_visibility_hint, timeline_visibility_label,
+        timeline_visibility_options, update_idle_desc, window_frame_options, window_startup_copy,
         window_startup_options, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
@@ -839,6 +881,11 @@ mod tests {
             )
             .chain(dock_style_options(UiLocale::En).into_iter().map(|(l, _)| l))
             .chain(
+                timeline_visibility_options(UiLocale::En)
+                    .into_iter()
+                    .map(|(l, _)| l),
+            )
+            .chain(
                 fit_window_to_video_options(UiLocale::En)
                     .into_iter()
                     .map(|(l, _)| l),
@@ -924,11 +971,19 @@ mod tests {
             fit_window_to_video_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),
+            timeline_visibility_label(UiLocale::En),
+            timeline_visibility_hint(UiLocale::En),
             workspace::shortcut_filter_all(UiLocale::En),
             workspace::plugin_dir_fetching_btn(UiLocale::En),
         ] {
             assert!(!en.is_empty() && !has_cjk(en), "CJK in EN label: {en}");
         }
+        let (_, sub_scale_help) = media::sub_scale_copy(UiLocale::En);
+        let (_, sub_pos_help) = media::sub_pos_copy(UiLocale::En);
+        assert!(sub_scale_help.contains("PGS/SUP"));
+        assert!(sub_scale_help.contains("ASS/SSA"));
+        assert!(sub_pos_help.contains("PGS/SUP"));
+        assert!(sub_pos_help.contains("ASS/SSA"));
         assert!(!fit_window_to_video_hint(UiLocale::En).contains("Minimal"));
         assert!(!fit_window_to_video_hint(UiLocale::ZhHans).contains("极简"));
         for s in [

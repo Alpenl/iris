@@ -1,10 +1,12 @@
 //! Independent D3D11 device, composed on a click-through underlay HWND synced
-//! immediately behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP` window.
+//! after the matching GPUI frame behind its transparent `WS_EX_NOREDIRECTIONBITMAP`
+//! window.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -111,6 +113,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
             stopped: false,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
+        let underlay_cover = underlay.underlay_cover();
+        crate::platform::register_video_underlay_wake(top_hwnd_raw, wake.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
         let shared = layout.clone();
@@ -127,6 +131,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     Renderer::new(
                         top_hwnd,
                         video_hwnd,
+                        underlay_cover.clone(),
                         render_mpv.clone(),
                         callback_wake.clone(),
                     )
@@ -239,6 +244,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     let Some(rebuilt) = rebuild_renderer(
                                         top_hwnd,
                                         video_hwnd,
+                                        underlay_cover.clone(),
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -321,6 +327,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             )),
             Err(e) => {
                 let _ = worker.join();
+                crate::platform::unregister_video_underlay_wake(top_hwnd_raw);
                 drop(underlay);
                 Err(e)
             }
@@ -382,20 +389,17 @@ impl VideoSurfaceBackend for WinVideoSurface {
     }
 
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.set_frame_deferred(x, y, w, h);
+        self.request_redraw();
+    }
+
+    fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         let rect = [x, y, w, h];
         if layout.rect == rect {
-            // The GPUI viewport can keep the same logical rect while the host
-            // client area changes size (for example when a dock opens). The
-            // renderer still needs a wake so it can compare the new physical
-            // client size and resize the swapchain.
-            drop(layout);
-            self.request_redraw();
             return;
         }
         layout.rect = rect;
-        drop(layout);
-        self.request_redraw();
     }
 
     fn set_scale(&mut self, scale: f64) {
@@ -431,6 +435,9 @@ impl WinVideoSurface {
             if worker.join().is_err() {
                 log::error!("video worker panicked");
             }
+        }
+        if let Some(underlay) = self.underlay.as_ref() {
+            crate::platform::unregister_video_underlay_wake(underlay.top_hwnd());
         }
         // Release the underlay HWND strictly AFTER the worker exits and drops its DComp target.
         self.underlay.take();
@@ -533,6 +540,7 @@ fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
 fn rebuild_renderer(
     top_hwnd: HWND,
     video_hwnd: HWND,
+    underlay_cover: Arc<AtomicBool>,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -563,7 +571,15 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe { Renderer::new(top_hwnd, video_hwnd, mpv.clone(), wake.clone()) } {
+        match unsafe {
+            Renderer::new(
+                top_hwnd,
+                video_hwnd,
+                underlay_cover.clone(),
+                mpv.clone(),
+                wake.clone(),
+            )
+        } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -607,6 +623,7 @@ struct Renderer {
     // Keeping both objects is intentional: this is not GPUI's device/context.
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
+    underlay_cover: Arc<AtomicBool>,
     layout: Option<Layout>,
     photos: Option<photo::Scene>,
     size: (u32, u32),
@@ -618,6 +635,7 @@ impl Renderer {
     unsafe fn new(
         top_hwnd: HWND,
         video_hwnd: HWND,
+        underlay_cover: Arc<AtomicBool>,
         mpv: RenderHandle,
         wake: mpsc::SyncSender<()>,
     ) -> Result<Self> {
@@ -712,6 +730,7 @@ impl Renderer {
             visual,
             _device: device,
             _context: context,
+            underlay_cover,
             layout: None,
             photos: None,
             size: (1, 1),
@@ -756,6 +775,14 @@ impl Renderer {
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
     ) -> Result<()> {
+        if self.underlay_cover.load(Ordering::Acquire) {
+            if self.visual_attached {
+                unsafe { self.detach_visual()? };
+            }
+            self.layout = None;
+            self.has_frame |= skip_render_update(&self.render)?;
+            return Ok(());
+        }
         let valid_geometry = layout.rect.iter().all(|v| v.is_finite())
             && layout.scale.is_finite()
             && layout.scale > 0.

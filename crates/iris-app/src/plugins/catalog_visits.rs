@@ -537,6 +537,7 @@ impl CatalogVisitManager {
         };
         visit.error = Some(CatalogPaginationError::SourceFailed(message.into()));
         visit.stale_requery_active = false;
+        visit.load_more_prompt_visible = false;
         true
     }
 
@@ -1062,6 +1063,46 @@ mod tests {
                 next_cursor: Some("fresh-p3".into()),
             }
         );
+    }
+
+    #[test]
+    fn source_failure_hides_stale_load_more_prompt_and_keeps_retry_error() {
+        let mut mgr = CatalogVisitManager::new();
+        let vid = mgr.open_visit(NewCatalogVisit {
+            tab_label: "NAS".into(),
+            provider_installation_id: "inst-webdav".into(),
+            plugin_id: "iris.webdav".into(),
+            source_id: "nas".into(),
+            ..Default::default()
+        });
+        let _ = mgr.apply_page(
+            vid,
+            None,
+            vec![sample_entry("e1", "E1")],
+            Some("next".into()),
+        );
+        mgr.on_stale_cursor_evicted(vid);
+        let _ = mgr.apply_page(
+            vid,
+            None,
+            vec![sample_entry("e1", "E1")],
+            Some("fresh".into()),
+        );
+        let _ = mgr.apply_page(
+            vid,
+            Some("fresh"),
+            vec![sample_entry("e2", "E2")],
+            Some("fresh-2".into()),
+        );
+        assert!(mgr.visit(vid).unwrap().should_show_load_more_prompt());
+
+        assert!(mgr.record_visit_error(vid, "network unavailable"));
+        let visit = mgr.visit(vid).unwrap();
+        assert!(matches!(
+            visit.error,
+            Some(CatalogPaginationError::SourceFailed(ref message)) if message == "network unavailable"
+        ));
+        assert!(!visit.should_show_load_more_prompt());
     }
 
     #[test]

@@ -33,6 +33,7 @@ use crate::library::Kind;
 use crate::logging;
 use crate::media_uri::MediaUri;
 use crate::photo::{Photo, PhotoBackground};
+use crate::settings::DEFAULT_SUB_SCALE;
 use crate::settings::Settings;
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
@@ -153,6 +154,9 @@ pub struct Session {
     enhancements: PluginEnhancements,
     visual: VisualTransform,
     photo_background: PhotoBackground,
+    /// Global subtitle scale that must be re-applied after mpv's per-file
+    /// subtitle defaults run. `sub-pos` already lives in `PlaybackState`.
+    subtitle_scale: f64,
     /// Preserves initial pause in `Session::new_headless(true)` integration tests.
     start_paused: bool,
 }
@@ -192,6 +196,7 @@ impl Session {
             video_recovery,
             visual: VisualTransform::default(),
             photo_background: PhotoBackground::default(),
+            subtitle_scale: DEFAULT_SUB_SCALE,
             start_paused,
         })
     }

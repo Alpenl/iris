@@ -12,11 +12,11 @@ use iris_core::settings::WindowFrame;
 use super::WindowShell;
 use super::actions::{
     ActivatePreset, CycleAspect, CyclePreset, CycleWindowSize, ExitFullscreen, FitImage,
-    JumpToTime, NewWindow, NextPhoto, OpenCommandPalette, OpenFile, OpenFolder, OpenSettings,
-    OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw, RotateCw, TakeScreenshot,
-    ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip, ToggleFullscreen,
-    ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch, ToggleVFlip,
-    ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
+    FullscreenDisplay1, FullscreenDisplay2, JumpToTime, NewWindow, NextPhoto, OpenCommandPalette,
+    OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw,
+    RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
+    ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch,
+    ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
@@ -50,6 +50,82 @@ fn format_screenshot_stamp() -> String {
 }
 
 impl WindowShell {
+    pub(super) fn fullscreen_display_1(
+        &mut self,
+        _: &FullscreenDisplay1,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen_on_display(0, window, cx);
+    }
+
+    pub(super) fn fullscreen_display_2(
+        &mut self,
+        _: &FullscreenDisplay2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen_on_display(1, window, cx);
+    }
+
+    fn fullscreen_on_display(
+        &mut self,
+        display_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !platform::IS_WINDOWS || self.has_blocking_overlay() {
+            return;
+        }
+        let primary = cx.primary_display().map(|display| display.id());
+        let mut displays = cx.displays();
+        displays.sort_by(|a, b| {
+            let a_bounds = a.visible_bounds();
+            let b_bounds = b.visible_bounds();
+            f32::from(a_bounds.origin.x)
+                .total_cmp(&f32::from(b_bounds.origin.x))
+                .then_with(|| f32::from(a_bounds.origin.y).total_cmp(&f32::from(b_bounds.origin.y)))
+        });
+        let mut ordered = Vec::with_capacity(displays.len());
+        if let Some(primary) = primary {
+            ordered.push(primary);
+        }
+        ordered.extend(
+            displays
+                .into_iter()
+                .map(|display| display.id())
+                .filter(|id| Some(*id) != primary),
+        );
+        let Some(display_id) = ordered.get(display_index).copied() else {
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "没有可用的目标显示器",
+                    "The requested display is unavailable",
+                ),
+                cx,
+            );
+            return;
+        };
+        if !platform::move_window_to_display(window, display_id) {
+            let loc = self.ui_locale();
+            self.show_toast(
+                loc.pick(
+                    "无法移动到目标显示器",
+                    "Could not move to the requested display",
+                ),
+                cx,
+            );
+            return;
+        }
+        if !window.is_fullscreen() {
+            self.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+            platform::sync_window_aspect_lock(window, None);
+            platform::toggle_fullscreen(window, self.always_on_top_target());
+        }
+        self.notify_ui(cx);
+    }
+
     pub(super) fn toggle_favorite(
         &mut self,
         _: &ToggleFavorite,
@@ -543,7 +619,7 @@ impl WindowShell {
             self.record_windowed_display(window, cx);
             platform::sync_window_aspect_lock(window, None);
         }
-        platform::toggle_fullscreen(window, self.settings().always_on_top);
+        platform::toggle_fullscreen(window, self.always_on_top_target());
     }
 
     pub(super) fn cycle_window_size(
@@ -662,7 +738,7 @@ impl WindowShell {
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
             EscapeStep::Noop => {
                 if self.catalog_ui.source_tab_dropdown_open {

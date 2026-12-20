@@ -4,15 +4,16 @@
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div,
-    prelude::FluentBuilder,
+    prelude::FluentBuilder, px,
 };
+use iris_app::EqChannel;
 use iris_core::locale::UiLocale;
-use iris_core::settings::Settings;
+use iris_core::settings::{MAX_VIDEO_EQ, Settings};
 use iris_core::store::FolderSkip;
 
 use super::super::WindowShell;
 use super::super::kit::form::{
-    StepAvailability, chip_button, segmented, setting_row, stepper_box, toggle,
+    StepAvailability, chip_button, segmented, setting_row, stepper_box, stepper_for, toggle,
 };
 use super::super::kit::{hstack, section_label, vstack};
 use super::super::state::PlaybackView;
@@ -131,6 +132,86 @@ fn folder_skip_controls(
                 );
             setting_row(label, hint, control, t)
         }))
+}
+
+fn video_equalizer_section(
+    model: &Entity<WindowShell>,
+    s: &Settings,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> AnyElement {
+    let values = [
+        s.video_eq_brightness,
+        s.video_eq_contrast,
+        s.video_eq_saturation,
+        s.video_eq_gamma,
+    ];
+    let channels = EqChannel::ALL;
+    let rows = channels
+        .into_iter()
+        .zip(values)
+        .enumerate()
+        .map(|(index, (channel, value))| {
+            let id = [
+                "settings-eq-brightness",
+                "settings-eq-contrast",
+                "settings-eq-saturation",
+                "settings-eq-gamma",
+            ][index];
+            setting_row(
+                channel.label(loc),
+                if value == 0 {
+                    s_media::video_equalizer_original_value(loc)
+                } else {
+                    s_media::video_equalizer_adjusted_value(loc)
+                },
+                stepper_for(
+                    id,
+                    if value == 0 {
+                        "0".into()
+                    } else {
+                        format!("{value:+}")
+                    },
+                    StepAvailability::between(value, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+                    value != 0,
+                    loc,
+                    t,
+                    cx,
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.step_video_eq(channel, -5);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.step_video_eq(channel, 5);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                    model_listener(model, move |this, _, _, cx| {
+                        let (out, changes) = this.app.set_video_eq(channel, 0);
+                        this.apply_playback_action(out, cx);
+                        this.apply_workbench_changes(changes, None, cx);
+                    }),
+                ),
+                t,
+            )
+        });
+
+    vstack(10.)
+        .w_full()
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(section_label(s_media::video_equalizer_section(loc), t))
+        .child(
+            div()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint)
+                .child(s_media::video_equalizer_hint(loc)),
+        )
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_video_page(
@@ -253,6 +334,7 @@ fn render_video_page(
             ),
             t,
         ))
+        .child(video_equalizer_section(model, s, loc, t, cx))
         .child(section_label(s_media::video_screenshots_section(loc), t))
         .child(setting_row(
             subs_t,

@@ -44,7 +44,7 @@ impl WorkbenchController {
         let prev_theme = self.settings.theme_id.clone();
         let prev_size = self.settings.ui_size;
         let prev_disabled_plugins = self.settings.disabled_plugins.clone();
-        let prev_pinned = self.settings.always_on_top;
+        let prev_pinned = self.settings.always_on_top_mode;
         self.pending_startup_preset = None;
         self.pending_startup_open_source = None;
         self.startup_preset_transition = None;
@@ -59,9 +59,8 @@ impl WorkbenchController {
             layout_changed: true,
             keymap_changed: false,
             locale_changed: false,
-            always_on_top_changed: (self.settings.always_on_top != prev_pinned
-                || self.settings.always_on_top)
-                .then_some(self.settings.always_on_top),
+            always_on_top_changed: (self.settings.always_on_top_mode != prev_pinned)
+                .then_some(self.settings.always_on_top_mode.should_pin(false)),
             window_resize: transition.window_size,
         };
         PresetSwitchStep {

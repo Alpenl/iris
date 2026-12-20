@@ -795,7 +795,8 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 scale: last_scale.get(),
             };
             let (next, delta) = probe_surface_delta(prev, r, win_size, scale);
-            if !delta.any() && !layout_height_changed {
+            let underlay_needs_frame = platform::video_underlay_needs_frame(window);
+            if !delta.any() && !layout_height_changed && !underlay_needs_frame {
                 return;
             }
             if delta.rect_changed {
@@ -806,6 +807,14 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             }
             if delta.scale_changed {
                 last_scale.set(next.scale);
+            }
+            if delta.any() || underlay_needs_frame {
+                // The Windows video surface is an independent DComp target.
+                // Cover it before waking the render worker so a logical layout
+                // change cannot become visible before this shell frame is
+                // presented. The cover is removed by the posted native sync
+                // message scheduled below.
+                platform::prepare_video_underlay_frame(window);
             }
             if let Some(v) = video.borrow_mut().as_mut() {
                 if delta.scale_changed {
@@ -818,12 +827,17 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                     // newly accepted finite bounds or the previous finite bounds retained by
                     // `probe_surface_delta`.
                     if let Some(VideoRect([x, y, w, h])) = next.rect {
-                        v.set_frame(x, y, w, h);
+                        v.set_frame_deferred(x, y, w, h);
                     }
                 }
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
+                // The Windows video surface is a separate top-level DWM target.
+                // Move it only after this GPUI frame has been presented so a
+                // native resize cannot expose a new video rectangle alongside
+                // the previous shell frame.
+                platform::sync_video_underlay_after_frame(w);
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
                     // The dock was rendered before this frame's bounds probe.

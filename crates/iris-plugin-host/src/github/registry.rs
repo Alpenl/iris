@@ -351,12 +351,16 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             });
         }
         let api_version = validate_optional_text("api_version", entry.api_version, 32, locale)?;
-        if let Some(ref api_ver) = api_version
-            && iris_api::ApiVersion::parse(api_ver).is_none()
-        {
+        let Some(api_version) = api_version else {
             return Err(match locale {
-                UiLocale::ZhHans => format!("目录条目 `{id}` 的插件接口版本 `{api_ver}` 无效"),
-                UiLocale::En => format!("entry `{id}` has invalid api_version `{api_ver}`"),
+                UiLocale::ZhHans => format!("目录条目 `{id}` 缺少必填插件接口版本 api_version"),
+                UiLocale::En => format!("entry `{id}` is missing required api_version"),
+            });
+        };
+        if iris_api::ApiVersion::parse(&api_version).is_none() {
+            return Err(match locale {
+                UiLocale::ZhHans => format!("目录条目 `{id}` 的插件接口版本 `{api_version}` 无效"),
+                UiLocale::En => format!("entry `{id}` has invalid api_version `{api_version}`"),
             });
         }
 
@@ -379,7 +383,7 @@ fn parse_registry_json_for(bytes: &[u8], locale: UiLocale) -> Result<PluginRegis
             tags,
             homepage,
             min_iris_version,
-            api_version,
+            api_version: Some(api_version),
             permissions_hint,
         });
     }
@@ -556,7 +560,7 @@ mod tests {
             r#"{{
                 "schema_version": 1,
                 "entries": [
-                    {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third"}},
+                    {{"id":"third.party","name":"Third","summary":"Third-party repo","kind":"tool","github_spec":"Alpenl/iris-plugin-third","api_version":"{PLUGIN_API_VERSION}"}},
                     {{"id":"community.ok","name":"OK","summary":"Org plugin","kind":"tool","github_spec":"IRIS-PLUGINS/iris-plugin-ok","api_version":"{PLUGIN_API_VERSION}","min_iris_version":"2.10.0"}},
                     {{"id":"community.old","name":"Old","summary":"Old API","kind":"tool","github_spec":"iris-plugins/iris-plugin-old","api_version":"0.0.1","min_iris_version":"2.0.0"}},
                     {{"id":"community.future","name":"Future","summary":"New API","kind":"tool","github_spec":"iris-plugins/iris-plugin-future","api_version":"9.0.0","min_iris_version":"2.0.0"}}
@@ -571,7 +575,7 @@ mod tests {
         assert_eq!(reg.entries[0].github_owner().as_deref(), Some("Alpenl"));
         assert_eq!(
             reg.entries[0].api_compatibility(),
-            ApiCompatibility::MissingApiVersion
+            ApiCompatibility::Compatible
         );
         // Either gate can reject a directory entry even when the other is satisfied.
         assert_eq!(reg.entries[1].id, "community.ok");
@@ -601,6 +605,8 @@ mod tests {
 
         let invalid_api = br#"{"schema_version":1,"entries":[{"id":"community.badapi","name":"BadApi","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo","api_version":"not-semver"}]}"#;
         assert!(parse_registry_json(invalid_api).is_err());
+        let missing_api = br#"{"schema_version":1,"entries":[{"id":"community.missing","name":"Missing","summary":"Desc","kind":"tool","github_spec":"iris-plugins/demo"}]}"#;
+        assert!(parse_registry_json(missing_api).is_err());
     }
 
     #[test]

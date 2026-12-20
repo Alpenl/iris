@@ -133,6 +133,7 @@ pub(in crate::ui) struct WindowShell {
     video_preview: VideoPreviewUiState,
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
+    native_always_on_top: bool,
     media_keys: Option<MediaKeyBridge>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
@@ -328,8 +329,9 @@ impl WindowShell {
         // the first visible frame. Raising a restored window to floating
         // level during that transition can leave it off the active Space.
         // Use the same startup grace as native fullscreen restoration.
-        let restore_floating = platform::IS_MACOS && app.settings().always_on_top;
-        if !platform::IS_MACOS && app.settings().always_on_top {
+        let restore_floating =
+            platform::IS_MACOS && app.settings().always_on_top_mode.should_pin(false);
+        if !platform::IS_MACOS && app.settings().always_on_top_mode.should_pin(false) {
             platform::set_always_on_top(window, true);
         }
         if opening_fullscreen || opening_maximized || restore_floating {
@@ -340,7 +342,7 @@ impl WindowShell {
                     if (was_pending_fs || restore_floating)
                         && platform::IS_MACOS
                         && !window.is_fullscreen()
-                        && this.settings().always_on_top
+                        && this.always_on_top_target()
                     {
                         platform::set_always_on_top(window, true);
                     }
@@ -487,7 +489,11 @@ impl WindowShell {
         });
 
         if window.is_fullscreen() {
-            platform::sync_fullscreen_shell(window, true, app.settings().always_on_top);
+            platform::sync_fullscreen_shell(
+                window,
+                true,
+                app.settings().always_on_top_mode.should_pin(false),
+            );
         }
 
         // On macOS, `attach` returns `None` because `WindowManager` owns the process-wide
@@ -508,6 +514,7 @@ impl WindowShell {
         });
 
         let initial_scale = window.scale_factor() as f64;
+        let initial_native_always_on_top = app.settings().always_on_top_mode.should_pin(false);
 
         Self {
             window_id,
@@ -545,6 +552,7 @@ impl WindowShell {
             video_preview: VideoPreviewUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
+            native_always_on_top: initial_native_always_on_top,
             media_keys,
             pending_launch_action: None,
             _pending_launch_timeout: None,
@@ -845,6 +853,21 @@ impl WindowShell {
     #[inline]
     pub(in crate::ui) fn settings(&self) -> &Settings {
         self.app.settings()
+    }
+
+    pub(in crate::ui) fn always_on_top_target(&self) -> bool {
+        self.settings()
+            .always_on_top_mode
+            .should_pin(self.playback_view().is_actively_playing())
+    }
+
+    pub(in crate::ui) fn sync_always_on_top_for_playback(&mut self, window: &mut Window) {
+        let target = self.always_on_top_target();
+        if target == self.native_always_on_top {
+            return;
+        }
+        self.native_always_on_top = target;
+        platform::set_always_on_top(window, target);
     }
 
     #[inline]
@@ -1360,6 +1383,8 @@ pub(super) fn fields_match_query_tokens(tokens: &[String], fields: &[&str]) -> b
 
 impl Render for IrisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.model
+            .update(cx, |shell, _| shell.sync_always_on_top_for_playback(window));
         let shell = self.model.read(cx);
         let retired = self.presented_images.take_retired(
             &shell.video_preview,

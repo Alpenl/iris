@@ -227,11 +227,34 @@ impl Session {
     }
 
     pub fn set_sub_scale(&mut self, scale: f64) {
+        self.subtitle_scale = if scale.is_finite() {
+            scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)
+        } else {
+            crate::settings::DEFAULT_SUB_SCALE
+        };
         Self::log_mpv_err(
             "set sub-scale",
             self.mpv
-                .set_property_f64_async("sub-scale", scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
+                .set_property_f64_async("sub-scale", self.subtitle_scale),
         );
+    }
+
+    /// Re-apply subtitle geometry after a file load. mpv may restore an ASS or
+    /// bitmap subtitle's file-local defaults after `loadfile`, which otherwise
+    /// makes the same UI setting appear ineffective for some containers.
+    pub(super) fn restore_subtitle_options_after_load(&mut self) {
+        self.set_sub_scale(self.subtitle_scale);
+        let _ = self.execute(Command::SetSubPos(self.machine.state.sub_pos));
+    }
+
+    /// Re-applies the user's audio processing after a file transition. mpv may
+    /// rebuild the per-file filter chain when `loadfile` promotes a new media
+    /// entry, which otherwise makes a persisted EQ preset appear to reset until
+    /// the user selects it again.
+    pub(super) fn restore_audio_processing_after_load(&mut self) {
+        let _ = self.execute(Command::SetAudioEqPreset(
+            self.machine.state.audio_eq_preset,
+        ));
     }
 
     pub fn set_on_eof_loop(&mut self, on_eof: OnEof) {
@@ -260,6 +283,12 @@ impl Session {
         let _ = self.execute(Command::SetDeinterlace(settings.deinterlace));
         let _ = self.execute(Command::SetAudioChannels(settings.audio_channels));
         let _ = self.execute(Command::SetAudioEqPreset(settings.audio_eq_preset));
+        let _ = self.execute(Command::SetVideoEq {
+            brightness: settings.video_eq_brightness,
+            contrast: settings.video_eq_contrast,
+            saturation: settings.video_eq_saturation,
+            gamma: settings.video_eq_gamma,
+        });
         let _ = self.execute(Command::SetVolumeBoost(settings.volume_boost));
         let _ = self.execute(Command::SetAudioPitchCorrection(
             settings.audio_pitch_correction,
@@ -269,6 +298,28 @@ impl Session {
             "set audio-device",
             self.mpv.command_async(&["set", "audio-device", &dev]),
         );
+    }
+
+    /// Re-applies the session's persistent video EQ after `loadfile` resets mpv's
+    /// file-local colour properties. The machine keeps the values across media
+    /// transitions, so this is the single restoration point for local, remote,
+    /// and plugin-scoped loads.
+    pub(super) fn restore_video_eq_after_load(&mut self) {
+        let (brightness, contrast, saturation, gamma) = {
+            let state = &self.machine.state;
+            (
+                state.eq_brightness,
+                state.eq_contrast,
+                state.eq_saturation,
+                state.eq_gamma,
+            )
+        };
+        let _ = self.execute(Command::SetVideoEq {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+        });
     }
 
     pub(super) fn retire_active_lut(&mut self) {

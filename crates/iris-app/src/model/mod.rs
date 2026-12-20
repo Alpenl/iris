@@ -697,7 +697,7 @@ impl<S: SessionPort> AppModel<S> {
                     "dark"
                 }
             });
-        let always_on_top = self.workbench.settings.always_on_top;
+        let always_on_top = self.workbench.settings.always_on_top_mode.should_pin(false);
         let sidebar_open = self.workbench.settings.directory_open;
         let sidebar_mode = self.catalog.sidebar_mode();
         let effective_on_eof = self.effective_playback_mode();

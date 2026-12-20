@@ -20,8 +20,8 @@ use types::{ConfEnum, DEFAULT_AUDIO_DEVICE, DEFAULT_THEME_ID};
 pub(crate) use parse::sanitize_bounded_text;
 pub use parse::sanitize_sub_font;
 pub use types::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, BOOST_MAX_VOLUME,
-    DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
+    AlwaysOnTopMode, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
+    BOOST_MAX_VOLUME, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
     DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
     FitWindowToVideoPreference, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
@@ -30,7 +30,8 @@ pub use types::{
     MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
     MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
     OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sub_back_color_hex,
+    TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+    sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +67,8 @@ pub struct Settings {
     pub sub_lang: SubLang,
     /// Subtitle font scale multiplier (mpv `sub-scale`).
     pub sub_scale: f64,
-    /// Vertical subtitle position in percent (`0` top ..= `100` bottom, mpv `sub-pos`).
+    /// Vertical subtitle position in percent (`0` top ..= `150`, mpv `sub-pos`).
+    /// Values above 100% place subtitles below the video when a letterbox area exists.
     pub sub_pos: i64,
     /// Optional custom subtitle font family name (empty uses mpv default `sans-serif`).
     pub sub_font: String,
@@ -84,6 +86,12 @@ pub struct Settings {
     pub audio_channels: AudioChannelsMode,
     /// Safe static `lavfi` audio EQ / loudness preset (`mpv af`).
     pub audio_eq_preset: AudioEqPreset,
+    /// Persistent global video equalizer values (`mpv brightness`, `contrast`,
+    /// `saturation`, and `gamma`). Values are clamped to `-100..=100`.
+    pub video_eq_brightness: i64,
+    pub video_eq_contrast: i64,
+    pub video_eq_saturation: i64,
+    pub video_eq_gamma: i64,
     /// Mouse wheel action over the video viewport.
     pub video_wheel: VideoWheel,
     /// Action when scrolling with Ctrl (Windows) / Cmd (macOS) held.
@@ -114,7 +122,7 @@ pub struct Settings {
     /// Optional custom screenshot save directory (empty uses platform Pictures/Desktop default).
     pub screenshot_dir: String,
     /// Keep window floating above other apps.
-    pub always_on_top: bool,
+    pub always_on_top_mode: AlwaysOnTopMode,
     /// Show bottom thumbnail filmstrip when browsing photos.
     pub photo_filmstrip: bool,
     /// Plugin IDs explicitly disabled by the user.
@@ -130,6 +138,8 @@ pub struct Settings {
     pub window_frame: WindowFrame,
     /// Bottom playback dock form (`standard`, `floating`).
     pub dock_style: DockStyle,
+    /// Timeline visibility in the playback dock (`auto`, `always`, `never`).
+    pub timeline_visibility: TimelineVisibility,
     /// Show frame-step (-1f/+1f) and idle A-B loop buttons directly on the playback dock.
     pub dock_precision_controls: bool,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
@@ -190,6 +200,10 @@ impl Default for Settings {
             deinterlace: DeinterlaceMode::Auto,
             audio_channels: AudioChannelsMode::AutoSafe,
             audio_eq_preset: AudioEqPreset::Flat,
+            video_eq_brightness: 0,
+            video_eq_contrast: 0,
+            video_eq_saturation: 0,
+            video_eq_gamma: 0,
             video_wheel: VideoWheel::Volume,
             ctrl_wheel: WheelAction::Zoom,
             shift_wheel: WheelAction::Seek,
@@ -205,7 +219,7 @@ impl Default for Settings {
             screenshot_subs: true,
             screenshot_format: ScreenshotFormat::Png,
             screenshot_dir: String::new(),
-            always_on_top: false,
+            always_on_top_mode: AlwaysOnTopMode::Never,
             photo_filmstrip: true,
             disabled_plugins: Vec::new(),
             plugin_developer_mode: false,
@@ -213,6 +227,7 @@ impl Default for Settings {
             theme_id: DEFAULT_THEME_ID.into(),
             window_frame: WindowFrame::Standard,
             dock_style: DockStyle::Standard,
+            timeline_visibility: TimelineVisibility::Auto,
             dock_precision_controls: false,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             osd_anchor: OsdAnchor::TopCenter,
@@ -601,6 +616,34 @@ const FIELDS: &[Field] = &[
     field!(deinterlace: enum),
     field!(audio_channels: enum),
     field!(audio_eq_preset: enum),
+    field!(video_eq_brightness:
+        load = |s, v| {
+            if let Ok(value) = v.parse::<i64>() {
+                s.video_eq_brightness = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
+            }
+        },
+        save = |s| Some(s.video_eq_brightness.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
+    field!(video_eq_contrast:
+        load = |s, v| {
+            if let Ok(value) = v.parse::<i64>() {
+                s.video_eq_contrast = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
+            }
+        },
+        save = |s| Some(s.video_eq_contrast.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
+    field!(video_eq_saturation:
+        load = |s, v| {
+            if let Ok(value) = v.parse::<i64>() {
+                s.video_eq_saturation = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
+            }
+        },
+        save = |s| Some(s.video_eq_saturation.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
+    field!(video_eq_gamma:
+        load = |s, v| {
+            if let Ok(value) = v.parse::<i64>() {
+                s.video_eq_gamma = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
+            }
+        },
+        save = |s| Some(s.video_eq_gamma.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
     field!(video_wheel: enum),
     field!(ctrl_wheel: enum),
     field!(shift_wheel: enum),
@@ -622,7 +665,7 @@ const FIELDS: &[Field] = &[
     field!(screenshot_subs: bool),
     field!(screenshot_format: enum),
     field!(screenshot_dir: opt_text max 1024),
-    field!(always_on_top: bool),
+    field!(always_on_top_mode: enum),
     field!(photo_filmstrip: bool),
     field!(disabled_plugins: ids),
     field!(plugin_developer_mode: bool),
@@ -630,6 +673,7 @@ const FIELDS: &[Field] = &[
     field!(theme_id: text or DEFAULT_THEME_ID),
     field!(window_frame: enum),
     field!(dock_style: enum),
+    field!(timeline_visibility: enum),
     field!(dock_precision_controls: bool),
     field!(fit_window_to_video: enum),
     field!(osd_anchor: enum),
@@ -669,16 +713,64 @@ fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode, ConfEnum,
-        DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
+        AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
+        ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
         DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS, FitWindowToVideoPreference,
         Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
-        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS,
-        MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor, PhotoDefault, ScreenshotFormat,
-        Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoEqProfile,
-        VideoWheel, WheelAction, WindowFrame, sanitize_sub_font, sub_back_color_hex,
+        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
+        MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
+        PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
+        SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+        sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
+
+    #[test]
+    fn always_on_top_mode_roundtrips_and_maps_playback_targets() {
+        assert!(!AlwaysOnTopMode::Never.should_pin(false));
+        assert!(!AlwaysOnTopMode::Never.should_pin(true));
+        assert!(AlwaysOnTopMode::Always.should_pin(false));
+        assert!(AlwaysOnTopMode::Always.should_pin(true));
+        assert!(!AlwaysOnTopMode::WhilePlaying.should_pin(false));
+        assert!(AlwaysOnTopMode::WhilePlaying.should_pin(true));
+
+        let dir = crate::test_util::TestDir::new("always-on-top-mode");
+        let path = dir.join("settings.conf");
+        for mode in AlwaysOnTopMode::ALL {
+            let settings = Settings {
+                always_on_top_mode: mode,
+                ..Settings::default()
+            };
+            settings.save_to(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let parsed = Settings::parse_conf_text(&text).unwrap();
+            assert_eq!(parsed.always_on_top_mode, mode);
+        }
+    }
+
+    #[test]
+    fn timeline_visibility_roundtrips_and_rejects_unknown_values() {
+        let dir = crate::test_util::TestDir::new("timeline-visibility");
+        let path = dir.join("settings.conf");
+        for visibility in [
+            TimelineVisibility::Auto,
+            TimelineVisibility::Always,
+            TimelineVisibility::Never,
+        ] {
+            let settings = Settings {
+                timeline_visibility: visibility,
+                ..Settings::default()
+            };
+            settings.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).timeline_visibility, visibility);
+        }
+        assert_eq!(
+            Settings::parse_conf_text("timeline_visibility = unsupported\n")
+                .unwrap()
+                .timeline_visibility,
+            TimelineVisibility::Auto
+        );
+    }
 
     #[test]
     fn ui_size_roundtrip() {
@@ -736,6 +828,10 @@ mod tests {
             deinterlace: DeinterlaceMode::Yes,
             audio_channels: AudioChannelsMode::Stereo,
             audio_eq_preset: AudioEqPreset::Cinema,
+            video_eq_brightness: 12,
+            video_eq_contrast: -8,
+            video_eq_saturation: 25,
+            video_eq_gamma: -4,
             video_wheel: VideoWheel::Seek,
             ctrl_wheel: WheelAction::Speed,
             shift_wheel: WheelAction::Volume,
@@ -751,7 +847,7 @@ mod tests {
             screenshot_subs: false,
             screenshot_format: ScreenshotFormat::Webp,
             screenshot_dir: "/tmp/iris-shots".into(),
-            always_on_top: true,
+            always_on_top_mode: AlwaysOnTopMode::Always,
             photo_filmstrip: false,
             disabled_plugins: vec!["foo".into(), "bar".into()],
             plugin_developer_mode: true,
@@ -759,6 +855,7 @@ mod tests {
             theme_id: "oled".into(),
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Floating,
+            timeline_visibility: TimelineVisibility::Always,
             dock_precision_controls: true,
             fit_window_to_video: FitWindowToVideoPreference::On,
             osd_anchor: OsdAnchor::BottomCenter,
@@ -782,6 +879,7 @@ mod tests {
              sub_border_size = 20\nsub_shadow_offset = 99\nsub_back_opacity = 250\n\
              sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = scale\n\
              deinterlace = no\naudio_channels = mono\naudio_eq_preset = late_night\n\
+             video_eq_brightness = 999\nvideo_eq_contrast = -999\nvideo_eq_saturation = 13\nvideo_eq_gamma = -7\n\
              screenshot_format = jpg\nvolume = 180\ntheme_id =   \naudio_device = \n\
              locale = zh-hans\nui_size = xlarge\nunknown_key = ignored\n",
         )
@@ -799,6 +897,10 @@ mod tests {
         assert_eq!(clamped.deinterlace, DeinterlaceMode::No);
         assert_eq!(clamped.audio_channels, AudioChannelsMode::Mono);
         assert_eq!(clamped.audio_eq_preset, AudioEqPreset::LateNight);
+        assert_eq!(clamped.video_eq_brightness, MAX_VIDEO_EQ);
+        assert_eq!(clamped.video_eq_contrast, -MAX_VIDEO_EQ);
+        assert_eq!(clamped.video_eq_saturation, 13);
+        assert_eq!(clamped.video_eq_gamma, -7);
         assert_eq!(clamped.screenshot_format, ScreenshotFormat::Jpg);
         assert_eq!(clamped.volume, None);
         assert_eq!(clamped.theme_id, "graphite");
@@ -872,7 +974,7 @@ mod tests {
         let loaded = Settings::load_from(&file);
         assert_eq!(loaded.disabled_plugins, ["good.id"]);
         assert_eq!(loaded.volume, settings.volume);
-        assert_eq!(loaded.always_on_top, settings.always_on_top);
+        assert_eq!(loaded.always_on_top_mode, settings.always_on_top_mode);
     }
 
     #[test]
@@ -901,12 +1003,13 @@ mod tests {
              hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = auto-safe\naudio_eq_preset = flat\n\
+             video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
              video_wheel = volume\nctrl_wheel = zoom\nshift_wheel = seek\n\
              middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
-             screenshot_subs = true\nscreenshot_format = png\nalways_on_top = false\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
+             screenshot_subs = true\nscreenshot_format = png\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );

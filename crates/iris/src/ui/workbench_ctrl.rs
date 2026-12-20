@@ -13,7 +13,9 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::preset::PresetCaptureScope;
-use iris_core::settings::{DockStyle, FitWindowToVideoPreference, WindowFrame};
+use iris_core::settings::{
+    AlwaysOnTopMode, DockStyle, FitWindowToVideoPreference, TimelineVisibility, WindowFrame,
+};
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
@@ -175,11 +177,14 @@ impl WindowShell {
             cx.set_menus(app_menus(self.ui_locale()));
             platform::mark_app_menus_dirty();
         }
-        if let Some(pinned) = changes.always_on_top_changed
-            && let Some(w) = window.as_deref()
-            && !(platform::IS_MACOS && w.is_fullscreen())
-        {
-            platform::set_always_on_top(w, pinned);
+        if changes.always_on_top_changed.is_some() {
+            let pinned = self.always_on_top_target();
+            self.native_always_on_top = pinned;
+            if let Some(w) = window.as_deref()
+                && !(platform::IS_MACOS && w.is_fullscreen())
+            {
+                platform::set_always_on_top(w, pinned);
+            }
         }
         self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
         if changes.locale_changed
@@ -266,6 +271,26 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let wb = self.app.set_dock_style(style);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
+    pub(in crate::ui) fn set_timeline_visibility_pref(
+        &mut self,
+        visibility: TimelineVisibility,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_timeline_visibility(visibility);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
+    pub(in crate::ui) fn set_always_on_top_mode_pref(
+        &mut self,
+        mode: AlwaysOnTopMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.workbench_mut().set_always_on_top_mode(mode);
         self.apply_workbench_changes(wb, window, cx);
     }
 

@@ -9,7 +9,8 @@ use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
-    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, UiSize, WindowFrame,
+    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, TimelineVisibility, UiSize,
+    WindowFrame,
 };
 
 use super::{
@@ -72,6 +73,33 @@ fn ui_size_steps_stop_at_bounds_and_noop_does_not_save() {
 }
 
 #[test]
+fn always_on_top_mode_persists_three_policies_and_reports_native_target() {
+    let dir = TempWorkbenchDir::new("always-on-top-mode");
+    let path = dir.join("settings.conf");
+    let mut wb = StartupWorkbench::from_paths(path.clone(), dir.join("keymap.json")).workbench;
+
+    for (mode, native_when_idle) in [
+        (iris_core::settings::AlwaysOnTopMode::Never, false),
+        (iris_core::settings::AlwaysOnTopMode::Always, true),
+        (iris_core::settings::AlwaysOnTopMode::WhilePlaying, false),
+    ] {
+        let changed = wb.settings().always_on_top_mode != mode;
+        let changes = wb.set_always_on_top_mode(mode);
+        assert_eq!(changes.changed, changed);
+        assert_eq!(
+            changes.always_on_top_changed,
+            changed.then_some(native_when_idle)
+        );
+        assert_eq!(Settings::load_from(&path).always_on_top_mode, mode);
+        assert_eq!(wb.always_on_top_for_playback(false), native_when_idle);
+        assert_eq!(
+            wb.always_on_top_for_playback(true),
+            mode != iris_core::settings::AlwaysOnTopMode::Never
+        );
+    }
+}
+
+#[test]
 fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     let dir = TempWorkbenchDir::new("appearance");
     let settings_file = dir.join("settings.conf");
@@ -123,9 +151,20 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(!precision_changes.theme_changed);
     assert!(wb.settings().dock_precision_controls);
 
+    let timeline_changes = wb.set_timeline_visibility(TimelineVisibility::Always);
+    assert!(timeline_changes.changed && timeline_changes.layout_changed);
+    assert_eq!(
+        wb.settings().timeline_visibility,
+        TimelineVisibility::Always
+    );
+
     let disk_after_style = Settings::load_from(&settings_file);
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
     assert!(disk_after_style.dock_precision_controls);
+    assert_eq!(
+        disk_after_style.timeline_visibility,
+        TimelineVisibility::Always
+    );
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -149,9 +188,10 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().theme_id, "graphite");
     assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+    assert_eq!(wb.settings().timeline_visibility, TimelineVisibility::Auto);
     assert!(!wb.settings().dock_precision_controls);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
-    assert!(!wb.settings().always_on_top);
+    assert!(!wb.settings().always_on_top_mode.should_pin(false));
     assert_eq!(wb.settings().ui_size, UiSize::Standard);
     assert!(wb.settings().ui_font.is_empty());
     assert!(wb.settings().mono_font.is_empty());
@@ -169,7 +209,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(disk_after_reset.theme_id, "graphite");
     assert_eq!(disk_after_reset.window_frame, WindowFrame::Standard);
     assert_eq!(disk_after_reset.osd_anchor, OsdAnchor::TopCenter);
-    assert!(!disk_after_reset.always_on_top);
+    assert!(!disk_after_reset.always_on_top_mode.should_pin(false));
     assert_eq!(disk_after_reset.ui_size, UiSize::Standard);
     assert!(disk_after_reset.ui_font.is_empty());
     assert!(disk_after_reset.mono_font.is_empty());
@@ -930,14 +970,14 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
 
     let mut win_a =
         StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
-    win_a.settings.always_on_top = true;
+    win_a.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Always;
     win_a.settings.window_fullscreen = true;
     win_a.settings.window_maximized = true;
     win_a.settings.directory_open = true;
 
     // 1. Secondary clone starts windowed & unpinned, inheriting global preferences and paths.
     let mut win_b = win_a.clone_for_secondary_window().workbench;
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert!(!win_b.settings().window_fullscreen);
     assert!(!win_b.settings().window_maximized);
     assert_eq!(
@@ -947,7 +987,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
 
     // Give Window B its own window-local layout, pin, geometry, volume, and speed.
     win_b.settings.directory_open = false;
-    win_b.settings.always_on_top = false;
+    win_b.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Never;
     win_b.settings.window_width = Some(900.0);
     win_b.settings.window_height = Some(600.0);
     win_b.settings.volume = Some(55.0);
@@ -966,7 +1006,7 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     assert_eq!(win_b.settings().locale, iris_core::locale::AppLocale::En);
     // Window B's local state stays isolated.
     assert!(!win_b.settings().directory_open);
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert_eq!(win_b.settings().window_width, Some(900.0));
     assert_eq!(win_b.settings().volume, Some(55.0));
     assert_eq!(win_b.settings().speed, Some(1.5));
@@ -1185,7 +1225,7 @@ fn multi_window_sync_preserves_preset_runtime_and_prevents_baking_overrides_into
 
     let mut win_b = win_a.clone_for_secondary_window().workbench;
     win_b.settings.directory_open = true;
-    win_b.settings.always_on_top = false;
+    win_b.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Never;
 
     // 1. Window A activates `"cinema"` (`oled`, `Frameless`, `Floating`, `directory_open = false`)
     //    and broadcasts a sync snapshot to Window B.
@@ -1385,16 +1425,21 @@ fn secondary_window_cloned_from_compact_preset_syncs_external_runtime_baseline()
     let mut win_a = StartupWorkbench::from_paths(settings_file.clone(), keymap_file).workbench;
     let compact = win_a.presets().get("compact").cloned().unwrap();
     let _ = win_a.switch_to_resolved_preset("compact", Some(&compact), PresetLayout::default());
-    assert!(win_a.settings().always_on_top);
+    assert!(win_a.settings().always_on_top_mode.should_pin(false));
     assert!(!win_a.is_preset_modified());
 
     // Secondary window clears window-local flags (`always_on_top`, `window_fullscreen`, `window_maximized`)
     // and must keep its PresetRuntime aligned so it neither shows as modified nor corrupts baseline on sync.
     let mut win_b = win_a.clone_for_secondary_window().workbench;
     assert_eq!(win_b.settings().active_preset, "compact");
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert!(!win_b.is_preset_modified());
-    assert!(!win_b.baseline_settings().always_on_top);
+    assert!(
+        !win_b
+            .baseline_settings()
+            .always_on_top_mode
+            .should_pin(false)
+    );
 
     // Editing an unrelated setting in Window B and syncing back to Window A preserves baseline & preset cleanly.
     let _ = win_b.set_seek_step(9.0);
@@ -1402,12 +1447,16 @@ fn secondary_window_cloned_from_compact_preset_syncs_external_runtime_baseline()
     let delta = win_a.apply_sync_snapshot(&win_b.export_sync_snapshot());
     assert!(delta.changed);
     assert_eq!(win_a.settings().seek_step, 9.0);
-    assert!(win_a.settings().always_on_top);
+    assert!(win_a.settings().always_on_top_mode.should_pin(false));
     assert!(!win_a.is_preset_modified());
 
     // Reverting Window B back to default restores baseline `always_on_top = false` and keeps `seek_step = 9.0`.
     let _ = win_b.switch_to_resolved_preset("default", None, PresetLayout::default());
-    assert!(!win_b.settings().always_on_top);
+    assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert_eq!(win_b.settings().seek_step, 9.0);
-    assert!(!Settings::load_from(&settings_file).always_on_top);
+    assert!(
+        !Settings::load_from(&settings_file)
+            .always_on_top_mode
+            .should_pin(false)
+    );
 }

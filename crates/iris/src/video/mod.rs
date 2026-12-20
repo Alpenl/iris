@@ -101,6 +101,14 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64);
 
+    /// Update geometry without waking an independently composed surface. The
+    /// Windows backend uses this during a shell/video handoff and is woken by
+    /// the native post-present sync instead. In-process surfaces can update
+    /// immediately through the default implementation.
+    fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.set_frame(x, y, w, h);
+    }
+
     fn set_scale(&mut self, scale: f64);
 
     fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool;
@@ -174,6 +182,10 @@ impl VideoSurface {
 
     pub(crate) fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
         self.0.set_frame(x, y, w, h);
+    }
+
+    pub(crate) fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.0.set_frame_deferred(x, y, w, h);
     }
 
     pub(crate) fn set_scale(&mut self, scale: f64) {

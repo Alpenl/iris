@@ -39,6 +39,8 @@ actions!(
         ToggleSearch,
         RefreshDirectory,
         ToggleFullscreen,
+        FullscreenDisplay1,
+        FullscreenDisplay2,
         CycleWindowSize,
         ExitFullscreen,
         OpenSettings,
@@ -168,6 +170,8 @@ fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
         "toggle_search" => Box::new(ToggleSearch),
         "refresh_directory" => Box::new(RefreshDirectory),
         "toggle_fullscreen" => Box::new(ToggleFullscreen),
+        "fullscreen_display_1" => Box::new(FullscreenDisplay1),
+        "fullscreen_display_2" => Box::new(FullscreenDisplay2),
         "cycle_window_size" => Box::new(CycleWindowSize),
         "open_settings" => Box::new(OpenSettings),
         "open_palette" => Box::new(OpenCommandPalette),
@@ -532,6 +536,8 @@ impl WindowShell {
             "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
             "cycle_aspect" => self.cycle_aspect(&CycleAspect, window, cx),
             "toggle_fullscreen" => self.toggle_fullscreen(&ToggleFullscreen, window, cx),
+            "fullscreen_display_1" => self.fullscreen_display_1(&FullscreenDisplay1, window, cx),
+            "fullscreen_display_2" => self.fullscreen_display_2(&FullscreenDisplay2, window, cx),
             "cycle_window_size" => self.cycle_window_size(&CycleWindowSize, window, cx),
             "exit_fullscreen" => self.exit_fullscreen(&ExitFullscreen, window, cx),
             "toggle_subs" => self.toggle_subs(&ToggleSubs, window, cx),
@@ -671,6 +677,8 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::take_screenshot))
         .on_action(model_listener(model, WindowShell::cycle_aspect))
         .on_action(model_listener(model, WindowShell::toggle_fullscreen))
+        .on_action(model_listener(model, WindowShell::fullscreen_display_1))
+        .on_action(model_listener(model, WindowShell::fullscreen_display_2))
         .on_action(model_listener(model, WindowShell::cycle_window_size))
         .on_action(model_listener(model, WindowShell::exit_fullscreen))
         .on_action(model_listener(model, WindowShell::toggle_subs))

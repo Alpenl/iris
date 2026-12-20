@@ -256,7 +256,7 @@ NSWindow contentView
 - `video/windows.rs` 用**自己的** D3D11 设备（不带 `SINGLETHREADED`）和 DComp 设备在 `video_hwnd` 上建 `CreateTargetForHwnd(video_hwnd, false)`，承载 mpv 交换链、不透明黑底与原生照片视觉树；`IsIconic`、显示器检测与客户区像素尺寸仍读取 `top_hwnd`。
 - `platform/windows.rs` 先为主窗口安装 `GWLP_WNDPROC`，再创建隐藏的 `video_hwnd`。主窗口登记唯一关联后才允许显示。安装、关联或首次定位失败会中止视频挂接，已创建的底层窗口随局部对象释放。
 - 位置、尺寸、显隐、激活、DPI、显示器和 DWM 合成状态变化时重新核对主窗口。主窗口隐藏、最小化、销毁或检测到 DWM 遮蔽时隐藏视频。恢复时按客户区定位并紧贴主窗口下方，取消置顶时先将底层窗口移出置顶层。重新定位失败时隐藏旧画面，下次窗口消息再同步。不得持有窗口状态锁调用 `SetWindowPos`。
-- 顶层 GPUI 窗口和底层视频窗口是两个 DWM 合成目标，系统最小化、还原和最大化动画可能只作用于其中一个窗口而造成边框与视频错位。底层挂接期间为两个 HWND 统一设置 Windows 的 `DWMWA_TRANSITIONS_FORCEDISABLED`，销毁底层窗口时恢复原值。窗口过程在 `WM_EXITSIZEMOVE` 后重新读取客户区并做一次最终定位，确保拖边或窗口切换收口到同一矩形。独立底层窗口还通过 UI 线程定时同步 `DWMWA_CLOAKED` 和 `IVirtualDesktopManager` 状态，离开当前虚拟桌面时隐藏，回到主窗口所在桌面时再移动并显示。这些适配仅作用于存在 `WinVideoUnderlay` 的 Windows 窗口。
+- 顶层 GPUI 窗口和底层视频窗口是两个 DWM 合成目标，系统最小化、还原和最大化动画可能只作用于其中一个窗口而造成边框与视频错位。底层挂接期间为两个 HWND 统一设置 Windows 的 `DWMWA_TRANSITIONS_FORCEDISABLED`，销毁底层窗口时恢复原值。原生窗口过程只立即处理隐藏和虚拟桌面归属，视频几何由视口的 `on_next_frame` 回调在 GPUI 壳层帧提交后定位，确保拖边或窗口切换不会先显示新视频矩形。独立底层窗口还通过 UI 线程定时同步 `DWMWA_CLOAKED` 和 `IVirtualDesktopManager` 状态，离开当前虚拟桌面时隐藏，回到主窗口所在桌面时再移动并显示。这些适配仅作用于存在 `WinVideoUnderlay` 的 Windows 窗口。
 - 原生 `WM_SIZING` 期间记录实时缩放状态，Fit-to-Video 和延迟 `SetWindowPos` 任务在 `WM_EXITSIZEMOVE` 后再重试，避免与系统拖动同时改写边框。异步边界任务执行时重新读取 `GetDpiForWindow`，而不是使用排队时的缩放因子，避免跨显示器 DPI 变化后按旧比例换算客户区。这两项适配只作用于 Windows 原生窗口调整路径。
 - DComp 视觉树与底层窗口均不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
 - Iris 自身 Win32/COM 绑定继续统一使用微软 `windows` / `windows-sys` `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存）；关闭时严格先停止并 join `iris-video` 线程、释放 DComp 目标与 render context，再 `DestroyWindow(video_hwnd)` 并退出 mpv。
