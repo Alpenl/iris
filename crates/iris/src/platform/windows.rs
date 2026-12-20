@@ -921,7 +921,12 @@ fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<
         if IsIconic(top_hwnd).as_bool()
             || !IsWindowVisible(top_hwnd).as_bool()
             || is_window_cloaked(top_hwnd)
-            || sync_virtual_desktop(top_hwnd, video_hwnd) == Some(false)
+            // The video target is a separate top-level HWND. If the virtual
+            // desktop manager cannot prove that it follows the host, keep the
+            // target hidden. Continuing on `None` leaves a click-through
+            // surface behind on the wrong desktop when COM activation or a
+            // desktop move fails transiently.
+            || sync_virtual_desktop(top_hwnd, video_hwnd) != Some(true)
         {
             hide_underlay_hwnd(video_hwnd);
             set_underlay_cover(top_hwnd, true);
