@@ -645,6 +645,10 @@ struct WinWindowState {
     // corresponding private message, never before the resized swapchain is
     // ready.
     underlay_frame_ready: Arc<AtomicBool>,
+    // Readiness is armed only after the matching GPUI frame has been posted.
+    // Native resize notifications can wake the renderer before that frame has
+    // published its new layout, so an early render must never reveal the popup.
+    underlay_ready_armed: bool,
     // A monotonically increasing handoff id prevents a frame rendered before a
     // newer resize or desktop return from revealing the popup for that newer
     // geometry.
@@ -688,33 +692,21 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
 }
 
 fn set_underlay_cover(top_hwnd: HWND, covered: bool) {
-    let (cover, frame_ready, ready_generation, wake) = {
-        let guard = WIN_WINDOW_STATES
+    let wake = {
+        let mut guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard
-            .get(&(top_hwnd.0 as isize))
-            .map(|state| {
-                (
-                    Some(state.underlay_cover.clone()),
-                    Some(state.underlay_frame_ready.clone()),
-                    Some(state.underlay_ready_generation.clone()),
-                    state.underlay_wake.clone(),
-                )
-            })
-            .unwrap_or((None, None, None, None))
+        let Some(state) = guard.get_mut(&(top_hwnd.0 as isize)) else {
+            return;
+        };
+        let was_covered = state.underlay_cover.swap(covered, Ordering::AcqRel);
+        if covered && !was_covered {
+            state.underlay_ready_armed = false;
+            state.underlay_frame_ready.store(false, Ordering::Release);
+            state.underlay_ready_generation.store(0, Ordering::Release);
+        }
+        state.underlay_wake.clone()
     };
-    let was_covered = cover
-        .as_ref()
-        .is_some_and(|cover| cover.swap(covered, Ordering::AcqRel));
-    if covered && !was_covered {
-        if let Some(frame_ready) = frame_ready {
-            frame_ready.store(false, Ordering::Release);
-        }
-        if let Some(ready_generation) = ready_generation {
-            ready_generation.store(0, Ordering::Release);
-        }
-    }
     if let Some(wake) = wake {
         let _ = wake.try_send(());
     }
@@ -730,6 +722,7 @@ pub(crate) fn underlay_handoff_generation(top_hwnd: HWND) -> Option<u64> {
         .filter(|state| {
             state.underlay_cover.load(Ordering::Acquire)
                 && state.underlay_sync_needed
+                && state.underlay_ready_armed
                 && !state.underlay_frame_ready.load(Ordering::Acquire)
         })
         .map(|state| state.underlay_generation.load(Ordering::Acquire))
@@ -740,7 +733,9 @@ pub(crate) fn handoff_frame_ready(top_hwnd: HWND) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&(top_hwnd.0 as isize))
-        .is_some_and(|state| state.underlay_frame_ready.load(Ordering::Acquire))
+        .is_some_and(|state| {
+            state.underlay_ready_armed && state.underlay_frame_ready.load(Ordering::Acquire)
+        })
 }
 
 pub(crate) fn signal_video_underlay_ready(top_hwnd: HWND, generation: u64) {
@@ -751,6 +746,7 @@ pub(crate) fn signal_video_underlay_ready(top_hwnd: HWND, generation: u64) {
         .is_some_and(|state| {
             if !state.underlay_cover.load(Ordering::Acquire)
                 || !state.underlay_sync_needed
+                || !state.underlay_ready_armed
                 || state.underlay_generation.load(Ordering::Acquire) != generation
             {
                 return false;
@@ -783,7 +779,8 @@ fn ready_generation_matches(top_hwnd: HWND) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&(top_hwnd.0 as isize))
         .is_some_and(|state| {
-            state.underlay_frame_ready.load(Ordering::Acquire)
+            state.underlay_ready_armed
+                && state.underlay_frame_ready.load(Ordering::Acquire)
                 && state.underlay_ready_generation.load(Ordering::Acquire)
                     == state.underlay_generation.load(Ordering::Acquire)
         })
@@ -941,6 +938,7 @@ fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
     state.underlay_sync_needed = true;
     if !was_needed || was_ready {
         state.underlay_generation.fetch_add(1, Ordering::AcqRel);
+        state.underlay_ready_armed = false;
         state.underlay_frame_ready.store(false, Ordering::Release);
         state.underlay_ready_generation.store(0, Ordering::Release);
     }
@@ -981,6 +979,25 @@ fn clear_underlay_sync_needed(top_hwnd: HWND) {
         .get_mut(&(top_hwnd.0 as isize))
     {
         state.underlay_sync_needed = false;
+        state.underlay_ready_armed = false;
+    }
+}
+
+fn arm_underlay_ready(top_hwnd: HWND) {
+    let wake = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&(top_hwnd.0 as isize))
+        .and_then(|state| {
+            if state.underlay_cover.load(Ordering::Acquire) && state.underlay_sync_needed {
+                state.underlay_ready_armed = true;
+                state.underlay_wake.clone()
+            } else {
+                None
+            }
+        });
+    if let Some(wake) = wake {
+        let _ = wake.try_send(());
     }
 }
 
@@ -1187,6 +1204,10 @@ fn sync_registered_underlay_after_frame(top_hwnd: HWND) {
     set_underlay_cover(top_hwnd, true);
     match underlay_host_visible(top_hwnd, video_hwnd) {
         Ok(true) => {
+            // Do not let a worker render that raced the native notification
+            // reveal the popup. Readiness is armed only after this callback,
+            // which is posted after the matching GPUI frame is presented.
+            arm_underlay_ready(top_hwnd);
             // Keep the popup at its old bounds until the worker has detached
             // the old visual and committed the replacement frame. Moving it
             // here would expose the old swapchain at the new border for one
@@ -1242,7 +1263,8 @@ fn clear_underlay_ready(top_hwnd: HWND) {
     let guard = WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(state) = guard.get(&(top_hwnd.0 as isize)) {
+    if let Some(state) = guard.get_mut(&(top_hwnd.0 as isize)) {
+        state.underlay_ready_armed = false;
         state.underlay_ready_generation.store(0, Ordering::Release);
         state.underlay_frame_ready.store(false, Ordering::Release);
     }
@@ -1854,6 +1876,7 @@ fn install_window_subclass(
                 underlay_hwnd: None,
                 underlay_cover: Arc::new(AtomicBool::new(false)),
                 underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                underlay_ready_armed: false,
                 underlay_generation: Arc::new(AtomicU64::new(0)),
                 underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                 underlay_wake: None,
@@ -3157,6 +3180,7 @@ mod tests {
                             underlay_hwnd: None,
                             underlay_cover: Arc::new(AtomicBool::new(false)),
                             underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                            underlay_ready_armed: false,
                             underlay_generation: Arc::new(AtomicU64::new(0)),
                             underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                             underlay_wake: None,
@@ -3227,6 +3251,7 @@ mod tests {
                     underlay_hwnd: None,
                     underlay_cover: Arc::new(AtomicBool::new(false)),
                     underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_ready_armed: false,
                     underlay_generation: Arc::new(AtomicU64::new(0)),
                     underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                     underlay_wake: None,
@@ -3280,6 +3305,7 @@ mod tests {
                     underlay_hwnd: None,
                     underlay_cover: cover.clone(),
                     underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_ready_armed: false,
                     underlay_generation: Arc::new(AtomicU64::new(0)),
                     underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                     underlay_wake: Some(wake),
@@ -3320,6 +3346,7 @@ mod tests {
                     underlay_hwnd: Some(key - 1),
                     underlay_cover: cover.clone(),
                     underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_ready_armed: false,
                     underlay_generation: Arc::new(AtomicU64::new(0)),
                     underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                     underlay_wake: Some(wake),
@@ -3335,6 +3362,11 @@ mod tests {
         assert!(super::begin_underlay_frame(top));
         assert!(cover.load(Ordering::Acquire));
         assert!(rx.try_recv().is_ok());
+        // A native resize can wake the worker before GPUI presents the matching
+        // shell frame. It must not be eligible to reveal that early render.
+        assert!(super::underlay_handoff_generation(top).is_none());
+        super::arm_underlay_ready(top);
+        assert_eq!(super::underlay_handoff_generation(top), Some(1));
         assert!(!super::begin_underlay_frame(top));
         super::clear_underlay_sync_needed(top);
         assert!(cover.load(Ordering::Acquire));
