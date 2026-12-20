@@ -24,9 +24,9 @@ pub const DEFAULT_GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/Alpenl/iris/releases/latest";
 
 const MANIFEST_MAX_BYTES: usize = 512 * 1024;
-const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
-const MANIFEST_ATTEMPTS: u32 = 3;
-const MANIFEST_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(45);
+const MANIFEST_ATTEMPTS: u32 = 5;
+const MANIFEST_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Canonical build target identifier matching `scripts/release/package.py`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +198,8 @@ fn fetch_from_latest_json(
 ) -> Result<ReleaseUpdateInfo> {
     let url = parse_trusted_update_url(&config.latest_json_url, config.allow_loopback_http)?;
     let sig_url = signature_url(&url);
-    let bytes = fetch_bounded_bytes(&url, &BTreeMap::new(), cancel)?;
+    let headers = update_request_headers(config);
+    let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
     let signed = match verify_latest_json_at_url(config, &bytes, &sig_url, cancel) {
         Ok(()) => true,
         Err(err) => {
@@ -319,7 +320,7 @@ fn verify_latest_json_at_url(
     if config.manifest_keys.is_empty() {
         bail!("no update signing public key configured");
     }
-    let sig = fetch_bounded_bytes(sig_url, &BTreeMap::new(), cancel)?;
+    let sig = fetch_bounded_bytes(sig_url, &update_request_headers(config), cancel)?;
     verify_manifest_signature(&config.manifest_keys, manifest, &sig)
 }
 
@@ -328,7 +329,7 @@ fn fetch_from_github_api(
     cancel: &CancelToken,
 ) -> Result<ReleaseUpdateInfo> {
     let url = parse_trusted_update_url(&config.github_api_latest_url, config.allow_loopback_http)?;
-    let mut headers = BTreeMap::new();
+    let mut headers = update_request_headers(config);
     headers.insert("Accept".into(), "application/vnd.github+json".into());
     let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
     let rel: GithubReleaseResponse = iris_base::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
@@ -351,7 +352,8 @@ fn fetch_from_github_api(
             &manifest_asset.browser_download_url,
             config.allow_loopback_http,
         )
-        && let Ok(manifest_bytes) = fetch_bounded_bytes(&manifest_url, &BTreeMap::new(), cancel)
+        && let Ok(manifest_bytes) =
+            fetch_bounded_bytes(&manifest_url, &update_request_headers(config), cancel)
         && verify_latest_json_at(
             config,
             &manifest_bytes,
@@ -518,6 +520,15 @@ fn fetch_bounded_bytes(
     Err(last_error.expect("manifest retry loop must record a failure"))
 }
 
+fn update_request_headers(config: &UpdaterConfig) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "User-Agent".into(),
+        format!("Iris-Updater/{}", config.current_version),
+    );
+    headers
+}
+
 fn fetch_bounded_bytes_once(
     url: &Url,
     headers: &BTreeMap<String, String>,
@@ -559,7 +570,7 @@ fn retryable_manifest_error(err: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{fetch_bounded_bytes, retryable_manifest_error};
+    use super::{fetch_bounded_bytes, retryable_manifest_error, update_request_headers};
     use anyhow::anyhow;
     use iris_base::net::http_client::HttpCancel;
     use std::io::{Read, Write};
@@ -616,5 +627,16 @@ mod tests {
         assert!(!retryable_manifest_error(&anyhow!("HTTP 404")));
         assert!(retryable_manifest_error(&anyhow!("truncated HTTP body")));
         assert!(retryable_manifest_error(&anyhow!("HTTP 503")));
+    }
+
+    #[test]
+    fn update_requests_identify_the_running_client() {
+        let mut config = super::UpdaterConfig::production();
+        config.current_version = "0.0.48".into();
+        let headers = update_request_headers(&config);
+        assert_eq!(
+            headers.get("User-Agent"),
+            Some(&"Iris-Updater/0.0.48".to_owned())
+        );
     }
 }
