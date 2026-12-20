@@ -11,6 +11,17 @@ All notable changes to Iris are documented in this file.
 - Iris accepts plugins built for API 0.0.3 throughout the 0.1 series. Source errors identify whether Iris or the plugin needs an update.
 - Release builds check the current community directory and published plugin archives against the packaged app.
 
+## [v0.0.45] — 2026-12-20
+
+### Windows playback and window state
+
+- Keep the video underlay aligned with the Iris frame during minimize, restore, maximize, and resize transitions.
+- Hide and re-home the video underlay when Windows Virtual Desktop changes, so an inactive desktop cannot leave an unusable overlay behind.
+
+### Updates
+
+- Clear obsolete update packages, staging directories, and partial downloads after a successful installation and relaunch while preserving the swap audit log and recovery material on failure.
+
 ## [v0.0.44] — 2026-12-20
 
 ### Reliability and privacy
