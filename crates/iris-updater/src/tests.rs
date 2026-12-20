@@ -2207,6 +2207,13 @@ fn macos_swap_preserves_recoverable_bundles_on_replacement_relaunch_and_rollback
         let target = dir.join("Iris Test.app");
         let stage = dir.join("updates/v1");
         let payload = stage.join("extracted/Iris Test.app");
+        if matches!(case, "no-relaunch" | "success") {
+            // A successful install must retire every prior update cache entry,
+            // including partial downloads and dot-files left by a failed run.
+            std::fs::create_dir_all(dir.join("updates/v0.9")).unwrap();
+            std::fs::write(dir.join("updates/old-package.zip.part"), b"stale").unwrap();
+            std::fs::write(dir.join("updates/.old-swap.log"), b"stale").unwrap();
+        }
         for (app, version) in [(&target, "old"), (&payload, "new")] {
             if case == "no-backup" && version == "old" {
                 continue;
@@ -2286,6 +2293,9 @@ exec /bin/mv "$@"
         }
         if success {
             assert!(!stage.exists());
+            assert!(!dir.join("updates/v0.9").exists());
+            assert!(!dir.join("updates/old-package.zip.part").exists());
+            assert!(!dir.join("updates/.old-swap.log").exists());
         } else if relaunch {
             assert!(stderr.contains("Update relaunch failed"));
         }

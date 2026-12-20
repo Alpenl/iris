@@ -100,6 +100,29 @@ rollback() {
   exit 1
 }
 
+# Once the replacement has been launched, no staged package is needed anymore.
+# Remove every update artifact in the cache, including old versions and partial
+# downloads. Keep swap.log as the update audit record. The cache root is
+# derived from the staging path and is guarded against filesystem roots.
+clear_update_cache() {
+  CACHE_ROOT="${STAGE_DIR%/*}"
+  if [ "$CACHE_ROOT" = "$STAGE_DIR" ]; then
+    CACHE_ROOT="."
+  fi
+  if [ -z "$CACHE_ROOT" ] || [ "$CACHE_ROOT" = "." ] || [ "$CACHE_ROOT" = "/" ]; then
+    echo "Update cache cleanup skipped for unsafe root: $CACHE_ROOT" >&2
+    return 0
+  fi
+  for entry in "$CACHE_ROOT"/* "$CACHE_ROOT"/.[!.]* "$CACHE_ROOT"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+      if [ "${entry##*/}" = "swap.log" ]; then
+        continue
+      fi
+      rm -rf -- "$entry" || echo "Update cache entry preserved: $entry" >&2
+    fi
+  done
+}
+
 # Verify the final local copy after the old process has quit, including cross-volume copies.
 if [ -L "$STAGE_LOCAL" ] || ! /usr/bin/codesign --verify --deep --strict "$STAGE_LOCAL"; then
   echo "Update aborted: staged bundle signature invalid, original application unchanged" >&2
@@ -142,6 +165,7 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
     rollback
   fi
   rm -rf "$BACKUP_APP" "$CLEANUP_STAGE"
+  clear_update_cache
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   if [ -x "$LSREGISTER" ]; then
     "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
@@ -188,6 +212,39 @@ try {
   $swapNonce = [Guid]::NewGuid().ToString('N')
   $backupDir = $null
   $cleanupStage = $null
+  function Clear-UpdateCache([string]$cacheRoot) {
+    if ([string]::IsNullOrWhiteSpace($cacheRoot)) { return }
+    $fullRoot = [System.IO.Path]::GetFullPath($cacheRoot).TrimEnd('\', '/')
+    $volumeRoot = [System.IO.Path]::GetPathRoot($fullRoot).TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($fullRoot) -or $fullRoot -eq $volumeRoot) {
+      [Console]::Error.WriteLine(('Update cache cleanup skipped for unsafe root: {0}' -f $fullRoot))
+      return
+    }
+    if (-not [System.IO.Directory]::Exists($fullRoot)) { return }
+    foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($fullRoot)) {
+      if ([System.IO.Path]::GetFileName($entry).Equals('swap.log', [System.StringComparison]::OrdinalIgnoreCase)) {
+        continue
+      }
+      $removed = $false
+      for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+          if ([System.IO.Directory]::Exists($entry)) {
+            [System.IO.Directory]::Delete($entry, $true)
+          } elseif ([System.IO.File]::Exists($entry)) {
+            [System.IO.File]::SetAttributes($entry, [System.IO.FileAttributes]::Normal)
+            [System.IO.File]::Delete($entry)
+          }
+          $removed = $true
+          break
+        } catch {
+          if ($attempt -lt 4) { Start-Sleep -Milliseconds 100 }
+        }
+      }
+      if (-not $removed -and ([System.IO.Directory]::Exists($entry) -or [System.IO.File]::Exists($entry))) {
+        [Console]::Error.WriteLine(('Update cache entry preserved after cleanup retries: {0}' -f $entry))
+      }
+    }
+  }
   if ($env:IRIS_UPD_MODE -eq 'inno') {
     $installerPsi = New-Object System.Diagnostics.ProcessStartInfo
     $installerPsi.FileName = $env:IRIS_UPD_SRC
@@ -537,6 +594,7 @@ try {
       if ([System.IO.Directory]::Exists($cleanupStage)) { Start-Sleep -Milliseconds 100 }
     }
   }
+  Clear-UpdateCache $backupRoot
   if ($env:IRIS_UPD_MODE -ne 'inno') {
     $existingLnks = @()
     try {
@@ -2068,6 +2126,8 @@ mod tests {
             "swap script must use literal .NET ProcessStartInfo rather than wildcard-sensitive Start-Process"
         );
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
+        assert!(WINDOWS_SWAP_PS1.contains("function Clear-UpdateCache"));
+        assert!(WINDOWS_SWAP_PS1.contains("Clear-UpdateCache $backupRoot"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::Move"));
         assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::EnumerateDirectories"));
@@ -2094,6 +2154,7 @@ mod tests {
         // [CORE-6]: macOS swap script passes -crs to xattr (never follows symlinks).
         assert!(super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -crs "));
         assert!(!super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -cr "));
+        assert!(super::MACOS_SWAP_SCRIPT.contains("clear_update_cache"));
     }
 
     #[test]
