@@ -863,7 +863,7 @@ fn request_underlay_frame(top_hwnd: HWND) {
         // never show through the transparent GPUI host during this handoff.
         set_underlay_cover(top_hwnd, true);
         if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
-            && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd)
+            && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd, false)
         {
             hide_underlay_hwnd(video_hwnd);
             log::warn!("could not position covered video window: {error:#}");
@@ -944,7 +944,13 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     if !sync_underlay_visibility(top_hwnd, video_hwnd)? {
         return Ok(());
     }
-    sync_underlay_cover_geometry(top_hwnd, video_hwnd)?;
+    // The popup must become visible only after the matching GPUI frame has
+    // been presented. During a native maximize/restore WM_SIZE sequence the
+    // handoff path keeps the popup's existing visibility and only updates its
+    // covered bounds. Showing it here would expose the opaque DComp backdrop
+    // before the shell frame, which is the visible-window-then-animation
+    // flash seen after a video surface is attached.
+    sync_underlay_cover_geometry(top_hwnd, video_hwnd, true)?;
     set_underlay_cover(top_hwnd, false);
     clear_underlay_sync_needed(top_hwnd);
     Ok(())
@@ -953,7 +959,11 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
 /// Move the popup while its video visual is covered. The black DComp backdrop
 /// then covers the host's new client rectangle during the frame handoff, so a
 /// maximization cannot expose the desktop around the old popup bounds.
-fn sync_underlay_cover_geometry(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
+fn sync_underlay_cover_geometry(
+    top_hwnd: HWND,
+    video_hwnd: HWND,
+    show_after_frame: bool,
+) -> anyhow::Result<()> {
     // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
     // SetWindowPos, which may synchronously re-enter our window procedure.
     unsafe {
@@ -981,15 +991,13 @@ fn sync_underlay_cover_geometry(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Res
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )?;
         }
-        SetWindowPos(
-            video_hwnd,
-            Some(top_hwnd),
-            rect.left,
-            rect.top,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-        )?;
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if !show_after_frame {
+            flags |= SWP_NOZORDER;
+        } else {
+            flags |= SWP_SHOWWINDOW;
+        }
+        SetWindowPos(video_hwnd, Some(top_hwnd), rect.left, rect.top, w, h, flags)?;
     }
     Ok(())
 }
