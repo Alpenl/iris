@@ -2,6 +2,18 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.46] — 2026-12-20
+
+### Windows playback and media
+
+- Synchronize the native video underlay with the shell frame during resize, maximize, restore, and virtual-desktop transitions.
+- Persist video and audio equalizer adjustments across media changes and restarts.
+- Clarify subtitle scaling limits for bitmap and ASS/SSA subtitles.
+
+### Release safety
+
+- Run the live community-plugin compatibility gate for every packaged build, including local or ad-hoc releases.
+
 > **Release note:** Version **v0.0.11** consolidates the continuous `v0.0.8`–`v0.0.11` development milestones (skipping intermediate `v0.0.8`–`v0.0.10` release tags).
 
 ---
