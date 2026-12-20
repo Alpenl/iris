@@ -1276,7 +1276,7 @@ fn reveal_registered_underlay_if_ready(top_hwnd: HWND) {
 }
 
 fn clear_underlay_ready(top_hwnd: HWND) {
-    let guard = WIN_WINDOW_STATES
+    let mut guard = WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(state) = guard.get_mut(&(top_hwnd.0 as isize)) {
