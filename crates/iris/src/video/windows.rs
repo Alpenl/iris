@@ -180,6 +180,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             }
                             // Check minimized state on GPUI's top-level HWND, never the popup underlay.
                             minimized = unsafe { IsIconic(top_hwnd).as_bool() };
+                            let handoff_generation =
+                                crate::platform::underlay_handoff_generation(top_hwnd);
                             let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
                             if layout.monitor_check != last_check_gen || (due && photo_visible) {
                                 last_check_gen = layout.monitor_check;
@@ -208,6 +210,26 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             };
                             match draw_res {
                                 Ok(()) => {
+                                    // A covered handoff is revealed only after
+                                    // this worker has completed the resize,
+                                    // present, and DComp commit for the new
+                                    // layout. The generation check drops a
+                                    // frame that raced a newer layout request.
+                                    let valid_handoff_layout = !minimized
+                                        && layout.rect.iter().all(|value| value.is_finite())
+                                        && layout.scale.is_finite()
+                                        && layout.scale > 0.
+                                        && layout.rect[2] > 0.
+                                        && layout.rect[3] > 0.;
+                                    if valid_handoff_layout
+                                        && let Some(generation) = handoff_generation
+                                        && crate::platform::underlay_handoff_generation(top_hwnd)
+                                            == Some(generation)
+                                    {
+                                        crate::platform::signal_video_underlay_ready(
+                                            top_hwnd, generation,
+                                        );
+                                    }
                                     retry_frame = false;
                                     logged_frame_error = false;
                                     consecutive_frame_errors = 0;
@@ -775,13 +797,18 @@ impl Renderer {
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
     ) -> Result<()> {
-        if self.underlay_cover.load(Ordering::Acquire) {
-            if self.visual_attached {
-                unsafe { self.detach_visual()? };
-            }
-            self.layout = None;
-            self.has_frame |= skip_render_update(&self.render)?;
+        let handoff_pending = self.underlay_cover.load(Ordering::Acquire)
+            && !crate::platform::handoff_frame_ready(self.hwnd);
+        if self.underlay_cover.load(Ordering::Acquire) && !handoff_pending {
+            // The frame has already been rendered and queued for reveal. Avoid
+            // detaching it again while the UI thread consumes the ready post.
             return Ok(());
+        }
+        if handoff_pending {
+            // Keep the popup and its opaque backdrop visible while replacing
+            // the visual. Hiding this independent HWND would expose the
+            // transparent GPUI host and the desktop for a compositor tick.
+            unsafe { self.detach_visual()? };
         }
         let valid_geometry = layout.rect.iter().all(|v| v.is_finite())
             && layout.scale.is_finite()
@@ -815,7 +842,7 @@ impl Renderer {
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
         let size_changed = size != self.size;
-        let immediate_present = geometry_changed || size_changed || needs_attach;
+        let immediate_present = geometry_changed || size_changed || needs_attach || handoff_pending;
         use super::SwapAction;
         let action = SwapAction::for_update(
             new_frame,

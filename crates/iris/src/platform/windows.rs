@@ -11,9 +11,10 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc::SyncSender};
 
+use anyhow::Context;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{DisplayId, RenderImage};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -71,6 +72,9 @@ use super::{
 // native message lets the frame request return through `Window::present` before
 // the independent video HWND is moved to its new bounds.
 const WM_IRIS_SYNC_VIDEO_UNDERLAY: u32 = WM_APP + 0x4952;
+const WM_IRIS_VIDEO_FRAME_READY: u32 = WM_APP + 0x4953;
+
+pub(crate) type UnderlayHwnd = HWND;
 
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -636,9 +640,25 @@ struct WinWindowState {
     // Shared with the render worker. True detaches only its video visual and
     // leaves the popup's opaque DComp backdrop in place during handoff.
     underlay_cover: Arc<AtomicBool>,
+    // Set by the render worker only after it has rendered the layout that was
+    // covered for the native handoff. The UI thread reveals the popup from the
+    // corresponding private message, never before the resized swapchain is
+    // ready.
+    underlay_frame_ready: Arc<AtomicBool>,
+    // A monotonically increasing handoff id prevents a frame rendered before a
+    // newer resize or desktop return from revealing the popup for that newer
+    // geometry.
+    underlay_generation: Arc<AtomicU64>,
+    underlay_ready_generation: Arc<AtomicU64>,
     underlay_wake: Option<SyncSender<()>>,
     underlay_sync_timer_id: usize,
     underlay_sync_needed: bool,
+    // `DWMWA_CLOAKED` changes during a virtual-desktop switch without
+    // necessarily producing a geometry or show message. Keep the transition
+    // explicit so the timer can reveal a popup only after a desktop return,
+    // instead of racing ordinary minimize/restore frame handoffs.
+    host_was_cloaked: bool,
+    desktop_return_pending: bool,
     touch_zoom: Option<super::TouchZoom>,
 }
 
@@ -668,7 +688,7 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
 }
 
 fn set_underlay_cover(top_hwnd: HWND, covered: bool) {
-    let (cover, wake) = {
+    let (cover, frame_ready, ready_generation, wake) = {
         let guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -677,17 +697,96 @@ fn set_underlay_cover(top_hwnd: HWND, covered: bool) {
             .map(|state| {
                 (
                     Some(state.underlay_cover.clone()),
+                    Some(state.underlay_frame_ready.clone()),
+                    Some(state.underlay_ready_generation.clone()),
                     state.underlay_wake.clone(),
                 )
             })
-            .unwrap_or((None, None))
+            .unwrap_or((None, None, None, None))
     };
-    if let Some(cover) = cover {
-        cover.store(covered, Ordering::Release);
+    let was_covered = cover
+        .as_ref()
+        .is_some_and(|cover| cover.swap(covered, Ordering::AcqRel));
+    if covered && !was_covered {
+        if let Some(frame_ready) = frame_ready {
+            frame_ready.store(false, Ordering::Release);
+        }
+        if let Some(ready_generation) = ready_generation {
+            ready_generation.store(0, Ordering::Release);
+        }
     }
     if let Some(wake) = wake {
         let _ = wake.try_send(());
     }
+}
+
+/// Called by the render worker after a covered layout has actually been
+/// rendered. Only the UI thread may reveal or move the native popup.
+pub(crate) fn underlay_handoff_generation(top_hwnd: HWND) -> Option<u64> {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .filter(|state| {
+            state.underlay_cover.load(Ordering::Acquire)
+                && state.underlay_sync_needed
+                && !state.underlay_frame_ready.load(Ordering::Acquire)
+        })
+        .map(|state| state.underlay_generation.load(Ordering::Acquire))
+}
+
+pub(crate) fn handoff_frame_ready(top_hwnd: HWND) -> bool {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| state.underlay_frame_ready.load(Ordering::Acquire))
+}
+
+pub(crate) fn signal_video_underlay_ready(top_hwnd: HWND, generation: u64) {
+    let should_post = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| {
+            if !state.underlay_cover.load(Ordering::Acquire)
+                || !state.underlay_sync_needed
+                || state.underlay_generation.load(Ordering::Acquire) != generation
+            {
+                return false;
+            }
+            state
+                .underlay_ready_generation
+                .store(generation, Ordering::Release);
+            state
+                .underlay_frame_ready
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        });
+    if should_post {
+        // SAFETY: The host HWND is owned by the UI thread. Posting is safe from
+        // the render worker and avoids touching window geometry off-thread.
+        unsafe {
+            let _ = PostMessageW(
+                Some(top_hwnd),
+                WM_IRIS_VIDEO_FRAME_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn ready_generation_matches(top_hwnd: HWND) -> bool {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| {
+            state.underlay_frame_ready.load(Ordering::Acquire)
+                && state.underlay_ready_generation.load(Ordering::Acquire)
+                    == state.underlay_generation.load(Ordering::Acquire)
+        })
 }
 
 pub(crate) fn underlay_cover(top_hwnd: isize) -> Option<Arc<AtomicBool>> {
@@ -838,8 +937,14 @@ fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
         return false;
     };
     let was_needed = state.underlay_sync_needed;
+    let was_ready = state.underlay_frame_ready.load(Ordering::Acquire);
     state.underlay_sync_needed = true;
-    !was_needed
+    if !was_needed || was_ready {
+        state.underlay_generation.fetch_add(1, Ordering::AcqRel);
+        state.underlay_frame_ready.store(false, Ordering::Release);
+        state.underlay_ready_generation.store(0, Ordering::Release);
+    }
+    !was_needed || was_ready
 }
 
 /// Begin a shell/video handoff without invalidating the host. This is used when
@@ -856,18 +961,11 @@ fn begin_underlay_frame(top_hwnd: HWND) -> bool {
 }
 
 fn request_underlay_frame(top_hwnd: HWND) {
-    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && begin_underlay_frame(top_hwnd) {
-        // Keep the popup and its opaque black DComp backdrop alive while the
-        // host is between native geometry and its next presented shell frame.
-        // The render worker detaches only the video visual, so the desktop can
-        // never show through the transparent GPUI host during this handoff.
+    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
         set_underlay_cover(top_hwnd, true);
-        if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
-            && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd, false)
-        {
-            hide_underlay_hwnd(video_hwnd);
-            log::warn!("could not position covered video window: {error:#}");
-        }
+        // A native maximize/restore changes only the host window geometry.
+        // Leave the popup at its old bounds until the worker commits the
+        // matching visual, so the old frame and border move together.
         // Ensure a bounds probe runs even when GPUI reports the same logical
         // viewport size after a native frame change.
         unsafe {
@@ -883,6 +981,39 @@ fn clear_underlay_sync_needed(top_hwnd: HWND) {
         .get_mut(&(top_hwnd.0 as isize))
     {
         state.underlay_sync_needed = false;
+    }
+}
+
+fn update_host_cloak_state(top_hwnd: HWND, host_cloaked: bool) {
+    let mut states = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(state) = states.get_mut(&(top_hwnd.0 as isize)) else {
+        return;
+    };
+    if host_cloaked {
+        state.host_was_cloaked = true;
+    } else if state.host_was_cloaked {
+        state.host_was_cloaked = false;
+        state.desktop_return_pending = true;
+    }
+}
+
+fn desktop_return_pending(top_hwnd: HWND) -> bool {
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(top_hwnd.0 as isize))
+        .is_some_and(|state| state.desktop_return_pending)
+}
+
+fn clear_desktop_return_pending(top_hwnd: HWND) {
+    if let Some(state) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&(top_hwnd.0 as isize))
+    {
+        state.desktop_return_pending = false;
     }
 }
 
@@ -910,7 +1041,7 @@ pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
 /// underlay. Native resize messages can arrive before GPUI has rendered the
 /// matching shell frame, so visible geometry is committed by the next-frame
 /// callback instead of from the window procedure.
-fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
+fn underlay_host_visible(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
     // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold
     // `WIN_WINDOW_STATES` across a windowing call that may re-enter us.
     unsafe {
@@ -918,9 +1049,11 @@ fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<
             IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
             "video window or its host was destroyed"
         );
+        let host_cloaked = is_window_cloaked(top_hwnd);
+        update_host_cloak_state(top_hwnd, host_cloaked);
         if IsIconic(top_hwnd).as_bool()
             || !IsWindowVisible(top_hwnd).as_bool()
-            || is_window_cloaked(top_hwnd)
+            || host_cloaked
             // The video target is a separate top-level HWND. If the virtual
             // desktop manager cannot prove that it follows the host, keep the
             // target hidden. Continuing on `None` leaves a click-through
@@ -928,11 +1061,22 @@ fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<
             // desktop move fails transiently.
             || sync_virtual_desktop(top_hwnd, video_hwnd) != Some(true)
         {
-            hide_underlay_hwnd(video_hwnd);
-            set_underlay_cover(top_hwnd, true);
-            clear_underlay_sync_needed(top_hwnd);
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
+    if !underlay_host_visible(top_hwnd, video_hwnd)? {
+        hide_underlay_hwnd(video_hwnd);
+        set_underlay_cover(top_hwnd, true);
+        clear_underlay_sync_needed(top_hwnd);
+        return Ok(false);
+    }
+    // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold
+    // `WIN_WINDOW_STATES` across a windowing call that may re-enter us.
+    unsafe {
         if !IsWindowVisible(video_hwnd).as_bool() && mark_underlay_sync_needed(top_hwnd) {
             set_underlay_cover(top_hwnd, true);
             // A desktop return can leave both HWNDs otherwise unchanged, so
@@ -955,7 +1099,7 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     // covered bounds. Showing it here would expose the opaque DComp backdrop
     // before the shell frame, which is the visible-window-then-animation
     // flash seen after a video surface is attached.
-    sync_underlay_cover_geometry(top_hwnd, video_hwnd, true)?;
+    sync_underlay_cover_geometry(top_hwnd, video_hwnd)?;
     set_underlay_cover(top_hwnd, false);
     clear_underlay_sync_needed(top_hwnd);
     Ok(())
@@ -964,11 +1108,7 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
 /// Move the popup while its video visual is covered. The black DComp backdrop
 /// then covers the host's new client rectangle during the frame handoff, so a
 /// maximization cannot expose the desktop around the old popup bounds.
-fn sync_underlay_cover_geometry(
-    top_hwnd: HWND,
-    video_hwnd: HWND,
-    show_after_frame: bool,
-) -> anyhow::Result<()> {
+fn sync_underlay_cover_geometry(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
     // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold WIN_WINDOW_STATES across
     // SetWindowPos, which may synchronously re-enter our window procedure.
     unsafe {
@@ -996,12 +1136,7 @@ fn sync_underlay_cover_geometry(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )?;
         }
-        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if !show_after_frame {
-            flags |= SWP_NOZORDER;
-        } else {
-            flags |= SWP_SHOWWINDOW;
-        }
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
         SetWindowPos(video_hwnd, Some(top_hwnd), rect.left, rect.top, w, h, flags)?;
     }
     Ok(())
@@ -1040,14 +1175,76 @@ fn sync_underlay_zorder(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn sync_registered_underlay(top_hwnd: HWND) {
-    if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
-        && let Err(err) = sync_video_underlay(top_hwnd, video_hwnd)
-    {
-        // Never leave the last frame visible at an obsolete desktop position.
-        hide_underlay_hwnd(video_hwnd);
-        clear_underlay_sync_needed(top_hwnd);
-        log::warn!("could not position video window: {err:#}");
+/// Start the post-present handoff while retaining the popup's old bounds. The
+/// popup moves only after the worker has committed the matching swapchain.
+fn sync_registered_underlay_after_frame(top_hwnd: HWND) {
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    // The posted shell-frame callback is the handoff boundary. Invalidate any
+    // ready signal produced for an older frame before moving to this geometry.
+    let _ = mark_underlay_sync_needed(top_hwnd);
+    set_underlay_cover(top_hwnd, true);
+    match underlay_host_visible(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            // Keep the popup at its old bounds until the worker has detached
+            // the old visual and committed the replacement frame. Moving it
+            // here would expose the old swapchain at the new border for one
+            // compositor interval, which is the original separation bug.
+        }
+        Ok(false) => {
+            hide_underlay_hwnd(video_hwnd);
+            set_underlay_cover(top_hwnd, true);
+            clear_underlay_sync_needed(top_hwnd);
+        }
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            set_underlay_cover(top_hwnd, true);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not prepare video frame handoff: {err:#}");
+        }
+    }
+}
+
+fn reveal_registered_underlay_if_ready(top_hwnd: HWND) {
+    if !ready_generation_matches(top_hwnd) {
+        return;
+    }
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    match underlay_host_visible(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            if let Err(err) = sync_underlay_cover_geometry(top_hwnd, video_hwnd) {
+                set_underlay_cover(top_hwnd, true);
+                log::warn!("could not reveal rendered video window: {err:#}");
+            } else {
+                clear_underlay_ready(top_hwnd);
+                clear_underlay_sync_needed(top_hwnd);
+                set_underlay_cover(top_hwnd, false);
+            }
+        }
+        Ok(false) => {
+            hide_underlay_hwnd(video_hwnd);
+            set_underlay_cover(top_hwnd, true);
+            clear_underlay_sync_needed(top_hwnd);
+        }
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            set_underlay_cover(top_hwnd, true);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not validate rendered video window: {err:#}");
+        }
+    }
+}
+
+fn clear_underlay_ready(top_hwnd: HWND) {
+    let guard = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(state) = guard.get(&(top_hwnd.0 as isize)) {
+        state.underlay_ready_generation.store(0, Ordering::Release);
+        state.underlay_frame_ready.store(false, Ordering::Release);
     }
 }
 
@@ -1070,6 +1267,128 @@ fn sync_registered_underlay_visibility(top_hwnd: HWND) {
             log::warn!("could not reconcile video visibility: {err:#}");
         }
     }
+}
+
+fn timer_needs_underlay_reveal(desktop_return_pending: bool, underlay_visible: bool) -> bool {
+    desktop_return_pending && !underlay_visible
+}
+
+/// A virtual-desktop return can leave the host visible again without sending
+/// a geometry message or producing a GPUI frame. Complete the hidden-popup
+/// handoff directly from the polling timer in that case. The host's existing
+/// shell frame is already current after the cloak is removed, so this path is
+/// safe to reveal without waiting for a bounds probe that Windows may never
+/// generate.
+fn sync_registered_underlay_from_timer(top_hwnd: HWND) {
+    let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) else {
+        return;
+    };
+    match sync_underlay_visibility(top_hwnd, video_hwnd) {
+        Ok(true) => {
+            let underlay_visible = unsafe { IsWindowVisible(video_hwnd).as_bool() };
+            if timer_needs_underlay_reveal(desktop_return_pending(top_hwnd), underlay_visible) {
+                // A desktop return can leave both HWNDs at the same geometry.
+                // Start a real render handoff so the popup is never revealed
+                // with a stale swapchain. Keep its opaque backdrop visible
+                // while the worker produces the matching frame.
+                let _ = mark_underlay_sync_needed(top_hwnd);
+                set_underlay_cover(top_hwnd, true);
+                let _ = unsafe { DwmFlush() };
+                if let Err(err) = sync_underlay_cover_geometry(top_hwnd, video_hwnd) {
+                    hide_underlay_hwnd(video_hwnd);
+                    clear_underlay_sync_needed(top_hwnd);
+                    log::warn!("could not position returned video window: {err:#}");
+                } else {
+                    unsafe {
+                        let _ = InvalidateRect(Some(top_hwnd), None, false);
+                    }
+                }
+            } else if let Err(err) = sync_underlay_zorder(top_hwnd, video_hwnd) {
+                hide_underlay_hwnd(video_hwnd);
+                clear_underlay_sync_needed(top_hwnd);
+                log::warn!("could not reconcile video stacking order: {err:#}");
+            } else if underlay_visible {
+                // Keep the pending bit through the first reveal. The desktop
+                // assignment and DWM visibility update can settle on separate
+                // ticks after `MoveWindowToDesktop`; clear it only after a
+                // later timer has observed the popup visible and reconciled.
+                clear_desktop_return_pending(top_hwnd);
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            hide_underlay_hwnd(video_hwnd);
+            clear_underlay_sync_needed(top_hwnd);
+            log::warn!("could not reconcile video visibility: {err:#}");
+        }
+    }
+}
+
+fn sync_underlay_proposed_geometry(
+    top_hwnd: HWND,
+    video_hwnd: HWND,
+    position: &WINDOWPOS,
+) -> anyhow::Result<()> {
+    // WINDOWPOS contains the outer rectangle that Windows is about to commit.
+    // Convert it to a client rectangle using the current non-client insets so
+    // the independent popup reaches the target bounds before DWM presents the
+    // host's new frame.
+    unsafe {
+        anyhow::ensure!(
+            IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
+            "video window or its host was destroyed"
+        );
+        let outer = {
+            let mut rect = RECT::default();
+            GetWindowRect(top_hwnd, &mut rect).context("reading current host bounds")?;
+            rect
+        };
+        let client = client_screen_rect(top_hwnd)
+            .ok_or_else(|| anyhow::anyhow!("missing current video host bounds"))?;
+        let left_inset = client.left - outer.left;
+        let top_inset = client.top - outer.top;
+        let right_inset = outer.right - client.right;
+        let bottom_inset = outer.bottom - client.bottom;
+        let x = if position.flags.contains(SWP_NOMOVE) {
+            outer.left
+        } else {
+            position.x
+        };
+        let y = if position.flags.contains(SWP_NOMOVE) {
+            outer.top
+        } else {
+            position.y
+        };
+        let outer_width = if position.flags.contains(SWP_NOSIZE) {
+            outer.right - outer.left
+        } else {
+            position.cx
+        };
+        let outer_height = if position.flags.contains(SWP_NOSIZE) {
+            outer.bottom - outer.top
+        } else {
+            position.cy
+        };
+        let width = outer_width - left_inset - right_inset;
+        let height = outer_height - top_inset - bottom_inset;
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+        SetWindowPos(
+            video_hwnd,
+            None,
+            x + left_inset,
+            y + top_inset,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        )?;
+    }
+    Ok(())
+}
+
+fn is_pure_window_move(position: &WINDOWPOS) -> bool {
+    position.flags.contains(SWP_NOSIZE) && !position.flags.contains(SWP_NOMOVE)
 }
 
 /// Commit native video geometry directly after GPUI has rendered its matching
@@ -1283,10 +1602,20 @@ unsafe extern "system" fn window_subclass_wndproc(
         WM_IRIS_SYNC_VIDEO_UNDERLAY => {
             // GPUI's present has returned before this posted message is
             // dispatched, but DWM may still be holding the new shell frame in
-            // its queue. Flush that frame before exposing the matching video
-            // popup so the two composition targets become visible together.
+            // its queue. Flush that frame before moving the hidden video popup
+            // to the matching bounds. The popup is revealed only after the
+            // render worker reports a completed swapchain resize and present.
             let _ = unsafe { DwmFlush() };
-            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_after_frame(hwnd)
+            }));
+            LRESULT(0)
+        }
+        WM_IRIS_VIDEO_FRAME_READY => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = unsafe { DwmFlush() };
+                reveal_registered_underlay_if_ready(hwnd);
+            }));
             LRESULT(0)
         }
         WM_GESTURE
@@ -1325,26 +1654,57 @@ unsafe extern "system" fn window_subclass_wndproc(
         }
         WM_EXITSIZEMOVE => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-            if let Some(state) = WIN_WINDOW_STATES
+            let was_live_resize = if let Some(state) = WIN_WINDOW_STATES
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_mut(&key)
             {
+                let was_live_resize = state.live_resize;
                 state.live_resize = false;
-            }
+                was_live_resize
+            } else {
+                false
+            };
             // Keep only visibility in the native callback. Geometry is moved
             // by the next-frame hook after GPUI presents the resized shell.
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 sync_registered_underlay_visibility(hwnd)
             }));
-            request_underlay_frame(hwnd);
+            if was_live_resize {
+                request_underlay_frame(hwnd);
+            }
             res
         }
-        WM_WINDOWPOSCHANGED
-        | WM_DPICHANGED
-        | WM_ACTIVATE
-        | WM_DISPLAYCHANGE
-        | WM_DWMCOMPOSITIONCHANGED => {
+        WM_WINDOWPOSCHANGING => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if lparam.0 != 0
+                    && let Some(video_hwnd) = registered_underlay_hwnd(key)
+                    && let Err(error) = unsafe {
+                        sync_underlay_proposed_geometry(
+                            hwnd,
+                            video_hwnd,
+                            &*(lparam.0 as *const WINDOWPOS),
+                        )
+                    }
+                {
+                    log::warn!("could not pre-position video window: {error:#}");
+                }
+            }));
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_WINDOWPOSCHANGED => {
+            let pure_move =
+                lparam.0 != 0 && unsafe { is_pure_window_move(&*(lparam.0 as *const WINDOWPOS)) };
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sync_registered_underlay_visibility(hwnd)
+            }));
+            if !pure_move {
+                request_underlay_frame(hwnd);
+            }
+            res
+        }
+        WM_DPICHANGED | WM_ACTIVATE | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 sync_registered_underlay_visibility(hwnd)
@@ -1361,7 +1721,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .map(|state| state.underlay_sync_timer_id);
             if timer_id.is_some_and(|id| wparam.0 == id) {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    sync_registered_underlay_visibility(hwnd)
+                    sync_registered_underlay_from_timer(hwnd)
                 }));
             }
             res
@@ -1493,9 +1853,14 @@ fn install_window_subclass(
                 aspect_lock: None,
                 underlay_hwnd: None,
                 underlay_cover: Arc::new(AtomicBool::new(false)),
+                underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                underlay_generation: Arc::new(AtomicU64::new(0)),
+                underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                 underlay_wake: None,
                 underlay_sync_timer_id,
                 underlay_sync_needed: false,
+                host_was_cloaked: false,
+                desktop_return_pending: false,
                 touch_zoom: None,
             },
         );
@@ -2267,7 +2632,13 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
             } else {
                 SW_MAXIMIZE
             };
-            let _ = ShowWindowAsync(hwnd, cmd);
+            // This HWND is owned by the current GPUI thread.  The asynchronous
+            // variant lets the host commit its new outer rectangle while the
+            // independent video underlay is still at the old client bounds,
+            // producing the first-frame split seen on maximize and restore.
+            // Apply the state transition synchronously so WM_WINDOWPOSCHANGING
+            // can pre-position the underlay before DWM exposes the new host.
+            let _ = ShowWindow(hwnd, cmd);
         }
     }
 }
@@ -2509,7 +2880,7 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
         set_always_on_top(window, always_on_top);
         if restore_maximized {
             unsafe {
-                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
         }
     }
@@ -2754,7 +3125,7 @@ pub(crate) mod pipe {
 mod tests {
     use super::{decode_thumbnail_wic, smtc_playback_rate, timeline_ticks};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
 
     #[test]
@@ -2785,9 +3156,14 @@ mod tests {
                             aspect_lock: None,
                             underlay_hwnd: None,
                             underlay_cover: Arc::new(AtomicBool::new(false)),
+                            underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                            underlay_generation: Arc::new(AtomicU64::new(0)),
+                            underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                             underlay_wake: None,
                             underlay_sync_timer_id: 1,
                             underlay_sync_needed: false,
+                            host_was_cloaked: false,
+                            desktop_return_pending: false,
                             touch_zoom: None,
                         },
                     )
@@ -2804,6 +3180,82 @@ mod tests {
                 .get(&key)
                 .is_some_and(|state| !state.underlay_sync_needed)
         );
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn pure_window_translation_does_not_start_a_video_handoff() {
+        let moved = super::WINDOWPOS {
+            flags: super::SWP_NOSIZE,
+            ..Default::default()
+        };
+        assert!(super::is_pure_window_move(&moved));
+
+        let resized = super::WINDOWPOS {
+            flags: Default::default(),
+            ..Default::default()
+        };
+        assert!(!super::is_pure_window_move(&resized));
+
+        let stationary = super::WINDOWPOS {
+            flags: super::SWP_NOSIZE | super::SWP_NOMOVE,
+            ..Default::default()
+        };
+        assert!(!super::is_pure_window_move(&stationary));
+    }
+
+    #[test]
+    fn desktop_return_reveals_a_hidden_underlay_without_waiting_for_geometry() {
+        assert!(super::timer_needs_underlay_reveal(true, false));
+        assert!(!super::timer_needs_underlay_reveal(true, true));
+        assert!(!super::timer_needs_underlay_reveal(false, false));
+
+        let key = isize::MAX - 0x4955;
+        let top = super::HWND(key as *mut _);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            states.insert(
+                key,
+                super::WinWindowState {
+                    prev_wndproc: None,
+                    prev_wndproc_raw: 0,
+                    scale_factor: 1.,
+                    is_fullscreen: false,
+                    restore_maximized: false,
+                    live_resize: false,
+                    aspect_lock: None,
+                    underlay_hwnd: None,
+                    underlay_cover: Arc::new(AtomicBool::new(false)),
+                    underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_generation: Arc::new(AtomicU64::new(0)),
+                    underlay_ready_generation: Arc::new(AtomicU64::new(0)),
+                    underlay_wake: None,
+                    underlay_sync_timer_id: 1,
+                    underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
+                    touch_zoom: None,
+                },
+            );
+        }
+        super::update_host_cloak_state(top, true);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| state.host_was_cloaked && !state.desktop_return_pending)
+        );
+        super::update_host_cloak_state(top, false);
+        assert!(
+            super::WIN_WINDOW_STATES
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|state| !state.host_was_cloaked && state.desktop_return_pending)
+        );
+        super::clear_desktop_return_pending(top);
+        assert!(!super::desktop_return_pending(top));
         super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
     }
 
@@ -2827,9 +3279,14 @@ mod tests {
                     aspect_lock: None,
                     underlay_hwnd: None,
                     underlay_cover: cover.clone(),
+                    underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_generation: Arc::new(AtomicU64::new(0)),
+                    underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
                     touch_zoom: None,
                 },
             );
@@ -2862,9 +3319,14 @@ mod tests {
                     aspect_lock: None,
                     underlay_hwnd: Some(key - 1),
                     underlay_cover: cover.clone(),
+                    underlay_frame_ready: Arc::new(AtomicBool::new(false)),
+                    underlay_generation: Arc::new(AtomicU64::new(0)),
+                    underlay_ready_generation: Arc::new(AtomicU64::new(0)),
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
+                    host_was_cloaked: false,
+                    desktop_return_pending: false,
                     touch_zoom: None,
                 },
             );

@@ -65,6 +65,21 @@ pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
     let _ = window;
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn underlay_handoff_generation(top_hwnd: windows::UnderlayHwnd) -> Option<u64> {
+    windows::underlay_handoff_generation(top_hwnd)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn handoff_frame_ready(top_hwnd: windows::UnderlayHwnd) -> bool {
+    windows::handoff_frame_ready(top_hwnd)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn signal_video_underlay_ready(top_hwnd: windows::UnderlayHwnd, generation: u64) {
+    windows::signal_video_underlay_ready(top_hwnd, generation);
+}
+
 /// Moves a native window to the requested display while preserving its current
 /// presentation. Windows uses this for display-targeted fullscreen controls.
 /// Other platforms keep their existing fullscreen behavior and report that the
