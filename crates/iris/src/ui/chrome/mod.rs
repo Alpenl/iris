@@ -1060,7 +1060,7 @@ impl WindowShell {
             }
             WindowCyclePlan::EnterFullscreen => {
                 platform::sync_window_aspect_lock(window, None);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
         }
     }
@@ -1127,7 +1127,7 @@ impl WindowShell {
         self.chrome.cursor_visible = true;
         let now = Instant::now();
         self.chrome.last_cursor_activity = now;
-        platform::sync_fullscreen_shell(window, fs, self.settings().always_on_top);
+        platform::sync_fullscreen_shell(window, fs, self.always_on_top_target());
         if platform::IS_MACOS {
             self.sync_macos_traffic_lights(window, cx);
         }

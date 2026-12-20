@@ -964,7 +964,7 @@ fn bind_pin(model: &Entity<WindowShell>, m: &WindowShell, button: Button) -> Any
             shell.has_active_modal()
         }
     };
-    let label = if m.settings().always_on_top {
+    let label = if m.always_on_top_target() {
         loc.pick("取消窗口置顶", "Disable Always on Top")
     } else {
         loc.pick("窗口置顶", "Always on Top")
@@ -996,7 +996,7 @@ fn render_pin_light(
     t: ThemeTokens,
 ) -> AnyElement {
     let d = slot.diameter;
-    let pinned = m.settings().always_on_top;
+    let pinned = m.always_on_top_target();
     // Native lights regain their color while the group is hovered.
     let shade = pin_light_shade(
         slot.flat,
@@ -1797,7 +1797,7 @@ fn win_controls(
         maximized,
     };
 
-    let pinned = m.settings().always_on_top;
+    let pinned = m.always_on_top_target();
     // No WindowControlArea: the unmaximized top 4 px remain a native resize edge.
     let pin_btn = bind_pin(
         model,

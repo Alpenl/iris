@@ -808,6 +808,14 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             if delta.scale_changed {
                 last_scale.set(next.scale);
             }
+            if delta.any() || underlay_needs_frame {
+                // The Windows video surface is an independent DComp target.
+                // Cover it before waking the render worker so a logical layout
+                // change cannot become visible before this shell frame is
+                // presented. The cover is removed by the posted native sync
+                // message scheduled below.
+                platform::prepare_video_underlay_frame(window);
+            }
             if let Some(v) = video.borrow_mut().as_mut() {
                 if delta.scale_changed {
                     v.set_scale(scale);
@@ -819,7 +827,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                     // newly accepted finite bounds or the previous finite bounds retained by
                     // `probe_surface_delta`.
                     if let Some(VideoRect([x, y, w, h])) = next.rect {
-                        v.set_frame(x, y, w, h);
+                        v.set_frame_deferred(x, y, w, h);
                     }
                 }
             }

@@ -258,7 +258,7 @@ def_preset_bits! {
     (1, DIR_WIDTH, |a, b| (a.directory_width - b.directory_width).abs() <= 0.5 && a.directory_width_auto == b.directory_width_auto, |d, s| { d.directory_width = s.directory_width; d.directory_width_auto = s.directory_width_auto; }),
     (2, DIR_OPEN, |a, b| a.directory_open == b.directory_open, |d, s| d.directory_open = s.directory_open),
     (3, WIN_SIZE, |a, b| opt_f32_matches(a.window_width, b.window_width, 1.0) && opt_f32_matches(a.window_height, b.window_height, 1.0), |d, s| { d.window_width = s.window_width; d.window_height = s.window_height; }),
-    (4, ON_TOP, |a, b| a.always_on_top == b.always_on_top, |d, s| d.always_on_top = s.always_on_top),
+    (4, ON_TOP, |a, b| a.always_on_top_mode == b.always_on_top_mode, |d, s| d.always_on_top_mode = s.always_on_top_mode),
     (5, FILMSTRIP, |a, b| a.photo_filmstrip == b.photo_filmstrip, |d, s| d.photo_filmstrip = s.photo_filmstrip),
     (6, THEME, |a, b| a.theme_id == b.theme_id, |d, s| d.theme_id.clone_from(&s.theme_id)),
     (7, WINDOW_FRAME, |a, b| a.window_frame == b.window_frame, |d, s| d.window_frame = s.window_frame),
@@ -665,7 +665,8 @@ impl PresetManager {
                 });
                 lp.directory_open = Some(active.directory_open);
                 lp.sidebar_mode = Some(layout_snap.sidebar_mode);
-                lp.always_on_top = Some(active.always_on_top);
+                lp.always_on_top =
+                    Some(active.always_on_top_mode == crate::settings::AlwaysOnTopMode::Always);
                 lp.photo_filmstrip = Some(active.photo_filmstrip);
                 lp.osd_anchor = Some(active.osd_anchor);
                 lp.ui_size = Some(active.ui_size);
@@ -1220,7 +1221,7 @@ mod tests {
         assert_eq!(pb.sub_border_size, Some(6.0));
         assert_eq!(pb.sub_shadow_offset, Some(0.0));
         assert_eq!(pb.sub_back_opacity, Some(100));
-        assert_eq!(pb.sub_pos, Some(100));
+        assert_eq!(pb.sub_pos, Some(150));
 
         // Opt-in window_size records clamped dimensions.
         let with_win = PresetManager::capture_from_current(

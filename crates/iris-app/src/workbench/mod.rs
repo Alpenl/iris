@@ -18,7 +18,9 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
-use iris_core::settings::{DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad};
+use iris_core::settings::{
+    AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad,
+};
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
@@ -520,7 +522,7 @@ impl WorkbenchController {
     /// new window starts windowed and unpinned without mutating the shared baseline.
     pub fn clone_for_secondary_window(&self) -> StartupWorkbench {
         let mut settings = self.settings.clone();
-        settings.always_on_top = false;
+        settings.always_on_top_mode = AlwaysOnTopMode::Never;
         settings.window_fullscreen = false;
         settings.window_maximized = false;
         let mut preset_rt = self.preset_rt.clone();
@@ -545,7 +547,7 @@ impl WorkbenchController {
     pub fn apply_sync_snapshot(&mut self, snap: &WorkbenchSyncSnapshot) -> WorkbenchDomainChanges {
         let mut merged = snap.active_settings.clone();
         merged.directory_open = self.settings.directory_open;
-        merged.always_on_top = self.settings.always_on_top;
+        merged.always_on_top_mode = self.settings.always_on_top_mode;
         merged.window_width = self.settings.window_width;
         merged.window_height = self.settings.window_height;
         merged.window_x = self.settings.window_x;

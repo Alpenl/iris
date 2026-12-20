@@ -22,7 +22,8 @@ use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{
-    EofOutcome, PlaybackActionOutcome, PlaybackEventReport, SessionPort, SubtitleFlushOutcome,
+    EofOutcome, EqChannel, PlaybackActionOutcome, PlaybackEventReport, SessionPort,
+    SubtitleFlushOutcome,
 };
 use crate::workbench::WorkbenchDomainChanges;
 
@@ -153,6 +154,61 @@ impl<S: SessionPort> AppModel<S> {
         self.workbench.settings.audio_eq_preset = preset;
         self.workbench.save_settings();
         let out = self.playback.set_audio_eq_preset(preset);
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    fn persist_video_eq_state(&mut self) {
+        let state = self.playback.session().state();
+        self.workbench.settings.video_eq_brightness = state.eq_brightness;
+        self.workbench.settings.video_eq_contrast = state.eq_contrast;
+        self.workbench.settings.video_eq_saturation = state.eq_saturation;
+        self.workbench.settings.video_eq_gamma = state.eq_gamma;
+        self.workbench.save_settings();
+    }
+
+    /// Applies a video EQ edit and persists the resulting four-channel tuple as
+    /// the global playback default. A failed command leaves the previous setting
+    /// untouched.
+    pub fn set_video_eq(
+        &mut self,
+        channel: EqChannel,
+        value: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let out = self.playback.set_video_eq(channel, value);
+        if out.error.is_none() {
+            self.persist_video_eq_state();
+        }
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn step_video_eq(
+        &mut self,
+        channel: EqChannel,
+        delta: i64,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let out = self.playback.step_video_eq(channel, delta);
+        if out.error.is_none() {
+            self.persist_video_eq_state();
+        }
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn apply_video_eq_profile(
+        &mut self,
+        profile: iris_core::settings::VideoEqProfile,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let out = self.playback.apply_video_eq_profile(profile);
+        if out.error.is_none() {
+            self.persist_video_eq_state();
+        }
+        (out, WorkbenchDomainChanges::changed())
+    }
+
+    pub fn reset_video_eq(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let out = self.playback.reset_video_eq();
+        if out.error.is_none() {
+            self.persist_video_eq_state();
+        }
         (out, WorkbenchDomainChanges::changed())
     }
 

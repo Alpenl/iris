@@ -104,10 +104,17 @@ fn evaluate_preset(preset: &WorkspacePreset, active: &mut Settings) -> Evaluated
             (l.fit_window_to_video, fit_window_to_video, FIT_WINDOW),
             (l.directory_side, directory_side, DIR_SIDE),
             (l.directory_open, directory_open, DIR_OPEN),
-            (l.always_on_top, always_on_top, ON_TOP),
             (l.photo_filmstrip, photo_filmstrip, FILMSTRIP),
             (l.osd_anchor, osd_anchor, OSD_ANCHOR),
             (l.ui_size, ui_size, UI_SIZE),
+        }
+        if let Some(pinned) = l.always_on_top {
+            active.always_on_top_mode = if pinned {
+                crate::settings::AlwaysOnTopMode::Always
+            } else {
+                crate::settings::AlwaysOnTopMode::Never
+            };
+            bits |= mask::ON_TOP;
         }
         if let Some(w) = l
             .directory_width
@@ -280,7 +287,7 @@ impl PresetRuntime {
                 self.revert.applied.directory_open = local_active_settings.directory_open;
             }
             if self.revert.active_mask & mask::ON_TOP != 0 {
-                self.revert.applied.always_on_top = local_active_settings.always_on_top;
+                self.revert.applied.always_on_top_mode = local_active_settings.always_on_top_mode;
             }
             if self.revert.active_mask & mask::WIN_SIZE != 0 {
                 self.revert.applied.window_width = local_active_settings.window_width;

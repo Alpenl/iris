@@ -262,7 +262,7 @@ pub fn validate_preset_spec(preset: &PresetSpec) -> Result<(), &'static str> {
             return Err("invalid preset playback sub_scale");
         }
         if let Some(pos) = pb.sub_pos
-            && !(0..=100).contains(&pos)
+            && !(0..=150).contains(&pos)
         {
             return Err("invalid preset playback sub_pos");
         }

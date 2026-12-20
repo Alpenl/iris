@@ -13,7 +13,8 @@ use gpui::{
 use iris_app::PluginThemeOption;
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    DockStyle, MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize, WindowFrame,
+    AlwaysOnTopMode, DockStyle, MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize,
+    WindowFrame,
 };
 
 use super::super::WindowShell;
@@ -259,6 +260,7 @@ fn window_layout_section(
     frame: WindowFrame,
     dock: DockStyle,
     precision_controls: bool,
+    always_on_top: AlwaysOnTopMode,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
@@ -305,6 +307,19 @@ fn window_layout_section(
                 t,
                 model,
                 |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::always_on_top_label(loc),
+            s_str::always_on_top_hint(loc),
+            segmented(
+                "set-always-on-top-mode",
+                &s_str::always_on_top_options(loc),
+                always_on_top,
+                t,
+                model,
+                |this, val, w, cx| this.set_always_on_top_mode_pref(val, Some(w), cx),
             ),
             t,
         ))
@@ -676,6 +691,7 @@ pub(super) fn settings_appearance(
                     s.window_frame,
                     s.dock_style,
                     s.dock_precision_controls,
+                    s.always_on_top_mode,
                     loc,
                     t,
                 ))

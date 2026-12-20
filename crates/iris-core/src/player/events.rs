@@ -99,6 +99,10 @@ impl Session {
             self.finish_photo_refit(Some(event));
         }
         if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
+            // mpv applies per-file defaults after `loadfile` returns. Restore
+            // the global video EQ only after the corresponding Loaded event so
+            // the new media cannot overwrite it during the handoff.
+            self.restore_video_eq_after_load();
             self.apply_restored_photo_vf_if_needed();
         }
         for track in reattach {
@@ -434,6 +438,7 @@ impl Session {
             let (ops, reattach) = self.machine.promote_opening_to_loaded();
             let _ = self.run_ops(ops);
             if self.machine.state.loaded {
+                self.restore_video_eq_after_load();
                 self.apply_restored_photo_vf_if_needed();
             }
             for track in reattach {
@@ -480,4 +485,57 @@ fn loaded_dimensions_never_mix_partial_or_invalid_properties() {
         (540, 960)
     );
     assert_eq!(loaded_dimensions(|_| None), (0, 0));
+}
+
+#[test]
+fn loaded_event_restores_global_video_eq_after_media_promotion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        1,
+        MediaIdentity {
+            local_path: None,
+            uri: "file:///eq-regression.mp4".into(),
+            title: None,
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        false,
+        OpeningTransport::Local,
+        true,
+    );
+    session.machine.state.eq_brightness = 12;
+    session.machine.state.eq_contrast = -8;
+    session.machine.state.eq_saturation = 25;
+    session.machine.state.eq_gamma = -4;
+
+    session.apply(&SessionEvent::Loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let values = [
+            session.mpv.get_property_f64("brightness").ok(),
+            session.mpv.get_property_f64("contrast").ok(),
+            session.mpv.get_property_f64("saturation").ok(),
+            session.mpv.get_property_f64("gamma").ok(),
+        ];
+        if values == [Some(12.), Some(-8.), Some(25.), Some(-4.)] {
+            session.shutdown();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let values = [
+        session.mpv.get_property_f64("brightness").ok(),
+        session.mpv.get_property_f64("contrast").ok(),
+        session.mpv.get_property_f64("saturation").ok(),
+        session.mpv.get_property_f64("gamma").ok(),
+    ];
+    session.shutdown();
+    assert_eq!(values, [Some(12.), Some(-8.), Some(25.), Some(-4.)]);
 }

@@ -752,7 +752,7 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert!(!app.settings().always_on_top);
+    assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());
@@ -1466,7 +1466,7 @@ fn theme_layout_is_only_a_suggestion_with_permission_denial_and_reset_appearance
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert!(!app.settings().always_on_top);
+    assert!(!app.settings().always_on_top_mode.should_pin(false));
     assert_eq!(app.settings().ui_size, UiSize::Standard);
     assert!(app.settings().ui_font.is_empty());
     assert!(app.settings().mono_font.is_empty());

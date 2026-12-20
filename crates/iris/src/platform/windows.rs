@@ -802,8 +802,21 @@ fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
     !was_needed
 }
 
+/// Begin a shell/video handoff without invalidating the host. This is used when
+/// GPUI changes only the logical video rectangle while the native host HWND
+/// keeps the same client geometry. The worker must stay behind the old shell
+/// frame until the next presented frame exposes the new rectangle.
+fn begin_underlay_frame(top_hwnd: HWND) -> bool {
+    if registered_underlay_hwnd(top_hwnd.0 as isize).is_none() {
+        return false;
+    }
+    let first = mark_underlay_sync_needed(top_hwnd);
+    set_underlay_cover(top_hwnd, true);
+    first
+}
+
 fn request_underlay_frame(top_hwnd: HWND) {
-    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
+    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && begin_underlay_frame(top_hwnd) {
         // Keep the popup and its opaque black DComp backdrop alive while the
         // host is between native geometry and its next presented shell frame.
         // The render worker detaches only the video visual, so the desktop can
@@ -842,6 +855,15 @@ pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&(top_hwnd.0 as isize))
         .is_some_and(|state| state.underlay_sync_needed)
+}
+
+/// Cover the video target before a GPUI frame changes its logical rectangle.
+/// The matching `sync_video_underlay_after_frame` call clears the cover only
+/// after the shell has been presented.
+pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
+    if let Some(top_hwnd) = hwnd(window) {
+        let _ = begin_underlay_frame(top_hwnd);
+    }
 }
 
 /// Reconcile visibility and virtual-desktop membership without moving the
@@ -2703,6 +2725,45 @@ mod tests {
         super::set_underlay_cover(top, true);
         assert!(cover.load(Ordering::Acquire));
         assert!(rx.try_recv().is_ok());
+        super::set_underlay_cover(top, false);
+        assert!(!cover.load(Ordering::Acquire));
+        super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
+    }
+
+    #[test]
+    fn logical_frame_handoff_covers_registered_underlay_until_present() {
+        let key = isize::MAX - 0x4954;
+        let top = super::HWND(key as *mut _);
+        let cover = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wake, rx) = mpsc::sync_channel(1);
+        {
+            let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
+            states.insert(
+                key,
+                super::WinWindowState {
+                    prev_wndproc: None,
+                    prev_wndproc_raw: 0,
+                    scale_factor: 1.,
+                    is_fullscreen: false,
+                    restore_maximized: false,
+                    live_resize: false,
+                    aspect_lock: None,
+                    underlay_hwnd: Some((key - 1) as isize),
+                    underlay_cover: cover.clone(),
+                    underlay_wake: Some(wake),
+                    underlay_sync_timer_id: 1,
+                    underlay_sync_needed: false,
+                    touch_zoom: None,
+                },
+            );
+        }
+
+        assert!(super::begin_underlay_frame(top));
+        assert!(cover.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_ok());
+        assert!(!super::begin_underlay_frame(top));
+        super::clear_underlay_sync_needed(top);
+        assert!(cover.load(Ordering::Acquire));
         super::set_underlay_cover(top, false);
         assert!(!cover.load(Ordering::Acquire));
         super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);

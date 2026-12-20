@@ -56,18 +56,23 @@ pub(crate) fn video_underlay_needs_frame(window: &gpui::Window) -> bool {
     }
 }
 
-pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: std::sync::mpsc::SyncSender<()>) {
+/// Cover the independent Windows video target until the current GPUI shell frame
+/// has been presented. Other platforms compose the video in the shell itself.
+pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
     #[cfg(target_os = "windows")]
-    windows::register_video_underlay_wake(top_hwnd, wake);
+    windows::prepare_video_underlay_frame(window);
     #[cfg(not(target_os = "windows"))]
-    let _ = (top_hwnd, wake);
+    let _ = window;
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: std::sync::mpsc::SyncSender<()>) {
+    windows::register_video_underlay_wake(top_hwnd, wake);
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn unregister_video_underlay_wake(top_hwnd: isize) {
-    #[cfg(target_os = "windows")]
     windows::unregister_video_underlay_wake(top_hwnd);
-    #[cfg(not(target_os = "windows"))]
-    let _ = top_hwnd;
 }
 
 #[cfg(target_os = "macos")]

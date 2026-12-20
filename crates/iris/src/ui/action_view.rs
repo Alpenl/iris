@@ -543,7 +543,7 @@ impl WindowShell {
             self.record_windowed_display(window, cx);
             platform::sync_window_aspect_lock(window, None);
         }
-        platform::toggle_fullscreen(window, self.settings().always_on_top);
+        platform::toggle_fullscreen(window, self.always_on_top_target());
     }
 
     pub(super) fn cycle_window_size(
@@ -662,7 +662,7 @@ impl WindowShell {
             EscapeStep::ExitFullscreen => {
                 self.catalog_ui.sidebar_kb_active = false;
                 self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
-                platform::toggle_fullscreen(window, self.settings().always_on_top);
+                platform::toggle_fullscreen(window, self.always_on_top_target());
             }
             EscapeStep::Noop => {
                 if self.catalog_ui.source_tab_dropdown_open {

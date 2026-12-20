@@ -1405,7 +1405,7 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
 
     assert_eq!(
         ctrl.set_sub_pos(120).osd.as_deref(),
-        Some("字幕位置 · 100%")
+        Some("字幕位置 · 120%")
     );
     assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
 
@@ -1424,7 +1424,7 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
             "SetAudioDelay(0.10)",
             "SetAudioDelay(10.00)",
             "SetAudioDelay(0.00)",
-            "SetSubPos(100)",
+            "SetSubPos(120)",
             "SetSubPos(85)",
             "SetVolumeBoost(true)",
             "SetAudioPitchCorrection(false)",

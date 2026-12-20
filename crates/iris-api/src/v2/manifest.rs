@@ -1001,6 +1001,8 @@ mod tests {
         preset.playback.as_mut().unwrap().speed = Some(1.0);
         preset.playback.as_mut().unwrap().sub_pos = Some(200);
         assert!(validate_preset_spec(&preset).is_err());
+        preset.playback.as_mut().unwrap().sub_pos = Some(140);
+        assert!(validate_preset_spec(&preset).is_ok());
         preset.playback.as_mut().unwrap().sub_pos = Some(100);
         preset.layout.as_mut().unwrap().theme = Some(PresetThemeSpec::Builtin("unknown".into()));
         assert!(validate_preset_spec(&preset).is_err());

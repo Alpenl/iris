@@ -3,11 +3,11 @@
 
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
-    AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE, DEFAULT_WINDOW_SIZE, DockStyle,
-    FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE,
-    MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor,
-    PhotoDefault, Settings, Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel,
-    WheelAction, WindowFrame,
+    AlwaysOnTopMode, AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
+    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
+    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS,
+    MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings, Side, SideButtonsMode,
+    SidebarRowDensity, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -262,7 +262,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
-    settings.always_on_top = false;
+    settings.always_on_top_mode = AlwaysOnTopMode::Never;
     settings.ui_size = UiSize::Standard;
     settings.ui_font.clear();
     settings.mono_font.clear();
@@ -538,7 +538,7 @@ impl WorkbenchController {
     }
 
     pub fn toggle_always_on_top(&mut self) -> (bool, WorkbenchDomainChanges) {
-        let next = !self.settings.always_on_top;
+        let next = self.settings.always_on_top_mode != AlwaysOnTopMode::Always;
         let changes = self
             .set_always_on_top(next)
             .unwrap_or_else(WorkbenchDomainChanges::empty);
@@ -546,16 +546,40 @@ impl WorkbenchController {
     }
 
     pub fn set_always_on_top(&mut self, pinned: bool) -> Option<WorkbenchDomainChanges> {
-        if self.settings.always_on_top == pinned {
+        let mode = if pinned {
+            AlwaysOnTopMode::Always
+        } else {
+            AlwaysOnTopMode::Never
+        };
+        if self.settings.always_on_top_mode == mode {
             return None;
         }
-        self.settings.always_on_top = pinned;
+        self.settings.always_on_top_mode = mode;
         self.save_settings();
         Some(WorkbenchDomainChanges {
             changed: true,
             always_on_top_changed: Some(pinned),
             ..WorkbenchDomainChanges::empty()
         })
+    }
+
+    pub fn set_always_on_top_mode(&mut self, mode: AlwaysOnTopMode) -> WorkbenchDomainChanges {
+        if self.settings.always_on_top_mode == mode {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.always_on_top_mode = mode;
+        self.save_settings();
+        WorkbenchDomainChanges {
+            changed: true,
+            always_on_top_changed: Some(mode.should_pin(false)),
+            ..WorkbenchDomainChanges::empty()
+        }
+    }
+
+    pub fn always_on_top_for_playback(&self, actively_playing: bool) -> bool {
+        self.settings
+            .always_on_top_mode
+            .should_pin(actively_playing)
     }
 
     pub fn set_osd_anchor(&mut self, anchor: OsdAnchor) -> WorkbenchDomainChanges {

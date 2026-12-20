@@ -1,5 +1,6 @@
 //! Independent D3D11 device, composed on a click-through underlay HWND synced
-//! immediately behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP` window.
+//! after the matching GPUI frame behind its transparent `WS_EX_NOREDIRECTIONBITMAP`
+//! window.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
@@ -388,20 +389,17 @@ impl VideoSurfaceBackend for WinVideoSurface {
     }
 
     fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.set_frame_deferred(x, y, w, h);
+        self.request_redraw();
+    }
+
+    fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         let rect = [x, y, w, h];
         if layout.rect == rect {
-            // The GPUI viewport can keep the same logical rect while the host
-            // client area changes size (for example when a dock opens). The
-            // renderer still needs a wake so it can compare the new physical
-            // client size and resize the swapchain.
-            drop(layout);
-            self.request_redraw();
             return;
         }
         layout.rect = rect;
-        drop(layout);
-        self.request_redraw();
     }
 
     fn set_scale(&mut self, scale: f64) {

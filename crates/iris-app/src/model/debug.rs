@@ -284,7 +284,7 @@ impl<S: SessionPort> AppModel<S> {
         let s = &self.workbench.settings;
         DebugUiSnapshot {
             seek_step: s.seek_step,
-            always_on_top: s.always_on_top,
+            always_on_top: s.always_on_top_mode.should_pin(false),
             photo_filmstrip: s.photo_filmstrip,
             directory_open: s.directory_open,
             sidebar_mode: self.catalog.sidebar_mode(),

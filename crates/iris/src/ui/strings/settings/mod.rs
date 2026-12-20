@@ -403,6 +403,8 @@ l10n! {
         dock_style_label => ("控制栏", "Controls");
         dock_precision_controls_label => ("控制栏精修工具", "Dock Precision Controls");
         dock_precision_controls_hint => ("在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock");
+        always_on_top_label => ("窗口置顶", "Always on Top");
+        always_on_top_hint => ("选择窗口置顶的时机", "Choose when the window stays above other apps");
     }
 }
 
@@ -417,6 +419,25 @@ pub(in crate::ui) const fn dock_style_options(loc: UiLocale) -> [(&'static str, 
     [
         (loc.pick("贴底", "Bottom Bar"), DockStyle::Standard),
         (loc.pick("悬浮胶囊", "Floating"), DockStyle::Floating),
+    ]
+}
+
+pub(in crate::ui) const fn always_on_top_options(
+    loc: UiLocale,
+) -> [(&'static str, iris_core::settings::AlwaysOnTopMode); 3] {
+    [
+        (
+            loc.pick("从不", "Never"),
+            iris_core::settings::AlwaysOnTopMode::Never,
+        ),
+        (
+            loc.pick("始终", "Always"),
+            iris_core::settings::AlwaysOnTopMode::Always,
+        ),
+        (
+            loc.pick("仅播放时", "While Playing"),
+            iris_core::settings::AlwaysOnTopMode::WhilePlaying,
+        ),
     ]
 }
 

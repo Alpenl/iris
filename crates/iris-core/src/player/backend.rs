@@ -260,6 +260,12 @@ impl Session {
         let _ = self.execute(Command::SetDeinterlace(settings.deinterlace));
         let _ = self.execute(Command::SetAudioChannels(settings.audio_channels));
         let _ = self.execute(Command::SetAudioEqPreset(settings.audio_eq_preset));
+        let _ = self.execute(Command::SetVideoEq {
+            brightness: settings.video_eq_brightness,
+            contrast: settings.video_eq_contrast,
+            saturation: settings.video_eq_saturation,
+            gamma: settings.video_eq_gamma,
+        });
         let _ = self.execute(Command::SetVolumeBoost(settings.volume_boost));
         let _ = self.execute(Command::SetAudioPitchCorrection(
             settings.audio_pitch_correction,
@@ -269,6 +275,28 @@ impl Session {
             "set audio-device",
             self.mpv.command_async(&["set", "audio-device", &dev]),
         );
+    }
+
+    /// Re-applies the session's persistent video EQ after `loadfile` resets mpv's
+    /// file-local colour properties. The machine keeps the values across media
+    /// transitions, so this is the single restoration point for local, remote,
+    /// and plugin-scoped loads.
+    pub(super) fn restore_video_eq_after_load(&mut self) {
+        let (brightness, contrast, saturation, gamma) = {
+            let state = &self.machine.state;
+            (
+                state.eq_brightness,
+                state.eq_contrast,
+                state.eq_saturation,
+                state.eq_gamma,
+            )
+        };
+        let _ = self.execute(Command::SetVideoEq {
+            brightness,
+            contrast,
+            saturation,
+            gamma,
+        });
     }
 
     pub(super) fn retire_active_lut(&mut self) {
