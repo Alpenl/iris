@@ -545,6 +545,9 @@ fn fetch_bounded_bytes_once(
 
 fn retryable_manifest_error(err: &anyhow::Error) -> bool {
     let text = err.to_string();
+    if text.contains("byte limit") || text.contains("unsupported content encoding") {
+        return false;
+    }
     if let Some(code) = text
         .strip_prefix("HTTP ")
         .and_then(|s| s.parse::<u16>().ok())
@@ -556,7 +559,8 @@ fn retryable_manifest_error(err: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::fetch_bounded_bytes;
+    use super::{fetch_bounded_bytes, retryable_manifest_error};
+    use anyhow::anyhow;
     use iris_base::net::http_client::HttpCancel;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -602,5 +606,15 @@ mod tests {
         server.join().unwrap();
         assert_eq!(bytes, body);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
+        assert!(!retryable_manifest_error(&anyhow!(
+            "HTTP body exceeds byte limit"
+        )));
+        assert!(!retryable_manifest_error(&anyhow!("HTTP 404")));
+        assert!(retryable_manifest_error(&anyhow!("truncated HTTP body")));
+        assert!(retryable_manifest_error(&anyhow!("HTTP 503")));
     }
 }
