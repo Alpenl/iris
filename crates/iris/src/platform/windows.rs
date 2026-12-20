@@ -856,18 +856,25 @@ fn begin_underlay_frame(top_hwnd: HWND) -> bool {
 }
 
 fn request_underlay_frame(top_hwnd: HWND) {
-    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && begin_underlay_frame(top_hwnd) {
+    if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
         // Keep the popup and its opaque black DComp backdrop alive while the
         // host is between native geometry and its next presented shell frame.
         // The render worker detaches only the video visual, so the desktop can
         // never show through the transparent GPUI host during this handoff.
-        set_underlay_cover(top_hwnd, true);
+        // Move the popup before asking the worker to detach the visual. WM_SIZE
+        // has already committed the host's new client bounds, and moving first
+        // keeps the old presented frame in the correct screen location while
+        // the next GPUI frame is being queued. Reversing these two operations
+        // exposes the opaque backdrop for one compositor tick during maximize
+        // and restore, which is visible as a black window before the video
+        // catches up after playback has started.
         if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
             && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd, false)
         {
             hide_underlay_hwnd(video_hwnd);
             log::warn!("could not position covered video window: {error:#}");
         }
+        set_underlay_cover(top_hwnd, true);
         // Ensure a bounds probe runs even when GPUI reports the same logical
         // viewport size after a native frame change.
         unsafe {
