@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.47] — 2026-12-20
+
+### Updates
+
+- Retry transiently truncated release-asset downloads within a bounded time budget before reporting failure.
+- Discard each incomplete package before retrying and keep integrity verification fail-closed.
+
 ## [v0.0.46] — 2026-12-20
 
 ### Windows playback and media
