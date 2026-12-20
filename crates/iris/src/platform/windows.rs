@@ -27,7 +27,7 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute},
+        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute},
         Gdi::{
             ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromWindow, ScreenToClient,
@@ -1125,6 +1125,11 @@ unsafe extern "system" fn window_subclass_wndproc(
     };
     match msg {
         WM_IRIS_SYNC_VIDEO_UNDERLAY => {
+            // GPUI's present has returned before this posted message is
+            // dispatched, but DWM may still be holding the new shell frame in
+            // its queue. Flush that frame before exposing the matching video
+            // popup so the two composition targets become visible together.
+            let _ = unsafe { DwmFlush() };
             let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
             LRESULT(0)
         }
