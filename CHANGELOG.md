@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.49] — 2026-12-21
+
+### Update transport
+
+- Identify manifest, signature, and GitHub API requests with an Iris updater `User-Agent`.
+- Allow five bounded manifest attempts within a 45-second deadline so transient Windows CDN connection closures do not fall back to an unusable API response.
+
 ## [v0.0.48] — 2026-12-21
 
 ### Windows playback and updates
