@@ -1123,7 +1123,7 @@ fn sync_underlay_proposed_geometry(
         );
         let outer = {
             let mut rect = RECT::default();
-            GetWindowRect(top_hwnd, &mut rect).ok()?;
+            GetWindowRect(top_hwnd, &mut rect).context("reading current host bounds")?;
             rect
         };
         let client = client_screen_rect(top_hwnd)
@@ -1132,22 +1132,22 @@ fn sync_underlay_proposed_geometry(
         let top_inset = client.top - outer.top;
         let right_inset = outer.right - client.right;
         let bottom_inset = outer.bottom - client.bottom;
-        let x = if position.flags & SWP_NOMOVE.0 != 0 {
+        let x = if position.flags.contains(SWP_NOMOVE) {
             outer.left
         } else {
             position.x
         };
-        let y = if position.flags & SWP_NOMOVE.0 != 0 {
+        let y = if position.flags.contains(SWP_NOMOVE) {
             outer.top
         } else {
             position.y
         };
-        let outer_width = if position.flags & SWP_NOSIZE.0 != 0 {
+        let outer_width = if position.flags.contains(SWP_NOSIZE) {
             outer.right - outer.left
         } else {
             position.cx
         };
-        let outer_height = if position.flags & SWP_NOSIZE.0 != 0 {
+        let outer_height = if position.flags.contains(SWP_NOSIZE) {
             outer.bottom - outer.top
         } else {
             position.cy
