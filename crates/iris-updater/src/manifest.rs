@@ -25,6 +25,8 @@ pub const DEFAULT_GITHUB_API_LATEST_URL: &str =
 
 const MANIFEST_MAX_BYTES: usize = 512 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MANIFEST_ATTEMPTS: u32 = 3;
+const MANIFEST_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Canonical build target identifier matching `scripts/release/package.py`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,8 +492,39 @@ fn fetch_bounded_bytes(
     headers: &BTreeMap<String, String>,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
-    let scope = NetworkScope::new(url.clone());
     let deadline = Instant::now() + MANIFEST_TIMEOUT;
+    let mut last_error = None;
+    for attempt in 1..=MANIFEST_ATTEMPTS {
+        if cancel.is_cancelled() {
+            bail!("HTTP request cancelled");
+        }
+        match fetch_bounded_bytes_once(url, headers, cancel, deadline) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
+                if !retryable_manifest_error(&err) || attempt == MANIFEST_ATTEMPTS {
+                    return Err(err);
+                }
+                last_error = Some(err);
+                let backoff_until = Instant::now() + MANIFEST_RETRY_BACKOFF;
+                while Instant::now() < backoff_until {
+                    if cancel.is_cancelled() {
+                        bail!("HTTP request cancelled");
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last_error.expect("manifest retry loop must record a failure"))
+}
+
+fn fetch_bounded_bytes_once(
+    url: &Url,
+    headers: &BTreeMap<String, String>,
+    cancel: &HttpCancel,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let scope = NetworkScope::new(url.clone());
     let mut stream = open_stream(
         Request {
             method: "GET",
@@ -508,4 +541,80 @@ fn fetch_bounded_bytes(
         bail!("HTTP {}", stream.status);
     }
     read_bounded(&mut stream, MANIFEST_MAX_BYTES, false, cancel, deadline)
+}
+
+fn retryable_manifest_error(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    if text.contains("byte limit") || text.contains("unsupported content encoding") {
+        return false;
+    }
+    if let Some(code) = text
+        .strip_prefix("HTTP ")
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        return code == 408 || code == 429 || code >= 500;
+    }
+    !text.contains("cancelled") && !text.contains("deadline exceeded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fetch_bounded_bytes, retryable_manifest_error};
+    use anyhow::anyhow;
+    use iris_base::net::http_client::HttpCancel;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
+    use url::Url;
+
+    #[test]
+    fn retries_truncated_manifest_response_within_the_same_budget() {
+        let body = b"{\"schema\":1}".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let server_body = body.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                if attempt == 0 {
+                    stream
+                        .write_all(&server_body[..server_body.len() / 2])
+                        .unwrap();
+                } else {
+                    stream.write_all(&server_body).unwrap();
+                }
+            }
+        });
+
+        let url = Url::parse(&format!("http://{address}/latest.json")).unwrap();
+        let bytes = fetch_bounded_bytes(&url, &Default::default(), &HttpCancel::default())
+            .expect("a transient truncated manifest must be retried");
+        server.join().unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
+        assert!(!retryable_manifest_error(&anyhow!(
+            "HTTP body exceeds byte limit"
+        )));
+        assert!(!retryable_manifest_error(&anyhow!("HTTP 404")));
+        assert!(retryable_manifest_error(&anyhow!("truncated HTTP body")));
+        assert!(retryable_manifest_error(&anyhow!("HTTP 503")));
+    }
 }
