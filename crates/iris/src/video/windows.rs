@@ -223,14 +223,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         && layout.rect[3] > 0.;
                                     if valid_handoff_layout
                                         && let Some(generation) = handoff_generation
-                                    {
-                                        if crate::platform::underlay_handoff_generation(top_hwnd)
+                                        && crate::platform::underlay_handoff_generation(top_hwnd)
                                             == Some(generation)
-                                        {
-                                            crate::platform::signal_video_underlay_ready(
-                                                top_hwnd, generation,
-                                            );
-                                        }
+                                    {
+                                        crate::platform::signal_video_underlay_ready(
+                                            top_hwnd, generation,
+                                        );
                                     }
                                     retry_frame = false;
                                     logged_frame_error = false;
