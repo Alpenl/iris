@@ -731,6 +731,17 @@ pub fn read_bounded(
         .headers
         .get("content-length")
         .and_then(|v| parse_decimal_u64(v));
+    read_bounded_body(&mut stream.body, declared, max, truncate, cancel, deadline)
+}
+
+fn read_bounded_body(
+    body: &mut impl Read,
+    declared: Option<u64>,
+    max: usize,
+    truncate: bool,
+    cancel: &HttpCancel,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     if !truncate && declared.is_some_and(|n| n > max as u64) {
         bail!("HTTP body exceeds byte limit");
     }
@@ -748,7 +759,20 @@ pub fn read_bounded(
             bail!("HTTP request deadline exceeded");
         }
         let cap = (limit - out.len()).min(buf.len());
-        let n = stream.body.read(&mut buf[..cap])?;
+        let n = match body.read(&mut buf[..cap]) {
+            Ok(n) => n,
+            // Some HTTPS origins close the TLS session without sending a
+            // close_notify after a complete Content-Length response. Once the
+            // declared bytes are already present, that transport quirk is an
+            // EOF marker rather than a truncated body.
+            Err(err)
+                if err.kind() == io::ErrorKind::UnexpectedEof
+                    && declared.is_some_and(|n| out.len() as u64 >= n) =>
+            {
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
         if n == 0 {
             break;
         }
@@ -984,6 +1008,83 @@ mod tests {
             416 => Ok(Vec::new()),
             s => bail!("upstream HTTP status {s}"),
         }
+    }
+
+    #[test]
+    fn bounded_reader_accepts_unnotified_tls_eof_after_declared_body() {
+        struct CompleteThenUnexpectedEof {
+            bytes: &'static [u8],
+            offset: usize,
+        }
+
+        impl Read for CompleteThenUnexpectedEof {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.offset == self.bytes.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "missing close_notify",
+                    ));
+                }
+                let count = out.len().min(self.bytes.len() - self.offset);
+                out[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let mut body = CompleteThenUnexpectedEof {
+            bytes: b"manifest",
+            offset: 0,
+        };
+        let bytes = super::read_bounded_body(
+            &mut body,
+            Some(8),
+            64,
+            false,
+            &HttpCancel::default(),
+            Instant::now() + IO_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"manifest");
+    }
+
+    #[test]
+    fn bounded_reader_still_rejects_unexpected_eof_before_declared_body() {
+        struct TruncatedThenUnexpectedEof {
+            bytes: &'static [u8],
+            offset: usize,
+        }
+
+        impl Read for TruncatedThenUnexpectedEof {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.offset == self.bytes.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated body",
+                    ));
+                }
+                let count = out.len().min(self.bytes.len() - self.offset);
+                out[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let mut body = TruncatedThenUnexpectedEof {
+            bytes: b"short",
+            offset: 0,
+        };
+        let error = super::read_bounded_body(
+            &mut body,
+            Some(8),
+            64,
+            false,
+            &HttpCancel::default(),
+            Instant::now() + IO_TIMEOUT,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unexpected end of file") || error.contains("truncated body"));
     }
 
     fn read_range(reply: &'static [u8], start: u64, len: usize) -> Result<(Vec<u8>, Option<u64>)> {
