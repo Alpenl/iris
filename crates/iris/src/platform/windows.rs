@@ -900,9 +900,17 @@ fn sync_virtual_desktop(top_hwnd: HWND, video_hwnd: HWND) -> Option<bool> {
         };
         if !video_current {
             // The underlay is an implementation detail and must follow its
-            // host. Move it to the host's desktop before making it visible.
+            // host. Move it to the host's desktop, then verify the assignment
+            // before allowing any reveal. The shell can report the move as
+            // successful before the popup has actually switched desktops.
             unsafe {
                 manager.MoveWindowToDesktop(video_hwnd, &desktop_id).ok()?;
+                return Some(
+                    manager
+                        .IsWindowOnCurrentVirtualDesktop(video_hwnd)
+                        .ok()?
+                        .as_bool(),
+                );
             }
         }
         Some(true)
