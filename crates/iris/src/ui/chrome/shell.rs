@@ -151,7 +151,11 @@ impl WindowShell {
 
     pub(in crate::ui) fn visible_dock_kind(&self) -> Option<Kind> {
         self.playback_view().kind().filter(|_| {
-            self.chrome.dock_revealed && !self.gallery_open() && !self.bottom_drawer_open()
+            (self.chrome.dock_revealed
+                || self.settings().timeline_visibility
+                    == iris_core::settings::TimelineVisibility::Always)
+                && !self.gallery_open()
+                && !self.bottom_drawer_open()
         })
     }
 

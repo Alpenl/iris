@@ -12,10 +12,7 @@ use gpui::{
 };
 use iris_app::PluginThemeOption;
 use iris_core::locale::UiLocale;
-use iris_core::settings::{
-    AlwaysOnTopMode, DockStyle, MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize,
-    WindowFrame,
-};
+use iris_core::settings::{MAX_DIRECTORY_WIDTH, MIN_DIRECTORY_WIDTH, Settings, UiSize};
 
 use super::super::WindowShell;
 use super::super::kit::form::{
@@ -257,10 +254,7 @@ fn theme_section(
 
 fn window_layout_section(
     model: &Entity<WindowShell>,
-    frame: WindowFrame,
-    dock: DockStyle,
-    precision_controls: bool,
-    always_on_top: AlwaysOnTopMode,
+    settings: &Settings,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
@@ -290,7 +284,7 @@ fn window_layout_section(
             segmented(
                 "set-window-frame",
                 &s_str::window_frame_options(loc),
-                frame,
+                settings.window_frame,
                 t,
                 model,
                 |this, val, w, cx| this.set_window_frame_pref(val, Some(w), cx),
@@ -303,10 +297,23 @@ fn window_layout_section(
             segmented(
                 "set-dock-style",
                 &s_str::dock_style_options(loc),
-                dock,
+                settings.dock_style,
                 t,
                 model,
                 |this, val, w, cx| this.set_dock_style_pref(val, Some(w), cx),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            s_str::timeline_visibility_label(loc),
+            s_str::timeline_visibility_hint(loc),
+            segmented(
+                "set-timeline-visibility",
+                &s_str::timeline_visibility_options(loc),
+                settings.timeline_visibility,
+                t,
+                model,
+                |this, val, w, cx| this.set_timeline_visibility_pref(val, Some(w), cx),
             ),
             t,
         ))
@@ -316,7 +323,7 @@ fn window_layout_section(
             segmented(
                 "set-always-on-top-mode",
                 &s_str::always_on_top_options(loc),
-                always_on_top,
+                settings.always_on_top_mode,
                 t,
                 model,
                 |this, val, w, cx| this.set_always_on_top_mode_pref(val, Some(w), cx),
@@ -328,7 +335,7 @@ fn window_layout_section(
             s_str::dock_precision_controls_hint(loc),
             toggle(
                 "set-dock-precision-controls",
-                precision_controls,
+                settings.dock_precision_controls,
                 t,
                 None,
                 model_listener(model, |this, next: &bool, w, cx| {
@@ -686,15 +693,7 @@ pub(super) fn settings_appearance(
                     t,
                     cx,
                 ))
-                .child(window_layout_section(
-                    model,
-                    s.window_frame,
-                    s.dock_style,
-                    s.dock_precision_controls,
-                    s.always_on_top_mode,
-                    loc,
-                    t,
-                ))
+                .child(window_layout_section(model, s, loc, t))
                 .child(custom_fonts_section(model, s, window, loc, t, cx))
                 .into_any_element()
         }

@@ -9,7 +9,8 @@ use iris_core::keymap::{ConflictTarget, Keymap, KeymapScheme};
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
     DEFAULT_DIRECTORY_WIDTH, DEFAULT_WINDOW_SIZE, DockStyle, MAX_DIRECTORY_WIDTH,
-    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, UiSize, WindowFrame,
+    MIN_DIRECTORY_WIDTH, OsdAnchor, Settings, Side, SidebarRowDensity, TimelineVisibility, UiSize,
+    WindowFrame,
 };
 
 use super::{
@@ -150,9 +151,20 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert!(!precision_changes.theme_changed);
     assert!(wb.settings().dock_precision_controls);
 
+    let timeline_changes = wb.set_timeline_visibility(TimelineVisibility::Always);
+    assert!(timeline_changes.changed && timeline_changes.layout_changed);
+    assert_eq!(
+        wb.settings().timeline_visibility,
+        TimelineVisibility::Always
+    );
+
     let disk_after_style = Settings::load_from(&settings_file);
     assert_eq!(disk_after_style.dock_style, DockStyle::Floating);
     assert!(disk_after_style.dock_precision_controls);
+    assert_eq!(
+        disk_after_style.timeline_visibility,
+        TimelineVisibility::Always
+    );
     assert_eq!(disk_after_style.theme_id, "nord");
 
     // Mutate all appearance fields, then run `reset_appearance()` and verify exact defaults.
@@ -176,6 +188,7 @@ fn settings_defaults_chrome_style_appearance_reset_and_window_size() {
     assert_eq!(wb.settings().theme_id, "graphite");
     assert_eq!(wb.settings().window_frame, WindowFrame::Standard);
     assert_eq!(wb.settings().dock_style, DockStyle::Standard);
+    assert_eq!(wb.settings().timeline_visibility, TimelineVisibility::Auto);
     assert!(!wb.settings().dock_precision_controls);
     assert_eq!(wb.settings().osd_anchor, OsdAnchor::TopCenter);
     assert!(!wb.settings().always_on_top_mode.should_pin(false));

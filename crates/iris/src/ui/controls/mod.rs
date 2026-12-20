@@ -84,10 +84,15 @@ impl WindowShell {
 
     pub(in crate::ui) fn effective_dock_height(&self, t: ThemeTokens) -> f32 {
         let base = f32::from(t.dock_h);
+        let timeline_visible =
+            self.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
         match self.playback_view().kind() {
-            Some(Kind::Video | Kind::Audio) => base + floating_timeline_height(t.ui_scale),
+            Some(Kind::Video | Kind::Audio) if timeline_visible => {
+                base + floating_timeline_height(t.ui_scale)
+            }
             Some(Kind::Photo) => base,
             None => 0.,
+            _ => base,
         }
     }
 
@@ -143,7 +148,8 @@ pub(in crate::ui) fn render_dock(
     let t = ThemeTokens::of(cx);
     let vis = m.dock_visibility_for_kind(kind, window);
     let pres = m.shell_presentation();
-    let has_timeline = matches!(kind, Kind::Video | Kind::Audio);
+    let has_timeline = matches!(kind, Kind::Video | Kind::Audio)
+        && m.settings().timeline_visibility != iris_core::settings::TimelineVisibility::Never;
     let capsule = pres.floating_dock.capsule;
     let total_h = m.effective_dock_height(t);
     let pad_x = dock_row_pad_x(vis.compact);

@@ -576,6 +576,7 @@ impl WorkbenchController {
         }
         if self.settings.window_frame != merged.window_frame
             || self.settings.dock_style != merged.dock_style
+            || self.settings.timeline_visibility != merged.timeline_visibility
             || self.settings.dock_precision_controls != merged.dock_precision_controls
             || self.settings.fit_window_to_video != merged.fit_window_to_video
             || self.settings.directory_side != merged.directory_side

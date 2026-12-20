@@ -13,7 +13,9 @@ use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::preset::PresetCaptureScope;
-use iris_core::settings::{AlwaysOnTopMode, DockStyle, FitWindowToVideoPreference, WindowFrame};
+use iris_core::settings::{
+    AlwaysOnTopMode, DockStyle, FitWindowToVideoPreference, TimelineVisibility, WindowFrame,
+};
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
@@ -269,6 +271,16 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let wb = self.app.set_dock_style(style);
+        self.apply_workbench_changes(wb, window, cx);
+    }
+
+    pub(in crate::ui) fn set_timeline_visibility_pref(
+        &mut self,
+        visibility: TimelineVisibility,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let wb = self.app.set_timeline_visibility(visibility);
         self.apply_workbench_changes(wb, window, cx);
     }
 

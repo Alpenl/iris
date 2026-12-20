@@ -30,7 +30,8 @@ pub use types::{
     MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
     MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
     OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sub_back_color_hex,
+    TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+    sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +138,8 @@ pub struct Settings {
     pub window_frame: WindowFrame,
     /// Bottom playback dock form (`standard`, `floating`).
     pub dock_style: DockStyle,
+    /// Timeline visibility in the playback dock (`auto`, `always`, `never`).
+    pub timeline_visibility: TimelineVisibility,
     /// Show frame-step (-1f/+1f) and idle A-B loop buttons directly on the playback dock.
     pub dock_precision_controls: bool,
     /// Fit windowed playback frame to the active video's display size and aspect ratio.
@@ -224,6 +227,7 @@ impl Default for Settings {
             theme_id: DEFAULT_THEME_ID.into(),
             window_frame: WindowFrame::Standard,
             dock_style: DockStyle::Standard,
+            timeline_visibility: TimelineVisibility::Auto,
             dock_precision_controls: false,
             fit_window_to_video: FitWindowToVideoPreference::Off,
             osd_anchor: OsdAnchor::TopCenter,
@@ -669,6 +673,7 @@ const FIELDS: &[Field] = &[
     field!(theme_id: text or DEFAULT_THEME_ID),
     field!(window_frame: enum),
     field!(dock_style: enum),
+    field!(timeline_visibility: enum),
     field!(dock_precision_controls: bool),
     field!(fit_window_to_video: enum),
     field!(osd_anchor: enum),
@@ -715,8 +720,8 @@ mod tests {
         MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
         MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
         PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
-        SubLang, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sanitize_sub_font,
-        sub_back_color_hex,
+        SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
+        sanitize_sub_font, sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -741,6 +746,30 @@ mod tests {
             let parsed = Settings::parse_conf_text(&text).unwrap();
             assert_eq!(parsed.always_on_top_mode, mode);
         }
+    }
+
+    #[test]
+    fn timeline_visibility_roundtrips_and_rejects_unknown_values() {
+        let dir = crate::test_util::TestDir::new("timeline-visibility");
+        let path = dir.join("settings.conf");
+        for visibility in [
+            TimelineVisibility::Auto,
+            TimelineVisibility::Always,
+            TimelineVisibility::Never,
+        ] {
+            let settings = Settings {
+                timeline_visibility: visibility,
+                ..Settings::default()
+            };
+            settings.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).timeline_visibility, visibility);
+        }
+        assert_eq!(
+            Settings::parse_conf_text("timeline_visibility = unsupported\n")
+                .unwrap()
+                .timeline_visibility,
+            TimelineVisibility::Auto
+        );
     }
 
     #[test]
@@ -826,6 +855,7 @@ mod tests {
             theme_id: "oled".into(),
             window_frame: WindowFrame::Frameless,
             dock_style: DockStyle::Floating,
+            timeline_visibility: TimelineVisibility::Always,
             dock_precision_controls: true,
             fit_window_to_video: FitWindowToVideoPreference::On,
             osd_anchor: OsdAnchor::BottomCenter,
@@ -979,7 +1009,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
-             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
+             disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
         );

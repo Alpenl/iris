@@ -1244,7 +1244,9 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let needs_timer = self.chrome.dock_revealed
+        let dock_pinned =
+            self.settings().timeline_visibility == iris_core::settings::TimelineVisibility::Always;
+        let needs_timer = (self.chrome.dock_revealed && !dock_pinned)
             || (self.is_fullscreen() && self.chrome.cursor_visible)
             || self.titlebar_hover_poll_active();
         if needs_timer && !self.chrome.hide_armed {

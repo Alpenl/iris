@@ -486,6 +486,25 @@ fn disable_window_composition_accent(hwnd: HWND) {
     }
 }
 
+/// Applies the Windows 11 rounded-corner policy to the independent video
+/// underlay. The underlay is a separate top-level DComp target, so leaving its
+/// client rectangle square exposes the opaque backdrop through the host's
+/// rounded corners. DWM owns the actual radius and keeps it aligned with the
+/// host across DPI and theme changes.
+fn round_video_underlay_corners(hwnd: HWND) {
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// Syncs Win32 `DWMWA_USE_IMMERSIVE_DARK_MODE` to the active Iris theme polarity.
 ///
 /// Retained on Windows because `gpui_platform_windows` 0.3.0 leaves
@@ -1591,6 +1610,7 @@ impl WinVideoUnderlay {
                 None,
             )?
         };
+        round_video_underlay_corners(video_hwnd);
         // Install the host subclass only after all class and popup creation steps
         // succeed. If subclassing fails, release the popup immediately instead of
         // leaving a hidden HWND behind with no owning surface.

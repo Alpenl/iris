@@ -951,6 +951,14 @@ fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
     std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
     std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
     std::fs::write(fixture.staged.payload_path.join("new.dll"), "new dll").unwrap();
+    // A successful handoff retires every older update payload and partial
+    // download while retaining the shared swap audit log.
+    let updates_root = fixture.staged.staging_dir.parent().unwrap();
+    std::fs::create_dir_all(updates_root.join("v0.9/extracted/Iris")).unwrap();
+    std::fs::write(updates_root.join("v0.9/extracted/Iris/iris.exe"), "stale").unwrap();
+    std::fs::write(updates_root.join("old-package.zip.part"), "stale").unwrap();
+    std::fs::write(updates_root.join(".old-package.zip.part"), "stale").unwrap();
+    std::fs::write(updates_root.join("swap.log"), "keep audit").unwrap();
     let output = fixture.run("portable", 999_999_999);
     assert_eq!(
         output.status.code(),
@@ -965,6 +973,13 @@ fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
     assert!(!fixture.app.join("old.dll").exists());
     assert!(fixture.app.join("new.dll").is_file());
     assert!(!fixture.staged.staging_dir.exists());
+    assert!(!updates_root.join("v0.9").exists());
+    assert!(!updates_root.join("old-package.zip.part").exists());
+    assert!(!updates_root.join(".old-package.zip.part").exists());
+    assert_eq!(
+        std::fs::read_to_string(updates_root.join("swap.log")).unwrap(),
+        "keep audit"
+    );
     fixture.assert_restarted(true);
 }
 

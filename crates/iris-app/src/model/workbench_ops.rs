@@ -580,6 +580,14 @@ impl<S> AppModel<S> {
         self.workbench.set_dock_style(style)
     }
 
+    /// Updates persisted `settings.timeline_visibility`.
+    pub fn set_timeline_visibility(
+        &mut self,
+        visibility: iris_core::settings::TimelineVisibility,
+    ) -> WorkbenchDomainChanges {
+        self.workbench.set_timeline_visibility(visibility)
+    }
+
     /// Updates persisted `settings.dock_precision_controls`.
     pub fn set_dock_precision_controls(&mut self, enabled: bool) -> WorkbenchDomainChanges {
         self.workbench.set_dock_precision_controls(enabled)

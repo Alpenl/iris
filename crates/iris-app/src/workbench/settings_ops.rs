@@ -259,6 +259,7 @@ pub fn apply_appearance_reset_defaults(settings: &mut Settings) {
     settings.theme_id = "graphite".into();
     settings.window_frame = WindowFrame::Standard;
     settings.dock_style = DockStyle::Standard;
+    settings.timeline_visibility = iris_core::settings::TimelineVisibility::Auto;
     settings.dock_precision_controls = false;
     settings.fit_window_to_video = FitWindowToVideoPreference::Off;
     settings.osd_anchor = OsdAnchor::TopCenter;
@@ -293,6 +294,19 @@ impl WorkbenchController {
             return WorkbenchDomainChanges::empty();
         }
         self.settings.dock_style = style;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
+    }
+
+    /// Updates persisted `settings.timeline_visibility`.
+    pub fn set_timeline_visibility(
+        &mut self,
+        visibility: iris_core::settings::TimelineVisibility,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.timeline_visibility == visibility {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.timeline_visibility = visibility;
         self.save_settings();
         WorkbenchDomainChanges::layout()
     }

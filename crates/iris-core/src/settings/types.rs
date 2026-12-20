@@ -121,6 +121,18 @@ pub enum DockStyle {
     Floating,
 }
 
+/// Controls whether the playback timeline is shown with the transport dock.
+/// `Auto` follows the pointer hover policy, while `Always` and `Never` pin the
+/// timeline visibility for users who need a persistent or distraction-free bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineVisibility {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 /// User preference for resizing and aspect-locking the windowed frame to the active video.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -666,6 +678,14 @@ impl ConfEnum for DockStyle {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("standard", DockStyle::Standard),
         ("floating", DockStyle::Floating),
+    ];
+}
+
+impl ConfEnum for TimelineVisibility {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("auto", TimelineVisibility::Auto),
+        ("always", TimelineVisibility::Always),
+        ("never", TimelineVisibility::Never),
     ];
 }
 
