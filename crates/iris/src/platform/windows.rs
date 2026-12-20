@@ -2432,7 +2432,13 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
             } else {
                 SW_MAXIMIZE
             };
-            let _ = ShowWindowAsync(hwnd, cmd);
+            // This HWND is owned by the current GPUI thread.  The asynchronous
+            // variant lets the host commit its new outer rectangle while the
+            // independent video underlay is still at the old client bounds,
+            // producing the first-frame split seen on maximize and restore.
+            // Apply the state transition synchronously so WM_WINDOWPOSCHANGING
+            // can pre-position the underlay before DWM exposes the new host.
+            let _ = ShowWindow(hwnd, cmd);
         }
     }
 }
@@ -2674,7 +2680,7 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
         set_always_on_top(window, always_on_top);
         if restore_maximized {
             unsafe {
-                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
         }
     }
