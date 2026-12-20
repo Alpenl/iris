@@ -510,11 +510,19 @@ fn round_video_underlay_corners(hwnd: HWND) {
 /// Retained on Windows because `gpui_platform_windows` 0.3.0 leaves
 /// `Platform::set_window_appearance` as a no-op and re-applies system dark mode in
 /// `ImmersiveColorSet` (`events.rs`).
-pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, _cx: &gpui::App) {
+pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpui::App) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     let Some(hwnd) = hwnd(window) else { return };
     let enabled: i32 = i32::from(dark);
+    // GPUI owns a borderless client surface, but DWM still paints a one-pixel
+    // window border on Windows 11. Match it to the resolved surface color so
+    // rounded corners remain a clean curve instead of a black outline.
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    let bg = crate::theme::ThemeTokens::of(cx).window_bg;
+    let border_color = ((bg.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
+        | ((bg.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
+        | (bg.r.clamp(0.0, 1.0) * 255.0).round() as u32;
     let size = std::mem::size_of::<i32>() as u32;
     unsafe {
         let hr = DwmSetWindowAttribute(
@@ -531,6 +539,12 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, _cx: &gp
                 size,
             );
         }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
         let _ = SetWindowPos(
             hwnd,
             None,
