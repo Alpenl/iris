@@ -2642,7 +2642,7 @@ pub(crate) mod pipe {
 mod tests {
     use super::{decode_thumbnail_wic, smtc_playback_rate, timeline_ticks};
     use std::path::Path;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
 
     #[test]
