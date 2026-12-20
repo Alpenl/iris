@@ -68,7 +68,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
                 "path is not a regular file",
             ));
         }
-        return Ok(file);
+        Ok(file)
     }
     #[cfg(not(windows))]
     {
@@ -133,7 +133,7 @@ pub(crate) fn create_truncated_regular_file(path: &Path) -> io::Result<std::fs::
                 "path is a reparse point",
             ));
         }
-        return Ok(file);
+        Ok(file)
     }
     #[cfg(not(windows))]
     {
