@@ -5,13 +5,13 @@ mod photo;
 pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
-use std::cell::LazyCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -56,7 +56,7 @@ use windows::Win32::{
         Input::Touch::{
             CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
         },
-        Shell::{ITaskbarList2, TaskbarList},
+        Shell::{ITaskbarList2, IVirtualDesktopManager, TaskbarList, VirtualDesktopManager},
         WindowsAndMessaging::*,
     },
 };
@@ -588,11 +588,25 @@ struct WinWindowState {
     live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
+    underlay_sync_timer_id: usize,
     touch_zoom: Option<super::TouchZoom>,
 }
 
 static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Virtual Desktop switches can cloak a top-level HWND without delivering a
+// geometry message to the subclass. Poll the DWM cloak bit from the UI thread
+// so the separate video HWND cannot remain as a stale, click-through overlay.
+const UNDERLAY_SYNC_INTERVAL_MS: u32 = 100;
+static NEXT_UNDERLAY_SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0x4952_0000);
+
+// `IVirtualDesktopManager` is apartment-bound, so keep one instance per UI
+// thread. `OnceCell` intentionally retries after a failed COM activation in
+// case the host has not initialized its apartment yet on the first sync.
+thread_local! {
+    static VIRTUAL_DESKTOP_MANAGER: OnceCell<IVirtualDesktopManager> = const { OnceCell::new() };
+}
 
 fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
     WIN_WINDOW_STATES
@@ -657,6 +671,47 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     .is_ok_and(|()| cloaked != 0)
 }
 
+/// Keep the independent video HWND on the same Windows virtual desktop as its
+/// GPUI host. Windows can cloak the host without sending a geometry or show
+/// message, and an unowned popup otherwise remains a stale click-through
+/// surface on the newly selected desktop.
+fn sync_virtual_desktop(top_hwnd: HWND, video_hwnd: HWND) -> Option<bool> {
+    VIRTUAL_DESKTOP_MANAGER.with(|cell| {
+        if cell.get().is_none()
+            && let Ok(manager) =
+                unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
+        {
+            let _ = cell.set(manager);
+        }
+        let manager = cell.get()?;
+        let top_current = unsafe {
+            manager
+                .IsWindowOnCurrentVirtualDesktop(top_hwnd)
+                .ok()?
+                .as_bool()
+        };
+        if !top_current {
+            return Some(false);
+        }
+
+        let desktop_id = unsafe { manager.GetWindowDesktopId(top_hwnd).ok()? };
+        let video_current = unsafe {
+            manager
+                .IsWindowOnCurrentVirtualDesktop(video_hwnd)
+                .ok()?
+                .as_bool()
+        };
+        if !video_current {
+            // The underlay is an implementation detail and must follow its
+            // host. Move it to the host's desktop before making it visible.
+            unsafe {
+                manager.MoveWindowToDesktop(video_hwnd, &desktop_id).ok()?;
+            }
+        }
+        Some(true)
+    })
+}
+
 fn hide_underlay_hwnd(video_hwnd: HWND) {
     // SAFETY: Runs on the UI thread that owns `video_hwnd`.
     unsafe {
@@ -685,6 +740,7 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
         if IsIconic(top_hwnd).as_bool()
             || !IsWindowVisible(top_hwnd).as_bool()
             || is_window_cloaked(top_hwnd)
+            || sync_virtual_desktop(top_hwnd, video_hwnd) == Some(false)
         {
             hide_underlay_hwnd(video_hwnd);
             return Ok(());
@@ -963,6 +1019,11 @@ unsafe extern "system" fn window_subclass_wndproc(
             {
                 state.live_resize = false;
             }
+            // The final WM_WINDOWPOSCHANGED can be delivered before the shell
+            // finishes its resize transaction. Re-read the client rectangle
+            // after the gesture so the independent video HWND ends on exactly
+            // the same bounds as the host window.
+            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
             res
         }
         WM_WINDOWPOSCHANGED
@@ -972,6 +1033,18 @@ unsafe extern "system" fn window_subclass_wndproc(
         | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            res
+        }
+        WM_TIMER => {
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let timer_id = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .map(|state| state.underlay_sync_timer_id);
+            if timer_id.is_some_and(|id| wparam.0 == id) {
+                let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            }
             res
         }
         WM_SHOWWINDOW => {
@@ -1027,6 +1100,13 @@ unsafe extern "system" fn window_subclass_wndproc(
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&key);
                 if let Some(st) = removed {
+                    // `WM_NCDESTROY` is also a valid teardown path when GPUI
+                    // destroys the host before the video surface drops. Do
+                    // not leave a per-window timer associated with a HWND
+                    // whose subclass is about to be restored.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), st.underlay_sync_timer_id);
+                    }
                     if let Some(raw) = st.underlay_hwnd {
                         hide_underlay_hwnd(HWND(raw as *mut _));
                     }
@@ -1072,6 +1152,7 @@ fn install_window_subclass(
         );
     }
     let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
+    let underlay_sync_timer_id = NEXT_UNDERLAY_SYNC_TIMER_ID.fetch_add(1, Ordering::Relaxed);
     WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1086,9 +1167,31 @@ fn install_window_subclass(
                 live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
+                underlay_sync_timer_id,
                 touch_zoom: None,
             },
         );
+    // A virtual-desktop switch may update DWMWA_CLOAKED without sending a
+    // geometry notification. Keep the polling timer on the GPUI UI thread so
+    // SetWindowPos/ShowWindow never run concurrently with the host window proc.
+    if unsafe {
+        SetTimer(
+            Some(top_hwnd),
+            underlay_sync_timer_id,
+            UNDERLAY_SYNC_INTERVAL_MS,
+            None,
+        )
+    } == 0
+    {
+        WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        unsafe {
+            let _ = SetWindowLongPtrW(top_hwnd, GWLP_WNDPROC, prev_raw);
+        }
+        anyhow::bail!("installing video underlay sync timer failed");
+    }
     if !is_fullscreen && unsafe { IsZoomed(top_hwnd).as_bool() } {
         fit_maximized_to_work_area(top_hwnd);
     }
@@ -1104,6 +1207,11 @@ fn uninstall_window_subclass(top_hwnd: HWND) {
     else {
         return;
     };
+    // The timer is per-HWND and is removed before restoring the previous
+    // window procedure. This also covers failed surface attachment paths.
+    unsafe {
+        let _ = KillTimer(Some(top_hwnd), state.underlay_sync_timer_id);
+    }
     // SAFETY: The subclass was installed on this HWND by `install_window_subclass`.
     // Restore it only while the HWND still points at our procedure. The guard also
     // makes this safe when teardown follows `WM_NCDESTROY`, which already removed it.
@@ -1168,6 +1276,7 @@ pub(crate) struct WinVideoUnderlay {
     top_hwnd: HWND,
     video_hwnd: HWND,
     previous_transitions_disabled: Option<bool>,
+    previous_video_transitions_disabled: Option<bool>,
 }
 
 impl WinVideoUnderlay {
@@ -1224,10 +1333,15 @@ impl WinVideoUnderlay {
         // Set the transition policy only after every operation above that can fail, so a
         // failed surface creation never leaves the host window with animation disabled.
         let previous_transitions_disabled = disable_window_transitions(top_hwnd);
+        // The video is a separate top-level DWM target. Give it the same
+        // transition policy as the host so a shell minimize/maximize cannot
+        // animate one target while the other jumps to its final bounds.
+        let previous_video_transitions_disabled = disable_window_transitions(video_hwnd);
         let underlay = Self {
             top_hwnd,
             video_hwnd,
             previous_transitions_disabled,
+            previous_video_transitions_disabled,
         };
         {
             let mut guard = WIN_WINDOW_STATES
@@ -1273,6 +1387,9 @@ impl Drop for WinVideoUnderlay {
         // its render worker and drops `IDCompositionTarget`.
         unsafe {
             if IsWindow(Some(self.video_hwnd)).as_bool() {
+                if let Some(previous) = self.previous_video_transitions_disabled {
+                    let _ = write_window_transitions_disabled(self.video_hwnd, previous);
+                }
                 let _ = DestroyWindow(self.video_hwnd);
             }
         }
