@@ -67,6 +67,11 @@ use super::{
     win32_messagebox_result_to_choice,
 };
 
+// `Window::on_next_frame` runs before GPUI draws the frame. Queueing a private
+// native message lets the frame request return through `Window::present` before
+// the independent video HWND is moved to its new bounds.
+const WM_IRIS_SYNC_VIDEO_UNDERLAY: u32 = WM_APP + 0x4952;
+
 fn hwnd(window: &gpui::Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
@@ -915,7 +920,19 @@ fn sync_registered_underlay_visibility(top_hwnd: HWND) {
 /// shell frame. This is the normal visible-path geometry synchronisation.
 pub(crate) fn sync_video_underlay_after_frame(window: &gpui::Window) {
     if let Some(top_hwnd) = hwnd(window) {
-        sync_registered_underlay(top_hwnd);
+        // Do not call SetWindowPos from the GPUI frame callback. That callback
+        // is invoked before the shell's draw/present pair, so moving the
+        // underlay there recreates the one-frame border/video mismatch this
+        // path is intended to prevent. PostMessage is delivered after the
+        // request-frame callback returns, which is after GPUI presents.
+        unsafe {
+            let _ = PostMessageW(
+                Some(top_hwnd),
+                WM_IRIS_SYNC_VIDEO_UNDERLAY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -1107,6 +1124,10 @@ unsafe extern "system" fn window_subclass_wndproc(
         guard.get(&key).and_then(|s| s.prev_wndproc)
     };
     match msg {
+        WM_IRIS_SYNC_VIDEO_UNDERLAY => {
+            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            LRESULT(0)
+        }
         WM_GESTURE
             if catch_unwind(AssertUnwindSafe(|| handle_touch_zoom(hwnd, lparam)))
                 .unwrap_or(false) =>
