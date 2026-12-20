@@ -593,9 +593,9 @@ struct WinWindowState {
     live_resize: bool,
     aspect_lock: Option<super::WindowAspectLock>,
     underlay_hwnd: Option<isize>,
-    // Shared with the render worker. False detaches only its video visual and
+    // Shared with the render worker. True detaches only its video visual and
     // leaves the popup's opaque DComp backdrop in place during handoff.
-    underlay_video_visible: Arc<AtomicBool>,
+    underlay_cover: Arc<AtomicBool>,
     underlay_wake: Option<SyncSender<()>>,
     underlay_sync_timer_id: usize,
     underlay_sync_needed: bool,
@@ -627,8 +627,8 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
         .map(|raw| HWND(raw as *mut _))
 }
 
-fn set_underlay_video_visible(top_hwnd: HWND, visible: bool) {
-    let (visibility, wake) = {
+fn set_underlay_cover(top_hwnd: HWND, covered: bool) {
+    let (cover, wake) = {
         let guard = WIN_WINDOW_STATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -636,26 +636,26 @@ fn set_underlay_video_visible(top_hwnd: HWND, visible: bool) {
             .get(&(top_hwnd.0 as isize))
             .map(|state| {
                 (
-                    Some(state.underlay_video_visible.clone()),
+                    Some(state.underlay_cover.clone()),
                     state.underlay_wake.clone(),
                 )
             })
             .unwrap_or((None, None))
     };
-    if let Some(visibility) = visibility {
-        visibility.store(visible, Ordering::Release);
+    if let Some(cover) = cover {
+        cover.store(covered, Ordering::Release);
     }
     if let Some(wake) = wake {
         let _ = wake.try_send(());
     }
 }
 
-pub(crate) fn underlay_video_visible(top_hwnd: isize) -> Option<Arc<AtomicBool>> {
+pub(crate) fn underlay_cover(top_hwnd: isize) -> Option<Arc<AtomicBool>> {
     WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&top_hwnd)
-        .map(|state| state.underlay_video_visible.clone())
+        .map(|state| state.underlay_cover.clone())
 }
 
 pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: SyncSender<()>) {
@@ -808,7 +808,7 @@ fn request_underlay_frame(top_hwnd: HWND) {
         // host is between native geometry and its next presented shell frame.
         // The render worker detaches only the video visual, so the desktop can
         // never show through the transparent GPUI host during this handoff.
-        set_underlay_video_visible(top_hwnd, false);
+        set_underlay_cover(top_hwnd, true);
         if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize)
             && let Err(error) = sync_underlay_cover_geometry(top_hwnd, video_hwnd)
         {
@@ -862,12 +862,12 @@ fn sync_underlay_visibility(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<
             || sync_virtual_desktop(top_hwnd, video_hwnd) == Some(false)
         {
             hide_underlay_hwnd(video_hwnd);
-            set_underlay_video_visible(top_hwnd, false);
+            set_underlay_cover(top_hwnd, true);
             clear_underlay_sync_needed(top_hwnd);
             return Ok(false);
         }
         if !IsWindowVisible(video_hwnd).as_bool() && mark_underlay_sync_needed(top_hwnd) {
-            set_underlay_video_visible(top_hwnd, false);
+            set_underlay_cover(top_hwnd, true);
             // A desktop return can leave both HWNDs otherwise unchanged, so
             // GPUI would not naturally schedule a bounds probe. Invalidate the
             // host to obtain one frame, then show the underlay from the
@@ -883,7 +883,7 @@ fn sync_video_underlay(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<()> {
         return Ok(());
     }
     sync_underlay_cover_geometry(top_hwnd, video_hwnd)?;
-    set_underlay_video_visible(top_hwnd, true);
+    set_underlay_cover(top_hwnd, false);
     clear_underlay_sync_needed(top_hwnd);
     Ok(())
 }
@@ -1298,7 +1298,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
-                    set_underlay_video_visible(hwnd, false);
+                    set_underlay_cover(hwnd, true);
                     clear_underlay_sync_needed(hwnd);
                 } else {
                     sync_registered_underlay_visibility(hwnd);
@@ -1314,7 +1314,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }
-                    set_underlay_video_visible(hwnd, false);
+                    set_underlay_cover(hwnd, true);
                     clear_underlay_sync_needed(hwnd);
                 } else {
                     sync_registered_underlay_visibility(hwnd);
@@ -1417,7 +1417,7 @@ fn install_window_subclass(
                 live_resize: false,
                 aspect_lock: None,
                 underlay_hwnd: None,
-                underlay_video_visible: Arc::new(AtomicBool::new(true)),
+                underlay_cover: Arc::new(AtomicBool::new(false)),
                 underlay_wake: None,
                 underlay_sync_timer_id,
                 underlay_sync_needed: false,
@@ -1528,7 +1528,7 @@ fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
 pub(crate) struct WinVideoUnderlay {
     top_hwnd: HWND,
     video_hwnd: HWND,
-    video_visible: Arc<AtomicBool>,
+    underlay_cover: Arc<AtomicBool>,
     previous_transitions_disabled: Option<bool>,
     previous_video_transitions_disabled: Option<bool>,
 }
@@ -1594,8 +1594,8 @@ impl WinVideoUnderlay {
         let underlay = Self {
             top_hwnd,
             video_hwnd,
-            video_visible: underlay_video_visible(top_hwnd.0 as isize)
-                .ok_or_else(|| anyhow::anyhow!("video host visibility state missing"))?,
+            underlay_cover: underlay_cover(top_hwnd.0 as isize)
+                .ok_or_else(|| anyhow::anyhow!("video host cover state missing"))?,
             previous_transitions_disabled,
             previous_video_transitions_disabled,
         };
@@ -1624,8 +1624,8 @@ impl WinVideoUnderlay {
         self.video_hwnd.0 as isize
     }
 
-    pub(crate) fn video_visible(&self) -> Arc<AtomicBool> {
-        self.video_visible.clone()
+    pub(crate) fn underlay_cover(&self) -> Arc<AtomicBool> {
+        self.underlay_cover.clone()
     }
 }
 
@@ -2650,7 +2650,7 @@ mod tests {
                             live_resize: false,
                             aspect_lock: None,
                             underlay_hwnd: None,
-                            underlay_video_visible: Arc::new(AtomicBool::new(true)),
+                            underlay_cover: Arc::new(AtomicBool::new(false)),
                             underlay_wake: None,
                             underlay_sync_timer_id: 1,
                             underlay_sync_needed: false,
@@ -2677,7 +2677,7 @@ mod tests {
     fn underlay_cover_keeps_the_popup_backdrop_and_wakes_the_renderer() {
         let key = isize::MAX - 0x4953;
         let top = super::HWND(key as *mut _);
-        let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cover = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (wake, rx) = mpsc::sync_channel(1);
         {
             let mut states = super::WIN_WINDOW_STATES.lock().unwrap();
@@ -2692,7 +2692,7 @@ mod tests {
                     live_resize: false,
                     aspect_lock: None,
                     underlay_hwnd: None,
-                    underlay_video_visible: visible.clone(),
+                    underlay_cover: cover.clone(),
                     underlay_wake: Some(wake),
                     underlay_sync_timer_id: 1,
                     underlay_sync_needed: false,
@@ -2700,11 +2700,11 @@ mod tests {
                 },
             );
         }
-        super::set_underlay_video_visible(top, false);
-        assert!(!visible.load(Ordering::Acquire));
+        super::set_underlay_cover(top, true);
+        assert!(cover.load(Ordering::Acquire));
         assert!(rx.try_recv().is_ok());
-        super::set_underlay_video_visible(top, true);
-        assert!(visible.load(Ordering::Acquire));
+        super::set_underlay_cover(top, false);
+        assert!(!cover.load(Ordering::Acquire));
         super::WIN_WINDOW_STATES.lock().unwrap().remove(&key);
     }
 

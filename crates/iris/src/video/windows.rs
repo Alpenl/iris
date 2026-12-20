@@ -112,7 +112,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             stopped: false,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
-        let video_visible = underlay.video_visible();
+        let underlay_cover = underlay.underlay_cover();
         crate::platform::register_video_underlay_wake(top_hwnd_raw, wake.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
@@ -130,7 +130,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     Renderer::new(
                         top_hwnd,
                         video_hwnd,
-                        video_visible.clone(),
+                        underlay_cover.clone(),
                         render_mpv.clone(),
                         callback_wake.clone(),
                     )
@@ -243,7 +243,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     let Some(rebuilt) = rebuild_renderer(
                                         top_hwnd,
                                         video_hwnd,
-                                        video_visible.clone(),
+                                        underlay_cover.clone(),
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -542,7 +542,7 @@ fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
 fn rebuild_renderer(
     top_hwnd: HWND,
     video_hwnd: HWND,
-    video_visible: Arc<AtomicBool>,
+    underlay_cover: Arc<AtomicBool>,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -577,7 +577,7 @@ fn rebuild_renderer(
             Renderer::new(
                 top_hwnd,
                 video_hwnd,
-                video_visible.clone(),
+                underlay_cover.clone(),
                 mpv.clone(),
                 wake.clone(),
             )
@@ -625,7 +625,7 @@ struct Renderer {
     // Keeping both objects is intentional: this is not GPUI's device/context.
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
-    video_visible: Arc<AtomicBool>,
+    underlay_cover: Arc<AtomicBool>,
     layout: Option<Layout>,
     photos: Option<photo::Scene>,
     size: (u32, u32),
@@ -637,7 +637,7 @@ impl Renderer {
     unsafe fn new(
         top_hwnd: HWND,
         video_hwnd: HWND,
-        video_visible: Arc<AtomicBool>,
+        underlay_cover: Arc<AtomicBool>,
         mpv: RenderHandle,
         wake: mpsc::SyncSender<()>,
     ) -> Result<Self> {
@@ -732,7 +732,7 @@ impl Renderer {
             visual,
             _device: device,
             _context: context,
-            video_visible,
+            underlay_cover,
             layout: None,
             photos: None,
             size: (1, 1),
@@ -777,7 +777,7 @@ impl Renderer {
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
     ) -> Result<()> {
-        if !self.video_visible.load(Ordering::Acquire) {
+        if self.underlay_cover.load(Ordering::Acquire) {
             if self.visual_attached {
                 unsafe { self.detach_visual()? };
             }
