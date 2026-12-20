@@ -749,6 +749,13 @@ fn mark_underlay_sync_needed(top_hwnd: HWND) -> bool {
 
 fn request_underlay_frame(top_hwnd: HWND) {
     if unsafe { IsWindowVisible(top_hwnd).as_bool() } && mark_underlay_sync_needed(top_hwnd) {
+        // Keep an obsolete video rectangle from being visible while the host
+        // is between native geometry and its next presented shell frame. The
+        // host uses a transparent DComp target, so retaining the old popup
+        // would expose a frame at the wrong position during the transition.
+        if let Some(video_hwnd) = registered_underlay_hwnd(top_hwnd.0 as isize) {
+            hide_underlay_hwnd(video_hwnd);
+        }
         // Ensure a bounds probe runs even when GPUI reports the same logical
         // viewport size after a native frame change.
         unsafe {
