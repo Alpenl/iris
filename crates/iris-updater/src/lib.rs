@@ -70,14 +70,17 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
         }
         return Ok(file);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 /// Creates a new regular file and refuses an existing destination. `create`
@@ -96,14 +99,17 @@ pub(crate) fn create_new_regular_file(path: &Path) -> io::Result<std::fs::File> 
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 /// Opens a regular file for truncating writes without following a final
