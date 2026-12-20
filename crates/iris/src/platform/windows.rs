@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc::SyncSender};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::RenderImage;
+use gpui::{DisplayId, RenderImage};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
@@ -29,8 +29,8 @@ use windows::Win32::{
     Graphics::{
         Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmGetWindowAttribute},
         Gdi::{
-            ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            ClientToScreen, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromWindow, ScreenToClient,
         },
         Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -523,28 +523,35 @@ pub(crate) fn sync_window_appearance(window: &gpui::Window, dark: bool, cx: &gpu
     let border_color = ((bg.b.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
         | ((bg.g.clamp(0.0, 1.0) * 255.0).round() as u32) << 8
         | (bg.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // The video surface is an independent top-level DComp window. Apply the
+    // same DWM attributes to it as the GPUI host, otherwise Windows 11 can
+    // leave a black one-pixel outline visible at the host's rounded corners.
+    let underlay = registered_underlay_hwnd(hwnd.0 as isize);
     let size = std::mem::size_of::<i32>() as u32;
     unsafe {
-        let hr = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const enabled).cast(),
-            size,
-        );
-        if hr < 0 {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+        for target in [Some(hwnd), underlay] {
+            let Some(target) = target else { continue };
+            let hr = DwmSetWindowAttribute(
+                target,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const enabled).cast(),
                 size,
             );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    target,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const enabled).cast(),
+                    size,
+                );
+            }
+            let _ = DwmSetWindowAttribute(
+                target,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_color).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border_color).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -2270,6 +2277,64 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
         }
     }
     window.toggle_fullscreen();
+}
+
+/// Moves a window to a specific Windows display. Iris fullscreen is a borderless
+/// native rectangle rather than a separate OS mode, so moving the HWND is enough
+/// to move an already-fullscreen window and keeps the GPUI fullscreen state intact.
+/// For a windowed presentation, preserve the outer frame size and center it on
+/// the requested display. The caller enters fullscreen after this move.
+pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: DisplayId) -> bool {
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let monitor = HMONITOR(u64::from(display_id) as *mut _);
+    if monitor.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return false;
+        }
+        let fullscreen = window.is_fullscreen();
+        let (x, y, w, h) = if fullscreen {
+            let rect = mi.rcMonitor;
+            (
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            )
+        } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut current = RECT::default();
+            if GetWindowRect(hwnd, &mut current).is_err() {
+                return false;
+            }
+            let w = (current.right - current.left).max(1);
+            let h = (current.bottom - current.top).max(1);
+            let work = mi.rcWork;
+            let x = work.left + ((work.right - work.left - w) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+            (x, y, w, h)
+        };
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+        )
+        .is_ok()
+    }
 }
 
 pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {

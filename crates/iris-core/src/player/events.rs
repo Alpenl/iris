@@ -103,6 +103,7 @@ impl Session {
             // the global video EQ only after the corresponding Loaded event so
             // the new media cannot overwrite it during the handoff.
             self.restore_video_eq_after_load();
+            self.restore_subtitle_options_after_load();
             self.apply_restored_photo_vf_if_needed();
         }
         for track in reattach {
@@ -439,6 +440,7 @@ impl Session {
             let _ = self.run_ops(ops);
             if self.machine.state.loaded {
                 self.restore_video_eq_after_load();
+                self.restore_subtitle_options_after_load();
                 self.apply_restored_photo_vf_if_needed();
             }
             for track in reattach {
@@ -538,4 +540,49 @@ fn loaded_event_restores_global_video_eq_after_media_promotion() {
     ];
     session.shutdown();
     assert_eq!(values, [Some(12.), Some(-8.), Some(25.), Some(-4.)]);
+}
+
+#[test]
+fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+    use crate::player::machine::{MediaIdentity, OpeningTransport};
+
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        1,
+        MediaIdentity {
+            local_path: None,
+            uri: "file:///subtitle-regression.mkv".into(),
+            title: None,
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        false,
+        OpeningTransport::Local,
+        true,
+    );
+    session.set_sub_scale(1.4);
+    session.machine.state.sub_pos = 135;
+    session.apply(&SessionEvent::Loaded);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let scale = session.mpv.get_property_f64("sub-scale").ok();
+        let position = session.mpv.get_property_f64("sub-pos").ok();
+        if scale.is_some_and(|value| (value - 1.4).abs() < 0.001)
+            && position.is_some_and(|value| (value - 135.).abs() < 0.5)
+        {
+            session.shutdown();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let scale = session.mpv.get_property_f64("sub-scale").ok();
+    let position = session.mpv.get_property_f64("sub-pos").ok();
+    session.shutdown();
+    assert!(scale.is_some_and(|value| (value - 1.4).abs() < 0.001));
+    assert!(position.is_some_and(|value| (value - 135.).abs() < 0.5));
 }

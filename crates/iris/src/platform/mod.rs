@@ -65,6 +65,22 @@ pub(crate) fn prepare_video_underlay_frame(window: &gpui::Window) {
     let _ = window;
 }
 
+/// Moves a native window to the requested display while preserving its current
+/// presentation. Windows uses this for display-targeted fullscreen controls.
+/// Other platforms keep their existing fullscreen behavior and report that the
+/// operation is unavailable.
+pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: gpui::DisplayId) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::move_window_to_display(window, display_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, display_id);
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn register_video_underlay_wake(top_hwnd: isize, wake: std::sync::mpsc::SyncSender<()>) {
     windows::register_video_underlay_wake(top_hwnd, wake);
@@ -221,6 +237,7 @@ pub(super) fn valid_window_bounds_request(
 }
 
 pub(crate) const IS_MACOS: bool = cfg!(target_os = "macos");
+pub(crate) const IS_WINDOWS: bool = cfg!(target_os = "windows");
 
 pub(crate) const fn reveal_in_file_manager_label(locale: UiLocale) -> &'static str {
     if IS_MACOS {

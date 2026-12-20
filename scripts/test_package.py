@@ -480,8 +480,12 @@ class CommunityPluginTests(unittest.TestCase):
                 check(payload=raw + b"changed")
             with self.assertRaisesRegex(ValueError, "API differ"):
                 check(api_version="0.0.2")
+            with self.assertRaisesRegex(ValueError, "must declare api_version"):
+                check(api_version=None)
             with self.assertRaisesRegex(ValueError, "newer Iris"):
                 check(min_iris_version="0.0.44")
+            with self.assertRaisesRegex(ValueError, "invalid min_iris_version"):
+                check(min_iris_version="not-semver")
             for mismatch in ({"ok": False}, {"plugin_id": "other"}, {"version": "1.2.4"}):
                 with self.assertRaisesRegex(ValueError, "host rejected"):
                     check(result={**report, **mismatch})

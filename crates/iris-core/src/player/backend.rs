@@ -227,11 +227,24 @@ impl Session {
     }
 
     pub fn set_sub_scale(&mut self, scale: f64) {
+        self.subtitle_scale = if scale.is_finite() {
+            scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)
+        } else {
+            crate::settings::DEFAULT_SUB_SCALE
+        };
         Self::log_mpv_err(
             "set sub-scale",
             self.mpv
-                .set_property_f64_async("sub-scale", scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)),
+                .set_property_f64_async("sub-scale", self.subtitle_scale),
         );
+    }
+
+    /// Re-apply subtitle geometry after a file load. mpv may restore an ASS or
+    /// bitmap subtitle's file-local defaults after `loadfile`, which otherwise
+    /// makes the same UI setting appear ineffective for some containers.
+    pub(super) fn restore_subtitle_options_after_load(&mut self) {
+        self.set_sub_scale(self.subtitle_scale);
+        let _ = self.execute(Command::SetSubPos(self.machine.state.sub_pos));
     }
 
     pub fn set_on_eof_loop(&mut self, on_eof: OnEof) {

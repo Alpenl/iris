@@ -215,6 +215,10 @@ impl SessionPort for FakeSession {
         }
         match &command {
             Command::CycleAbLoop => self.commands.push("CycleAbLoop".into()),
+            Command::SetAbLoop { start, end } => {
+                self.commands
+                    .push(format!("SetAbLoop({start:.3},{end:.3})"));
+            }
             Command::ClearAbLoop => self.commands.push("ClearAbLoop".into()),
             Command::TogglePlayback => {
                 if !self.async_pause {
@@ -1536,7 +1540,7 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
     assert_eq!(ctrl.session().state().volume, 72.0);
     assert!(!ctrl.session().state().muted);
 
-    // 3. A-B loop OSD feedback across Set A, Set B, and Clear in both locales.
+    // 3. A-B loop OSD feedback across Set A, Set B, endpoint adjustment, and Clear.
     ctrl.session_mut().state.time_pos = 15.0;
     assert_eq!(
         ctrl.cycle_ab_loop().osd.as_deref(),
@@ -1549,7 +1553,16 @@ fn unmute_zero_volume_ab_osd_sub_delay_clamp_live_guards_and_is_failed_view() {
         Some("A-B 循环 · 00:15 – 00:45")
     );
     ctrl.session_mut().state.ab_end = Some(45.0);
-    assert_eq!(ctrl.cycle_ab_loop().osd.as_deref(), Some("A-B 循环已清除"));
+    ctrl.session_mut().state.time_pos = 42.0;
+    assert_eq!(
+        ctrl.cycle_ab_loop().osd.as_deref(),
+        Some("A-B 已调整 · 00:15 – 00:42")
+    );
+    assert!(
+        ctrl.session()
+            .commands
+            .contains(&"SetAbLoop(15.000,42.000)".to_owned())
+    );
     ctrl.set_locale(UiLocale::En);
     assert_eq!(
         ctrl.clear_ab_loop().osd.as_deref(),

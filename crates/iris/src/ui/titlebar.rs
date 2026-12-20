@@ -212,6 +212,7 @@ pub(super) fn render_titlebar(
         .gap(px(if mac { 4. } else { 2. }))
         .when(mac, |d| d.pr(px(10.)))
         .children(render_safe_mode_controls(model, m, modal_open, compact, t))
+        .children(render_fullscreen_display_controls(model, m, compact, t, cx))
         .children(render_workbench_controls(model, m, modal_open, compact, t))
         .children(render_update_pill(model, m, modal_open, compact, t))
         .child(render_preset_pill(model, m, modal_open, compact, t))
@@ -254,6 +255,66 @@ pub(super) fn render_titlebar(
             d.child(titlebar_divider(hide_dividers, t, 2.))
                 .child(win_controls(model, m, window, t))
         })
+}
+
+fn render_fullscreen_display_controls(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    compact: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<AnyElement> {
+    if !platform::IS_WINDOWS || cx.displays().len() < 2 {
+        return Vec::new();
+    }
+    let loc = m.ui_locale();
+    let disabled_tip = loc.pick("请先关闭当前对话框", "Close the current dialog first");
+    [
+        ("tb-fullscreen-display-1", "fullscreen_display_1", "1", true),
+        (
+            "tb-fullscreen-display-2",
+            "fullscreen_display_2",
+            "2",
+            false,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, action_id, label, first)| {
+        let (title, tip_text) = if first {
+            (
+                loc.pick("全屏 1", "Fullscreen 1"),
+                loc.pick("在显示器 1 全屏", "Fullscreen on display 1"),
+            )
+        } else {
+            (
+                loc.pick("全屏 2", "Fullscreen 2"),
+                loc.pick("在显示器 2 全屏", "Fullscreen on display 2"),
+            )
+        };
+        render_titlebar_action_pill(
+            model,
+            TitlebarActionPill {
+                id: id.into(),
+                glyph: Icon::Fullscreen,
+                label: if compact { label.into() } else { title.into() },
+                aria_label: title.into(),
+                tooltip_text: tip_text.into(),
+                disabled_tip,
+                disabled: m.has_active_modal(),
+                highlight: false,
+                max_w: None,
+            },
+            t,
+            move |this, w, cx| {
+                if action_id == "fullscreen_display_1" {
+                    this.fullscreen_display_1(&super::actions::FullscreenDisplay1, w, cx);
+                } else {
+                    this.fullscreen_display_2(&super::actions::FullscreenDisplay2, w, cx);
+                }
+            },
+        )
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -27,10 +27,24 @@ def version(value):
 
 
 def check_entry(entry, binary, host_version, directory):
-    pid, repo = entry["id"], entry["github_spec"]
+    try:
+        pid, repo = entry["id"], entry["github_spec"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Registry entry is missing required id/github_spec") from error
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+", pid) or not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII):
         raise ValueError("Invalid plugin ID or GitHub repository")
-    if version(entry.get("min_iris_version", "0.0.0")) > version(host_version):
+    api_version = entry.get("api_version")
+    if not isinstance(api_version, str):
+        raise ValueError(f"{pid}: registry entry must declare api_version")
+    version(api_version)
+    min_iris_version = entry.get("min_iris_version") or "0.0.0"
+    if not isinstance(min_iris_version, str):
+        raise ValueError(f"{pid}: invalid min_iris_version")
+    try:
+        requires_newer_iris = version(min_iris_version) > version(host_version)
+    except ValueError as error:
+        raise ValueError(f"{pid}: invalid min_iris_version {min_iris_version!r}") from error
+    if requires_newer_iris:
         raise ValueError(f"{pid} requires a newer Iris")
     base = f"https://github.com/{repo}/releases/latest/download"
     sums = fetch(f"{base}/SHA256SUMS", 65536).decode().splitlines()
@@ -52,9 +66,9 @@ def check_entry(entry, binary, host_version, directory):
         raise ValueError(f"{pid}: host rejected release or identity mismatch: {report!r}")
     with zipfile.ZipFile(archive) as package:
         manifest = json.loads(package.read("plugin.json"))
-    if manifest["api_version"] != entry["api_version"]:
+    if manifest.get("api_version") != api_version:
         raise ValueError(f"{pid}: registry and archive API differ")
-    print(f"{pid} {release} API {entry['api_version']} -> {report['api_version']} OK", flush=True)
+    print(f"{pid} {release} API {api_version} -> {report['api_version']} OK", flush=True)
 
 
 def main():
@@ -63,8 +77,14 @@ def main():
     parser.add_argument("version")
     args = parser.parse_args()
     registry = json.loads(fetch(REGISTRY, 512 << 10))
+    if registry.get("schema_version") != 1 or not isinstance(registry.get("entries"), list):
+        raise ValueError("Invalid registry schema or entries")
     entries = registry["entries"]
-    ids = {e["id"] for e in entries}
+    ids = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            raise ValueError("Invalid registry entry or missing id")
+        ids.add(entry["id"])
     required = {e["id"] for e in json.loads(BASELINE.read_text(encoding="utf-8"))["entries"]}
     if registry["schema_version"] != 1 or len(ids) != len(entries) or not required <= ids or not ids:
         raise ValueError(f"Invalid registry or missing community plugins: {required - ids}")
