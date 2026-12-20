@@ -247,6 +247,16 @@ impl Session {
         let _ = self.execute(Command::SetSubPos(self.machine.state.sub_pos));
     }
 
+    /// Re-applies the user's audio processing after a file transition. mpv may
+    /// rebuild the per-file filter chain when `loadfile` promotes a new media
+    /// entry, which otherwise makes a persisted EQ preset appear to reset until
+    /// the user selects it again.
+    pub(super) fn restore_audio_processing_after_load(&mut self) {
+        let _ = self.execute(Command::SetAudioEqPreset(
+            self.machine.state.audio_eq_preset,
+        ));
+    }
+
     pub fn set_on_eof_loop(&mut self, on_eof: OnEof) {
         self.machine.on_eof = on_eof;
         self.machine.state.loop_file = !self.machine.state.is_live && on_eof.is_loop_file();

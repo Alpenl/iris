@@ -29,6 +29,10 @@ pub(in crate::ui) const fn tracks_view_label(loc: UiLocale, view: TracksView) ->
 l10n! {
     pub(in crate::ui), {
         video_playback_section => ("播放行为", "Playback");
+        video_equalizer_section => ("画面均衡器", "Video Equalizer");
+        video_equalizer_hint => ("保存为所有视频的画面默认值", "Saved as the default picture adjustment for all videos");
+        video_equalizer_original_value => ("保持原始值", "Keep source value");
+        video_equalizer_adjusted_value => ("相对画面默认值调整", "Adjust from the picture default");
         folder_skip_title => ("按文件夹跳过片头与片尾", "Skip Intro and Outro by Folder");
     }
 }
@@ -566,7 +570,10 @@ pub(in crate::ui) const fn sub_lang_options(loc: UiLocale) -> [(&'static str, Su
 pub(in crate::ui) const fn sub_scale_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("字幕字号缩放", "Subtitle Scale"),
-        loc.pick("按比例放大或缩小视频字幕", "Scale video subtitle font size"),
+        loc.pick(
+            "按比例放大或缩小文字字幕；PGS/SUP 等图片字幕无法缩放。ASS/SSA 需在“ASS 特效样式覆盖”中选择“仅缩放”或“覆盖样式”",
+            "Scale text subtitle fonts. Image subtitles such as PGS/SUP cannot be scaled. For ASS/SSA, choose Scale Only or Force Style under ASS Style Override",
+        ),
     )
 }
 
@@ -574,8 +581,8 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
     (
         loc.pick("字幕垂直位置", "Subtitle Vertical Position"),
         loc.pick(
-            "0% 为画面顶部，100% 为画面底部（默认 100%）",
-            "0% is top of frame, 100% is bottom of frame (default 100%)",
+            "0% 在顶部，100% 是字幕原始位置，超过 100% 可移入下方黑边；PGS/SUP 图片字幕无法调整。ASS/SSA 需开启样式覆盖",
+            "0% is the top, 100% is the subtitle's original position, and values above 100% move it into the lower letterbox. PGS/SUP image subtitles cannot be moved. ASS/SSA needs style override",
         ),
     )
 }

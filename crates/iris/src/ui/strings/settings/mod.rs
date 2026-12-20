@@ -978,6 +978,12 @@ mod tests {
         ] {
             assert!(!en.is_empty() && !has_cjk(en), "CJK in EN label: {en}");
         }
+        let (_, sub_scale_help) = media::sub_scale_copy(UiLocale::En);
+        let (_, sub_pos_help) = media::sub_pos_copy(UiLocale::En);
+        assert!(sub_scale_help.contains("PGS/SUP"));
+        assert!(sub_scale_help.contains("ASS/SSA"));
+        assert!(sub_pos_help.contains("PGS/SUP"));
+        assert!(sub_pos_help.contains("ASS/SSA"));
         assert!(!fit_window_to_video_hint(UiLocale::En).contains("Minimal"));
         assert!(!fit_window_to_video_hint(UiLocale::ZhHans).contains("极简"));
         for s in [

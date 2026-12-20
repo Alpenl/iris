@@ -31,7 +31,8 @@ use iris_plugin_host::{PluginHost, PluginStatus};
 use super::AppModel;
 use crate::catalog::{CatalogController, StepAction};
 use crate::playback::{
-    EofOutcome, PlaybackOrchestrator, PlayerProgress, SessionPort, WindowShutdownCoordinator,
+    EofOutcome, EqChannel, PlaybackOrchestrator, PlayerProgress, SessionPort,
+    WindowShutdownCoordinator,
 };
 use crate::plugins::{
     ActiveStreamMeta, PluginController, PluginModalState, PluginThemeStatus,
@@ -233,6 +234,22 @@ impl SessionPort for MockAppSession {
             }
             Command::SeekAbsolute(s) => format!("SeekAbsolute({s:.1})"),
             Command::SetAudioDevice(dev) => format!("SetAudioDevice({dev})"),
+            Command::SetAudioEqPreset(preset) => {
+                self.state.audio_eq_preset = *preset;
+                format!("SetAudioEqPreset({preset:?})")
+            }
+            Command::SetVideoEq {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => {
+                self.state.eq_brightness = *brightness;
+                self.state.eq_contrast = *contrast;
+                self.state.eq_saturation = *saturation;
+                self.state.eq_gamma = *gamma;
+                format!("SetVideoEq({brightness},{contrast},{saturation},{gamma})")
+            }
             _ => "Command".into(),
         };
         self.commands.push(tag);
@@ -724,6 +741,18 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     app.set_on_eof(OnEof::Loop);
     let (audio_out, _) = app.set_audio_device("dac-usb".into());
     assert!(audio_out.error.is_none());
+    let (eq_out, _) = app.set_video_eq(EqChannel::Brightness, 12);
+    assert!(eq_out.error.is_none());
+    let persisted = Settings::load_from(&settings_file);
+    assert_eq!(
+        (
+            persisted.video_eq_brightness,
+            persisted.video_eq_contrast,
+            persisted.video_eq_saturation,
+            persisted.video_eq_gamma,
+        ),
+        (12, 0, 0, 0)
+    );
     let (next_sort, _) = app.cycle_sort();
     assert_eq!(
         Some((app.settings().sort_by, app.settings().sort_order)),
