@@ -27,7 +27,7 @@ use windows::Media::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Dwm::{DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute},
         Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
             MonitorFromWindow, ScreenToClient,
@@ -608,8 +608,6 @@ fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
 /// and maximize, which leaves the video underlay at its old geometry for part of the
 /// transition. Disable only those non-client transitions while the underlay is alive so
 /// the border and video surface always move as one atomic window.
-const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-
 fn write_window_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
     let value = i32::from(disabled);
     // SAFETY: `value` is valid storage for the documented BOOL-sized DWM attribute,
