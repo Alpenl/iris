@@ -856,6 +856,14 @@ impl Renderer {
                 self.swap
                     .Present(u32::from(!immediate_present), Default::default())
                     .ok()?;
+                if immediate_present {
+                    // A continuously playing flip-model swapchain can have
+                    // queued presents after the first few minutes of playback.
+                    // Drain the DWM queue before committing the new visual
+                    // offset, otherwise the shell can reach its new bounds
+                    // while the underlay still presents an older frame.
+                    let _ = DwmFlush();
+                }
             }
             self.render.report_swap();
         } else {
