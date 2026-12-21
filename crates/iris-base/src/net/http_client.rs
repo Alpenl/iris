@@ -32,6 +32,7 @@ const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpPhase {
     Request,
+    DnsLookup,
     TlsHandshake,
     ResponseHeaders,
     ResponseBody,
@@ -41,6 +42,7 @@ impl std::fmt::Display for HttpPhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Request => "HTTP request",
+            Self::DnsLookup => "system DNS lookup",
             Self::TlsHandshake => "TLS handshake",
             Self::ResponseHeaders => "HTTP response headers",
             Self::ResponseBody => "HTTP response body",

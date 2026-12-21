@@ -515,6 +515,20 @@ impl ManifestRequestError {
     }
 
     fn retryable(&self) -> bool {
+        // ToSocketAddrs can report a temporary getaddrinfo failure without a
+        // specific portable ErrorKind. Keep those retries local to DNS. Quotas,
+        // address limits, cancellation and policy denials are never DNS I/O.
+        if let Self::Io(HttpPhase::DnsLookup, kind) = self {
+            return !matches!(
+                kind,
+                ErrorKind::InvalidInput
+                    | ErrorKind::InvalidData
+                    | ErrorKind::NotFound
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::Unsupported
+                    | ErrorKind::OutOfMemory
+            );
+        }
         matches!(
             self,
             Self::Status(408 | 429 | 500..=599)
@@ -551,11 +565,20 @@ fn fetch_bounded_bytes(
     headers: &BTreeMap<String, String>,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
+    retry_manifest_request(cancel, |deadline| {
+        fetch_bounded_bytes_once(url, headers, cancel, deadline)
+    })
+}
+
+fn retry_manifest_request(
+    cancel: &HttpCancel,
+    mut request: impl FnMut(Instant) -> Result<Vec<u8>, ManifestRequestError>,
+) -> Result<Vec<u8>> {
     let deadline = Instant::now() + MANIFEST_TIMEOUT;
     let mut attempt = 1;
     loop {
         cancel.check(None)?;
-        let err = match fetch_bounded_bytes_once(url, headers, cancel, deadline) {
+        let err = match request(deadline) {
             Ok(bytes) => return Ok(bytes),
             Err(err) => err,
         };
@@ -612,7 +635,7 @@ fn fetch_bounded_bytes_once(
 mod tests {
     use super::{
         HttpCancel, HttpClientError, HttpPhase, ManifestRequestError, UpdaterConfig,
-        fetch_bounded_bytes, fetch_latest_release, update_request_headers,
+        fetch_bounded_bytes, fetch_latest_release, retry_manifest_request, update_request_headers,
     };
     use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -690,6 +713,31 @@ mod tests {
     }
 
     #[test]
+    fn retries_uncategorized_resolver_failure_within_one_manifest_deadline() {
+        let mut deadlines = Vec::new();
+        let bytes = retry_manifest_request(&HttpCancel::default(), |deadline| {
+            deadlines.push(deadline);
+            if deadlines.len() == 1 {
+                let error = ManifestRequestError::from_http(
+                    anyhow::Error::new(io::Error::other("private.proxy.example"))
+                        .context(HttpPhase::DnsLookup),
+                    HttpPhase::Request,
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!("system DNS lookup: {}", ErrorKind::Other)
+                );
+                return Err(error);
+            }
+            Ok(b"manifest".to_vec())
+        })
+        .unwrap();
+        assert_eq!(bytes, b"manifest");
+        assert_eq!(deadlines.len(), 2);
+        assert_eq!(deadlines[0], deadlines[1]);
+    }
+
+    #[test]
     fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
         use ManifestRequestError::{Client, Io, Rejected, Status};
         for error in [
@@ -700,6 +748,11 @@ mod tests {
             Client(HttpClientError::Timeout),
             Client(HttpClientError::Denied),
             Rejected(HttpPhase::ResponseBody),
+            Rejected(HttpPhase::DnsLookup),
+            Io(HttpPhase::DnsLookup, ErrorKind::InvalidInput),
+            Io(HttpPhase::DnsLookup, ErrorKind::PermissionDenied),
+            Io(HttpPhase::DnsLookup, ErrorKind::NotFound),
+            Io(HttpPhase::Request, ErrorKind::Other),
             Io(HttpPhase::TlsHandshake, ErrorKind::InvalidData),
         ] {
             assert!(!error.retryable(), "{error}");
@@ -708,6 +761,7 @@ mod tests {
             Status(408),
             Status(429),
             Status(503),
+            Io(HttpPhase::DnsLookup, ErrorKind::TimedOut),
             Io(HttpPhase::ResponseBody, ErrorKind::UnexpectedEof),
             Io(HttpPhase::Request, ErrorKind::ConnectionReset),
         ] {
