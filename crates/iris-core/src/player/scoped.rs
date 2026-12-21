@@ -300,7 +300,6 @@ impl Session {
             if let Err(err) = self.stop() {
                 log::warn!("stopping scoped playback failed: {err:#}");
                 self.discard_scoped();
-                self.machine.state.loaded = false;
             }
             return;
         }
@@ -309,11 +308,13 @@ impl Session {
 
     pub(super) fn discard_scoped(&mut self) {
         if self.machine.source.is_plugin_scoped() {
-            let eof_paused = self.machine.source.eof_paused();
-            self.machine.source.stop_active_transports();
-            self.machine.source = super::MediaSourceState::Idle { eof_paused };
+            self.enhancements.tracks.clear();
+            self.enhancements.monitor_lut = None;
+            self.enhancements.loading_luts.clear();
+            self.finish_transition_to_idle(false);
+        } else {
+            self.event_pump.set_scoped(empty_scoped());
         }
-        self.event_pump.set_scoped(empty_scoped());
     }
 }
 

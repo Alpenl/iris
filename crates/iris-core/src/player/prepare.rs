@@ -370,7 +370,7 @@ mod tests {
             Some(library::safe_resolve_path(&path).as_path())
         );
         assert_eq!(session.display_size(), (3000, 4000));
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
         for event in [
             SessionEvent::Error(-1),
             SessionEvent::QueueOverflow,
@@ -404,7 +404,7 @@ mod tests {
                 })
                 .is_some()
         );
-        assert!(session.state().loaded && !session.state().ended);
+        assert!(session.is_loaded() && !session.state().ended);
         assert_eq!(session.state().volume, 71.);
         assert_eq!(session.native_photo_rotation(), Some(0));
         session.execute(Command::ToggleHFlip).unwrap();
@@ -776,7 +776,7 @@ mod tests {
         let prepared = prepare(&mkv, None).unwrap();
         session.open(prepared, 0.).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::time::Instant::now() < deadline && !session.state().loaded {
+        while std::time::Instant::now() < deadline && !session.is_loaded() {
             if let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             } else {
@@ -784,7 +784,7 @@ mod tests {
             }
         }
         session.flush_deferred();
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
         assert!(!session.tracks_of(TrackKind::Sub).is_empty());
         session.shutdown();
     }

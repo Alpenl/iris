@@ -744,14 +744,14 @@ mod tests {
             .load(&y4m_path, Some(Kind::Video), None, 0.0, false)
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !session.state().loaded && std::time::Instant::now() < deadline {
+        while !session.is_loaded() && std::time::Instant::now() < deadline {
             if let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
 
         // Immediately switch to NativePhoto while mpv still holds the 2x2 video-params.
         session.machine.show_native_photo(

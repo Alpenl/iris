@@ -12,7 +12,7 @@ use iris_base::net::http_client::proxy::HttpConnectRejected;
 use iris_base::net::http_client::{
     HttpCancel, HttpClientError, HttpPhase, NetworkScope, Request, open_stream, read_bounded,
 };
-use iris_base::rt::CancelToken;
+use iris_base::rt::{CancelToken, RetryError, RetryPolicy, WaitError, retry_with_deadline};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -495,8 +495,9 @@ pub fn select_delta_for_target(
 
 /// Only retain structured, non-secret diagnostics. Transport errors can contain
 /// a proxy address or a signed redirect URL, including in their cause chain.
+/// Shared by both manifest requests and streaming update archive downloads.
 #[derive(Debug)]
-enum ManifestRequestError {
+pub(crate) enum HttpRequestError {
     Status(u16),
     Proxy(HttpConnectRejected),
     Client(HttpClientError),
@@ -504,8 +505,8 @@ enum ManifestRequestError {
     Rejected(HttpPhase),
 }
 
-impl ManifestRequestError {
-    fn from_http(err: anyhow::Error, phase: HttpPhase) -> Self {
+impl HttpRequestError {
+    pub(crate) fn from_http(err: anyhow::Error, phase: HttpPhase) -> Self {
         if let Some(client) = err.downcast_ref::<HttpClientError>() {
             return Self::Client(*client);
         }
@@ -519,7 +520,7 @@ impl ManifestRequestError {
         }
     }
 
-    fn retryable(&self) -> bool {
+    pub(crate) fn retryable(&self) -> bool {
         if let Self::Status(code) | Self::Proxy(HttpConnectRejected { status: code }) = self {
             return matches!(code, 408 | 429 | 500..=599);
         }
@@ -556,7 +557,7 @@ impl ManifestRequestError {
     }
 }
 
-impl std::fmt::Display for ManifestRequestError {
+impl std::fmt::Display for HttpRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(code) => write!(f, "HTTP {code}"),
@@ -580,27 +581,22 @@ fn fetch_bounded_bytes(
 
 fn retry_manifest_request(
     cancel: &HttpCancel,
-    mut request: impl FnMut(Instant) -> Result<Vec<u8>, ManifestRequestError>,
+    mut request: impl FnMut(Instant) -> Result<Vec<u8>, HttpRequestError>,
 ) -> Result<Vec<u8>> {
-    let deadline = Instant::now() + MANIFEST_TIMEOUT;
-    let mut attempt = 1;
-    loop {
-        cancel.check(None)?;
-        let err = match request(deadline) {
-            Ok(bytes) => return Ok(bytes),
-            Err(err) => err,
-        };
-        cancel.check(None)?;
-        let backoff_until = Instant::now() + MANIFEST_RETRY_BACKOFF;
-        if !err.retryable() || attempt >= MANIFEST_ATTEMPTS || backoff_until >= deadline {
-            bail!("{err} (attempt {attempt})");
-        }
-        while let Some(left) = backoff_until.checked_duration_since(Instant::now()) {
-            cancel.check(None)?;
-            std::thread::sleep(left.min(Duration::from_millis(25)));
-        }
-        attempt += 1;
-    }
+    retry_with_deadline(
+        cancel,
+        RetryPolicy {
+            max_attempts: MANIFEST_ATTEMPTS,
+            timeout: MANIFEST_TIMEOUT,
+            backoff: MANIFEST_RETRY_BACKOFF,
+        },
+        |_, deadline| request(deadline.instant()),
+        HttpRequestError::retryable,
+    )
+    .map_err(|err| match err {
+        RetryError::Cancelled => anyhow::Error::new(WaitError::Cancelled),
+        RetryError::Failed { error, attempt } => anyhow::anyhow!("{error} (attempt {attempt})"),
+    })
 }
 
 fn update_request_headers(config: &UpdaterConfig) -> BTreeMap<String, String> {
@@ -617,7 +613,7 @@ fn fetch_bounded_bytes_once(
     headers: &BTreeMap<String, String>,
     cancel: &HttpCancel,
     deadline: Instant,
-) -> Result<Vec<u8>, ManifestRequestError> {
+) -> Result<Vec<u8>, HttpRequestError> {
     let scope = NetworkScope::new(url.clone());
     let mut stream = open_stream(
         Request {
@@ -631,18 +627,18 @@ fn fetch_bounded_bytes_once(
         cancel,
         Some(deadline),
     )
-    .map_err(|err| ManifestRequestError::from_http(err, HttpPhase::Request))?;
+    .map_err(|err| HttpRequestError::from_http(err, HttpPhase::Request))?;
     if stream.status != 200 {
-        return Err(ManifestRequestError::Status(stream.status));
+        return Err(HttpRequestError::Status(stream.status));
     }
     read_bounded(&mut stream, MANIFEST_MAX_BYTES, false, cancel, deadline)
-        .map_err(|err| ManifestRequestError::from_http(err, HttpPhase::ResponseBody))
+        .map_err(|err| HttpRequestError::from_http(err, HttpPhase::ResponseBody))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpCancel, HttpClientError, HttpPhase, ManifestRequestError, UpdaterConfig,
+        HttpCancel, HttpClientError, HttpPhase, HttpRequestError, UpdaterConfig,
         fetch_bounded_bytes, fetch_latest_release, retry_manifest_request, update_request_headers,
     };
     use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -818,7 +814,7 @@ mod tests {
         let bytes = retry_manifest_request(&HttpCancel::default(), |deadline| {
             deadlines.push(deadline);
             if deadlines.len() == 1 {
-                let error = ManifestRequestError::from_http(
+                let error = HttpRequestError::from_http(
                     anyhow::Error::new(io::Error::other("private.proxy.example"))
                         .context(HttpPhase::DnsLookup),
                     HttpPhase::Request,
@@ -839,10 +835,10 @@ mod tests {
 
     #[test]
     fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
-        use ManifestRequestError::{Client, Io, Rejected, Status};
+        use HttpRequestError::{Client, Io, Rejected, Status};
         for status in [403, 407, 408, 429, 502, 503, 504, 600] {
             let proxy = super::HttpConnectRejected { status };
-            let error = ManifestRequestError::from_http(
+            let error = HttpRequestError::from_http(
                 anyhow::Error::new(proxy).context(HttpPhase::ProxyConnect),
                 HttpPhase::Request,
             );
@@ -884,7 +880,7 @@ mod tests {
             ErrorKind::UnexpectedEof,
             "https://example.test/asset?sig=secret",
         );
-        let error = ManifestRequestError::from_http(
+        let error = HttpRequestError::from_http(
             anyhow::Error::new(source).context(HttpPhase::TlsHandshake),
             HttpPhase::Request,
         );

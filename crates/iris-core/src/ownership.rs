@@ -83,13 +83,48 @@ impl AutomationOutcome {
     }
 }
 
+/// Mutually-exclusive current ownership mode for a [`ControlledStateKey`].
+///
+/// Encoding the 3 modes as a closed enum makes illegal flag combinations
+/// (such as simultaneous active automation and manual takeover) unrepresentable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum KeyOwnershipMode {
+    #[default]
+    Unowned,
+    Automated(AutomationOwner),
+    ManualTakeover,
+}
+
 /// Per-key ownership and arbitration metadata tracked by [`SessionOwnership`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyOwnershipState {
-    pub active_automation: Option<AutomationOwner>,
-    pub manual_takeover: bool,
-    pub user_preferred_owner: Option<AutomationOwner>,
-    pub current_value_from_automation: bool,
+    mode: KeyOwnershipMode,
+    user_preferred_owner: Option<AutomationOwner>,
+}
+
+impl KeyOwnershipState {
+    pub const fn mode(&self) -> &KeyOwnershipMode {
+        &self.mode
+    }
+
+    pub fn active_automation(&self) -> Option<&AutomationOwner> {
+        match &self.mode {
+            KeyOwnershipMode::Automated(owner) => Some(owner),
+            KeyOwnershipMode::Unowned | KeyOwnershipMode::ManualTakeover => None,
+        }
+    }
+
+    pub const fn is_manual_takeover(&self) -> bool {
+        matches!(self.mode, KeyOwnershipMode::ManualTakeover)
+    }
+
+    pub const fn is_owned_by_automation(&self) -> bool {
+        matches!(self.mode, KeyOwnershipMode::Automated(_))
+    }
+
+    pub fn user_preferred_owner(&self) -> Option<&AutomationOwner> {
+        self.user_preferred_owner.as_ref()
+    }
 }
 
 /// Per-window playback state ownership table enforcing manual takeover,
@@ -113,27 +148,29 @@ impl SessionOwnership {
     pub fn active_owner(&self, key: ControlledStateKey) -> Option<&AutomationOwner> {
         self.keys
             .get(&key)
-            .and_then(|s| s.active_automation.as_ref())
+            .and_then(KeyOwnershipState::active_automation)
     }
 
     /// Returns the user's explicit preferred automation owner for `key`, if any.
     pub fn preferred_owner(&self, key: ControlledStateKey) -> Option<&AutomationOwner> {
         self.keys
             .get(&key)
-            .and_then(|s| s.user_preferred_owner.as_ref())
+            .and_then(KeyOwnershipState::user_preferred_owner)
     }
 
     /// Returns whether the user has manually taken over `key` for the current media.
     pub fn is_manual_takeover(&self, key: ControlledStateKey) -> bool {
-        self.keys.get(&key).is_some_and(|s| s.manual_takeover)
+        self.keys
+            .get(&key)
+            .is_some_and(KeyOwnershipState::is_manual_takeover)
     }
 
     /// Returns `true` when `key`'s current value was applied by an active automation
     /// rule and has not been superseded by a manual/preset change.
     pub fn is_owned_by_automation(&self, key: ControlledStateKey) -> bool {
-        self.keys.get(&key).is_some_and(|s| {
-            s.current_value_from_automation && s.active_automation.is_some() && !s.manual_takeover
-        })
+        self.keys
+            .get(&key)
+            .is_some_and(KeyOwnershipState::is_owned_by_automation)
     }
 
     /// Returns whether playback speed is currently owned by an automation rule.
@@ -144,16 +181,16 @@ impl SessionOwnership {
         self.is_owned_by_automation(ControlledStateKey::PlaybackSpeed)
     }
 
+    fn take_manual_ownership(&mut self, key: ControlledStateKey) {
+        self.keys.entry(key).or_default().mode = KeyOwnershipMode::ManualTakeover;
+    }
+
     /// Records an explicit user change to `key`.
     ///
-    /// Always sets `manual_takeover = true`, clears `active_automation`, and marks
-    /// `current_value_from_automation = false` — even when the user picked the exact
-    /// same value that automation had previously applied.
+    /// Always switches to [`KeyOwnershipMode::ManualTakeover`] — even when the user
+    /// picked the exact same value that automation had previously applied.
     pub fn record_user_change(&mut self, key: ControlledStateKey) {
-        let entry = self.keys.entry(key).or_default();
-        entry.active_automation = None;
-        entry.manual_takeover = true;
-        entry.current_value_from_automation = false;
+        self.take_manual_ownership(key);
     }
 
     /// Records a workspace preset change to `key`.
@@ -161,10 +198,7 @@ impl SessionOwnership {
     /// Releases any active automation ownership on `key` and prevents automation
     /// from immediately overriding the explicitly activated preset on the current media.
     pub fn record_preset_change(&mut self, key: ControlledStateKey) {
-        let entry = self.keys.entry(key).or_default();
-        entry.active_automation = None;
-        entry.manual_takeover = true;
-        entry.current_value_from_automation = false;
+        self.take_manual_ownership(key);
     }
 
     /// Requests automation ownership of `key` on behalf of `owner`.
@@ -174,30 +208,28 @@ impl SessionOwnership {
         owner: AutomationOwner,
     ) -> AutomationOutcome {
         let entry = self.keys.entry(key).or_default();
-        if entry.manual_takeover {
-            return AutomationOutcome::IgnoredManualTakeover;
-        }
-        if let Some(active) = entry.active_automation.as_ref()
-            && active != &owner
-        {
-            if entry.user_preferred_owner.as_ref() == Some(&owner) {
-                entry.active_automation = Some(owner);
-                entry.current_value_from_automation = true;
-                return AutomationOutcome::Applied;
+        match &entry.mode {
+            KeyOwnershipMode::ManualTakeover => AutomationOutcome::IgnoredManualTakeover,
+            KeyOwnershipMode::Automated(active) if active != &owner => {
+                if entry.user_preferred_owner.as_ref() == Some(&owner) {
+                    entry.mode = KeyOwnershipMode::Automated(owner);
+                    AutomationOutcome::Applied
+                } else if entry.user_preferred_owner.as_ref() == Some(active) {
+                    AutomationOutcome::IgnoredByPreference {
+                        preferred_owner: active.clone(),
+                    }
+                } else {
+                    AutomationOutcome::ConflictPending {
+                        active_owner: active.clone(),
+                        challenger: owner,
+                    }
+                }
             }
-            if entry.user_preferred_owner.as_ref() == Some(active) {
-                return AutomationOutcome::IgnoredByPreference {
-                    preferred_owner: active.clone(),
-                };
+            KeyOwnershipMode::Unowned | KeyOwnershipMode::Automated(_) => {
+                entry.mode = KeyOwnershipMode::Automated(owner);
+                AutomationOutcome::Applied
             }
-            return AutomationOutcome::ConflictPending {
-                active_owner: active.clone(),
-                challenger: owner,
-            };
         }
-        entry.active_automation = Some(owner);
-        entry.current_value_from_automation = true;
-        AutomationOutcome::Applied
     }
 
     /// Unified helper dispatching a [`StateChangeSource`] against `key`.
@@ -226,9 +258,7 @@ impl SessionOwnership {
     pub fn resolve_conflict(&mut self, key: ControlledStateKey, chosen_owner: AutomationOwner) {
         let entry = self.keys.entry(key).or_default();
         entry.user_preferred_owner = Some(chosen_owner.clone());
-        entry.active_automation = Some(chosen_owner);
-        entry.manual_takeover = false;
-        entry.current_value_from_automation = true;
+        entry.mode = KeyOwnershipMode::Automated(chosen_owner);
     }
 
     /// Releases all keys currently owned by `plugin_id` (e.g. when a plugin is
@@ -238,29 +268,22 @@ impl SessionOwnership {
     pub fn release_owner(&mut self, plugin_id: &str) -> Vec<ControlledStateKey> {
         let mut released = Vec::new();
         for (&key, entry) in &mut self.keys {
-            if entry.current_value_from_automation
-                && !entry.manual_takeover
-                && entry
-                    .active_automation
-                    .as_ref()
-                    .is_some_and(|owner| owner.plugin_id == plugin_id)
-            {
-                entry.active_automation = None;
-                entry.current_value_from_automation = false;
+            if matches!(
+                &entry.mode,
+                KeyOwnershipMode::Automated(owner) if owner.plugin_id == plugin_id
+            ) {
+                entry.mode = KeyOwnershipMode::Unowned;
                 released.push(key);
             }
         }
         released
     }
 
-    /// Resets per-media `manual_takeover`, `active_automation`, and
-    /// `current_value_from_automation` for a newly opened media item while
-    /// retaining explicit `user_preferred_owner` conflict resolutions.
+    /// Resets per-media ownership back to [`KeyOwnershipMode::Unowned`] for a newly
+    /// opened media item while retaining explicit `user_preferred_owner` conflict resolutions.
     pub fn on_media_changed(&mut self) {
         for entry in self.keys.values_mut() {
-            entry.active_automation = None;
-            entry.manual_takeover = false;
-            entry.current_value_from_automation = false;
+            entry.mode = KeyOwnershipMode::Unowned;
         }
     }
 }

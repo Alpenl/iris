@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use iris_base::net::http_client::validate_stream_url;
@@ -323,17 +322,13 @@ fn read_queue_file(path: &Path) -> Result<Option<ReadQueueSnapshot>, QueueStoreE
         return Err(QueueStoreError::Io);
     }
     let version = FileVersion::from_file_any(&file, &meta);
-    let file_len = usize::try_from(meta.len()).unwrap_or(MAX_QUEUE_BYTES + 1);
-    if file_len > MAX_QUEUE_BYTES {
-        return Err(QueueStoreError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(file_len);
-    file.take(MAX_QUEUE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| QueueStoreError::Io)?;
-    if bytes.len() > MAX_QUEUE_BYTES {
-        return Err(QueueStoreError::TooLarge);
-    }
+    let bytes = fs_util::read_file_bounded(&file, MAX_QUEUE_BYTES).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            QueueStoreError::TooLarge
+        } else {
+            QueueStoreError::Io
+        }
+    })?;
     let decoded: PersistedQueue = bounded_json::decode(&bytes, MAX_QUEUE_BYTES)?;
     validate_persisted_queue(decoded).map(|(items, order)| Some((items, order, version)))
 }
@@ -510,7 +505,7 @@ fn filter_persistable_items(items: &[QueueItem]) -> Result<Vec<QueueItem>, Queue
 }
 
 fn is_persistable_uri(uri: &MediaUri) -> bool {
-    if !uri.may_share_identity() || super::media_uri_has_forbidden_char(uri) {
+    if !uri.may_share_identity() || uri.has_forbidden_non_local_char() {
         return false;
     }
     match uri {

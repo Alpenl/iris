@@ -111,6 +111,33 @@ fn is_unencoded_component(s: &str) -> bool {
 }
 
 impl MediaUri {
+    /// Checks non-local URI components (`HttpUrl` and `Plugin` fields) for display
+    /// control or bidi override characters before canonical percent-encoding.
+    /// Local paths are hex/percent encoded in TSV and may legally contain tabs or
+    /// newlines on Unix, so `Local(_)` returns `false`.
+    pub(crate) fn has_forbidden_non_local_char(&self) -> bool {
+        match self {
+            MediaUri::Local(_) => false,
+            MediaUri::HttpUrl(raw) => crate::text::has_control_or_bidi(raw),
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } => [plugin_id, source_id, entry_id]
+                .into_iter()
+                .any(|part| crate::text::has_control_or_bidi(part)),
+        }
+    }
+
+    /// Checks all URI components — including local paths — for display control or
+    /// Unicode bidi override characters (used by JSON bookmark and backup stores).
+    pub(crate) fn has_control_or_bidi(&self) -> bool {
+        match self {
+            MediaUri::Local(path) => crate::text::has_control_or_bidi(&path.to_string_lossy()),
+            MediaUri::HttpUrl(_) | MediaUri::Plugin { .. } => self.has_forbidden_non_local_char(),
+        }
+    }
+
     /// Invokes `f` with the canonical [`Self::to_uri_string`] representation, using a stack
     /// buffer to avoid heap allocation for common local paths, HTTP URLs, and plugin URIs.
     pub(crate) fn with_uri_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {

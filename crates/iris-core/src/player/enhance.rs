@@ -20,12 +20,18 @@ pub trait ExternalTrack: Send + Sync {
     fn is_live(&self) -> bool;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddDisposition {
+    Wanted,
+    Cancelled,
+    Stopping,
+}
+
 enum Pending {
     Add {
         track: Arc<dyn ExternalTrack>,
         entry_id: Option<i64>,
-        wanted: bool,
-        stopping: bool,
+        disposition: AddDisposition,
     },
     Remove {
         track: Arc<dyn ExternalTrack>,
@@ -144,7 +150,7 @@ impl TrackState {
                     p,
                     Pending::Add {
                         track,
-                        wanted: true,
+                        disposition: AddDisposition::Wanted,
                         ..
                     } if !track.is_audio()
                 )
@@ -174,7 +180,7 @@ impl TrackState {
         for pending in self.pending.values() {
             if let Pending::Add {
                 track,
-                wanted: true,
+                disposition: AddDisposition::Wanted,
                 ..
             } = pending
                 && track.is_live()
@@ -223,6 +229,38 @@ impl TrackState {
         }
         Ok(())
     }
+    fn remove_or_retire(&mut self, mpv: &Mpv, track: Arc<dyn ExternalTrack>, context: &str) {
+        let hold = Arc::clone(&track);
+        if let Err(err) = self.remove(mpv, track) {
+            self.retired.push(hold);
+            log::warn!("{context} failed: {err}");
+        }
+    }
+    fn is_url_in_use(&self, url: &str, current_entry: Option<i64>) -> bool {
+        self.active.values().any(|t| t.url() == url)
+            || self.pending.values().any(|p| {
+                matches!(
+                    p,
+                    Pending::Add {
+                        track: other,
+                        entry_id: e,
+                        disposition: AddDisposition::Wanted,
+                    } if *e == current_entry && other.url() == url
+                )
+            })
+    }
+    /// Promotes `track` into `self.active`. Returns any replaced track with a distinct URL
+    /// that still needs native removal; same-URL replacements are retired directly.
+    fn activate_track(&mut self, track: Arc<dyn ExternalTrack>) -> Option<Arc<dyn ExternalTrack>> {
+        let key = (track.owner().to_string(), track.id().to_string());
+        let old = self.active.insert(key, Arc::clone(&track))?;
+        if old.url() == track.url() {
+            self.retired.push(old);
+            None
+        } else {
+            Some(old)
+        }
+    }
     pub fn reply(
         &mut self,
         mpv: &Mpv,
@@ -239,8 +277,7 @@ impl TrackState {
             Pending::Add {
                 track,
                 entry_id,
-                wanted,
-                stopping,
+                disposition,
             } => {
                 let same_entry = entry_id.is_some() && entry_id == current_entry;
                 // The receipt remains globally scoped in the mpv event pump,
@@ -249,61 +286,32 @@ impl TrackState {
                 // a track refresh on the newly loaded item.
                 current_entry_reply = same_entry;
                 if error >= 0
-                    && wanted
+                    && disposition == AddDisposition::Wanted
                     && same_entry
                     && track.is_live()
                     && native_track(mpv, track.as_ref()).is_some()
                 {
-                    let key = (track.owner().to_string(), track.id().to_string());
-                    if let Some(old) = self.active.insert(key, Arc::clone(&track)) {
-                        if old.url() == track.url() {
-                            self.retired.push(old);
-                        } else {
-                            let hold = old.clone();
-                            if let Err(error) = self.remove(mpv, old) {
-                                self.retired.push(hold);
-                                log::warn!("removing replaced track failed: {error}");
-                            }
-                        }
+                    if let Some(old) = self.activate_track(track) {
+                        self.remove_or_retire(mpv, old, "removing replaced track");
                     }
-                } else if stopping {
+                } else if disposition == AddDisposition::Stopping {
                     if self.has_pending_stop() {
                         self.retired.push(track);
                     } else if error >= 0
                         && same_entry
                         && native_track(mpv, track.as_ref()).is_some()
                     {
-                        let hold = track.clone();
-                        if let Err(error) = self.remove(mpv, track) {
-                            self.retired.push(hold);
-                            log::warn!("removing stopped track failed: {error}");
-                        }
+                        self.remove_or_retire(mpv, track, "removing stopped track");
                     }
                 } else if !same_entry {
                     if current_entry.is_some() && !current_loaded {
                         self.retired.push(track);
                     }
                 } else if error >= 0 {
-                    let url_in_use = self.active.values().any(|t| t.url() == track.url())
-                        || self.pending.values().any(|p| {
-                            matches!(
-                                p,
-                                Pending::Add {
-                                    track: other,
-                                    entry_id: e,
-                                    wanted: true,
-                                    ..
-                                } if *e == current_entry && other.url() == track.url()
-                            )
-                        });
-                    if url_in_use {
+                    if self.is_url_in_use(track.url(), current_entry) {
                         self.retired.push(track);
                     } else {
-                        let hold = track.clone();
-                        if let Err(error) = self.remove(mpv, track) {
-                            self.retired.push(hold);
-                            log::warn!("removing revoked track failed: {error}");
-                        }
+                        self.remove_or_retire(mpv, track, "removing revoked track");
                     }
                 }
             }
@@ -326,10 +334,13 @@ impl TrackState {
     }
     pub fn revoke(&mut self, mpv: &Mpv, owner: &str) {
         for pending in self.pending.values_mut() {
-            if let Pending::Add { track, wanted, .. } = pending
+            if let Pending::Add {
+                track, disposition, ..
+            } = pending
                 && track.owner() == owner
+                && *disposition == AddDisposition::Wanted
             {
-                *wanted = false;
+                *disposition = AddDisposition::Cancelled;
             }
         }
         let keys: Vec<_> = self
@@ -351,8 +362,10 @@ impl TrackState {
         self.retired
             .extend(std::mem::take(&mut self.active).into_values());
         for pending in self.pending.values_mut() {
-            if let Pending::Add { wanted, .. } = pending {
-                *wanted = false;
+            if let Pending::Add { disposition, .. } = pending
+                && *disposition == AddDisposition::Wanted
+            {
+                *disposition = AddDisposition::Cancelled;
             }
         }
     }
@@ -361,11 +374,8 @@ impl TrackState {
             .extend(std::mem::take(&mut self.active).into_values());
         for pending in self.pending.values_mut() {
             match pending {
-                Pending::Add {
-                    wanted, stopping, ..
-                } => {
-                    *wanted = false;
-                    *stopping = true;
+                Pending::Add { disposition, .. } => {
+                    *disposition = AddDisposition::Stopping;
                 }
                 Pending::Remove { stopping, .. } => {
                     *stopping = true;
@@ -381,8 +391,10 @@ impl TrackState {
         self.active.clear();
         self.retired.clear();
         for pending in self.pending.values_mut() {
-            if let Pending::Add { wanted, .. } = pending {
-                *wanted = false;
+            if let Pending::Add { disposition, .. } = pending
+                && *disposition == AddDisposition::Wanted
+            {
+                *disposition = AddDisposition::Cancelled;
             }
         }
     }
@@ -418,23 +430,16 @@ impl TrackState {
                 Pending::Add {
                     track,
                     entry_id,
-                    wanted,
-                    stopping,
+                    disposition,
                 } => {
                     let same_entry = current_entry.is_some() && entry_id == current_entry;
-                    if !stopping
-                        && wanted
+                    if disposition == AddDisposition::Wanted
                         && same_entry
                         && track.is_live()
                         && is_present(track.as_ref())
                     {
-                        let key = (track.owner().to_string(), track.id().to_string());
-                        if let Some(old) = self.active.insert(key, Arc::clone(&track)) {
-                            if old.url() == track.url() {
-                                self.retired.push(old);
-                            } else {
-                                unwanted_present.push(old);
-                            }
+                        if let Some(old) = self.activate_track(track) {
+                            unwanted_present.push(old);
                         }
                     } else if same_entry && is_present(track.as_ref()) {
                         unwanted_present.push(track);
@@ -452,15 +457,10 @@ impl TrackState {
         }
 
         for track in unwanted_present {
-            let url_in_use = self.active.values().any(|t| t.url() == track.url());
-            if url_in_use {
+            if self.is_url_in_use(track.url(), current_entry) {
                 self.retired.push(track);
             } else {
-                let hold = track.clone();
-                if let Err(err) = self.remove(mpv, track) {
-                    self.retired.push(hold);
-                    log::warn!("removing stale track after overflow failed: {err}");
-                }
+                self.remove_or_retire(mpv, track, "removing stale track after overflow");
             }
         }
 
@@ -479,7 +479,6 @@ impl Session {
         validate_external_track(track.as_ref())?;
         ensure!(
             matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
-                && self.machine.state.loaded
                 && track.is_live(),
             "attachment has no live media"
         );
@@ -494,13 +493,14 @@ impl Session {
         for pending in self.enhancements.tracks.pending.values_mut() {
             if let Pending::Add {
                 track: previous,
-                wanted,
+                disposition,
                 ..
             } = pending
                 && previous.owner() == track.owner()
                 && previous.id() == track.id()
+                && *disposition == AddDisposition::Wanted
             {
-                *wanted = false;
+                *disposition = AddDisposition::Cancelled;
             }
         }
         let replacing_selected_sub = !track.is_audio()
@@ -550,8 +550,7 @@ impl Session {
             Pending::Add {
                 track,
                 entry_id: self.machine.source.entry_id(),
-                wanted: true,
-                stopping: false,
+                disposition: AddDisposition::Wanted,
             },
         );
         Ok(())
@@ -596,8 +595,7 @@ impl Session {
 
     pub fn set_plugin_timeline(&mut self, owner: String, chapters: &[Chapter]) -> Result<()> {
         ensure!(
-            matches!(self.machine.source, super::MediaSourceState::Loaded { .. })
-                && self.machine.state.loaded,
+            matches!(self.machine.source, super::MediaSourceState::Loaded { .. }),
             "invalid timeline"
         );
         validate_plugin_chapters(chapters)?;
@@ -746,8 +744,7 @@ mod tests {
             super::Pending::Add {
                 track,
                 entry_id: Some(1),
-                wanted: true,
-                stopping: false,
+                disposition: super::AddDisposition::Wanted,
             },
         );
 
@@ -790,12 +787,12 @@ mod tests {
             OpeningTransport::Local,
             false,
         );
-        session.machine.state.loaded = true;
+        let _ = session.machine.promote_opening_to_loaded();
         session.enhancements.monitor_lut = Some(Arc::clone(&lut));
         assert_eq!(Arc::strong_count(&lut), 2);
 
         session.apply(&SessionEvent::Error(-13));
-        assert!(!session.state().loaded);
+        assert!(!session.is_loaded());
         assert!(session.enhancements.monitor_lut.is_none());
         assert_eq!(session.enhancements.retired_luts.len(), 1);
         assert_eq!(Arc::strong_count(&lut), 2);
@@ -894,8 +891,7 @@ mod tests {
             super::Pending::Add {
                 track: Arc::clone(&track),
                 entry_id: Some(42),
-                wanted: true,
-                stopping: true,
+                disposition: super::AddDisposition::Stopping,
             },
         );
         session
@@ -972,7 +968,7 @@ mod tests {
             (1200, 800),
         );
         assert!(session.is_native_photo());
-        assert!(session.state().loaded);
+        assert!(session.is_loaded());
         let track: Arc<dyn super::ExternalTrack> = Arc::new(StubTrack {
             owner: "plug",
             id: "sub1",

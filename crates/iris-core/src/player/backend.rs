@@ -16,7 +16,7 @@ use super::model::{
     AspectMode, Command, PlayerActionError, RemoteMediaRequest, SessionEvent, sanitize_audio_device,
 };
 use super::scoped::ScopedPlayback;
-use super::{MonitorLutFilter, PhotoResolution, Session};
+use super::{MonitorLutFilter, PhotoResolution, RefitDims, Session};
 mod commands;
 mod pump;
 mod references;
@@ -93,6 +93,30 @@ pub(super) fn create_headless(paused: bool) -> Result<Arc<Mpv>> {
     create_with_options(true, paused)
 }
 
+/// Disables mpv's optional built-in scripts and UI overlays, ignoring `-5`
+/// (`MPV_ERROR_OPTION_NOT_FOUND`) for options absent in older/minimal libmpv builds.
+pub(super) fn disable_optional_mpv_scripts(mpv: &mut Mpv) -> Result<()> {
+    for option in [
+        "load-scripts",
+        "osc",
+        "ytdl",
+        "load-stats-overlay",
+        "load-console",
+        "load-select",
+        "load-positioning",
+        "load-context-menu",
+        "load-commands",
+        "load-auto-profiles",
+    ] {
+        match mpv.set_option(option, "no") {
+            Ok(()) => {}
+            Err(e) if e.code == -5 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
     let mut mpv = Mpv::create()?;
     for (k, v) in [
@@ -122,24 +146,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
             mpv.set_option("pause", "yes")?;
         }
     }
-    for option in [
-        "load-scripts",
-        "osc",
-        "ytdl",
-        "load-stats-overlay",
-        "load-console",
-        "load-select",
-        "load-positioning",
-        "load-context-menu",
-        "load-commands",
-        "load-auto-profiles",
-    ] {
-        match mpv.set_option(option, "no") {
-            Ok(()) => {}
-            Err(e) if e.code == -5 => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    disable_optional_mpv_scripts(&mut mpv)?;
     mpv.initialize()?;
     mpv.request_log_messages("warn")?;
     for (id, name, format) in [
@@ -405,22 +412,20 @@ impl Session {
             && edge < MAX_SIDE
         {
             let (w, h) = self.machine.state.video_size;
+            let loaded = self.is_loaded();
             self.visual.photo_resolution = if detail {
                 PhotoResolution::Detail
-            } else if self.machine.state.loaded && w.max(h) > i64::from(edge) {
+            } else if loaded && w.max(h) > i64::from(edge) {
                 PhotoResolution::Refitting {
                     detail_edge: w.max(h),
                     zoom,
                     pan,
-                    width_event: false,
-                    height_event: false,
+                    dims: RefitDims::Pending,
                 }
             } else {
                 PhotoResolution::Fit
             };
-            if self.machine.state.loaded
-                && let Err(err) = self.apply_vf_filters()
-            {
+            if loaded && let Err(err) = self.apply_vf_filters() {
                 self.visual.photo_resolution = previous;
                 return Err(err);
             }
@@ -446,27 +451,23 @@ impl Session {
             detail_edge,
             zoom,
             pan,
-            width_event,
-            height_event,
+            dims,
         } = &mut self.visual.photo_resolution
         else {
             return;
         };
         match event {
-            Some(SessionEvent::Width(value)) if *value > 0 => *width_event = true,
-            Some(SessionEvent::Height(value)) if *value > 0 => *height_event = true,
+            Some(SessionEvent::Width(value)) if *value > 0 => dims.mark_width(),
+            Some(SessionEvent::Height(value)) if *value > 0 => dims.mark_height(),
             // Queue overflow is followed by `resync_after_overflow`, which reads
             // the complete output-parameter pair in one pass. Treat that snapshot
             // as both dimension notifications so a pending refit cannot remain
             // stuck after the event stream recovers.
-            None => {
-                *width_event = true;
-                *height_event = true;
-            }
+            None => *dims = RefitDims::Ready,
             Some(_) => {}
         }
         let (w, h) = self.machine.state.video_size;
-        if *width_event && *height_event && w > 0 && h > 0 && w.max(h) < *detail_edge {
+        if dims.is_ready() && w > 0 && h > 0 && w.max(h) < *detail_edge {
             let zoom = *zoom;
             let pan = *pan;
             self.visual.photo_resolution = PhotoResolution::Fit;
@@ -601,7 +602,7 @@ impl Session {
     pub fn set_monitor_lut(&mut self, lut: Option<Arc<dyn MonitorLutFilter>>) -> Result<()> {
         if lut.is_some()
             && (self.is_native_photo()
-                || !self.machine.state.loaded
+                || !self.is_loaded()
                 || !matches!(self.kind(), Some(Kind::Photo | Kind::Video)))
         {
             return Err(PlayerActionError::NoVisualMedia.into());
@@ -759,22 +760,47 @@ impl Session {
                 .collect();
         }
         let private_identity = self.machine.private_identity();
-        let (ab_start, ab_end, loop_file) = (
-            self.machine.state.ab_start,
-            self.machine.state.ab_end,
-            self.machine.state.loop_file,
-        );
-        let (hflip, vflip, extra_rotate, aspect, sub_delay, audio_delay, paused, eof_paused, pos) = (
-            self.machine.state.hflip,
-            self.machine.state.vflip,
-            self.visual.extra_rotate,
-            self.machine.state.aspect,
-            self.machine.state.sub_delay,
-            self.machine.state.audio_delay,
-            self.machine.state.paused,
-            self.machine.source.eof_paused(),
-            self.machine.state.time_pos,
-        );
+        let (
+            pos,
+            was_live,
+            loop_file,
+            ab_start,
+            ab_end,
+            hflip,
+            vflip,
+            extra_rotate,
+            aspect,
+            sub_delay,
+            audio_delay,
+        ) = match &self.machine.source {
+            MediaSourceState::Failed { recovery, .. } => (
+                recovery.time_pos,
+                recovery.is_live,
+                recovery.loop_file,
+                recovery.ab_start,
+                recovery.ab_end,
+                recovery.hflip,
+                recovery.vflip,
+                recovery.extra_rotate,
+                recovery.aspect,
+                recovery.sub_delay,
+                recovery.audio_delay,
+            ),
+            _ => (
+                self.machine.state.time_pos,
+                self.machine.state.is_live,
+                self.machine.state.loop_file,
+                self.machine.state.ab_start,
+                self.machine.state.ab_end,
+                self.machine.state.hflip,
+                self.machine.state.vflip,
+                self.visual.extra_rotate,
+                self.machine.state.aspect,
+                self.machine.state.sub_delay,
+                self.machine.state.audio_delay,
+            ),
+        };
+        let (paused, eof_paused) = (self.machine.state.paused, self.machine.eof_paused());
         enum ReloadSource {
             Local {
                 path: std::path::PathBuf,
@@ -812,9 +838,9 @@ impl Session {
             }
         };
         let saved_on_eof = self.machine.on_eof;
-        let reload_on_eof = if !self.machine.state.is_live && loop_file {
+        let reload_on_eof = if !was_live && loop_file {
             OnEof::Loop
-        } else if !self.machine.state.is_live && !loop_file && settings.on_eof.is_loop_file() {
+        } else if !was_live && !loop_file && settings.on_eof.is_loop_file() {
             OnEof::Pause
         } else {
             settings.on_eof
@@ -832,7 +858,6 @@ impl Session {
             ReloadSource::Scoped(playback) => {
                 if playback.stream.is_cancelled() {
                     self.discard_scoped();
-                    self.machine.state.loaded = false;
                     false
                 } else {
                     self.current_media_uri().is_some_and(|uri| {
@@ -846,7 +871,7 @@ impl Session {
         self.machine.on_eof = saved_on_eof;
         if !reloaded {
             if let Some(failed) = taken_failed {
-                self.machine.attach_failed_enhancements(failed);
+                self.machine.restore_failed_enhancements(failed);
             }
             return;
         }
@@ -902,7 +927,7 @@ impl Session {
                 self.machine.state.ab_end = Some(end);
             }
             self.machine.state.paused = paused;
-            self.machine.source.set_eof_paused(eof_paused);
+            self.machine.set_eof_paused(eof_paused);
             let _ = self
                 .mpv
                 .command_async(&["set", "pause", if paused { "yes" } else { "no" }]);
@@ -928,7 +953,7 @@ mod tests {
 
     #[test]
     fn photo_refit_tracks_the_latest_view_and_is_cancelled_on_replacement() {
-        use crate::player::{PhotoResolution, SessionEvent};
+        use crate::player::{PhotoResolution, RefitDims, SessionEvent};
 
         let mut session = Session::new_headless(true).unwrap();
         let from = (8000, 6000);
@@ -937,8 +962,7 @@ mod tests {
             detail_edge: from.0,
             zoom: 0.,
             pan: [0.; 2],
-            width_event: false,
-            height_event: false,
+            dims: RefitDims::Pending,
         };
         session.visual.photo_resolution = pending;
         session.transform(-0.5, [0.; 2]).unwrap();
@@ -978,8 +1002,7 @@ mod tests {
             detail_edge: from.0,
             zoom: -0.5,
             pan: [0.; 2],
-            width_event: false,
-            height_event: false,
+            dims: RefitDims::Pending,
         };
         session.finish_photo_refit(None);
         assert!(matches!(
@@ -1058,7 +1081,7 @@ mod tests {
             OpeningTransport::Local,
             false,
         );
-        session.machine.state.loaded = true;
+        let _ = session.machine.promote_opening_to_loaded();
         session.set_monitor_lut(Some(Arc::clone(&lut))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1381,13 +1404,13 @@ mod tests {
                 session.flush_deferred();
                 let subs = session.tracks_of(crate::player::TrackKind::Sub);
                 let text = session.mpv.get_property_string("sub-text").ok();
-                if session.state().loaded && subs.len() == 2 && text.as_deref() == Some(utf8_cue) {
+                if session.is_loaded() && subs.len() == 2 && text.as_deref() == Some(utf8_cue) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
                     "force_lavf={force_lavf_fallback}: expected 2 embedded sub tracks and cue {utf8_cue:?}, got loaded={} tracks={subs:?} sub-text={text:?} demuxer={:?}",
-                    session.state().loaded,
+                    session.is_loaded(),
                     session.mpv.get_property_string("current-demuxer")
                 );
                 thread::sleep(Duration::from_millis(10));
@@ -1445,7 +1468,7 @@ mod tests {
                 .load(&y4m_path, Some(Kind::Video), None, 0.0, true)
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !session.state().loaded {
+            while !session.is_loaded() {
                 while let Ok(update) = events.try_recv() {
                     session.apply_update(&update);
                 }
@@ -1530,7 +1553,7 @@ mod tests {
                     }],
                 )),
             },
-            eof_paused: false,
+            recovery: Default::default(),
         };
         session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
         match &session.machine.source {
@@ -1579,7 +1602,7 @@ mod tests {
             .load(&photo_path, Some(Kind::Photo), Some(photo_meta), 0.0, true)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !session.state().loaded {
+        while !session.is_loaded() {
             while let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             }
@@ -1604,7 +1627,7 @@ mod tests {
         }
         session.recover_unloaded_after_gpu_reset(&Settings::default(), 0.0, [0.0, 0.0]);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !session.state().loaded {
+        while !session.is_loaded() {
             while let Ok(update) = events.try_recv() {
                 session.apply_update(&update);
             }

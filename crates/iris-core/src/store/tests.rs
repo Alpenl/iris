@@ -539,7 +539,7 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     let flush1 = store.prepare_progress_flush().unwrap();
     assert!(store.reset_progress(&first_play).unwrap());
     let applied1 = flush1.run();
-    assert_eq!(applied1, super::ProgressFlushOutcome::Cancelled);
+    assert_eq!(applied1.outcome, super::ProgressFlushOutcome::Cancelled);
     store.finish_progress_flush(applied1);
     assert_eq!(store.resume(&first_play), 0.);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
@@ -549,7 +549,7 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     let flush2 = store.prepare_progress_flush().unwrap();
     assert_eq!(store.clear_progress().unwrap(), 1);
     let applied2 = flush2.run();
-    assert_eq!(applied2, super::ProgressFlushOutcome::Cancelled);
+    assert_eq!(applied2.outcome, super::ProgressFlushOutcome::Cancelled);
     store.finish_progress_flush(applied2);
     assert_eq!(store.resume(&second_play), 0.);
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
@@ -566,7 +566,7 @@ fn in_flight_progress_flush_never_resurrects_first_play_progress_after_reset_or_
     store.finish_progress_flush(applied3);
     assert!(!store.is_dirty());
     assert_eq!(store.resume(&first_play), 0.);
-    assert!(store.in_flight.is_empty());
+    assert!(!store.has_in_flight_flush());
     assert!(Store::load_from_dir(dir.path()).records().is_empty());
 }
 
@@ -1071,7 +1071,7 @@ fn flush_conflict_retires_the_batch_and_new_progress_uses_the_disk_baseline() {
     b.save();
     assert!(a.remember(&y, 30., 100., false));
     a.finish_progress_flush(batch.run());
-    assert!(a.in_flight.is_empty());
+    assert!(!a.has_in_flight_flush());
     assert_eq!(a.resume(&x), 40.);
     assert_eq!(a.resume(&y), 30.);
     assert!(a.remember(&x, 55., 100., false));
@@ -1094,7 +1094,7 @@ fn corrupt_records_during_flush_block_retries_until_refresh() {
     std::fs::write(&path, "broken").unwrap();
     a.finish_progress_flush(batch.run());
     assert!(a.is_records_write_blocked());
-    assert!(a.in_flight.is_empty());
+    assert!(!a.has_in_flight_flush());
     assert!(a.prepare_progress_flush().is_none());
     a.save_on_shutdown();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
@@ -1127,4 +1127,114 @@ fn reset_preserves_favorite_extensions_and_unrelated_pending_edits() {
     assert!(disk.is_favorite(&x));
     assert_eq!(disk.resume(&x), 0.);
     assert_eq!(disk.resume(&y), 15.);
+}
+
+#[test]
+fn overlapping_aborted_flush_receipt_cannot_steal_new_flush_or_drop_edits() {
+    let dir = TestDir::new("store-flush-fenced-overlap");
+    let clip = MediaUri::parse("overlap.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 20., 100., false));
+    store.save();
+
+    // Prepare flush #1 and let it commit to disk before EOF aborts it on the UI thread.
+    assert!(store.remember(&clip, 30., 100., false));
+    let flush1 = store.prepare_progress_flush().unwrap();
+    let flush1_id = flush1.id();
+    let receipt1 = flush1.run();
+    assert!(receipt1.is_committed());
+
+    // EOF aborts flush #1 and queues a progress reset, allowing flush #2 to be prepared.
+    assert!(store.remember(&clip, 100., 100., true));
+    let flush2 = store.prepare_progress_flush().unwrap();
+    assert!(flush2.id() > flush1_id);
+
+    // Late receipt #1 (whether Committed, Blocked, Retry, or Cancelled) must be ignored
+    // without stealing flush #2's active state, poisoning write_guard, or dropping edits.
+    store.finish_progress_flush(receipt1);
+    assert!(store.has_in_flight_flush());
+    assert!(store.is_dirty());
+    assert!(!store.is_records_write_blocked());
+
+    store.finish_progress_flush(super::ProgressFlushReceipt {
+        flush_id: flush1_id,
+        outcome: super::ProgressFlushOutcome::Blocked,
+    });
+    assert!(!store.is_records_write_blocked());
+    assert!(store.has_in_flight_flush());
+
+    // Flush #2 sees flush #1's disk write (30.0) in `prior_in_flight` and commits EOF reset cleanly.
+    let receipt2 = flush2.run();
+    assert!(receipt2.is_committed());
+    store.finish_progress_flush(receipt2);
+    assert!(!store.has_in_flight_flush());
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 0.);
+}
+
+#[test]
+fn save_wouldblock_abort_allows_fenced_second_flush_without_stale_receipt_interference() {
+    let dir = TestDir::new("store-flush-wouldblock-overlap");
+    let clip = MediaUri::parse("wouldblock.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 25., 100., false));
+    let flush1 = store.prepare_progress_flush().unwrap();
+
+    // Sync save hits WouldBlock after aborting flush #1.
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save();
+    drop(lock);
+
+    // A newer progress sample and flush #2 can now be prepared before flush #1's receipt returns.
+    assert!(store.remember(&clip, 40., 100., false));
+    let flush2 = store.prepare_progress_flush().unwrap();
+    assert!(flush2.id() > flush1.id());
+
+    let receipt1 = flush1.run();
+    assert_eq!(receipt1.outcome, super::ProgressFlushOutcome::Cancelled);
+    store.finish_progress_flush(receipt1);
+    assert!(store.has_in_flight_flush());
+    assert!(store.is_dirty());
+
+    let receipt2 = flush2.run();
+    assert!(receipt2.is_committed());
+    store.finish_progress_flush(receipt2);
+    assert!(!store.has_in_flight_flush());
+    assert!(!store.is_dirty());
+    assert_eq!(Store::load_from_dir(dir.path()).resume(&clip), 40.);
+}
+
+#[test]
+fn clear_progress_aborts_in_flight_before_locking_and_in_memory_clear_drops_in_flight() {
+    let dir = TestDir::new("store-clear-aborts-before-lock");
+    let clip = MediaUri::parse("clear-abort.mkv");
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(store.remember(&clip, 25., 100., false));
+    let flush = store.prepare_progress_flush().unwrap();
+
+    // Even when `records.lock` is contended, `clear_progress` must cancel the in-flight flush first.
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    assert_eq!(
+        store.clear_progress().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    let receipt = flush.run();
+    assert_eq!(receipt.outcome, super::ProgressFlushOutcome::Cancelled);
+    store.finish_progress_flush(receipt);
+    assert!(!store.has_in_flight_flush());
+    assert!(Store::load_from_dir(dir.path()).records().is_empty());
+
+    // In-memory clear path (`target_dir() == None`) must also clear active/prior in-flight state.
+    assert!(store.remember(&clip, 30., 100., false));
+    let flush_mem = store.prepare_progress_flush().unwrap();
+    assert_eq!(
+        store.clear_progress_in_memory(super::RecordSync::ClearAll),
+        1
+    );
+    assert!(!store.has_in_flight_flush());
+    assert_eq!(
+        flush_mem.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
 }

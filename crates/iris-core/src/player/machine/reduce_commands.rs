@@ -202,7 +202,7 @@ impl PlayerMachine {
     }
 
     fn reduce_set_ab_loop(&self, start: f64, end: f64) -> Result<Vec<MpvOp>> {
-        if !(self.state.loaded
+        if !(self.is_loaded()
             && !self.state.is_live
             && matches!(self.kind(), Some(Kind::Video | Kind::Audio))
             && start.is_finite()
@@ -228,7 +228,7 @@ impl PlayerMachine {
     }
 
     fn reduce_cycle_ab_loop(&self) -> Result<Vec<MpvOp>> {
-        if !(self.state.loaded
+        if !(self.is_loaded()
             && !self.state.is_live
             && matches!(self.kind(), Some(Kind::Video | Kind::Audio)))
         {
@@ -276,7 +276,7 @@ impl PlayerMachine {
         if !delta.is_finite() {
             return Vec::new();
         }
-        if self.state.loaded && !self.state.is_live {
+        if self.is_loaded() && !self.state.is_live {
             let raw_next = self.state.time_pos + delta;
             if !raw_next.is_finite() {
                 return Vec::new();
@@ -316,7 +316,7 @@ impl PlayerMachine {
         // Seconds let a subsequent arrow key combine with the last click, even while
         // a previous frame is decoding.
         let seconds =
-            self.state.loaded && !self.state.is_live && duration.is_finite() && duration > 0.;
+            self.is_loaded() && !self.state.is_live && duration.is_finite() && duration > 0.;
         let value = if seconds { pct / 100. * duration } else { pct };
         let flags = match (seconds, exact) {
             (true, true) => "absolute+exact",

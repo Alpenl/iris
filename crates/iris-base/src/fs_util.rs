@@ -121,18 +121,16 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()>
     write_impl(path, bytes.as_ref(), false, || Ok(()))
 }
 
-/// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
-///
-/// Matches `std::fs::read_to_string` / `Settings::save_to` error semantics so callers can
-/// distinguish non-regular I/O targets from corrupt/oversized file contents:
-/// - Directory target -> `io::ErrorKind::IsADirectory`
-/// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
-/// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
-pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-    let Some(file) = open_regular_file(path)? else {
-        return Ok(None);
-    };
+/// Reads an already-opened regular file up to `max_bytes`, returning
+/// `io::ErrorKind::InvalidData` when the file exceeds `max_bytes`.
+pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
     let open_meta = file.metadata()?;
+    if open_meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum byte limit",
+        ));
+    }
     let hint = usize::try_from(open_meta.len())
         .unwrap_or(max_bytes)
         .min(max_bytes);
@@ -144,7 +142,21 @@ pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Op
             "file exceeds maximum byte limit",
         ));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+/// Reads a regular file up to `max_bytes`, returning `Ok(None)` if absent.
+///
+/// Matches `std::fs::read_to_string` / `Settings::save_to` error semantics so callers can
+/// distinguish non-regular I/O targets from corrupt/oversized file contents:
+/// - Directory target -> `io::ErrorKind::IsADirectory`
+/// - Symlink or other non-regular object -> `io::ErrorKind::InvalidInput`
+/// - Regular file exceeding `max_bytes` -> `io::ErrorKind::InvalidData`
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular_file(path)? else {
+        return Ok(None);
+    };
+    read_file_bounded(&file, max_bytes).map(Some)
 }
 
 /// Opens a regular file without following a symlink at the target path.

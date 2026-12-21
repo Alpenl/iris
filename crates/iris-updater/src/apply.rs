@@ -6,11 +6,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use iris_base::net::http_client::{NetworkScope, Request, open_stream};
-use iris_base::rt::CancelToken;
+use iris_base::net::http_client::{HttpClientError, HttpPhase, NetworkScope, Request, open_stream};
+use iris_base::rt::{CancelToken, Deadline, RetryError, RetryPolicy, retry_with_deadline};
 use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -19,11 +19,11 @@ use super::delta::{
     compute_dir_canonical_tree_sha256, ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode,
     reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
 };
-use super::manifest::{normalize_sha256_hex, parse_trusted_update_url};
+use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
 use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_SYMLINK_TARGET_BYTES,
-    MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, StageError,
-    StagedUpdate, TargetAssetKind, UpdaterErrorKind, create_new_regular_file,
+    MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, ReplacementCapability,
+    StageError, StagedUpdate, TargetAssetKind, UpdaterErrorKind, create_new_regular_file,
     create_truncated_regular_file, open_regular_nofollow, parse_semver, probe_dir_writable,
     validate_relative_symlink_target, validate_relative_zip_path,
 };
@@ -739,12 +739,12 @@ pub enum InstallTargetKind {
 }
 
 impl InstallTargetKind {
-    pub fn replacement_capability(&self) -> (bool, Option<FallbackReason>) {
+    pub fn replacement_capability(&self) -> ReplacementCapability {
         match self {
             Self::MacAppBundle { .. }
             | Self::WindowsInnoInstaller { .. }
-            | Self::WindowsPortableDir { .. } => (true, None),
-            Self::Unsupported { reason } => (false, Some(reason.clone())),
+            | Self::WindowsPortableDir { .. } => ReplacementCapability::InPlace,
+            Self::Unsupported { reason } => ReplacementCapability::Manual(reason.clone()),
         }
     }
 }
@@ -872,39 +872,60 @@ pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
     }
 }
 
-pub(super) fn download_and_stage_update(
-    updates_root: &Path,
-    info: &ReleaseUpdateInfo,
-    asset: &ReleaseAssetSpec,
+struct StageTransactionSpec<'a> {
+    updates_root: &'a Path,
+    version: &'a str,
+    file_name: &'a str,
+    raw_url: &'a str,
+    download_sha256: &'a str,
+    marker_sha256: &'a str,
+    declared_size: Option<u64>,
+    staged_kind: TargetAssetKind,
+    used_delta: bool,
     allow_loopback_http: bool,
+}
+
+struct StagedPayload {
+    payload_rel: String,
+    payload_sha256: String,
+    deleted_rel_paths: Vec<String>,
+}
+
+/// Shared staging skeleton for both full-archive and incremental-delta updates:
+/// validates inputs, checks the `ready.json` cache fast path, downloads & verifies
+/// the archive, runs the payload-specific extractor/reconstructor, and commits `ready.json`.
+fn stage_update_transaction(
+    spec: &StageTransactionSpec<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
+    prepare_payload: impl FnOnce(&Path, &Path) -> Result<StagedPayload>,
 ) -> Result<StagedUpdate> {
     // `ReleaseUpdateInfo` is also accepted by the public `start_download` API and may
-    // originate from a cached UI event rather than the manifest parser.  Keep the
+    // originate from a cached UI event rather than the manifest parser. Keep the
     // staging directory below `updates_root` even for that entry point by requiring
     // the same canonical stable version format used by manifest discovery.
-    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
+    if parse_semver(spec.version).is_none_or(|version| version.to_string() != spec.version) {
         return Err(StageError::InvalidArchive(
             "update release version is not canonical semver".into(),
         )
         .into());
     }
-    let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
-        StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
-    })?;
-    if !is_safe_single_filename(&asset.name) {
+    if !is_safe_single_filename(spec.file_name) {
         return Err(StageError::InvalidArchive("invalid update asset filename".into()).into());
     }
-    let stage_dir = updates_root.join(format!("v{}", info.version));
+    let stage_dir = spec.updates_root.join(format!("v{}", spec.version));
     let marker_path = stage_dir.join("ready.json");
 
-    if let Some((existing_payload, marker)) =
-        load_valid_ready_marker(&stage_dir, &info.version, &expected_sha, asset.kind, false)
-    {
+    if let Some((existing_payload, marker)) = load_valid_ready_marker(
+        &stage_dir,
+        spec.version,
+        spec.marker_sha256,
+        spec.staged_kind,
+        spec.used_delta,
+    ) {
         return Ok(StagedUpdate {
-            version: info.version.clone(),
-            kind: asset.kind,
+            version: spec.version.to_owned(),
+            kind: spec.staged_kind,
             staging_dir: stage_dir,
             payload_path: existing_payload,
             payload_sha256: marker.payload_sha256,
@@ -918,17 +939,17 @@ pub(super) fn download_and_stage_update(
     }
     fs::create_dir_all(&stage_dir).context("failed to create update staging directory")?;
 
-    let archive_path = stage_dir.join(&asset.name);
-    let part_path = stage_dir.join(format!("{}.part", asset.name));
+    let archive_path = stage_dir.join(spec.file_name);
+    let part_path = stage_dir.join(format!("{}.part", spec.file_name));
     let _ = fs::remove_file(&part_path);
 
     let download_res = stream_download_verified(
         &VerifiedDownload {
-            raw_url: &asset.url,
+            raw_url: spec.raw_url,
             part_path: &part_path,
-            expected_sha256: &expected_sha,
-            declared_asset_size: asset.size,
-            allow_loopback_http,
+            expected_sha256: spec.download_sha256,
+            declared_asset_size: spec.declared_size,
+            allow_loopback_http: spec.allow_loopback_http,
         },
         cancel,
         on_progress,
@@ -943,50 +964,93 @@ pub(super) fn download_and_stage_update(
         return Err(StageError::Cancelled.into());
     }
 
-    let (payload_rel, payload_sha256) = match asset.kind {
-        TargetAssetKind::WindowsSetupExe => {
-            verify_pe_executable_magic(&archive_path)?;
-            (asset.name.clone(), expected_sha.clone())
-        }
-        TargetAssetKind::MacAppZip => {
-            let extract_dir = stage_dir.join("extracted");
-            fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
-            stage_macos_zip(&archive_path, &extract_dir, cancel)?;
-            let _ = fs::remove_file(&archive_path);
-            ("extracted/Iris.app".to_owned(), expected_sha.clone())
-        }
-        TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
-            let extract_dir = stage_dir.join("extracted");
-            fs::create_dir_all(&extract_dir).context("failed to create extraction directory")?;
-            let rel = stage_windows_portable_zip(&archive_path, &extract_dir, cancel)?;
-            let _ = fs::remove_file(&archive_path);
-            let tree_sha = compute_dir_canonical_tree_sha256(&stage_dir.join(&rel))?;
-            (rel, tree_sha)
-        }
-    };
+    let StagedPayload {
+        payload_rel,
+        payload_sha256,
+        deleted_rel_paths,
+    } = prepare_payload(&stage_dir, &archive_path)?;
 
     let marker = ReadyMarker {
-        version: info.version.clone(),
-        sha256: expected_sha,
+        version: spec.version.to_owned(),
+        sha256: spec.marker_sha256.to_owned(),
         payload_sha256: payload_sha256.clone(),
-        kind: asset.kind,
+        kind: spec.staged_kind,
         payload_rel: payload_rel.clone(),
-        used_delta: false,
-        deleted_rel_paths: Vec::new(),
+        used_delta: spec.used_delta,
+        deleted_rel_paths: deleted_rel_paths.clone(),
     };
     iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
         .context("failed to write update ready marker")?;
 
     let payload_path = stage_dir.join(&payload_rel);
     Ok(StagedUpdate {
-        version: info.version.clone(),
-        kind: asset.kind,
+        version: spec.version.to_owned(),
+        kind: spec.staged_kind,
         staging_dir: stage_dir,
         payload_path,
         payload_sha256,
-        used_delta: false,
-        deleted_rel_paths: Vec::new(),
+        used_delta: spec.used_delta,
+        deleted_rel_paths,
     })
+}
+
+pub(super) fn download_and_stage_update(
+    updates_root: &Path,
+    info: &ReleaseUpdateInfo,
+    asset: &ReleaseAssetSpec,
+    allow_loopback_http: bool,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<StagedUpdate> {
+    let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
+        StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
+    })?;
+    stage_update_transaction(
+        &StageTransactionSpec {
+            updates_root,
+            version: &info.version,
+            file_name: &asset.name,
+            raw_url: &asset.url,
+            download_sha256: &expected_sha,
+            marker_sha256: &expected_sha,
+            declared_size: asset.size,
+            staged_kind: asset.kind,
+            used_delta: false,
+            allow_loopback_http,
+        },
+        cancel,
+        on_progress,
+        |stage_dir, archive_path| {
+            let (payload_rel, payload_sha256) = match asset.kind {
+                TargetAssetKind::WindowsSetupExe => {
+                    verify_pe_executable_magic(archive_path)?;
+                    (asset.name.clone(), expected_sha.clone())
+                }
+                TargetAssetKind::MacAppZip => {
+                    let extract_dir = stage_dir.join("extracted");
+                    fs::create_dir_all(&extract_dir)
+                        .context("failed to create extraction directory")?;
+                    stage_macos_zip(archive_path, &extract_dir, cancel)?;
+                    let _ = fs::remove_file(archive_path);
+                    ("extracted/Iris.app".to_owned(), expected_sha.clone())
+                }
+                TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
+                    let extract_dir = stage_dir.join("extracted");
+                    fs::create_dir_all(&extract_dir)
+                        .context("failed to create extraction directory")?;
+                    let rel = stage_windows_portable_zip(archive_path, &extract_dir, cancel)?;
+                    let _ = fs::remove_file(archive_path);
+                    let tree_sha = compute_dir_canonical_tree_sha256(&stage_dir.join(&rel))?;
+                    (rel, tree_sha)
+                }
+            };
+            Ok(StagedPayload {
+                payload_rel,
+                payload_sha256,
+                deleted_rel_paths: Vec::new(),
+            })
+        },
+    )
 }
 
 /// Inputs for staging an incremental (`.delta.zip`) update against an installed app tree.
@@ -1015,21 +1079,12 @@ pub(super) fn download_and_stage_delta_update(
         delta,
         allow_loopback_http,
     } = *req;
-    if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
-        return Err(StageError::InvalidArchive(
-            "update release version is not canonical semver".into(),
-        )
-        .into());
-    }
     let expected_delta_sha = normalize_sha256_hex(&delta.sha256).ok_or_else(|| {
         StageError::InvalidArchive("delta update missing valid SHA-256 digest".into())
     })?;
     let expected_tree_sha = normalize_sha256_hex(&delta.target_tree_sha256).ok_or_else(|| {
         StageError::InvalidArchive("delta update missing valid target tree SHA-256 digest".into())
     })?;
-    if !is_safe_single_filename(&delta.name) {
-        return Err(StageError::InvalidArchive("invalid delta update filename".into()).into());
-    }
     let (base_dir, root_dir, staged_kind, payload_rel) = match (install_target, delta.target_kind) {
         (InstallTargetKind::MacAppBundle { app_bundle }, DeltaTargetKind::MacAppZip) => (
             app_bundle.as_path(),
@@ -1055,114 +1110,67 @@ pub(super) fn download_and_stage_delta_update(
         }
     };
 
-    let stage_dir = updates_root.join(format!("v{}", info.version));
-    let marker_path = stage_dir.join("ready.json");
-    if let Some((existing_payload, marker)) = load_valid_ready_marker(
-        &stage_dir,
-        &info.version,
-        &expected_tree_sha,
-        staged_kind,
-        true,
-    ) {
-        return Ok(StagedUpdate {
-            version: info.version.clone(),
-            kind: staged_kind,
-            staging_dir: stage_dir,
-            payload_path: existing_payload,
-            payload_sha256: marker.payload_sha256,
-            used_delta: true,
-            deleted_rel_paths: marker.deleted_rel_paths,
-        });
-    }
-
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(&stage_dir);
-    }
-    fs::create_dir_all(&stage_dir).context("failed to create delta update staging directory")?;
-
-    let archive_path = stage_dir.join(&delta.name);
-    let part_path = stage_dir.join(format!("{}.part", delta.name));
-    let _ = fs::remove_file(&part_path);
-
-    let download_res = stream_download_verified(
-        &VerifiedDownload {
+    stage_update_transaction(
+        &StageTransactionSpec {
+            updates_root,
+            version: &info.version,
+            file_name: &delta.name,
             raw_url: &delta.url,
-            part_path: &part_path,
-            expected_sha256: &expected_delta_sha,
-            declared_asset_size: Some(delta.size),
+            download_sha256: &expected_delta_sha,
+            marker_sha256: &expected_tree_sha,
+            declared_size: Some(delta.size),
+            staged_kind,
+            used_delta: true,
             allow_loopback_http,
         },
         cancel,
         on_progress,
-    );
-    if let Err(err) = download_res {
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
-    }
-    iris_base::fs_util::retry_sharing_violation(|| fs::rename(&part_path, &archive_path))
-        .context("failed to rename verified delta update package")?;
-    if cancel.is_cancelled() {
-        return Err(StageError::Cancelled.into());
-    }
+        |stage_dir, archive_path| {
+            let extract_dir = stage_dir.join("extracted");
+            fs::create_dir_all(&extract_dir)
+                .context("failed to create delta extraction directory")?;
+            let deleted_rel_paths = reconstruct_from_delta_zip_with_cancel(
+                archive_path,
+                base_dir,
+                &extract_dir,
+                &DeltaReconstructExpectation {
+                    from_version: current_version,
+                    to_version: &info.version,
+                    platform: &delta.platform,
+                    root_dir,
+                    target_tree_sha256: &expected_tree_sha,
+                },
+                cancel,
+            )?;
+            let _ = fs::remove_file(archive_path);
 
-    let extract_dir = stage_dir.join("extracted");
-    fs::create_dir_all(&extract_dir).context("failed to create delta extraction directory")?;
-    let deleted_rel_paths = reconstruct_from_delta_zip_with_cancel(
-        &archive_path,
-        base_dir,
-        &extract_dir,
-        &DeltaReconstructExpectation {
-            from_version: current_version,
-            to_version: &info.version,
-            platform: &delta.platform,
-            root_dir,
-            target_tree_sha256: &expected_tree_sha,
-        },
-        cancel,
-    )?;
-    let _ = fs::remove_file(&archive_path);
-
-    let payload_path = stage_dir.join(payload_rel);
-    match staged_kind {
-        TargetAssetKind::MacAppZip => {
-            prepare_staged_macos_bundle(&payload_path)?;
-        }
-        TargetAssetKind::WindowsDirDelta => {
-            let exe = payload_path.join("iris.exe");
-            if !exe.is_file() {
-                return Err(StageError::InvalidArchive(
-                    "reconstructed Windows delta directory is missing iris.exe".into(),
-                )
-                .into());
+            let payload_path = stage_dir.join(payload_rel);
+            match staged_kind {
+                TargetAssetKind::MacAppZip => {
+                    prepare_staged_macos_bundle(&payload_path)?;
+                }
+                TargetAssetKind::WindowsDirDelta => {
+                    let exe = payload_path.join("iris.exe");
+                    if !exe.is_file() {
+                        return Err(StageError::InvalidArchive(
+                            "reconstructed Windows delta directory is missing iris.exe".into(),
+                        )
+                        .into());
+                    }
+                    verify_pe_executable_magic(&exe)?;
+                    // Persist sanitized delete list for the detached PowerShell swapper.
+                    write_delta_delete_list(stage_dir, &deleted_rel_paths)?;
+                }
+                _ => unreachable!(),
             }
-            verify_pe_executable_magic(&exe)?;
-            // Persist sanitized delete list for the detached PowerShell swapper.
-            write_delta_delete_list(&stage_dir, &deleted_rel_paths)?;
-        }
-        _ => unreachable!(),
-    }
 
-    let marker = ReadyMarker {
-        version: info.version.clone(),
-        sha256: expected_tree_sha.clone(),
-        payload_sha256: expected_tree_sha.clone(),
-        kind: staged_kind,
-        payload_rel: payload_rel.to_owned(),
-        used_delta: true,
-        deleted_rel_paths: deleted_rel_paths.clone(),
-    };
-    iris_base::fs_util::atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?)
-        .context("failed to write delta update ready marker")?;
-
-    Ok(StagedUpdate {
-        version: info.version.clone(),
-        kind: staged_kind,
-        staging_dir: stage_dir,
-        payload_path,
-        payload_sha256: expected_tree_sha,
-        used_delta: true,
-        deleted_rel_paths,
-    })
+            Ok(StagedPayload {
+                payload_rel: payload_rel.to_owned(),
+                payload_sha256: expected_tree_sha.clone(),
+                deleted_rel_paths,
+            })
+        },
+    )
 }
 
 fn delta_delete_list(paths: &[String]) -> Result<String> {
@@ -1200,61 +1208,85 @@ struct VerifiedDownload<'a> {
     allow_loopback_http: bool,
 }
 
+enum DownloadAttemptError {
+    Stage(StageError),
+    Transport(HttpRequestError),
+    NonRetryable(anyhow::Error),
+}
+
+impl DownloadAttemptError {
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Stage(stage) => match stage {
+                StageError::HttpStatus(code) => matches!(code, 408 | 429 | 500..=599),
+                StageError::SizeMismatch { .. } | StageError::Sha256Mismatch { .. } => true,
+                StageError::ArchiveTooLarge
+                | StageError::Cancelled
+                | StageError::Timeout
+                | StageError::InvalidArchive(_)
+                | StageError::CodeSignatureInvalid => false,
+            },
+            Self::Transport(http_err) => http_err.retryable(),
+            Self::NonRetryable(_) => false,
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Stage(stage) => stage.into(),
+            Self::Transport(HttpRequestError::Io(_, io::ErrorKind::TimedOut)) => {
+                StageError::Timeout.into()
+            }
+            Self::Transport(http_err) => anyhow::anyhow!("{http_err}"),
+            Self::NonRetryable(err) => err,
+        }
+    }
+}
+
 fn stream_download_verified(
     spec: &VerifiedDownload<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<()> {
-    let deadline = Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
-    let mut last_error = None;
-    for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        if cancel.is_cancelled() {
-            return Err(StageError::Cancelled.into());
-        }
-        let _ = fs::remove_file(spec.part_path);
-        match stream_download_verified_once(spec, cancel, on_progress, deadline) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if !retryable_download_error(&err) || attempt == DOWNLOAD_ATTEMPTS {
-                    return Err(err);
-                }
-                last_error = Some(err);
-                let backoff_until = Instant::now() + DOWNLOAD_RETRY_BACKOFF;
-                while Instant::now() < backoff_until {
-                    if cancel.is_cancelled() {
-                        return Err(StageError::Cancelled.into());
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }
-    Err(last_error.expect("download retry loop must record a failure"))
+    stream_download_verified_with_policy(
+        spec,
+        cancel,
+        RetryPolicy {
+            max_attempts: DOWNLOAD_ATTEMPTS,
+            timeout: DOWNLOAD_TOTAL_TIMEOUT,
+            backoff: DOWNLOAD_RETRY_BACKOFF,
+        },
+        on_progress,
+    )
 }
 
-fn retryable_download_error(err: &anyhow::Error) -> bool {
-    let Some(stage) = err.downcast_ref::<StageError>() else {
-        // Transport and response-header failures are transient candidates.
-        return true;
-    };
-    match stage {
-        StageError::HttpStatus(code) => *code == 408 || *code == 429 || *code >= 500,
-        StageError::ArchiveTooLarge
-        | StageError::Cancelled
-        | StageError::InvalidArchive(_)
-        | StageError::CodeSignatureInvalid => false,
-        StageError::Timeout
-        | StageError::SizeMismatch { .. }
-        | StageError::Sha256Mismatch { .. } => true,
-    }
+fn stream_download_verified_with_policy(
+    spec: &VerifiedDownload<'_>,
+    cancel: &CancelToken,
+    policy: RetryPolicy,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<()> {
+    retry_with_deadline(
+        cancel,
+        policy,
+        |_, deadline| {
+            let _ = fs::remove_file(spec.part_path);
+            stream_download_verified_once(spec, cancel, on_progress, deadline)
+        },
+        DownloadAttemptError::retryable,
+    )
+    .map_err(|err| match err {
+        RetryError::Cancelled => StageError::Cancelled.into(),
+        RetryError::Failed { error, .. } => error.into_anyhow(),
+    })
 }
 
 fn stream_download_verified_once(
     spec: &VerifiedDownload<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
-    deadline: Instant,
-) -> Result<()> {
+    deadline: Deadline,
+) -> std::result::Result<(), DownloadAttemptError> {
     let VerifiedDownload {
         raw_url,
         part_path,
@@ -1262,7 +1294,8 @@ fn stream_download_verified_once(
         declared_asset_size,
         allow_loopback_http,
     } = *spec;
-    let url = parse_trusted_update_url(raw_url, allow_loopback_http)?;
+    let url = parse_trusted_update_url(raw_url, allow_loopback_http)
+        .map_err(DownloadAttemptError::NonRetryable)?;
     let scope = NetworkScope::new(url.clone());
     let mut stream = open_stream(
         Request {
@@ -1274,10 +1307,25 @@ fn stream_download_verified_once(
         },
         &scope,
         cancel,
-        Some(deadline),
-    )?;
+        Some(deadline.instant()),
+    )
+    .map_err(|err| {
+        if cancel.is_cancelled()
+            || err.downcast_ref::<HttpClientError>() == Some(&HttpClientError::Cancelled)
+        {
+            return DownloadAttemptError::Stage(StageError::Cancelled);
+        }
+        if deadline.is_expired()
+            || err.downcast_ref::<HttpClientError>() == Some(&HttpClientError::Timeout)
+        {
+            return DownloadAttemptError::Stage(StageError::Timeout);
+        }
+        DownloadAttemptError::Transport(HttpRequestError::from_http(err, HttpPhase::Request))
+    })?;
     if stream.status != 200 {
-        return Err(StageError::HttpStatus(stream.status).into());
+        return Err(DownloadAttemptError::Stage(StageError::HttpStatus(
+            stream.status,
+        )));
     }
     let content_len = stream
         .headers
@@ -1285,67 +1333,75 @@ fn stream_download_verified_once(
         .and_then(|v| v.parse::<u64>().ok())
         .or(declared_asset_size);
     if content_len.is_some_and(|len| len > MAX_ARCHIVE_BYTES) {
-        return Err(StageError::ArchiveTooLarge.into());
+        return Err(DownloadAttemptError::Stage(StageError::ArchiveTooLarge));
     }
 
-    let mut file =
-        create_new_regular_file(part_path).context("failed to create temporary update file")?;
+    let mut file = create_new_regular_file(part_path)
+        .context("failed to create temporary update file")
+        .map_err(DownloadAttemptError::NonRetryable)?;
     let mut hasher = ShaContext::new(&SHA256);
     let mut downloaded = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
 
     loop {
         if cancel.is_cancelled() {
-            return Err(StageError::Cancelled.into());
+            return Err(DownloadAttemptError::Stage(StageError::Cancelled));
         }
-        if Instant::now() >= deadline {
-            return Err(StageError::Timeout.into());
+        if deadline.is_expired() {
+            return Err(DownloadAttemptError::Stage(StageError::Timeout));
         }
         let n = match stream.body().read(&mut buf) {
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) if cancel.is_cancelled() => return Err(StageError::Cancelled.into()),
-            Err(err) if err.kind() == io::ErrorKind::TimedOut || Instant::now() >= deadline => {
-                return Err(StageError::Timeout.into());
+            Err(_) if cancel.is_cancelled() => {
+                return Err(DownloadAttemptError::Stage(StageError::Cancelled));
             }
-            Err(err) => return Err(err).context("failed to read update stream"),
+            Err(_) if deadline.is_expired() => {
+                return Err(DownloadAttemptError::Stage(StageError::Timeout));
+            }
+            Err(err) => {
+                return Err(DownloadAttemptError::Transport(HttpRequestError::Io(
+                    HttpPhase::ResponseBody,
+                    err.kind(),
+                )));
+            }
         };
         if n == 0 {
             break;
         }
         downloaded = downloaded.saturating_add(n as u64);
         if downloaded > MAX_ARCHIVE_BYTES {
-            return Err(StageError::ArchiveTooLarge.into());
+            return Err(DownloadAttemptError::Stage(StageError::ArchiveTooLarge));
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n])
-            .context("failed to write update package to disk")?;
+            .context("failed to write update package to disk")
+            .map_err(DownloadAttemptError::NonRetryable)?;
         on_progress(downloaded, content_len);
     }
     file.sync_data()
-        .context("failed to flush update package to disk")?;
+        .context("failed to flush update package to disk")
+        .map_err(DownloadAttemptError::NonRetryable)?;
     drop(file);
     if cancel.is_cancelled() {
-        return Err(StageError::Cancelled.into());
+        return Err(DownloadAttemptError::Stage(StageError::Cancelled));
     }
 
     if let Some(expected_len) = declared_asset_size
         && downloaded != expected_len
     {
-        return Err(StageError::SizeMismatch {
+        return Err(DownloadAttemptError::Stage(StageError::SizeMismatch {
             expected: expected_len,
             actual: downloaded,
-        }
-        .into());
+        }));
     }
 
     let actual_hex = hex_encode(hasher.finish().as_ref());
     if actual_hex != expected_sha256 {
-        return Err(StageError::Sha256Mismatch {
+        return Err(DownloadAttemptError::Stage(StageError::Sha256Mismatch {
             expected: expected_sha256.to_owned(),
             actual: actual_hex,
-        }
-        .into());
+        }));
     }
     Ok(())
 }
@@ -1901,19 +1957,8 @@ fn load_valid_ready_marker(
 ) -> Option<(PathBuf, ReadyMarker)> {
     const MAX_MARKER_BYTES: usize = 64 * 1024;
     let marker_path = stage_dir.join("ready.json");
-    if fs::symlink_metadata(&marker_path)
-        .ok()?
-        .file_type()
-        .is_symlink()
-    {
-        return None;
-    }
-    let marker_file = open_regular_nofollow(&marker_path).ok()?;
-    let mut marker_bytes = Vec::new();
-    marker_file
-        .take(MAX_MARKER_BYTES as u64 + 1)
-        .read_to_end(&mut marker_bytes)
-        .ok()?;
+    let marker_bytes =
+        iris_base::fs_util::read_regular_file_bounded(&marker_path, MAX_MARKER_BYTES).ok()??;
     let marker: ReadyMarker =
         iris_base::bounded_json::decode(&marker_bytes, MAX_MARKER_BYTES).ok()?;
     if marker.version != version
@@ -2322,6 +2367,148 @@ mod tests {
         server.join().unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read(&part).unwrap(), body);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_open_stream_timeout_and_cancel_classify_strictly_without_post_deadline_retries() {
+        use iris_base::rt::RetryPolicy;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "iris-updater-download-strict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("asset.zip.part");
+        let sha = "a".repeat(64);
+
+        // 1. Stalled open_stream past deadline classifies as DownloadTimeout and does NOT retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let Ok((_stream, _)) = listener.accept() else {
+                return;
+            };
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let url = format!("http://{addr}/slow.zip");
+        let started = Instant::now();
+        let err = super::stream_download_verified_with_policy(
+            &super::VerifiedDownload {
+                raw_url: &url,
+                part_path: &part,
+                expected_sha256: &sha,
+                declared_asset_size: Some(16),
+                allow_loopback_http: true,
+            },
+            &CancelToken::new(),
+            RetryPolicy {
+                max_attempts: 3,
+                timeout: Duration::from_millis(80),
+                backoff: Duration::from_millis(250),
+            },
+            &mut |_, _| {},
+        )
+        .expect_err("stalled headers must time out");
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::DownloadTimeout
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 2. Cancelling while open_stream waits for headers classifies as DownloadCancelled.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let Ok((_stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = accepted_tx.send(());
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let canceller = thread::spawn(move || {
+            let _ = accepted_rx.recv_timeout(Duration::from_secs(5));
+            cancel_bg.cancel();
+        });
+        let url = format!("http://{addr}/cancel.zip");
+        let err = super::stream_download_verified_with_policy(
+            &super::VerifiedDownload {
+                raw_url: &url,
+                part_path: &part,
+                expected_sha256: &sha,
+                declared_asset_size: Some(16),
+                allow_loopback_http: true,
+            },
+            &cancel,
+            RetryPolicy {
+                max_attempts: 3,
+                timeout: Duration::from_secs(5),
+                backoff: Duration::from_millis(250),
+            },
+            &mut |_, _| {},
+        )
+        .expect_err("cancelled open_stream must fail with DownloadCancelled");
+        let _ = done_tx.send(());
+        canceller.join().unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::DownloadCancelled
+        );
+
+        // 3. Untrusted URL and local disk errors are classified non-retryable.
+        let started = Instant::now();
+        let err = super::stream_download_verified_with_policy(
+            &super::VerifiedDownload {
+                raw_url: "https://evil.invalid/update.zip",
+                part_path: &part,
+                expected_sha256: &sha,
+                declared_asset_size: Some(16),
+                allow_loopback_http: false,
+            },
+            &CancelToken::new(),
+            RetryPolicy {
+                max_attempts: 3,
+                timeout: Duration::from_secs(10),
+                backoff: Duration::from_secs(2),
+            },
+            &mut |_, _| {},
+        )
+        .expect_err("untrusted URL must fail immediately without backoff");
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::DownloadOrVerifyFailed
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 4. Non-retryable DownloadAttemptError checks (407 proxy, TLS InvalidData, local I/O).
+        let proxy_407 = super::DownloadAttemptError::Transport(super::HttpRequestError::Proxy(
+            iris_base::net::http_client::proxy::HttpConnectRejected { status: 407 },
+        ));
+        assert!(!proxy_407.retryable());
+        let tls_bad = super::DownloadAttemptError::Transport(super::HttpRequestError::Io(
+            iris_base::net::http_client::HttpPhase::TlsHandshake,
+            std::io::ErrorKind::InvalidData,
+        ));
+        assert!(!tls_bad.retryable());
+        let disk_full = super::DownloadAttemptError::NonRetryable(anyhow::anyhow!("ENOSPC"));
+        assert!(!disk_full.retryable());
+        assert!(!super::DownloadAttemptError::Stage(super::StageError::Timeout).retryable());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

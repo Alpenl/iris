@@ -4,7 +4,7 @@
 //! `consecutive_incomplete_starts`, `in_progress`, PID, and epoch-millisecond
 //! timestamps) using atomic writes and Fail-Closed protection for corrupt files.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -137,23 +137,11 @@ impl std::fmt::Display for LoadFailure {
     }
 }
 
-fn read_bounded_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    fs_util::retry_sharing_violation(|| {
-        let Some(file) = fs_util::open_regular_file(path)? else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        let mut buf = Vec::new();
-        file.take((MAX_STARTUP_HEALTH_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
-        Ok(buf)
-    })
-}
-
 fn load_record(path: &Path) -> Result<Option<StartupHealthRecord>, LoadFailure> {
-    let bytes = match read_bounded_bytes(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(LoadFailure::Io(err.kind())),
+    let Some(bytes) = fs_util::read_regular_file_bounded(path, MAX_STARTUP_HEALTH_BYTES)
+        .map_err(|err| LoadFailure::Io(err.kind()))?
+    else {
+        return Ok(None);
     };
     let record: StartupHealthRecord =
         bounded_json::decode(&bytes, MAX_STARTUP_HEALTH_BYTES).map_err(LoadFailure::BoundedJson)?;
@@ -328,12 +316,7 @@ impl StartupHealthStore {
         self.persist_best_effort();
     }
 
-    /// Records that the process entered Safe Mode.
-    ///
-    /// Does NOT mark normal startup succeeded (preserving any accumulated
-    /// `consecutive_incomplete_starts`) and does NOT increment the normal failure
-    /// counter.
-    pub fn record_safe_mode_entered(&mut self) {
+    fn clear_claimed_in_progress(&mut self) {
         if self.claimed_in_progress {
             self.record.in_progress = false;
             self.record.in_progress_pid = None;
@@ -341,6 +324,15 @@ impl StartupHealthStore {
             self.claimed_in_progress = false;
             self.persist_best_effort();
         }
+    }
+
+    /// Records that the process entered Safe Mode.
+    ///
+    /// Does NOT mark normal startup succeeded (preserving any accumulated
+    /// `consecutive_incomplete_starts`) and does NOT increment the normal failure
+    /// counter.
+    pub fn record_safe_mode_entered(&mut self) {
+        self.clear_claimed_in_progress();
     }
 
     /// Clears `in_progress = false` without incrementing `consecutive_incomplete_starts`,
@@ -352,13 +344,7 @@ impl StartupHealthStore {
     /// single-instance argument forwarding strictly before calling
     /// [`Self::begin_normal_launch`].
     pub fn cancel_pending_launch(&mut self) {
-        if self.claimed_in_progress {
-            self.record.in_progress = false;
-            self.record.in_progress_pid = None;
-            self.record.in_progress_started_ms = None;
-            self.claimed_in_progress = false;
-            self.persist_best_effort();
-        }
+        self.clear_claimed_in_progress();
     }
 }
 

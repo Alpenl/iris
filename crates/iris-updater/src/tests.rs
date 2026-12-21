@@ -368,7 +368,7 @@ fn zip_extractor_blocks_path_traversal_and_detects_install_target() {
         let dmg = inspect_exe_install_target(std::path::Path::new(
             "/Volumes/Iris/Iris.app/Contents/MacOS/iris",
         ));
-        assert!(!dmg.replacement_capability().0);
+        assert!(!dmg.replacement_capability().can_replace_in_place());
     }
 }
 
@@ -631,17 +631,12 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
         no_keys,
         wrong_api_key,
     ] {
-        let UpdaterState::Available {
-            info,
-            can_replace_in_place,
-            fallback_reason,
-        } = run(cfg)
-        else {
+        let UpdaterState::Available { info, replacement } = run(cfg) else {
             panic!("untrusted release must be notify-only");
         };
         assert_eq!(info.version, "0.0.5");
         assert!(info.asset.is_none() && info.delta.is_none());
-        assert!(!can_replace_in_place && fallback_reason.is_some());
+        assert!(!replacement.can_replace_in_place() && replacement.fallback_reason().is_some());
     }
 
     // 2b. When primary `latest.json` URL fails (404/CDN hiccup) but GitHub API fallback
@@ -2951,4 +2946,117 @@ fn direct_download_rejects_noncanonical_release_versions_before_staging() {
     assert!(err.to_string().contains("canonical semver"));
     assert!(!dir.join("outside").exists());
     assert!(!updates_root.exists());
+}
+
+#[test]
+fn updater_handle_recovers_after_worker_panic_and_respawns_after_shutdown() {
+    let _serial = APP_UPDATER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    wait_for_app_updater_idle();
+
+    let dir = TestDir::new("updater-panic-shutdown");
+    let target_app = dir.join("Iris.app");
+    let cfg = UpdaterConfig {
+        current_version: "0.0.4".into(),
+        latest_json_url: String::new(),
+        github_api_latest_url: String::new(),
+        updates_root: Some(dir.join("updates")),
+        install_target: InstallTargetKind::MacAppBundle {
+            app_bundle: target_app,
+        },
+        platform_target: Some(PlatformTarget::MacosArm64),
+        allow_loopback_http: true,
+        manifest_keys: Vec::new(),
+    };
+    let (handle, mut rx) = UpdaterHandle::new(cfg);
+
+    // 1. Worker panic must clear `active` via Drop guard instead of deadlocking future jobs.
+    let job1 = handle
+        .start_job_with_spawner(
+            UpdaterState::Checking { manual: true },
+            super::UpdaterErrorKind::SpawnCheckThread,
+            None,
+            true,
+            |_, _, _| panic!("simulated worker panic"),
+            |task| {
+                Ok(Some(iris_base::rt::spawn_thread(
+                    iris_base::rt::ThreadRole::AppUpdater,
+                    task,
+                )?))
+            },
+        )
+        .expect("panicking job should start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.is_busy() {
+        assert!(
+            Instant::now() < deadline,
+            "panic must release busy slot promptly"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!handle.is_busy());
+    // Drain initial Checking event from job1.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UpdaterEvent::StateChanged { job_id, .. }) if job_id == job1
+    ));
+
+    // 2. Subsequent job starts cleanly, and immediate shutdown -> respawn never hits WouldBlock.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let job2 = handle
+        .start_job_with_spawner(
+            UpdaterState::Checking { manual: true },
+            super::UpdaterErrorKind::SpawnCheckThread,
+            None,
+            true,
+            move |_, cancel, _| {
+                let _ = entered_tx.send(());
+                let _ = cancel.sleep_until(iris_base::rt::Deadline::after(Duration::from_secs(5)));
+                UpdaterState::Idle
+            },
+            |task| {
+                Ok(Some(iris_base::rt::spawn_thread(
+                    iris_base::rt::ThreadRole::AppUpdater,
+                    task,
+                )?))
+            },
+        )
+        .expect("second job after panic must start");
+    assert_ne!(job1, job2);
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    handle.shutdown();
+    assert!(!handle.is_busy());
+    assert_eq!(
+        iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater),
+        0
+    );
+
+    // 3. Immediate download with missing asset on a valid install target yields non-contradictory
+    //    `ReplacementCapability::Manual(FallbackReason::NoPlatformAsset)`.
+    let missing_asset_info = super::ReleaseUpdateInfo {
+        version: "0.0.5".into(),
+        tag: "v0.0.5".into(),
+        html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.5".into(),
+        notes: String::new(),
+        published_at: None,
+        asset: None,
+        delta: None,
+    };
+    let job3 = handle
+        .start_download(missing_asset_info)
+        .expect("immediate respawn right after shutdown must not hit WouldBlock");
+    assert!(job3 > job2);
+    let state = wait_for_terminal_state(&mut rx);
+    assert!(matches!(
+        state,
+        UpdaterState::Available {
+            replacement: super::ReplacementCapability::Manual(
+                super::FallbackReason::NoPlatformAsset
+            ),
+            ..
+        }
+    ));
+    handle.shutdown();
 }

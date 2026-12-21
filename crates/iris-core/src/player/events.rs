@@ -35,7 +35,7 @@ impl Session {
     pub fn apply(&mut self, event: &SessionEvent) {
         let prev_hwdec =
             matches!(event, SessionEvent::Hardware(_)).then(|| self.machine.state.hwdec.clone());
-        let was_loaded = self.machine.state.loaded;
+        let was_loaded = self.is_loaded();
 
         let mut plugin_reply_done = false;
         if let SessionEvent::CommandReply { id, error } = event {
@@ -45,7 +45,7 @@ impl Session {
             plugin_reply_done = self.enhancements.tracks.reply(
                 &self.mpv,
                 self.machine.source.entry_id(),
-                self.machine.state.loaded,
+                was_loaded,
                 *id,
                 *error,
             );
@@ -61,6 +61,10 @@ impl Session {
         if matches!(event, SessionEvent::QueueOverflow) {
             self.resync_after_overflow();
             self.finish_photo_refit(None);
+            return;
+        }
+        if let SessionEvent::Error(code) = event {
+            self.fail_current_playback(Some(*code));
             return;
         }
 
@@ -98,7 +102,7 @@ impl Session {
         ) {
             self.finish_photo_refit(Some(event));
         }
-        if matches!(event, SessionEvent::Loaded) && self.machine.state.loaded {
+        if matches!(event, SessionEvent::Loaded) && self.is_loaded() {
             // mpv applies per-file defaults after `loadfile` returns. Restore
             // the global processing settings only after the corresponding
             // Loaded event so the new media cannot overwrite them during the
@@ -236,20 +240,7 @@ impl Session {
                     Ok(())
                 }
                 MpvOp::LogError(code) => {
-                    logging::event(
-                        logging::EventLevel::Error,
-                        "player",
-                        "media_error",
-                        json!({
-                            "code": code,
-                            "kind": self.kind().map(|k| format!("{k:?}")),
-                            "time_pos_s": self.machine.state.time_pos,
-                            "duration_s": self.machine.state.duration,
-                            "hwdec": self.machine.state.hwdec,
-                            "is_live": self.machine.state.is_live,
-                        }),
-                    );
-                    self.cleanup_failed_playback();
+                    self.log_media_error(code);
                     Ok(())
                 }
             };
@@ -265,17 +256,33 @@ impl Session {
         }
     }
 
-    fn fail_current_playback(&mut self) {
-        self.machine.transition_to_failed(Default::default());
-        self.cleanup_failed_playback();
+    fn log_media_error(&self, code: i32) {
+        logging::event(
+            logging::EventLevel::Error,
+            "player",
+            "media_error",
+            json!({
+                "code": code,
+                "kind": self.kind().map(|k| format!("{k:?}")),
+                "time_pos_s": self.machine.state.time_pos,
+                "duration_s": self.machine.state.duration,
+                "hwdec": self.machine.state.hwdec,
+                "is_live": self.machine.state.is_live,
+            }),
+        );
     }
 
-    fn cleanup_failed_playback(&mut self) {
+    fn fail_current_playback(&mut self, error_code: Option<i32>) {
+        if let Some(code) = error_code {
+            self.log_media_error(code);
+        }
         let snapshot = self.snapshot_failed_enhancements();
+        let extra_rotate = self.visual.extra_rotate;
         self.retire_active_lut();
         self.enhancements.loading_luts.clear();
         self.enhancements.tracks.on_end_file();
-        self.machine.attach_failed_enhancements(snapshot);
+        self.visual.reset_media();
+        self.machine.transition_to_failed(snapshot, extra_rotate);
         match &self.machine.source {
             MediaSourceState::Failed {
                 transport: super::machine::FailedTransport::StoppedRemote { .. },
@@ -283,7 +290,7 @@ impl Session {
             } => {
                 self.event_pump.set_relay(Default::default());
             }
-            MediaSourceState::Idle { .. } => {
+            MediaSourceState::Idle => {
                 self.event_pump.set_relay(Default::default());
                 self.event_pump.set_scoped(scoped::empty_scoped());
             }
@@ -358,7 +365,7 @@ impl Session {
                 .get_property_string("idle-active")
                 .is_ok_and(|s| s == "yes")
             {
-                self.fail_current_playback();
+                self.fail_current_playback(None);
             }
             self.enhancements
                 .tracks
@@ -398,13 +405,13 @@ impl Session {
         if let Some(v) = flag_prop("pause") {
             self.machine.state.paused = v;
             if !v {
-                self.machine.source.set_eof_paused(false);
+                self.machine.set_eof_paused(false);
             }
         }
         if let Some(v) = flag_prop("eof-reached") {
             self.machine.state.ended = v;
             if v {
-                self.machine.source.set_eof_paused(true);
+                self.machine.set_eof_paused(true);
             }
         }
         if let Some(v) = f64_prop("volume") {
@@ -430,7 +437,7 @@ impl Session {
             .get_property_string("sub-text")
             .ok()
             .and_then(|s| super::model::bound_sub_text(&s));
-        if !self.machine.state.loaded
+        if !self.is_loaded()
             && active_id.is_some()
             && (self.machine.state.duration > 0.
                 || self.machine.state.video_size.0 > 0
@@ -440,7 +447,7 @@ impl Session {
             self.enhancements.loading_luts.clear();
             let (ops, reattach) = self.machine.promote_opening_to_loaded();
             let _ = self.run_ops(ops);
-            if self.machine.state.loaded {
+            if self.is_loaded() {
                 self.restore_audio_processing_after_load();
                 self.restore_video_eq_after_load();
                 self.restore_subtitle_options_after_load();

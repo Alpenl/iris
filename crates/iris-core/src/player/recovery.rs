@@ -9,6 +9,7 @@
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use iris_base::rt::CheckedIdCounter;
 use iris_mpv::{Error, Format, Mpv, Value};
 
 const ERR_INVALID_PARAMETER: i32 = -4;
@@ -62,21 +63,28 @@ impl Drop for ActiveVideoTrackRequest {
     }
 }
 
-#[derive(Default)]
 struct VideoRecovery {
     entry: Option<i64>,
-    next_query_id: u64,
+    next_query_id: CheckedIdCounter,
     pending: Option<VideoTrackRequest>,
 }
 
+impl Default for VideoRecovery {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            next_query_id: CheckedIdCounter::new(1),
+            pending: None,
+        }
+    }
+}
+
 impl VideoRecovery {
-    fn allocate_query_id(&mut self) -> iris_mpv::Result<u64> {
-        let id = self.next_query_id.checked_add(1).ok_or_else(|| Error {
+    fn allocate_query_id(&self) -> iris_mpv::Result<u64> {
+        self.next_query_id.next().ok_or_else(|| Error {
             code: ERR_INVALID_PARAMETER,
             context: "exhausted video recovery query IDs".into(),
-        })?;
-        self.next_query_id = id;
-        Ok(id)
+        })
     }
 
     fn on_start_file(&mut self, entry: i64) {
@@ -239,7 +247,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut recovery = VideoRecovery {
             entry: Some(7),
-            next_query_id: 1,
+            next_query_id: super::CheckedIdCounter::new(2),
             pending: Some(VideoTrackRequest {
                 query_id: 1,
                 entry: 7,
@@ -256,7 +264,7 @@ mod tests {
         let (tx2, rx2) = mpsc::channel();
         let mut overflow = VideoRecovery {
             entry: Some(8),
-            next_query_id: 1,
+            next_query_id: super::CheckedIdCounter::new(2),
             pending: Some(VideoTrackRequest {
                 query_id: 1,
                 entry: 8,

@@ -3,11 +3,10 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use iris_base::rt::CheckedIdCounter;
 use serde::{Deserialize, Serialize};
 
 use crate::bounded_json::{self, BoundedJsonError};
@@ -18,12 +17,10 @@ const BYTE_LIMIT: usize = 16 << 20;
 const MEDIA_LIMIT: usize = 4096;
 const MARKER_LIMIT: usize = 10_000;
 
-static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+static NEXT_REVISION: CheckedIdCounter = CheckedIdCounter::new(1);
 
 pub(super) fn next_revision() -> Result<u64, AnnotationError> {
-    NEXT_REVISION
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| AnnotationError::QuotaExceeded)
+    NEXT_REVISION.next().ok_or(AnnotationError::QuotaExceeded)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,14 +394,17 @@ impl AnnotationStore {
 }
 
 pub(super) fn read(path: &Path) -> Result<Records, AnnotationError> {
-    let Some(file) = crate::fs_util::open_regular_file(path).map_err(|_| AnnotationError::Io)?
+    let Some(bytes) =
+        crate::fs_util::read_regular_file_bounded(path, BYTE_LIMIT).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                AnnotationError::QuotaExceeded
+            } else {
+                AnnotationError::Io
+            }
+        })?
     else {
         return Ok(BTreeMap::new());
     };
-    let mut bytes = Vec::new();
-    file.take(BYTE_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| AnnotationError::Io)?;
     // All annotation structs derive `#[serde(deny_unknown_fields)]` and hold no floats,
     // so 2-pass `bounded_json::decode` enforces size, depth, duplicate keys, and exact schema.
     let value: Records = bounded_json::decode(&bytes, BYTE_LIMIT)?;

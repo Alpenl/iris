@@ -24,7 +24,7 @@ use crate::settings::{
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
     sanitize_sub_font,
 };
-use crate::write_guard::WriteGuard;
+use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 pub use runtime::PresetRuntime;
 
@@ -503,6 +503,13 @@ impl PresetManager {
 
     pub fn load_from(path: &Path) -> Self {
         let mut presets = Self::builtin_presets();
+        if crate::profile_restore::is_restore_pending(path) {
+            return Self {
+                presets,
+                backing_path: Some(path.to_path_buf()),
+                write_guard: WriteGuard::restore_conflict(),
+            };
+        }
         let bytes = match fs_util::read_regular_file_bounded(path, MAX_PRESETS_FILE_BYTES) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
@@ -621,6 +628,10 @@ impl PresetManager {
 
     pub fn block_writes(&mut self) {
         self.write_guard.mark_restore_conflict();
+    }
+
+    pub fn has_restore_conflict(&self) -> bool {
+        self.write_guard.has_restore_conflict()
     }
 
     pub fn persistence_path(&self) -> Option<PathBuf> {
@@ -912,13 +923,14 @@ impl PresetManager {
         incoming: Vec<WorkspacePreset>,
     ) -> Result<usize, String> {
         let count = incoming.len();
-        let candidate = self.with_custom_presets(incoming)?;
-        if let Err(err) = candidate.save() {
-            if candidate.is_write_blocked() {
-                self.write_guard.mark_load_error();
+        let candidate = commit_shadow_write(&self.write_guard, |candidate_guard| {
+            let candidate = self.with_custom_presets(incoming)?;
+            if let Err(err) = candidate.save() {
+                candidate_guard.merge_from(&candidate.write_guard);
+                return Err(err);
             }
-            return Err(err);
-        }
+            Ok(candidate)
+        })?;
         *self = candidate;
         Ok(count)
     }
@@ -930,26 +942,14 @@ impl PresetManager {
         let Some(ref path) = self.backing_path else {
             return Ok(());
         };
-        let _guard = crate::profile_restore::guard_save(path).map_err(|e| e.to_string())?;
-        let existing = match fs_util::read_regular_utf8_bounded(path, MAX_PRESETS_FILE_BYTES) {
-            Ok(existing) => existing,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_guard.mark_load_error();
-                }
-                return Err(err.to_string());
-            }
-        };
-        let json = match self.to_persisted_json(existing.as_deref()) {
-            Ok(json) => json,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_guard.mark_load_error();
-                }
-                return Err(err.to_string());
-            }
-        };
-        fs_util::atomic_write(path, json).map_err(|e| e.to_string())
+        save_fail_closed_json(
+            path,
+            &self.write_guard,
+            "presets.json",
+            MAX_PRESETS_FILE_BYTES,
+            |existing| self.to_persisted_json(existing),
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Validate a restore's original file with the same parser used at startup.
@@ -1096,7 +1096,11 @@ mod tests {
         };
         settings.save_to(&settings_path).unwrap();
 
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
 
         // 1. Activate plugin preset ("B站模式").
         let bili_id = plugin_preset_id("community.bilibili");
@@ -1229,7 +1233,7 @@ mod tests {
             audio_eq_preset: AudioEqPreset::BassBoost,
             ..Settings::default()
         };
-        let rt = PresetRuntime::new(settings.clone(), None, false);
+        let rt = PresetRuntime::new(settings.clone(), None, crate::write_guard::WriteBlock::None);
         let snap = PresetLayout {
             window_size: Some((900., 600.)),
             ..PresetLayout::default()
@@ -1341,7 +1345,11 @@ mod tests {
         );
         assert_eq!(failing.presets, before);
 
-        let rt = PresetRuntime::new(Settings::default(), None, false);
+        let rt = PresetRuntime::new(
+            Settings::default(),
+            None,
+            crate::write_guard::WriteBlock::None,
+        );
         assert!(
             failing
                 .update_from_current(
@@ -1402,7 +1410,11 @@ mod tests {
             ..Settings::default()
         };
         settings.save_to(&settings_path).unwrap();
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
         let preset = WorkspacePreset {
             id: "themed-custom".into(),
             name: "Themed".into(),
@@ -1491,7 +1503,11 @@ mod tests {
             Some(OnEof::Shuffle)
         );
 
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
         rt.switch_to_preset(
             "music-shuffle",
             reloaded.get("music-shuffle"),
@@ -1513,7 +1529,11 @@ mod tests {
 
         let mgr = PresetManager::in_memory();
         let study = mgr.get("study").expect("builtin study preset");
-        let mut rt = PresetRuntime::new(settings.clone(), Some(settings_path.clone()), false);
+        let mut rt = PresetRuntime::new(
+            settings.clone(),
+            Some(settings_path.clone()),
+            crate::write_guard::WriteBlock::None,
+        );
 
         rt.switch_to_preset("study", Some(study), &mut settings, PresetLayout::default());
         assert!(settings.dock_precision_controls);
@@ -1616,5 +1636,62 @@ mod tests {
         };
         assert_eq!(custom.localized_name(UiLocale::En), "My Custom");
         assert_eq!(custom.localized_description(UiLocale::En), "Custom desc");
+    }
+
+    #[test]
+    fn profile_restore_pending_arms_restore_conflict_on_load_and_runtime_save() {
+        use crate::write_guard::WriteBlock;
+
+        let dir = TestDir::new("presets-restore-pending");
+        let settings_path = dir.join("settings.conf");
+        let presets_path = dir.join("presets.json");
+        let keymap_path = dir.join("keymap.json");
+        std::fs::write(&settings_path, "volume = 70\n").unwrap();
+        std::fs::write(&presets_path, "[]").unwrap();
+        std::fs::write(&keymap_path, r#"{"scheme":"iris","overrides":{}}"#).unwrap();
+
+        // Plant a pending restore journal in the profile directory.
+        let journal = crate::profile_restore::journal_path(&settings_path);
+        std::fs::write(&journal, b"pending").unwrap();
+
+        let loaded_settings = Settings::load_from_checked(&settings_path);
+        assert!(loaded_settings.is_write_blocked());
+        assert_eq!(loaded_settings.write_block(), WriteBlock::RestoreConflict);
+
+        let loaded_presets = PresetManager::load_from(&presets_path);
+        assert!(loaded_presets.is_write_blocked());
+        assert!(loaded_presets.has_restore_conflict());
+
+        let loaded_keymap = crate::keymap::Keymap::load_from(&keymap_path);
+        assert!(loaded_keymap.is_write_blocked());
+        assert!(loaded_keymap.has_restore_conflict());
+
+        // A live PresetRuntime encountering a pending restore journal during save
+        // must latch RestoreConflict instead of treating WouldBlock as a plain retry.
+        let mut rt = PresetRuntime::new(
+            Settings::default(),
+            Some(settings_path.clone()),
+            WriteBlock::None,
+        );
+        let active = Settings {
+            volume: Some(45.0),
+            ..Settings::default()
+        };
+        rt.record_user_edit(&active);
+        assert!(rt.is_settings_write_blocked());
+        assert!(rt.has_restore_conflict());
+        assert!(!rt.settings_save_pending());
+
+        // Calling reset_baseline_from_import while the journal is still pending must
+        // NOT clear RestoreConflict.
+        rt.reset_baseline_from_import(&active);
+        assert!(rt.is_settings_write_blocked());
+        assert!(rt.has_restore_conflict());
+
+        // Removing the journal allows a committed import to clear the write block.
+        std::fs::remove_file(&journal).unwrap();
+        rt.reset_baseline_from_import(&active);
+        assert!(!rt.is_settings_write_blocked());
+        assert!(!rt.has_restore_conflict());
     }
 }

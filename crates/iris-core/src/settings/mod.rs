@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::fs_util;
 use crate::library::{SortBy, SortOrder};
 pub use crate::locale::AppLocale;
+use crate::write_guard::{WriteBlock, WriteGuard};
 
 use parse::{
     WINDOW_HEIGHT, WINDOW_POS, WINDOW_WIDTH, join_id_list, list_id, parse_bool, parse_finite,
@@ -259,8 +260,18 @@ pub fn data_dir() -> Option<PathBuf> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsLoad {
     pub settings: Settings,
-    pub write_blocked: bool,
+    pub write_guard: WriteGuard,
     pub error: Option<String>,
+}
+
+impl SettingsLoad {
+    pub fn is_write_blocked(&self) -> bool {
+        self.write_guard.is_blocked()
+    }
+
+    pub fn write_block(&self) -> WriteBlock {
+        self.write_guard.state()
+    }
 }
 
 impl Settings {
@@ -281,7 +292,7 @@ impl Settings {
         path().map_or_else(
             || SettingsLoad {
                 settings: Self::default(),
-                write_blocked: true,
+                write_guard: WriteGuard::load_error(),
                 error: Some("无法确定配置目录".into()),
             },
             |p| Self::load_from_checked(&p),
@@ -294,6 +305,17 @@ impl Settings {
 
     pub fn load_from_checked(path: &Path) -> SettingsLoad {
         let s = Self::default();
+        if crate::profile_restore::is_restore_pending(path) {
+            log::warn!(
+                "profile restore is pending for {}; blocking settings writes until restart",
+                path.display()
+            );
+            return SettingsLoad {
+                settings: s,
+                write_guard: WriteGuard::restore_conflict(),
+                error: Some("配置恢复等待重启完成".into()),
+            };
+        }
         let text = match read_conf(path) {
             Ok(text) => text,
             Err(e) => {
@@ -303,7 +325,7 @@ impl Settings {
                 );
                 return SettingsLoad {
                     settings: s,
-                    write_blocked: true,
+                    write_guard: WriteGuard::load_error(),
                     error: Some(format!("读取失败：{e}")),
                 };
             }
@@ -317,7 +339,7 @@ impl Settings {
                 );
                 return SettingsLoad {
                     settings: s,
-                    write_blocked: true,
+                    write_guard: WriteGuard::load_error(),
                     error: Some(reason),
                 };
             }
@@ -325,12 +347,15 @@ impl Settings {
         // A newer file may be readable but impossible to rewrite losslessly.
         // Keep all understood settings (notably privacy mode) active in this case.
         let error = preserved_unknown_entries(&text).err();
-        if let Some(reason) = error {
+        let write_guard = if let Some(reason) = error {
             log::warn!("blocking writes to settings.conf: {reason}");
-        }
+            WriteGuard::load_error()
+        } else {
+            WriteGuard::default()
+        };
         SettingsLoad {
             settings: s,
-            write_blocked: error.is_some(),
+            write_guard,
             error: error.map(str::to_owned),
         }
     }
@@ -1141,12 +1166,12 @@ mod tests {
             .replace("empty =\n", "empty = \n");
         raw.push_str(&format!("{key} = {value}\n"));
         std::fs::write(&file, raw).unwrap();
-        assert!(!Settings::load_from_checked(&file).write_blocked);
+        assert!(!Settings::load_from_checked(&file).is_write_blocked());
         settings.save_to(&file).unwrap();
         let saved = std::fs::read_to_string(&file).unwrap();
         assert_eq!(saved, settings.to_conf_text() + &expected);
         let loaded = Settings::load_from_checked(&file);
-        assert!(!loaded.write_blocked);
+        assert!(!loaded.is_write_blocked());
         assert!(loaded.settings.privacy_mode);
         loaded.settings.save_to(&file).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
@@ -1158,7 +1183,7 @@ mod tests {
         let file = dir.join("settings.conf");
         std::fs::write(&file, "volume = 90\n").unwrap();
         let earlier = Settings::load_from_checked(&file);
-        assert!(!earlier.write_blocked);
+        assert!(!earlier.is_write_blocked());
 
         let too_many = (0..257)
             .map(|i| format!("future_{i} = ok\n"))
@@ -1176,7 +1201,7 @@ mod tests {
                 format!("# keep verbatim\r\nprivacy_mode = true\r\nvolume = 42\n{extra}");
             std::fs::write(&file, &original).unwrap();
             let loaded = Settings::load_from_checked(&file);
-            assert!(loaded.write_blocked);
+            assert!(loaded.is_write_blocked());
             assert!(loaded.settings.privacy_mode);
             assert_eq!(loaded.settings.volume, Some(42.));
             assert_eq!(loaded.settings.ui_size, UiSize::Standard);
@@ -1209,7 +1234,7 @@ mod tests {
         std::fs::write(&file, corrupt).unwrap();
 
         let loaded = Settings::load_from_checked(&file);
-        assert!(loaded.write_blocked);
+        assert!(loaded.is_write_blocked());
         assert!(loaded.error.is_some());
         assert_eq!(loaded.settings, Settings::default());
 
@@ -1239,7 +1264,7 @@ mod tests {
         std::fs::write(&file, &oversized).unwrap();
 
         let loaded = Settings::load_from_checked(&file);
-        assert!(loaded.write_blocked);
+        assert!(loaded.is_write_blocked());
         assert_eq!(loaded.settings, Settings::default());
         assert_eq!(std::fs::read(&file).unwrap(), oversized);
 
@@ -1385,13 +1410,13 @@ mod tests {
         let saved_text = std::fs::read_to_string(&file).unwrap();
         assert!(saved_text.contains("privacy_mode = true\n"));
         let checked = Settings::load_from_checked(&file);
-        assert!(!checked.write_blocked);
+        assert!(!checked.is_write_blocked());
         assert!(checked.settings.privacy_mode);
 
         // Invalid boolean token falls back cleanly to default `false` without blocking writes.
         std::fs::write(&file, "privacy_mode = maybe\n").unwrap();
         let invalid = Settings::load_from_checked(&file);
-        assert!(!invalid.write_blocked);
+        assert!(!invalid.is_write_blocked());
         assert!(!invalid.settings.privacy_mode);
 
         // Explicit `false` roundtrip.
@@ -1420,13 +1445,35 @@ mod tests {
         assert!(saved.contains("middle_click = open_file\n"));
 
         let checked = Settings::load_from_checked(&file);
-        assert!(!checked.write_blocked);
+        assert!(!checked.is_write_blocked());
         assert!(checked.error.is_none());
         assert_eq!(checked.settings.video_double_click, MouseAction::OpenFile);
         assert_eq!(checked.settings.middle_click, MouseAction::OpenFile);
         assert_eq!(
             serde_json::to_string(&MouseAction::OpenFile).unwrap(),
             r#""open_file""#
+        );
+    }
+
+    #[test]
+    fn pending_profile_restore_arms_restore_conflict_on_settings_load() {
+        let dir = crate::test_util::TestDir::new("settings-restore-pending");
+        let file = dir.join("settings.conf");
+        Settings {
+            volume: Some(66.0),
+            ..Settings::default()
+        }
+        .save_to(&file)
+        .unwrap();
+        std::fs::write(crate::profile_restore::journal_path(&file), b"{}").unwrap();
+
+        let loaded = Settings::load_from_checked(&file);
+        assert!(loaded.is_write_blocked());
+        assert_eq!(loaded.write_block(), super::WriteBlock::RestoreConflict);
+        assert_eq!(loaded.settings, Settings::default());
+        assert_eq!(
+            loaded.settings.save_to(&file).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 }

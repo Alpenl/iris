@@ -143,10 +143,7 @@ impl Drop for LoopbackAssetServer {
 fn release_scoped_preserves_local_and_idle_sources() {
     let mut session = Session::new().unwrap();
     session.release_scoped();
-    assert!(matches!(
-        session.machine.source,
-        MediaSourceState::Idle { .. }
-    ));
+    assert!(matches!(session.machine.source, MediaSourceState::Idle));
     session.machine.begin_load(
         1,
         MediaIdentity {
@@ -217,10 +214,7 @@ fn release_scoped_stops_plugin_stream_once_and_detaches_event_pump() {
         false,
     );
     session.release_scoped();
-    assert!(matches!(
-        session.machine.source,
-        MediaSourceState::Idle { .. }
-    ));
+    assert!(matches!(session.machine.source, MediaSourceState::Idle));
     assert!(session.scoped_stream().is_none());
     assert!(
         session
@@ -293,7 +287,7 @@ fn load_subtitle_works_under_plugin_scoped_and_plugin_track_restores_policy() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -437,11 +431,8 @@ fn gpu_reset_reopen_of_plugin_scoped_does_not_advance_seek_and_clears_cancelled(
         thread::sleep(Duration::from_millis(5));
     }
     session.recover_unloaded_after_gpu_reset(&settings, 0., [0., 0.]);
-    assert!(matches!(
-        session.machine.source,
-        MediaSourceState::Idle { .. }
-    ));
-    assert!(!session.state().loaded);
+    assert!(matches!(session.machine.source, MediaSourceState::Idle));
+    assert!(!session.is_loaded());
     assert_eq!(stream.seeks.load(Ordering::SeqCst), 1);
     session.shutdown();
 }
@@ -506,14 +497,14 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
     session.open(prepare(&clip2, None).unwrap(), 0.).unwrap();
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !(session.state().loaded && session.state().time_pos >= 0.15 && !session.state().paused) {
+    while !(session.is_loaded() && session.state().time_pos >= 0.15 && !session.state().paused) {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
         assert!(
             Instant::now() < deadline,
             "clip2 froze after EOF open: loaded={} paused={} pos={}",
-            session.state().loaded,
+            session.is_loaded(),
             session.state().paused,
             session.state().time_pos
         );
@@ -558,14 +549,14 @@ fn idle_pause_updates_state_and_post_eof_open_resumes_playback() {
         .unwrap();
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !(session.state().loaded && session.state().time_pos >= 0.15 && !session.state().paused) {
+    while !(session.is_loaded() && session.state().time_pos >= 0.15 && !session.state().paused) {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
         assert!(
             Instant::now() < deadline,
             "scoped clip froze after EOF: loaded={} paused={} pos={}",
-            session.state().loaded,
+            session.is_loaded(),
             session.state().paused,
             session.state().time_pos
         );
@@ -635,10 +626,10 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         if let Ok(update) = events.try_recv() {
             session.apply_update(&update);
-            if session.state().loaded {
+            if session.is_loaded() {
                 break;
             }
         } else {
@@ -696,7 +687,7 @@ fn deferred_local_subtitle_waits_for_scoped_track_preserves_policy_and_wins_sele
         .open(prepare(&local_video, None).unwrap(), 0.)
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -775,7 +766,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     session.open_scoped(playback, uri, &settings, 0.).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -812,10 +803,16 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         .unwrap();
 
     // Simulate GPU-reset EndReason::Error arriving before recover_unloaded_after_gpu_reset.
+    session.execute(Command::ToggleHFlip).unwrap();
+    session.execute(Command::SetSubDelay(1.5)).unwrap();
+    assert!(session.state().hflip);
+    assert_eq!(session.state().sub_delay, 1.5);
     session.mpv.command(&["stop"]).unwrap();
     session.apply(&SessionEvent::Error(-13));
-    assert!(!session.state().loaded);
+    assert!(!session.is_loaded());
     assert!(session.state().chapters.is_empty());
+    assert!(!session.state().hflip);
+    assert_eq!(session.state().sub_delay, 0.0);
     assert!(matches!(
         session.machine.source,
         MediaSourceState::Failed {
@@ -835,6 +832,8 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
     }
 
     session.recover_unloaded_after_gpu_reset(&settings, 0., [0., 0.]);
+    assert!(session.state().hflip);
+    assert_eq!(session.state().sub_delay, 1.5);
     assert_eq!(
         stream.seeks.load(Ordering::SeqCst),
         1,
@@ -846,13 +845,13 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
             session.apply_update(&update);
         }
         session.flush_deferred();
-        if session.state().loaded && !session.tracks_of(TrackKind::Sub).is_empty() {
+        if session.is_loaded() && !session.tracks_of(TrackKind::Sub).is_empty() {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "recovered scoped playback did not reload + reattach sub: loaded={}, subs={:?}",
-            session.state().loaded,
+            session.is_loaded(),
             session.tracks_of(TrackKind::Sub)
         );
         thread::sleep(Duration::from_millis(10));
@@ -882,7 +881,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -922,7 +921,7 @@ fn toggle_playback_at_eof_advances_scoped_seek_and_error_preserves_gpu_reset_rec
         }
     ));
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -1002,10 +1001,10 @@ fn open_scoped_rejects_oversized_chapters_and_preserves_valid_chapters_across_lo
         stream,
     });
     session.open_scoped(valid, uri, &settings, 0.).unwrap();
-    assert!(!session.state().loaded);
+    assert!(!session.is_loaded());
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !session.state().loaded {
+    while !session.is_loaded() {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -1070,7 +1069,7 @@ fn release_scoped_stops_active_mpv_playback_immediately() {
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !(session.state().loaded && session.state().time_pos >= 0.1) {
+    while !(session.is_loaded() && session.state().time_pos >= 0.1) {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
@@ -1082,11 +1081,8 @@ fn release_scoped_stops_active_mpv_playback_immediately() {
     }
 
     session.release_scoped();
-    assert!(matches!(
-        session.machine.source,
-        MediaSourceState::Idle { .. }
-    ));
-    assert!(!session.state().loaded);
+    assert!(matches!(session.machine.source, MediaSourceState::Idle));
+    assert!(!session.is_loaded());
     assert!(session.scoped_stream().is_none());
     assert_eq!(stream.stops.load(Ordering::SeqCst), 1);
 
@@ -1162,14 +1158,14 @@ fn user_open_unpauses_after_manual_pause() {
         .unwrap();
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !(session.state().loaded && !session.state().paused && session.state().time_pos >= 0.15) {
+    while !(session.is_loaded() && !session.state().paused && session.state().time_pos >= 0.15) {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
         assert!(
             Instant::now() < deadline,
             "scoped video stayed paused on open: loaded={} paused={} pos={}",
-            session.state().loaded,
+            session.is_loaded(),
             session.state().paused,
             session.state().time_pos
         );
@@ -1191,18 +1187,75 @@ fn user_open_unpauses_after_manual_pause() {
         .unwrap();
     assert!(!session.state().paused);
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !(session.state().loaded && !session.state().paused && session.state().time_pos >= 0.15) {
+    while !(session.is_loaded() && !session.state().paused && session.state().time_pos >= 0.15) {
         while let Ok(update) = events.try_recv() {
             session.apply_update(&update);
         }
         assert!(
             Instant::now() < deadline,
             "local video stayed paused on open: loaded={} paused={} pos={}",
-            session.state().loaded,
+            session.is_loaded(),
             session.state().paused,
             session.state().time_pos
         );
         thread::sleep(Duration::from_millis(10));
     }
+    session.shutdown();
+}
+
+#[test]
+fn discard_scoped_resets_per_media_state_and_enhancements_symmetrically() {
+    let stream = Arc::new(TestStream::default());
+    let playback = Arc::new(ScopedPlayback {
+        url: stream.root_url().unwrap(),
+        profile: None,
+        kind: Kind::Video,
+        title: "Discard Scoped".into(),
+        is_live: true,
+        photo: None,
+        attachments: Vec::new(),
+        chapters: None,
+        stream: stream.clone(),
+    });
+    let mut session = Session::new_headless(true).unwrap();
+    session.machine.begin_load(
+        99,
+        MediaIdentity {
+            local_path: None,
+            uri: "iris-plugin://stub/src/discard".into(),
+            title: Some("Discard Scoped".into()),
+            private_identity: false,
+            kind: Kind::Video,
+            photo: None,
+        },
+        true,
+        OpeningTransport::PluginScoped {
+            playback,
+            pending_tracks: Vec::new(),
+            pending_chapters: None,
+        },
+        false,
+    );
+    let _ = session.machine.promote_opening_to_loaded();
+    session.machine.state.buffering = true;
+    session.machine.state.ab_start = Some(1.0);
+    session.machine.state.ab_end = Some(5.0);
+    session.machine.state.current_sub_text = Some("stale cue".into());
+    session.machine.state.hflip = true;
+    session.enhancements.timeline_owner = Some("stub".into());
+    session.visual.extra_rotate = 90;
+
+    session.discard_scoped();
+    assert!(matches!(session.machine.source, MediaSourceState::Idle));
+    assert!(!session.is_loaded());
+    assert!(!session.state().buffering);
+    assert!(!session.state().is_live);
+    assert_eq!(session.state().ab_start, None);
+    assert_eq!(session.state().ab_end, None);
+    assert_eq!(session.state().current_sub_text, None);
+    assert!(!session.state().hflip);
+    assert!(session.enhancements.timeline_owner.is_none());
+    assert_eq!(session.visual.extra_rotate, 0);
+    assert_eq!(stream.stops.load(Ordering::SeqCst), 1);
     session.shutdown();
 }

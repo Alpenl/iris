@@ -6,7 +6,7 @@
 //! `annotations.json`, or `queue.json`), bounded JSON decoding (`<= 2 MiB`),
 //! and control/bidi character validation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ pub const BACKUP_SCHEMA_VERSION: u32 = 1;
 pub const MAX_BACKUP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum pinned bookmarks allowed inside a single backup bundle.
-pub const MAX_BACKUP_BOOKMARKS: usize = 256;
+pub const MAX_BACKUP_BOOKMARKS: usize = crate::bookmarks::MAX_LOCATIONS_BOOKMARKS;
 
 /// Section selection mask for exporting or importing a [`ProfileBundle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,53 +267,8 @@ pub fn serialize_profile_bundle(bundle: &ProfileBundle) -> Result<String, Backup
 }
 
 fn validate_bookmarks(raw: &[PinnedBookmark]) -> Result<Vec<PinnedBookmark>, BackupError> {
-    if raw.len() > MAX_BACKUP_BOOKMARKS {
-        return Err(BackupError::InvalidBookmarks(format!(
-            "bookmark count {} exceeds limit {MAX_BACKUP_BOOKMARKS}",
-            raw.len()
-        )));
-    }
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for bm in raw {
-        let id = bm.id.trim();
-        let name = bm.name.trim();
-        if id.is_empty() || id.len() > 64 || has_control_or_bidi(&bm.id) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark id {:?}",
-                bm.id
-            )));
-        }
-        if !seen.insert(id.to_owned()) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "duplicate bookmark id {id:?}"
-            )));
-        }
-        if name.is_empty() || name.len() > 256 || has_control_or_bidi(&bm.name) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark name for {id:?}"
-            )));
-        }
-        if let Some(folder_id) = &bm.folder_id
-            && (folder_id.len() > 512 || has_control_or_bidi(folder_id))
-        {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "invalid bookmark folder_id for {id:?}"
-            )));
-        }
-        if !bm.uri.may_share_identity() || has_control_or_bidi(&bm.uri.to_uri_string()) {
-            return Err(BackupError::InvalidBookmarks(format!(
-                "bookmark {id:?} URI is private or contains disallowed characters"
-            )));
-        }
-        out.push(PinnedBookmark {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            uri: bm.uri.clone(),
-            folder_id: bm.folder_id.clone(),
-        });
-    }
-    Ok(out)
+    crate::bookmarks::validate_and_normalize_bookmarks(raw, true)
+        .map_err(BackupError::InvalidBookmarks)
 }
 
 /// Decodes and validates a [`ProfileBundle`] from raw UTF-8 JSON bytes without mutating disk or stores.

@@ -26,7 +26,7 @@ pub mod safe_mode;
 pub mod settings;
 pub mod store;
 pub mod vault;
-pub(crate) mod write_guard;
+pub mod write_guard;
 
 #[cfg(test)]
 mod test_util;

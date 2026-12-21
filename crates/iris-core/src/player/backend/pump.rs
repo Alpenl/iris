@@ -124,7 +124,6 @@ pub(super) mod prop {
 }
 
 pub(in crate::player) struct EventPump {
-    cancel: CancelToken,
     shutdown: CancelToken,
     relay: Arc<Mutex<Weak<Service>>>,
     scoped: Arc<Mutex<Weak<dyn ScopedStream>>>,
@@ -229,12 +228,7 @@ fn drain_ready_load_hooks(
     mpv: &Mpv,
     pending_hooks: &mut VecDeque<PendingLoadHook>,
     hls: &mut bool,
-    shutting_down: bool,
 ) {
-    if shutting_down {
-        cancel_pending_hooks(mpv, pending_hooks, hls);
-        return;
-    }
     let mut i = 0;
     while i < pending_hooks.len() {
         match pending_hooks[i].result_rx.try_recv() {
@@ -284,7 +278,6 @@ impl EventPump {
             // pump so every pending hook is continued into an already-queued shutdown.
             self.shutdown.cancel();
             if mpv.command_async(&["quit"]).is_err() {
-                self.cancel.cancel();
                 self.recovery.on_shutdown();
             }
             mpv.wakeup();
@@ -316,8 +309,7 @@ enum DispatchAction {
 struct PumpLoop {
     mpv: Arc<Mpv>,
     tx: UnboundedSender<SessionUpdate>,
-    stopped: CancelToken,
-    shutting_down: CancelToken,
+    shutdown: CancelToken,
     source: Arc<Mutex<Weak<Service>>>,
     scoped_source: Arc<Mutex<Weak<dyn ScopedStream>>>,
     recovery: VideoRecoveryHandle,
@@ -331,13 +323,8 @@ struct PumpLoop {
 
 impl PumpLoop {
     fn run(mut self) {
-        while !self.stopped.is_cancelled() && !self.shutting_down.is_cancelled() {
-            drain_ready_load_hooks(
-                &self.mpv,
-                &mut self.pending_hooks,
-                &mut self.hls,
-                self.shutting_down.is_cancelled(),
-            );
+        while !self.shutdown.is_cancelled() {
+            drain_ready_load_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
             let Some(raw) = self.mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
                 continue;
             };
@@ -484,7 +471,7 @@ impl PumpLoop {
         else {
             return false;
         };
-        if self.shutting_down.is_cancelled() {
+        if self.shutdown.is_cancelled() {
             reset_hls_policy(&self.mpv, &mut self.hls);
             return false;
         }
@@ -493,7 +480,7 @@ impl PumpLoop {
             log::warn!("could not prepare scoped HLS playback");
             return false;
         };
-        let Ok(probe_cancel) = self.shutting_down.child() else {
+        let Ok(probe_cancel) = self.shutdown.child() else {
             reset_hls_policy(&self.mpv, &mut self.hls);
             return false;
         };
@@ -613,15 +600,13 @@ pub(in crate::player) fn spawn_event_pump(
     // drop updates such as `EndFile` and `CommandReply` that the session state
     // relies on.
     let (tx, rx) = unbounded();
-    let cancel = CancelToken::new();
     let shutdown = CancelToken::new();
     let relay = Arc::new(Mutex::new(Weak::<Service>::new()));
     let scoped_ref = Arc::new(Mutex::new(scoped::empty_scoped()));
     let pump_loop = PumpLoop {
         mpv,
         tx,
-        stopped: cancel.clone(),
-        shutting_down: shutdown.clone(),
+        shutdown: shutdown.clone(),
         source: relay.clone(),
         scoped_source: scoped_ref.clone(),
         recovery: recovery.clone(),
@@ -635,7 +620,6 @@ pub(in crate::player) fn spawn_event_pump(
     let thread = spawn_thread(ThreadRole::MpvEventPump, move || pump_loop.run())?;
     Ok((
         EventPump {
-            cancel,
             shutdown,
             relay,
             scoped: scoped_ref,
@@ -1065,7 +1049,7 @@ mod async_hls_probe_tests {
         // Release probe and verify async HLS setup + HOOK_PRELOADED policy restore.
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !session.state().loaded {
+        while Instant::now() < deadline && !session.is_loaded() {
             if let Ok(update) = events.try_recv() {
                 if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
                     panic!("delayed HLS playback failed: {code}");
@@ -1074,7 +1058,7 @@ mod async_hls_probe_tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(session.state().loaded, "delayed HLS stream never loaded");
+        assert!(session.is_loaded(), "delayed HLS stream never loaded");
         assert_eq!(
             session
                 .mpv
@@ -1216,7 +1200,7 @@ mod async_hls_probe_tests {
         let _ = release_tx.send(());
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !session.state().loaded {
+        while Instant::now() < deadline && !session.is_loaded() {
             if let Ok(update) = events.try_recv() {
                 if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
                     panic!("rapid switch target failed to load: {code}");
@@ -1225,7 +1209,7 @@ mod async_hls_probe_tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(session.state().loaded, "rapid switch target never loaded");
+        assert!(session.is_loaded(), "rapid switch target never loaded");
         assert_eq!(
             session
                 .mpv
@@ -1255,7 +1239,7 @@ mod async_hls_probe_tests {
             .load(&mkv_path, Some(Kind::Audio), None, 0.0, true)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !session.state().loaded {
+        while Instant::now() < deadline && !session.is_loaded() {
             if let Ok(update) = events.try_recv() {
                 if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
                     panic!("local MKV after remote switch failed: {code}");
@@ -1264,7 +1248,7 @@ mod async_hls_probe_tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(session.state().loaded, "local MKV never loaded");
+        assert!(session.is_loaded(), "local MKV never loaded");
         assert_eq!(
             session.mpv.get_property_string("current-demuxer").unwrap(),
             "lavf"
@@ -1364,7 +1348,7 @@ mod async_hls_probe_tests {
             .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !session.state().loaded {
+        while Instant::now() < deadline && !session.is_loaded() {
             if let Ok(update) = events.try_recv() {
                 if let Some(SessionEvent::Error(code)) = session.apply_update(&update) {
                     panic!("remote MKV failed under HlsProbeWorker exhaustion: {code}");
@@ -1374,7 +1358,7 @@ mod async_hls_probe_tests {
             }
         }
         assert!(
-            session.state().loaded,
+            session.is_loaded(),
             "remote MKV must still load via WouldBlock fallback"
         );
         assert_eq!(

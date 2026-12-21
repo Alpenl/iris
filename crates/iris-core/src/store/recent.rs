@@ -78,7 +78,7 @@ pub(super) fn read_recent(
         if key.is_empty() || key.len() > MAX_RECORD_KEY {
             return RowStatus::Corrupt;
         }
-        if super::media_uri_has_forbidden_char(&uri) {
+        if uri.has_forbidden_non_local_char() {
             return RowStatus::Corrupt;
         }
         if !uri.may_share_identity() {
@@ -315,11 +315,12 @@ pub(super) fn sync_recent_files(
 
 impl Store {
     pub fn recent(&self) -> &[MediaUri] {
-        &self.recent
+        &self.recent.items
     }
 
     pub fn recent_title(&self, uri: &MediaUri) -> Option<&str> {
-        self.recent_titles
+        self.recent
+            .titles
             .get(&uri.to_uri_string())
             .map(String::as_str)
     }
@@ -331,43 +332,43 @@ impl Store {
     }
 
     pub(super) fn sync_recent(&mut self, dir: &Path) -> io::Result<()> {
-        if self.recent_write_blocked && !self.refresh_recent {
+        if self.recent.write_guard.is_blocked() && !self.recent.refresh {
             return Ok(());
         }
         let outcome = match sync_recent_files(
             dir,
             false,
-            &self.recent_removals,
-            &self.recent_pushes,
-            &self.recent_title_updates,
+            &self.recent.removals,
+            &self.recent.pushes,
+            &self.recent.title_updates,
         ) {
             Ok(outcome) => outcome,
             Err(e) => {
-                if self.refresh_recent {
-                    self.recent_write_blocked = true;
-                    self.refresh_recent = false;
+                if self.recent.refresh {
+                    self.recent.write_guard.mark_load_error();
+                    self.recent.refresh = false;
                 }
                 return Err(e);
             }
         };
         match outcome {
             RecentSyncOutcome::WriteBlocked(recent, titles) => {
-                self.recent_write_blocked = true;
-                if self.refresh_recent {
-                    self.recent = recent;
-                    self.recent_titles = titles;
-                    self.refresh_recent = false;
+                self.recent.write_guard.mark_load_error();
+                if self.recent.refresh {
+                    self.recent.items = recent;
+                    self.recent.titles = titles;
+                    self.recent.refresh = false;
                 }
                 Ok(())
             }
             RecentSyncOutcome::Synced(recent, titles) => {
-                self.recent_write_blocked = false;
-                self.recent = recent;
-                self.recent_titles = titles;
-                self.recent_pushes.clear();
-                self.recent_removals.clear();
-                self.recent_title_updates.clear();
-                self.refresh_recent = false;
+                self.recent.write_guard.clear();
+                self.recent.items = recent;
+                self.recent.titles = titles;
+                self.recent.pushes.clear();
+                self.recent.removals.clear();
+                self.recent.title_updates.clear();
+                self.recent.refresh = false;
                 Ok(())
             }
         }
@@ -379,24 +380,25 @@ impl Store {
 
     pub fn push_recent_with_title(&mut self, uri: &MediaUri, title: Option<&str>) {
         if uri.may_share_identity()
-            && !super::media_uri_has_forbidden_char(uri)
+            && !uri.has_forbidden_non_local_char()
             && uri.to_uri_string().len() <= MAX_RECORD_KEY
         {
-            self.recent_removals.remove(uri);
+            self.recent.removals.remove(uri);
             let clean = title.and_then(sanitize_recent_title);
             promote_recent(
-                &mut self.recent,
-                &mut self.recent_titles,
+                &mut self.recent.items,
+                &mut self.recent.titles,
                 uri,
                 clean.as_deref(),
             );
-            if let Some(pos) = self.recent_pushes.iter().position(|(u, _)| u == uri) {
-                let (_, prev_title) = self.recent_pushes.remove(pos);
-                self.recent_pushes
+            if let Some(pos) = self.recent.pushes.iter().position(|(u, _)| u == uri) {
+                let (_, prev_title) = self.recent.pushes.remove(pos);
+                self.recent
+                    .pushes
                     .insert(0, (uri.clone(), clean.or(prev_title)));
             } else {
-                self.recent_pushes.insert(0, (uri.clone(), clean));
-                self.recent_pushes.truncate(MAX_RECENT);
+                self.recent.pushes.insert(0, (uri.clone(), clean));
+                self.recent.pushes.truncate(MAX_RECENT);
             }
             self.save();
         }
@@ -405,14 +407,14 @@ impl Store {
     /// Removes a single entry from `recent.tsv` without affecting unrelated recent items.
     pub fn remove_recent(&mut self, uri: &MediaUri) -> bool {
         let key = uri.to_uri_string();
-        let before = self.recent.len();
-        self.recent.retain(|existing| existing != uri);
-        let removed = self.recent.len() != before;
-        self.recent_titles.remove(&key);
-        self.recent_pushes.retain(|(existing, _)| existing != uri);
-        self.recent_title_updates.remove(&key);
+        let before = self.recent.items.len();
+        self.recent.items.retain(|existing| existing != uri);
+        let removed = self.recent.items.len() != before;
+        self.recent.titles.remove(&key);
+        self.recent.pushes.retain(|(existing, _)| existing != uri);
+        self.recent.title_updates.remove(&key);
         if removed {
-            self.recent_removals.insert(uri.clone());
+            self.recent.removals.insert(uri.clone());
             self.save();
         }
         removed
@@ -431,9 +433,9 @@ impl Store {
         entries: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> bool {
         let changed = backfill_plugin_titles(
-            &self.recent,
-            &mut self.recent_titles,
-            &mut self.recent_title_updates,
+            &self.recent.items,
+            &mut self.recent.titles,
+            &mut self.recent.title_updates,
             plugin_id,
             source_id,
             entries,
@@ -448,14 +450,14 @@ impl Store {
     /// Never leave a failed clear queued for a later save: it would erase items
     /// opened after the user was told the operation failed.
     pub fn clear_recent(&mut self) -> io::Result<()> {
-        if self.recent_write_blocked {
+        if self.recent.write_guard.is_blocked() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let dir = self.target_dir().ok_or(io::ErrorKind::NotFound)?;
         let _lock = fs_util::lock_file(&dir.join("records.lock"))?;
         match sync_recent_files(&dir, true, &HashSet::new(), &[], &BTreeMap::new())? {
             RecentSyncOutcome::WriteBlocked(..) => {
-                self.recent_write_blocked = true;
+                self.recent.write_guard.mark_load_error();
                 Err(io::ErrorKind::InvalidData.into())
             }
             RecentSyncOutcome::Synced(..) => {
@@ -468,13 +470,13 @@ impl Store {
     /// Mirror a completed clear before processing another open in this window.
     /// There is no second disk clear, so newer records remain intact.
     pub fn observe_recent_clear(&mut self) {
-        self.recent.clear();
-        self.recent_titles.clear();
-        self.recent_pushes.clear();
-        self.recent_removals.clear();
-        self.recent_title_updates.clear();
+        self.recent.items.clear();
+        self.recent.titles.clear();
+        self.recent.pushes.clear();
+        self.recent.removals.clear();
+        self.recent.title_updates.clear();
         // A sibling could clear a file repaired after this window's read failed.
         // Recheck both files under the lock before accepting new edits on disk.
-        self.refresh_recent = self.recent_write_blocked;
+        self.recent.refresh = self.recent.write_guard.is_blocked();
     }
 }

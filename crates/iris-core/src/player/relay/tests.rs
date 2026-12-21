@@ -938,13 +938,13 @@ fn hls_hook_contract_pins_mpv_version_restores_reference_policy_and_keeps_segmen
             hits.iter().any(|(p, auth)| p == "/hls/seg0.mp3" && *auth)
                 && hits.iter().any(|(p, auth)| p == "/hls/seg1.mp3" && *auth)
         };
-        if session.state().loaded && saw_both_segments {
+        if session.is_loaded() && saw_both_segments {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        session.state().loaded,
+        session.is_loaded(),
         "HLS stream never reached Loaded (requests: {:?})",
         origin.seen.lock().unwrap()
     );

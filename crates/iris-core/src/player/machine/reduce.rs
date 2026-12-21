@@ -44,7 +44,7 @@ impl PlayerMachine {
             anyhow::bail!("subtitle attachment requires loaded video or audio media");
         };
         ensure!(
-            self.state.loaded && matches!(identity.kind, Kind::Video | Kind::Audio),
+            matches!(identity.kind, Kind::Video | Kind::Audio),
             "subtitle attachment requires loaded video or audio media"
         );
         let in_flight_scoped = matches!(
@@ -67,7 +67,7 @@ impl PlayerMachine {
         has_pending_plugin_adds: bool,
         has_any_plugin_tracks: bool,
     ) -> Vec<MpvOp> {
-        if !self.state.loaded || has_pending_plugin_adds {
+        if has_pending_plugin_adds {
             return Vec::new();
         }
         let MediaSourceState::Loaded {
@@ -182,7 +182,7 @@ impl PlayerMachine {
             SessionEvent::Paused(v) => {
                 self.state.paused = *v;
                 if !*v {
-                    self.source.set_eof_paused(false);
+                    self.set_eof_paused(false);
                 }
             }
             SessionEvent::Volume(v) => {
@@ -235,7 +235,7 @@ impl PlayerMachine {
             SessionEvent::Ended(v) => {
                 self.state.ended = *v;
                 if *v {
-                    self.source.set_eof_paused(true);
+                    self.set_eof_paused(true);
                 }
             }
             SessionEvent::Audio(v) => {
@@ -293,7 +293,7 @@ impl PlayerMachine {
             SessionEvent::AudioDevices(_) => {}
             SessionEvent::Reconfigured => ops.push(MpvOp::SyncVideoParams),
             SessionEvent::Error(code) => {
-                self.transition_to_failed(super::FailedEnhancements::default());
+                self.transition_to_failed(super::FailedEnhancements::default(), 0);
                 ops.push(MpvOp::LogError(*code));
             }
         }

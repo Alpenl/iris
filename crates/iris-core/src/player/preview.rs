@@ -126,10 +126,18 @@ pub fn thumbnail_target_secs(duration: f64) -> f64 {
         .min(duration * 0.5)
 }
 
-#[derive(Default)]
 struct LruMap<K> {
     entries: HashMap<K, (u64, Arc<PreviewFrame>)>,
     tick: u64,
+}
+
+impl<K> Default for LruMap<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
 }
 
 impl<K: Eq + std::hash::Hash + Clone> LruMap<K> {
@@ -170,6 +178,40 @@ impl<K: Eq + std::hash::Hash + Clone> LruMap<K> {
     }
 }
 
+struct PreviewLane<K> {
+    epoch: u64,
+    cache: LruMap<K>,
+    failed: HashSet<K>,
+    in_flight: Option<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Default for PreviewLane<K> {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            cache: LruMap::default(),
+            failed: HashSet::new(),
+            in_flight: None,
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> PreviewLane<K> {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cache.clear();
+        self.failed.clear();
+        self.in_flight = None;
+    }
+
+    fn record_failure(&mut self, key: K, max_failed: usize) {
+        if self.failed.len() >= max_failed {
+            self.failed.clear();
+        }
+        self.failed.insert(key);
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PreviewEpochs {
     hover: u64,
@@ -177,39 +219,36 @@ struct PreviewEpochs {
 }
 
 struct PreviewState {
-    shutdown: bool,
-    epochs: PreviewEpochs,
+    cancel: CancelToken,
     hover_path: Option<PathBuf>,
-    hover_cache: LruMap<u32>,
+    hover: PreviewLane<u32>,
     hover_latest: Option<Arc<PreviewFrame>>,
-    hover_failed: HashSet<u32>,
     pending_hover: Option<(PathBuf, u32)>,
-    in_flight_hover: Option<u32>,
-    thumb_cache: LruMap<PathBuf>,
+    thumb: PreviewLane<PathBuf>,
     thumb_queue: VecDeque<PathBuf>,
-    thumb_failed: HashSet<PathBuf>,
-    in_flight_thumb: Option<PathBuf>,
     ready_events: VecDeque<PreviewEvent>,
     wake_tx: mpsc::Sender<()>,
 }
 
 impl PreviewState {
-    fn new(wake_tx: mpsc::Sender<()>) -> Self {
+    fn new(wake_tx: mpsc::Sender<()>, cancel: CancelToken) -> Self {
         Self {
-            shutdown: false,
-            epochs: PreviewEpochs::default(),
+            cancel,
             hover_path: None,
-            hover_cache: LruMap::default(),
+            hover: PreviewLane::default(),
             hover_latest: None,
-            hover_failed: HashSet::new(),
             pending_hover: None,
-            in_flight_hover: None,
-            thumb_cache: LruMap::default(),
+            thumb: PreviewLane::default(),
             thumb_queue: VecDeque::new(),
-            thumb_failed: HashSet::new(),
-            in_flight_thumb: None,
             ready_events: VecDeque::new(),
             wake_tx,
+        }
+    }
+
+    fn epochs(&self) -> PreviewEpochs {
+        PreviewEpochs {
+            hover: self.hover.epoch,
+            thumbnail: self.thumb.epoch,
         }
     }
 
@@ -222,13 +261,10 @@ impl PreviewState {
     }
 
     fn clear_hover(&mut self) {
-        self.epochs.hover = self.epochs.hover.wrapping_add(1);
+        self.hover.clear();
         self.hover_path = None;
-        self.hover_cache.clear();
         self.hover_latest = None;
-        self.hover_failed.clear();
         self.pending_hover = None;
-        self.in_flight_hover = None;
         self.ready_events
             .retain(|ev| matches!(ev, PreviewEvent::ThumbnailReady { .. }));
     }
@@ -236,20 +272,20 @@ impl PreviewState {
     // The path alone cannot distinguish a reopen or an A → B → A switch.
     // Directory thumbnails remain valid across those hover-only boundaries.
     fn invalidated(&self, job: &WorkerJob, started: PreviewEpochs) -> bool {
-        self.shutdown
+        self.cancel.is_cancelled()
             || match job {
-                WorkerJob::Hover { .. } => self.epochs.hover != started.hover,
-                WorkerJob::Thumbnail { .. } => self.epochs.thumbnail != started.thumbnail,
+                WorkerJob::Hover { .. } => self.hover.epoch != started.hover,
+                WorkerJob::Thumbnail { .. } => self.thumb.epoch != started.thumbnail,
             }
     }
 
     fn take_job(&mut self) -> Option<WorkerJob> {
         if let Some((path, bucket_sec)) = self.pending_hover.take() {
-            self.in_flight_hover = Some(bucket_sec);
+            self.hover.in_flight = Some(bucket_sec);
             return Some(WorkerJob::Hover { path, bucket_sec });
         }
         let path = self.thumb_queue.pop_front()?;
-        self.in_flight_thumb = Some(path.clone());
+        self.thumb.in_flight = Some(path.clone());
         Some(WorkerJob::Thumbnail { path })
     }
 
@@ -261,7 +297,7 @@ impl PreviewState {
         }
         match job {
             WorkerJob::Hover { path, bucket_sec } => {
-                self.in_flight_hover = None;
+                self.hover.in_flight = None;
                 if let Some(frame) = frame {
                     // A → B → A can return here before the worker notices B.
                     if self
@@ -272,7 +308,8 @@ impl PreviewState {
                         self.pending_hover = None;
                     }
                     let frame = Arc::new(frame);
-                    self.hover_cache
+                    self.hover
+                        .cache
                         .insert(bucket_sec, Arc::clone(&frame), MAX_HOVER_CACHE);
                     self.hover_latest = Some(Arc::clone(&frame));
                     self.push_event(PreviewEvent::HoverReady {
@@ -281,20 +318,18 @@ impl PreviewState {
                         frame,
                     });
                 } else if self.pending_hover.is_none() {
-                    if self.hover_failed.len() >= MAX_HOVER_FAILED {
-                        self.hover_failed.clear();
-                    }
-                    self.hover_failed.insert(bucket_sec);
+                    self.hover.record_failure(bucket_sec, MAX_HOVER_FAILED);
                 }
             }
             WorkerJob::Thumbnail { path } => {
-                self.in_flight_thumb = None;
+                self.thumb.in_flight = None;
                 if let Some(frame) = frame {
                     let frame = Arc::new(frame);
-                    self.thumb_cache
+                    self.thumb
+                        .cache
                         .insert(path.clone(), Arc::clone(&frame), MAX_THUMB_CACHE);
                     self.push_event(PreviewEvent::ThumbnailReady { path, frame });
-                } else if self.pending_hover.is_some() || self.epochs.hover != started.hover {
+                } else if self.pending_hover.is_some() || self.hover.epoch != started.hover {
                     // A preempting hover can itself be cleared before commit.
                     // Retry instead of negative-caching an interrupted thumbnail.
                     if !self.thumb_queue.contains(&path) {
@@ -304,10 +339,7 @@ impl PreviewState {
                         self.thumb_queue.push_front(path);
                     }
                 } else {
-                    if self.thumb_failed.len() >= MAX_THUMB_FAILED {
-                        self.thumb_failed.clear();
-                    }
-                    self.thumb_failed.insert(path);
+                    self.thumb.record_failure(path, MAX_THUMB_FAILED);
                 }
             }
         }
@@ -356,11 +388,12 @@ impl VideoPreviewService {
 
     fn new_shared() -> (Arc<PreviewShared>, mpsc::Receiver<()>) {
         let (wake_tx, wake_rx) = mpsc::channel(1);
+        let cancel = CancelToken::new();
         let shared = Arc::new(PreviewShared {
-            state: Mutex::new(PreviewState::new(wake_tx)),
+            state: Mutex::new(PreviewState::new(wake_tx, cancel.clone())),
             mpv: Mutex::new(None),
             condvar: Condvar::new(),
-            cancel: CancelToken::new(),
+            cancel,
         });
         (shared, wake_rx)
     }
@@ -375,7 +408,7 @@ impl VideoPreviewService {
         if st.hover_path.as_deref() != Some(path) {
             return None;
         }
-        st.hover_cache.get(&bucket_sec)
+        st.hover.cache.get(&bucket_sec)
     }
 
     /// Side-effect-free lookup of the most recently decoded hover frame for `path`
@@ -403,7 +436,7 @@ impl VideoPreviewService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if st.shutdown {
+        if st.cancel.is_cancelled() {
             return None;
         }
         if st.hover_path.as_deref() != Some(path.as_path()) {
@@ -412,11 +445,11 @@ impl VideoPreviewService {
             }
             st.hover_path = Some(path.clone());
         }
-        if let Some(hit) = st.hover_cache.touch(&bucket_sec) {
+        if let Some(hit) = st.hover.cache.touch(&bucket_sec) {
             st.hover_latest = Some(Arc::clone(&hit));
             return Some(hit);
         }
-        if st.hover_failed.contains(&bucket_sec) {
+        if st.hover.failed.contains(&bucket_sec) {
             return None;
         }
         // Mouse move, hover entry and button press can all request the
@@ -427,7 +460,7 @@ impl VideoPreviewService {
             .pending_hover
             .as_ref()
             .is_some_and(|(_, b)| *b == bucket_sec)
-            || (st.pending_hover.is_none() && st.in_flight_hover == Some(bucket_sec))
+            || (st.pending_hover.is_none() && st.hover.in_flight == Some(bucket_sec))
         {
             return None;
         }
@@ -456,11 +489,8 @@ impl VideoPreviewService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         st.clear_hover();
-        st.epochs.thumbnail = st.epochs.thumbnail.wrapping_add(1);
-        st.thumb_cache.clear();
+        st.thumb.clear();
         st.thumb_queue.clear();
-        st.thumb_failed.clear();
-        st.in_flight_thumb = None;
         st.ready_events.clear();
         // Also release the decoder's last loaded file when no new jobs arrive.
         self.shared.condvar.notify_one();
@@ -473,7 +503,7 @@ impl VideoPreviewService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        st.thumb_cache.get(&path.to_path_buf())
+        st.thumb.cache.get(&path.to_path_buf())
     }
 
     /// Side-effect-free check whether `path` is eligible to be queued for thumbnail decode.
@@ -483,12 +513,12 @@ impl VideoPreviewService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if st.shutdown {
+        if st.cancel.is_cancelled() {
             return false;
         }
-        !st.thumb_cache.entries.contains_key(path)
-            && !st.thumb_failed.contains(path)
-            && st.in_flight_thumb.as_deref() != Some(path)
+        !st.thumb.cache.entries.contains_key(path)
+            && !st.thumb.failed.contains(path)
+            && st.thumb.in_flight.as_deref() != Some(path)
             && !st.thumb_queue.iter().any(|p| p == path)
     }
 
@@ -499,10 +529,10 @@ impl VideoPreviewService {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if st.shutdown
-            || st.thumb_cache.touch(&path).is_some()
-            || st.thumb_failed.contains(&path)
-            || st.in_flight_thumb.as_deref() == Some(path.as_path())
+        if st.cancel.is_cancelled()
+            || st.thumb.cache.touch(&path).is_some()
+            || st.thumb.failed.contains(&path)
+            || st.thumb.in_flight.as_deref() == Some(path.as_path())
             || st.thumb_queue.iter().any(|p| p == &path)
         {
             return;
@@ -533,7 +563,6 @@ impl VideoPreviewService {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.shutdown = true;
             st.pending_hover = None;
             st.thumb_queue.clear();
             self.shared.condvar.notify_all();
@@ -603,24 +632,7 @@ fn create_preview_mpv() -> Result<Mpv> {
     ] {
         mpv.set_option(k, v)?;
     }
-    for opt in [
-        "osc",
-        "load-scripts",
-        "ytdl",
-        "load-stats-overlay",
-        "load-console",
-        "load-select",
-        "load-positioning",
-        "load-context-menu",
-        "load-commands",
-        "load-auto-profiles",
-    ] {
-        match mpv.set_option(opt, "no") {
-            Ok(()) => {}
-            Err(e) if e.code == -5 => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    super::backend::disable_optional_mpv_scripts(&mut mpv)?;
     mpv.initialize()?;
     Ok(mpv)
 }
@@ -645,12 +657,13 @@ fn worker_loop(shared: Arc<PreviewShared>) {
         let (job, started) = {
             let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if st.shutdown || shared.cancel.is_cancelled() {
+                if shared.cancel.is_cancelled() {
                     return;
                 }
                 let job = st.take_job();
-                if job.is_some() || st.epochs != last_epochs {
-                    break (job, st.epochs);
+                let epochs = st.epochs();
+                if job.is_some() || epochs != last_epochs {
+                    break (job, epochs);
                 }
                 st = shared
                     .condvar
@@ -687,9 +700,12 @@ fn worker_loop(shared: Arc<PreviewShared>) {
                 }
                 Err(err) => {
                     log::warn!("video preview mpv init failed: {err:#}");
+                    shared.cancel.cancel();
                     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.in_flight_thumb = None;
-                    st.shutdown = true;
+                    st.hover.in_flight = None;
+                    st.thumb.in_flight = None;
+                    st.pending_hover = None;
+                    st.thumb_queue.clear();
                     return;
                 }
             }
@@ -1412,10 +1428,9 @@ mod tests {
 
     fn take_job(service: &VideoPreviewService) -> (WorkerJob, PreviewEpochs) {
         let mut state = service.shared.state.lock().unwrap();
-        (
-            state.take_job().expect("expected pending decode"),
-            state.epochs,
-        )
+        let job = state.take_job().expect("expected pending decode");
+        let epochs = state.epochs();
+        (job, epochs)
     }
 
     fn finish(
@@ -1506,7 +1521,8 @@ mod tests {
                     .state
                     .lock()
                     .unwrap()
-                    .thumb_failed
+                    .thumb
+                    .failed
                     .contains(&path)
             );
             assert!(service.drain_events().is_empty());
@@ -1532,7 +1548,7 @@ mod tests {
             finish(&service, old, old_result);
             assert!(service.cached_hover(&path, 7).is_none());
             assert!(service.latest_hover_for(&path).is_none());
-            assert!(service.shared.state.lock().unwrap().hover_failed.is_empty());
+            assert!(service.shared.state.lock().unwrap().hover.failed.is_empty());
             assert!(service.drain_events().is_empty());
 
             let retry = take_job(&service);

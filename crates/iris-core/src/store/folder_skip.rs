@@ -1,7 +1,7 @@
 //! Exact local parent-directory preferences. Keep paths in the profile, never in a media folder.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,17 +35,12 @@ fn key(folder: &Path) -> io::Result<&str> {
 
 impl Preferences {
     fn read(path: &Path) -> io::Result<Self> {
-        let Some(file) = fs_util::open_regular_file(path)? else {
+        let Some(bytes) = fs_util::read_regular_file_bounded(path, LIMIT)? else {
             return Ok(Self {
                 version: 1,
                 folders: BTreeMap::new(),
             });
         };
-        if file.metadata()?.len() > LIMIT as u64 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         let prefs: Self = bounded_json::decode(&bytes, LIMIT).map_err(io::Error::other)?;
         if prefs.version != 1 || prefs.folders.keys().any(|k| key(Path::new(k)).is_err()) {
             return Err(io::ErrorKind::InvalidData.into());

@@ -9,10 +9,10 @@ use crate::bounded_json;
 use crate::fs_util;
 use crate::media_uri::MediaUri;
 use crate::text::has_control_or_bidi;
-use crate::write_guard::{WriteBlock, WriteGuard};
+use crate::write_guard::{WriteBlock, WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
-const MAX_LOCATIONS_BOOKMARKS: usize = 256;
+pub(crate) const MAX_LOCATIONS_BOOKMARKS: usize = 256;
 
 /// User-pinned local folder, network share, or `MediaSource` plugin folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,74 +37,63 @@ struct PersistedLocationsRef<'a> {
     bookmarks: &'a [PinnedBookmark],
 }
 
-fn media_uri_has_control_or_bidi(uri: &MediaUri) -> bool {
-    match uri {
-        MediaUri::Local(path) => has_control_or_bidi(&path.to_string_lossy()),
-        MediaUri::HttpUrl(raw) => has_control_or_bidi(raw),
-        MediaUri::Plugin {
-            plugin_id,
-            source_id,
-            entry_id,
-        } => {
-            has_control_or_bidi(plugin_id)
-                || has_control_or_bidi(source_id)
-                || has_control_or_bidi(entry_id)
-        }
-    }
-}
-
-/// Validates bookmark records at every disk boundary. A locations file is user
-/// input and must not be allowed to inject display controls or an unbounded list
-/// into the catalog. Invalid records are rejected as a whole so the original
-/// file remains available for manual recovery.
-fn validate_bookmarks(bookmarks: &[PinnedBookmark]) -> std::io::Result<()> {
+/// Validates bookmark records at every disk and backup boundary, optionally
+/// requiring shareable (non-private/non-tokenized) URIs and returning normalized
+/// copies with trimmed `id`/`name`.
+pub(crate) fn validate_and_normalize_bookmarks(
+    bookmarks: &[PinnedBookmark],
+    require_shareable_identity: bool,
+) -> Result<Vec<PinnedBookmark>, String> {
     if bookmarks.len() > MAX_LOCATIONS_BOOKMARKS {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "locations.json contains too many bookmarks",
+        return Err(format!(
+            "bookmark count {} exceeds limit {MAX_LOCATIONS_BOOKMARKS}",
+            bookmarks.len()
         ));
     }
     let mut ids = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(bookmarks.len());
     for bookmark in bookmarks {
         let id = bookmark.id.trim();
-        if id.is_empty()
-            || id.len() > 64
-            || has_control_or_bidi(&bookmark.id)
-            || !ids.insert(id.to_owned())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "locations.json contains an invalid or duplicate bookmark id",
-            ));
+        if id.is_empty() || id.len() > 64 || has_control_or_bidi(&bookmark.id) {
+            return Err(format!("invalid bookmark id {:?}", bookmark.id));
+        }
+        if !ids.insert(id.to_owned()) {
+            return Err(format!("duplicate bookmark id {id:?}"));
         }
         let name = bookmark.name.trim();
         if name.is_empty() || name.len() > 256 || has_control_or_bidi(&bookmark.name) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "locations.json contains an invalid bookmark name",
-            ));
+            return Err(format!("invalid bookmark name for {id:?}"));
         }
         if let Some(folder_id) = &bookmark.folder_id
             && (folder_id.len() > 512 || has_control_or_bidi(folder_id))
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "locations.json contains an invalid bookmark folder id",
-            ));
+            return Err(format!("invalid bookmark folder_id for {id:?}"));
         }
         let uri = bookmark.uri.to_uri_string();
         if uri.is_empty()
             || uri.len() > 8192
             || has_control_or_bidi(&uri)
-            || media_uri_has_control_or_bidi(&bookmark.uri)
+            || bookmark.uri.has_control_or_bidi()
+            || (require_shareable_identity && !bookmark.uri.may_share_identity())
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "locations.json contains an invalid bookmark URI",
+            return Err(format!(
+                "bookmark {id:?} URI is invalid, private, or contains disallowed characters"
             ));
         }
+        normalized.push(PinnedBookmark {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            uri: bookmark.uri.clone(),
+            folder_id: bookmark.folder_id.clone(),
+        });
     }
-    Ok(())
+    Ok(normalized)
+}
+
+fn validate_bookmarks(bookmarks: &[PinnedBookmark]) -> std::io::Result<()> {
+    validate_and_normalize_bookmarks(bookmarks, false)
+        .map(|_| ())
+        .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
 }
 
 /// Persistent store for pinned bookmarks (`<data_dir>/locations.json`).
@@ -138,7 +127,7 @@ impl LocationStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        if !matches!(crate::profile_restore::pending(path), Ok(false)) {
+        if crate::profile_restore::is_restore_pending(path) {
             return Self {
                 backing_path: Some(path.to_owned()),
                 write_guard: WriteGuard::restore_conflict(),
@@ -200,7 +189,7 @@ impl LocationStore {
             return None;
         }
         let path = self.persistence_path()?;
-        if !matches!(crate::profile_restore::pending(&path), Ok(false)) {
+        if crate::profile_restore::is_restore_pending(&path) {
             self.block_writes();
             return None;
         }
@@ -278,20 +267,21 @@ impl LocationStore {
             ));
         }
         validate_bookmarks(&bookmarks)?;
-        let next = Self {
-            bookmarks,
-            backing_path: self.backing_path.clone(),
-            write_guard: WriteGuard::default(),
-        };
-        if let Some(path) = next.persistence_path()
-            && let Err(err) = next.save_to(&path)
-        {
-            if next.is_write_blocked() {
-                self.write_guard.mark_load_error();
+        let next = commit_shadow_write(&self.write_guard, |candidate_guard| {
+            let next = Self {
+                bookmarks,
+                backing_path: self.backing_path.clone(),
+                write_guard: candidate_guard.clone(),
+            };
+            if let Some(path) = next.persistence_path()
+                && let Err(err) = next.save_to(&path)
+            {
+                candidate_guard.merge_from(&next.write_guard);
+                log::error!("saving locations to {} failed: {err}", path.display());
+                return Err(err);
             }
-            log::error!("saving locations to {} failed: {err}", path.display());
-            return Err(err);
-        }
+            Ok(next)
+        })?;
         let count = next.bookmarks.len();
         self.bookmarks = next.bookmarks;
         Ok(count)
@@ -310,32 +300,13 @@ impl LocationStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if self.is_write_blocked() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "locations.json is write-blocked",
-            ));
-        }
-        let _guard = crate::profile_restore::guard_save(path)?;
-        let existing = match fs_util::read_regular_utf8_bounded(path, MAX_LOCATIONS_JSON_BYTES) {
-            Ok(existing) => existing,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_guard.mark_load_error();
-                }
-                return Err(err);
-            }
-        };
-        let json = match self.to_persisted_json(existing.as_deref()) {
-            Ok(json) => json,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_guard.mark_load_error();
-                }
-                return Err(err);
-            }
-        };
-        fs_util::atomic_write(path, json)
+        save_fail_closed_json(
+            path,
+            &self.write_guard,
+            "locations.json",
+            MAX_LOCATIONS_JSON_BYTES,
+            |existing| self.to_persisted_json(existing),
+        )
     }
 
     /// Validate a restore's original file with the same parser used at startup.

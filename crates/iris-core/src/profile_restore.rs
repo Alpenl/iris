@@ -33,16 +33,36 @@ pub fn lock(profile_file: &Path) -> io::Result<File> {
     fs_util::lock_file(&path)
 }
 
-pub(crate) fn guard_save(path: &Path) -> io::Result<File> {
+fn overridden_profile_settings(path: &Path) -> Option<PathBuf> {
     // Explicit keymap/preset overrides may live outside the settings
     // directory. They still belong to the profile that initiated the restore.
     let overridden = ["IRIS_KEYMAP", "IRIS_PRESETS"]
         .into_iter()
         .any(|key| std::env::var_os(key).as_deref() == Some(path.as_os_str()));
-    let profile = overridden
+    overridden
         .then(fs_util::data_dir)
         .flatten()
-        .map(|dir| dir.join("settings.conf"));
+        .map(|dir| dir.join("settings.conf"))
+}
+
+/// Fail-closed check used at profile store load time: returns `true` whenever a
+/// restore journal is pending (or its existence cannot be safely verified) in
+/// either `path`'s directory or the profile root for env-overridden files.
+pub(crate) fn is_restore_pending(path: &Path) -> bool {
+    if !matches!(pending(path), Ok(false)) {
+        return true;
+    }
+    if let Some(profile) = overridden_profile_settings(path)
+        && profile.parent() != path.parent()
+        && !matches!(pending(&profile), Ok(false))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn guard_save(path: &Path) -> io::Result<File> {
+    let profile = overridden_profile_settings(path);
     let profile = profile.as_deref().unwrap_or(path);
     let guard = lock(profile)?;
     if pending(profile)? || (profile.parent() != path.parent() && pending(path)?) {
