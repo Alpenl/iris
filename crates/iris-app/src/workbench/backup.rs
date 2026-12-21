@@ -832,7 +832,7 @@ mod tests {
         let mut live = super::WorkbenchController::from_loaded(
             SettingsLoad {
                 settings: Settings::default(),
-                write_blocked: false,
+                write_guard: iris_core::write_guard::WriteGuard::default(),
                 error: None,
             },
             Keymap::default(),

@@ -20,15 +20,17 @@ use iris_plugin_host::{
 };
 
 use super::ports::{PluginBatchOutcome, PluginSideEffect, SessionPort};
+use crate::state_util::CoalescingJobSlot;
 
 /// Prepared arguments needed to spawn a background host annotation job on a UI executor.
-pub type PendingHostAnnotation = (
-    AnnotationTarget,
-    MediaUri,
-    Option<StoreAnnotationEdit>,
-    HttpCancel,
-    HostAnnotationJob,
-);
+pub struct PendingHostAnnotation {
+    pub job_id: u64,
+    pub target: AnnotationTarget,
+    pub uri: MediaUri,
+    pub edit: Option<StoreAnnotationEdit>,
+    pub cancel: HttpCancel,
+    pub host_job: HostAnnotationJob,
+}
 
 /// Returns `true` when clicking a rendered skip range is still valid for the current media generation.
 pub fn can_seek_skip_range(
@@ -41,11 +43,12 @@ pub fn can_seek_skip_range(
 
 #[derive(Default)]
 pub(super) struct AnnotationJobState {
-    active: Option<ActiveAnnotation>,
-    refresh_pending: bool,
+    next_job_id: u64,
+    slot: CoalescingJobSlot<ActiveAnnotation>,
 }
 
 struct ActiveAnnotation {
+    job_id: u64,
     cancel: HttpCancel,
     local_photo_edit: bool,
 }
@@ -53,22 +56,23 @@ struct ActiveAnnotation {
 impl super::PluginController {
     /// Export must wait until the catalog reflects any pending annotation edit.
     pub fn host_annotation_in_flight(&self) -> bool {
-        self.annotations.active.is_some()
+        self.annotations.slot.is_active()
     }
 }
 
 impl AnnotationJobState {
     pub fn cancel_in_flight(&self) {
-        if let Some(job) = &self.active {
+        if let Some(job) = self.slot.active() {
             job.cancel.cancel();
         }
     }
 
-    pub fn media_changed(&self) {
+    pub fn media_changed(&mut self) {
         // A user edit already owns its local file URI. Navigating elsewhere
-        // cannot retarget it. Reads and media-scoped work still expire here.
-        if let Some(job) = &self.active
-            && !job.local_photo_edit
+        // cannot retarget it. Reads and media-scoped work expire and detach immediately
+        // so new edits on the newly opened media are never blocked by a cancelled read.
+        if self.slot.active().is_some_and(|job| !job.local_photo_edit)
+            && let Some(job) = self.slot.clear()
         {
             job.cancel.cancel();
         }
@@ -89,9 +93,9 @@ impl AnnotationJobState {
         else {
             return Ok(None);
         };
-        if self.active.is_some() {
+        if self.slot.is_active() {
             if edit.is_none() {
-                self.refresh_pending = true;
+                self.slot.mark_rerun();
                 return Ok(None);
             }
             let mut out = PluginBatchOutcome::default();
@@ -111,8 +115,11 @@ impl AnnotationJobState {
         })();
         match setup {
             Ok((target, host_job)) => {
+                self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+                let job_id = self.next_job_id;
                 let cancel = HttpCancel::default();
-                self.active = Some(ActiveAnnotation {
+                self.slot.start(ActiveAnnotation {
+                    job_id,
                     cancel: cancel.clone(),
                     local_photo_edit: player.kind() == Some(Kind::Photo)
                         && matches!(uri, MediaUri::Local(_))
@@ -126,7 +133,14 @@ impl AnnotationJobState {
                             )
                         ),
                 });
-                Ok(Some((target, uri, edit, cancel, host_job)))
+                Ok(Some(PendingHostAnnotation {
+                    job_id,
+                    target,
+                    uri,
+                    edit,
+                    cancel,
+                    host_job,
+                }))
             }
             Err(error) => {
                 let mut out = PluginBatchOutcome::default();
@@ -146,19 +160,18 @@ impl AnnotationJobState {
     pub fn finish(
         &mut self,
         store: &mut Store,
+        job_id: u64,
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
         locale: iris_core::locale::UiLocale,
     ) -> (bool, PluginBatchOutcome) {
-        // A completed background write may have been published just before
-        // privacy changed. Never install a snapshot from that previous interval.
-        let cancelled = self
-            .active
-            .take()
-            .is_some_and(|job| job.cancel.is_cancelled());
+        // Ignore stale completions from detached reads cancelled on `media_changed`.
+        let Some((job, mut refresh)) = self.slot.finish_if(|active| active.job_id == job_id) else {
+            return (false, PluginBatchOutcome::default());
+        };
+        let cancelled = job.cancel.is_cancelled();
         let mut out = PluginBatchOutcome::default();
         out.domain.annotations_changed = true;
-        let mut refresh = std::mem::take(&mut self.refresh_pending);
         if cancelled {
             return (refresh, out);
         }
@@ -231,7 +244,7 @@ pub(super) fn execute_enhancement_step<P: SessionPort>(
 ) -> EnhancementStep {
     let (media_loaded, position_ms) = {
         let st = player.state();
-        (st.loaded, (st.time_pos.max(0.) * 1000.) as u64)
+        (player.is_loaded(), (st.time_pos.max(0.) * 1000.) as u64)
     };
     let mut out = PluginBatchOutcome::default();
     out.domain.playback_changed = true;
@@ -335,7 +348,7 @@ pub(super) fn apply_ready_effect_step<P: SessionPort>(
             out.effects.push(PluginSideEffect::ClearOverlayWake);
             out.domain.overlay_changed = true;
             let (step_reports, step_out) =
-                step_overlay_frame_inner(window, player.state().loaded, overlay_frame, now);
+                step_overlay_frame_inner(window, player.is_loaded(), overlay_frame, now);
             reports.extend(step_reports);
             out.merge(step_out);
         }

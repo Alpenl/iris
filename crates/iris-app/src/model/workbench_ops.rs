@@ -25,8 +25,8 @@ use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::{
     ActiveCustomWorkbench, AuxiliaryAction, DialCancelReason, PluginBatchOutcome,
     PluginThemeOption, PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt,
-    WorkbenchDialState, WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason,
-    WorkbenchPageState, build_workbench_consent_prompt,
+    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageState,
+    WorkbenchRangeState, build_workbench_consent_prompt,
 };
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
 
@@ -388,6 +388,7 @@ impl<S> AppModel<S> {
                 region_nodes.insert(region_id.clone(), nodes);
             }
         }
+        self.pending_workbench_exit = None;
         self.custom_workbench = Some(ActiveCustomWorkbench {
             plugin_id: plugin_id.to_owned(),
             installation_id,
@@ -401,11 +402,9 @@ impl<S> AppModel<S> {
             active_locale,
             pages,
             auxiliary_open: BTreeSet::new(),
-            dial: WorkbenchDialState::default(),
-            bar_drag: crate::plugins::WorkbenchBarDragState::default(),
+            range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
             region_nodes,
-            fault_notice: None,
         });
         self.last_workbench_fault_notice = None;
         Ok(WorkbenchEnterOutcome::Entered {
@@ -424,6 +423,7 @@ impl<S> AppModel<S> {
         &mut self,
         reason: WorkbenchExitReason,
     ) -> Option<WorkbenchExitOutcome> {
+        self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
         wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
@@ -467,9 +467,21 @@ impl<S> AppModel<S> {
         self.exit_custom_workbench(WorkbenchExitReason::FatalFault(reason.into()))
     }
 
+    /// Exits the active custom workbench and preserves its [`WorkbenchExitOutcome`] so the
+    /// next [`Self::reconcile_custom_workbench`] call delivers `closed_auxiliary` and
+    /// `restore_normal_size` to the host shell instead of discarding them.
+    pub(super) fn exit_and_stash_custom_workbench(&mut self, reason: WorkbenchExitReason) {
+        if let Some(exit) = self.exit_custom_workbench(reason) {
+            self.pending_workbench_exit = Some(exit);
+        }
+    }
+
     /// Keep the validated layout independent of optional guest decoration.
     /// Disabled, suspended or replaced installations lose the entire workbench.
     pub fn reconcile_custom_workbench(&mut self) -> Option<WorkbenchExitOutcome> {
+        if let Some(pending) = self.pending_workbench_exit.take() {
+            return Some(pending);
+        }
         let wb = self.custom_workbench.as_mut()?;
         let plugin_id = &wb.plugin_id;
         let Some(info) = self.plugins.list().iter().find(|p| &p.id == plugin_id) else {
@@ -621,6 +633,44 @@ impl<S> AppModel<S> {
         Ok(self.workbench.set_theme_id(next))
     }
 
+    /// Validates `settings.theme_id` against `self.plugins.select_theme` and falls back to
+    /// `baseline.theme_id` (when preset-owned or `preserve_baseline`) or `"graphite"`.
+    /// Returns `(active_plugin_theme_spec, fell_back)`.
+    pub(super) fn reconcile_selected_theme(
+        &mut self,
+        preserve_baseline: bool,
+    ) -> (Option<UiThemeSpec>, bool) {
+        let theme_id = self.workbench.settings.theme_id.clone();
+        match self.plugins.select_theme(&theme_id) {
+            Ok(spec) => (spec, false),
+            Err(err) => {
+                log::warn!(
+                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back"
+                );
+                if preserve_baseline
+                    || self
+                        .workbench
+                        .preset_rt
+                        .owns_theme(&self.workbench.settings)
+                {
+                    let base = self.workbench.baseline_settings().theme_id.clone();
+                    if base != theme_id
+                        && let Ok(base_spec) = self.plugins.select_theme(&base)
+                    {
+                        self.workbench.fallback_rejected_preset_theme(&base);
+                        return (base_spec, true);
+                    }
+                    let _ = self.plugins.select_theme("graphite");
+                    self.workbench.fallback_rejected_preset_theme("graphite");
+                } else {
+                    let _ = self.plugins.select_theme("graphite");
+                    let _ = self.workbench.set_theme_id("graphite");
+                }
+                (None, true)
+            }
+        }
+    }
+
     /// Synchronizes the active plugin theme with `settings.theme_id` and returns
     /// `(theme_id, plugin_theme_spec, ui_size)` for resolving UI `ThemeTokens`.
     ///
@@ -640,35 +690,7 @@ impl<S> AppModel<S> {
             };
             return (effective, None, self.workbench.settings.ui_size);
         }
-        let plugin_theme = match self.plugins.select_theme(&theme_id) {
-            Ok(spec) => spec,
-            Err(err) => {
-                log::warn!(
-                    "active theme `{theme_id}` rejected by plugin host ({err:?}); falling back"
-                );
-                if self
-                    .workbench
-                    .preset_rt
-                    .owns_theme(&self.workbench.settings)
-                {
-                    let base = self.workbench.baseline_settings().theme_id.clone();
-                    if base != theme_id
-                        && let Ok(base_spec) = self.plugins.select_theme(&base)
-                    {
-                        self.workbench.fallback_rejected_preset_theme(&base);
-                        base_spec
-                    } else {
-                        let _ = self.plugins.select_theme("graphite");
-                        self.workbench.fallback_rejected_preset_theme("graphite");
-                        None
-                    }
-                } else {
-                    let _ = self.plugins.select_theme("graphite");
-                    let _ = self.workbench.set_theme_id("graphite");
-                    None
-                }
-            }
-        };
+        let (plugin_theme, _) = self.reconcile_selected_theme(false);
         (
             self.workbench.settings.theme_id.clone(),
             plugin_theme,
@@ -767,28 +789,37 @@ impl<S> AppModel<S> {
         self.catalog.apply_default_sidebar_mode_on_open(has_media)
     }
 
+    fn reconcile_auto_update_mode(
+        &mut self,
+        prev_mode: AutoUpdateMode,
+        mode: AutoUpdateMode,
+        now: Instant,
+    ) -> bool {
+        match mode {
+            AutoUpdateMode::Off => self.updater.cancel_and_reset(),
+            AutoUpdateMode::AutoDownload if prev_mode != AutoUpdateMode::AutoDownload => {
+                if !self.updater.download_available() {
+                    let _ = self.updater.check_for_updates(false, mode, now);
+                }
+                false
+            }
+            AutoUpdateMode::NotifyOnly if prev_mode != AutoUpdateMode::NotifyOnly => {
+                let _ = self.updater.check_for_updates(false, mode, now);
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_auto_update_mode(
         &mut self,
         mode: AutoUpdateMode,
         now: Instant,
     ) -> Option<WorkbenchDomainChanges> {
+        let prev_mode = self.workbench.settings.auto_update;
         let mut changes = self.workbench.set_auto_update_mode(mode);
-        match mode {
-            AutoUpdateMode::AutoDownload => {
-                if changes.is_some() && !self.updater.download_available() {
-                    let _ = self.updater.check_for_updates(false, mode, now);
-                }
-            }
-            AutoUpdateMode::NotifyOnly => {
-                if changes.is_some() {
-                    let _ = self.updater.check_for_updates(false, mode, now);
-                }
-            }
-            AutoUpdateMode::Off => {
-                if self.updater.cancel_and_reset() && changes.is_none() {
-                    changes = Some(WorkbenchDomainChanges::changed());
-                }
-            }
+        if self.reconcile_auto_update_mode(prev_mode, mode, now) && changes.is_none() {
+            changes = Some(WorkbenchDomainChanges::changed());
         }
         changes
     }
@@ -878,12 +909,50 @@ impl<S: SessionPort> AppModel<S> {
         (playback_out, changes)
     }
 
+    /// Reconciles live plugin enablement against `disabled_plugins`, releasing automation
+    /// ownership and stashing any custom workbench exit for newly disabled plugins.
+    pub(super) fn reconcile_plugin_enablement_delta(
+        &mut self,
+        disabled_plugins: &[String],
+        now: Instant,
+    ) -> (Vec<(String, bool)>, Vec<String>, PluginBatchOutcome) {
+        let toggles: Vec<(String, bool)> = self
+            .plugins
+            .list()
+            .iter()
+            .filter_map(|p| {
+                let want_enabled = !disabled_plugins.iter().any(|d| d == &p.id);
+                (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
+            })
+            .collect();
+        let mut cleared_sidebar_plugins = Vec::new();
+        let mut out = PluginBatchOutcome::default();
+        for (pid, want_enabled) in &toggles {
+            if !*want_enabled {
+                cleared_sidebar_plugins.push(pid.clone());
+                self.playback.release_automation_owner(pid);
+                if self
+                    .custom_workbench
+                    .as_ref()
+                    .is_some_and(|wb| wb.plugin_id == *pid)
+                {
+                    self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginDisabled);
+                }
+            }
+            let step_out = self.with_plugin_ctx(|ctrl, ctx| {
+                ctrl.toggle_plugin_enabled(ctx, pid, *want_enabled, now)
+            });
+            out.merge(step_out);
+        }
+        (toggles, cleared_sidebar_plugins, out)
+    }
+
     /// Guardrail #3: exits any active plugin preset, reverts non-appearance preset overrides
     /// back to personal baseline (so they are never baked into `settings.conf`), disables all
     /// active `UiTheme` plugins, dismisses plugin modals, clears active plugin theme selection,
     /// restores Graphite appearance + `"default"` preset, and pushes restored settings to playback.
     pub fn reset_appearance(&mut self, now: Instant) -> ResetAppearanceOutcome {
-        let _ = self.exit_custom_workbench(WorkbenchExitReason::ResetAppearance);
+        self.exit_and_stash_custom_workbench(WorkbenchExitReason::ResetAppearance);
         let mut plugin_outcome = PluginBatchOutcome::default();
         if let Some(pid) =
             iris_core::preset::parse_plugin_preset_id(&self.workbench.settings.active_preset)
@@ -909,6 +978,7 @@ impl<S: SessionPort> AppModel<S> {
         let workbench = self
             .workbench
             .finish_appearance_reset(Some(reverted_tr.clone()));
+        self.sync_last_non_loop_on_eof();
         let active_settings = self.workbench.settings.clone();
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = reverted_tr.speed {
@@ -957,6 +1027,7 @@ impl<S: SessionPort> AppModel<S> {
         let mut plugin_outcome = PluginBatchOutcome::default();
         if outcome.settings_changed {
             self.sync_privacy();
+            self.sync_last_non_loop_on_eof();
             if let Some(old_pid) = iris_core::preset::parse_plugin_preset_id(&prev_active_preset) {
                 let old_pid = old_pid.to_owned();
                 let out = self
@@ -985,70 +1056,25 @@ impl<S: SessionPort> AppModel<S> {
             }
             // Reconcile live plugin enablement against restored `settings.disabled_plugins`.
             if !self.is_safe_mode() {
-                let plugin_toggles: Vec<(String, bool)> = self
-                    .plugins
-                    .list()
-                    .iter()
-                    .filter_map(|p| {
-                        let want_enabled =
-                            !active_settings.disabled_plugins.iter().any(|d| d == &p.id);
-                        (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
-                    })
-                    .collect();
-                let toggled_plugins = !plugin_toggles.is_empty();
-                for (pid, want_enabled) in plugin_toggles {
-                    if !want_enabled {
-                        self.playback.release_automation_owner(&pid);
-                    }
-                    let out = self.with_plugin_ctx(|ctrl, ctx| {
-                        ctrl.toggle_plugin_enabled(ctx, &pid, want_enabled, now)
-                    });
-                    plugin_outcome.merge(out);
-                }
-                if toggled_plugins {
-                    self.reconcile_plugin_outcome(&mut plugin_outcome);
-                    if plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed {
-                        outcome.workbench.theme_changed = true;
-                        outcome.workbench.layout_changed = true;
-                    }
+                let (plugin_toggles, _, toggle_out) =
+                    self.reconcile_plugin_enablement_delta(&active_settings.disabled_plugins, now);
+                plugin_outcome.merge(toggle_out);
+                self.reconcile_plugin_outcome(&mut plugin_outcome);
+                if !plugin_toggles.is_empty()
+                    && (plugin_outcome.dirty_slots.theme || plugin_outcome.domain.theme_changed)
+                {
+                    outcome.workbench.theme_changed = true;
+                    outcome.workbench.layout_changed = true;
                 }
             }
             // Reconcile updater lifecycle against restored `settings.auto_update`.
-            match active_settings.auto_update {
-                AutoUpdateMode::Off => {
-                    if self.updater.cancel_and_reset() {
-                        outcome.workbench.changed = true;
-                    }
-                }
-                AutoUpdateMode::AutoDownload
-                    if prev_auto_update != AutoUpdateMode::AutoDownload =>
-                {
-                    if !self.updater.download_available() {
-                        let _ = self.updater.check_for_updates(
-                            false,
-                            AutoUpdateMode::AutoDownload,
-                            now,
-                        );
-                    }
-                }
-                AutoUpdateMode::NotifyOnly if prev_auto_update == AutoUpdateMode::Off => {
-                    let _ = self
-                        .updater
-                        .check_for_updates(false, AutoUpdateMode::NotifyOnly, now);
-                }
-                _ => {}
+            if self.reconcile_auto_update_mode(prev_auto_update, active_settings.auto_update, now) {
+                outcome.workbench.changed = true;
             }
-            if !self.is_safe_mode() {
-                if self.reconcile_missing_plugin_theme() {
-                    outcome.workbench.theme_changed = true;
-                } else {
-                    let theme_id = self.workbench.settings.theme_id.clone();
-                    if self.plugins.select_theme(&theme_id).is_err() {
-                        let _ = self.plugins.select_theme("graphite");
-                        let _ = self.workbench.set_theme_id("graphite");
-                        outcome.workbench.theme_changed = true;
-                    }
-                }
+            if !self.is_safe_mode()
+                && (self.reconcile_missing_plugin_theme() || self.reconcile_selected_theme(false).1)
+            {
+                outcome.workbench.theme_changed = true;
             }
             // Reconcile imported `active_preset` onto `PresetRuntime` and live settings.
             let wanted = self.workbench.settings.active_preset.trim().to_owned();

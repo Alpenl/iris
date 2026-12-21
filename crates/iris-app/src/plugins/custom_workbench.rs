@@ -23,6 +23,7 @@ use iris_core::settings::WindowFrame;
 use iris_plugin_host::{PluginInfo, ValidatedWorkbenchBundle};
 
 use super::catalog_visits::CatalogEntryKey;
+use crate::state_util::{MAX_NAVIGATION_HISTORY_DEPTH, NavigationHistory};
 
 /// Maximum open auxiliary tool/inspector windows allowed for one custom workbench window.
 pub const MAX_AUXILIARY_WINDOWS_PER_WORKBENCH: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
@@ -285,12 +286,11 @@ pub struct WorkbenchPageEntry {
 }
 
 /// Page stack for multi-page declarative workbenches (e.g. Deep Cinema `home -> catalog -> detail -> player`).
+/// Back/Forward stacks are bounded consistently at [`MAX_NAVIGATION_HISTORY_DEPTH`] (`64`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchPageState {
     pub available_pages: Vec<String>,
-    pub current: Option<WorkbenchPageEntry>,
-    pub back_stack: Vec<WorkbenchPageEntry>,
-    pub forward_stack: Vec<WorkbenchPageEntry>,
+    history: NavigationHistory<WorkbenchPageEntry>,
 }
 
 impl WorkbenchPageState {
@@ -304,26 +304,39 @@ impl WorkbenchPageState {
         };
         Self {
             available_pages: pages,
-            current: Some(WorkbenchPageEntry {
-                page_id: start,
-                visit_id: None,
-                selected_entry: None,
-            }),
-            back_stack: Vec::new(),
-            forward_stack: Vec::new(),
+            history: NavigationHistory::with_initial(
+                WorkbenchPageEntry {
+                    page_id: start,
+                    visit_id: None,
+                    selected_entry: None,
+                },
+                MAX_NAVIGATION_HISTORY_DEPTH,
+            ),
         }
     }
 
+    pub fn current(&self) -> Option<&WorkbenchPageEntry> {
+        self.history.current()
+    }
+
+    pub fn back_stack(&self) -> &[WorkbenchPageEntry] {
+        self.history.back_stack()
+    }
+
+    pub fn forward_stack(&self) -> &[WorkbenchPageEntry] {
+        self.history.forward_stack()
+    }
+
     pub fn current_page_id(&self) -> Option<&str> {
-        self.current.as_ref().map(|e| e.page_id.as_str())
+        self.history.current().map(|e| e.page_id.as_str())
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.back_stack.is_empty()
+        self.history.can_go_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        !self.forward_stack.is_empty()
+        self.history.can_go_forward()
     }
 
     /// Navigates to `page_id` if declared in `available_pages`.
@@ -336,34 +349,22 @@ impl WorkbenchPageState {
         if !self.available_pages.iter().any(|p| p == page_id) {
             return false;
         }
-        let next = WorkbenchPageEntry {
+        self.history.push(WorkbenchPageEntry {
             page_id: page_id.to_owned(),
             visit_id,
             selected_entry,
-        };
-        if let Some(prev) = self.current.replace(next) {
-            self.back_stack.push(prev);
-        }
-        self.forward_stack.clear();
+        });
         true
     }
 
     /// Pops the previous page snapshot without replaying any side-effect actions.
     pub fn navigate_back(&mut self) -> Option<WorkbenchPageEntry> {
-        let prev = self.back_stack.pop()?;
-        if let Some(cur) = self.current.replace(prev.clone()) {
-            self.forward_stack.push(cur);
-        }
-        Some(prev)
+        self.history.go_back()
     }
 
     /// Restores the next page snapshot without replaying any side-effect actions.
     pub fn navigate_forward(&mut self) -> Option<WorkbenchPageEntry> {
-        let next = self.forward_stack.pop()?;
-        if let Some(cur) = self.current.replace(next.clone()) {
-            self.back_stack.push(cur);
-        }
-        Some(next)
+        self.history.go_forward()
     }
 }
 
@@ -385,20 +386,53 @@ fn find_pages_spec(node: &ViewNode) -> Option<(String, Vec<String>)> {
     }
 }
 
-/// Active pointer drag state on a declarative `ViewNode::Range` (`RangeShape::Arc`).
+/// Geometry-specific state for an active range pointer drag (`Arc` vs linear `Bar`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct DialDragState {
+pub enum RangeGeometry {
+    Arc {
+        arc: ArcSpec,
+        hit_width: f32,
+        locked_edge: Option<ArcEdge>,
+    },
+    Bar,
+}
+
+/// Active pointer drag state on a declarative `ViewNode::Range` (`RangeShape::Arc` or `RangeShape::Bar`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeDragState {
     pub target_id: String,
     pub media_generation: Id,
-    pub arc: ArcSpec,
-    pub hit_width: f32,
+    pub geometry: RangeGeometry,
     pub duration_secs: f64,
     pub preview_ratio: f64,
-    pub locked_edge: Option<ArcEdge>,
+}
+
+impl RangeDragState {
+    pub const fn is_arc(&self) -> bool {
+        matches!(self.geometry, RangeGeometry::Arc { .. })
+    }
+
+    pub const fn is_bar(&self) -> bool {
+        matches!(self.geometry, RangeGeometry::Bar)
+    }
+
+    pub const fn arc(&self) -> Option<ArcSpec> {
+        match self.geometry {
+            RangeGeometry::Arc { arc, .. } => Some(arc),
+            RangeGeometry::Bar => None,
+        }
+    }
+
+    pub const fn locked_edge(&self) -> Option<ArcEdge> {
+        match self.geometry {
+            RangeGeometry::Arc { locked_edge, .. } => locked_edge,
+            RangeGeometry::Bar => None,
+        }
+    }
 }
 
 /// Post-release seek confirmation lock preventing stale playback ticks from
-/// snapping the dial thumb backward before the seek lands or times out.
+/// snapping the range thumb backward before the seek lands or times out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DialPendingConfirm {
     pub target_id: String,
@@ -408,7 +442,7 @@ pub struct DialPendingConfirm {
     pub submitted_at: Instant,
 }
 
-/// Structured reason an active dial drag was cancelled without emitting a seek.
+/// Structured reason an active range drag was cancelled without emitting a seek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialCancelReason {
     EscapeKey,
@@ -421,7 +455,7 @@ pub enum DialCancelReason {
     SeekError,
 }
 
-/// Result of releasing a pointer drag on [`WorkbenchDialState`].
+/// Result of releasing a pointer drag on [`WorkbenchRangeState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DialReleaseOutcome {
     /// No drag was active.
@@ -439,7 +473,7 @@ pub enum DialAdjustment {
     To(f64),
 }
 
-/// Result of a keyboard or accessibility adjustment on [`WorkbenchDialState`].
+/// Result of a keyboard or accessibility adjustment on [`WorkbenchRangeState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DialStepOutcome {
     /// Target is not seekable or step parameters are invalid; emit ZERO seeks.
@@ -450,25 +484,42 @@ pub enum DialStepOutcome {
     SeekAbsolute(f64),
 }
 
-/// Headless Arc Dial interaction state machine implementing every 06§5 invariant:
-/// - Press validates hit + seekable -> starts preview (0 seeks).
-/// - Move samples via [`ArcSpec::sample_drag`] with gap endpoint locking & center dead-zone (0 seeks).
-/// - Release re-verifies `(media_generation, target_id, seekable)` -> emits AT MOST ONE `SeekAbsolute`
-///   and holds `PendingConfirm` until landing or timeout/error.
+/// Unified headless seek-range (`RangeShape::Arc` and `RangeShape::Bar`) interaction state
+/// machine implementing every 06§5 invariant:
+/// - Mutual exclusion: at most ONE active drag (Arc or Bar) at a time; starting either
+///   cancels any prior drag and pending confirmation cleanly.
+/// - Press validates hit/ratio + seekable -> starts preview (0 seeks).
+/// - Move samples via [`ArcSpec::sample_drag`] (Arc) or clamped ratio (Bar) (0 seeks).
+/// - Release re-verifies `(media_generation, target_id, seekable, duration)` -> emits AT MOST
+///   ONE `SeekAbsolute` and holds `PendingConfirm` anti-snapback until landing, timeout, or error.
 /// - Cancel (`Esc`, media change, focus loss, modal open, layout discontinuity, target replaced) -> 0 seeks.
-/// - Discrete adjustment (`adjust_dial`) clamps `[0, duration]` and emits 0 seeks when already at boundary.
+/// - Discrete adjustment (`adjust_range`) clamps `[0, duration]` and emits 0 seeks when at boundary.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct WorkbenchDialState {
-    dragging: Option<DialDragState>,
+pub struct WorkbenchRangeState {
+    dragging: Option<RangeDragState>,
     pending_confirm: Option<DialPendingConfirm>,
 }
 
-impl WorkbenchDialState {
+impl WorkbenchRangeState {
     pub fn is_dragging(&self) -> bool {
         self.dragging.is_some()
     }
 
-    pub fn dragging(&self) -> Option<&DialDragState> {
+    pub fn is_dragging_arc(&self) -> bool {
+        self.dragging.as_ref().is_some_and(RangeDragState::is_arc)
+    }
+
+    pub fn is_dragging_bar(&self) -> bool {
+        self.dragging.as_ref().is_some_and(RangeDragState::is_bar)
+    }
+
+    pub fn is_dragging_target(&self, target_id: &str) -> bool {
+        self.dragging
+            .as_ref()
+            .is_some_and(|drag| drag.target_id == target_id)
+    }
+
+    pub fn dragging(&self) -> Option<&RangeDragState> {
         self.dragging.as_ref()
     }
 
@@ -476,10 +527,10 @@ impl WorkbenchDialState {
         self.pending_confirm.as_ref()
     }
 
-    /// Starts a preview drag if `point` hits the active arc stroke band and the media is seekable.
-    /// Emits ZERO seeks.
+    /// Starts an Arc dial preview drag if `point` hits the active arc stroke band and the media
+    /// is seekable. Cancels any prior drag or pending confirmation. Emits ZERO seeks.
     #[allow(clippy::too_many_arguments)]
-    pub fn press(
+    pub fn press_arc(
         &mut self,
         target_id: &str,
         arc: ArcSpec,
@@ -504,36 +555,125 @@ impl WorkbenchDialState {
         };
         let sample = arc.sample_drag(point, initial_ratio, None);
         self.pending_confirm = None;
-        self.dragging = Some(DialDragState {
+        self.dragging = Some(RangeDragState {
             target_id: target_id.to_owned(),
             media_generation,
-            arc,
-            hit_width,
+            geometry: RangeGeometry::Arc {
+                arc,
+                hit_width,
+                locked_edge: sample.locked_edge,
+            },
             duration_secs,
             preview_ratio: sample.ratio,
-            locked_edge: sample.locked_edge,
         });
         true
     }
 
-    /// Updates preview position during pointer movement with gap endpoint locking and
+    /// Starts a linear Bar preview drag if the media is seekable and inputs are finite.
+    /// Cancels any prior drag or pending confirmation. Emits ZERO seeks.
+    pub fn press_bar(
+        &mut self,
+        target_id: &str,
+        ratio: f64,
+        duration_secs: f64,
+        seekable: bool,
+        media_generation: Id,
+    ) -> bool {
+        if !seekable || !duration_secs.is_finite() || duration_secs <= 0.0 || !ratio.is_finite() {
+            return false;
+        }
+        self.pending_confirm = None;
+        self.dragging = Some(RangeDragState {
+            target_id: target_id.to_owned(),
+            media_generation,
+            geometry: RangeGeometry::Bar,
+            duration_secs,
+            preview_ratio: ratio.clamp(0.0, 1.0),
+        });
+        true
+    }
+
+    /// Updates preview position during Arc pointer movement with gap endpoint locking and
     /// center dead-zone protection. Emits ZERO seeks.
-    pub fn move_pointer(&mut self, point: [f32; 2]) -> Option<f64> {
+    pub fn move_arc_pointer(&mut self, point: [f32; 2]) -> Option<f64> {
         let drag = self.dragging.as_mut()?;
-        let sample = drag
-            .arc
-            .sample_drag(point, drag.preview_ratio, drag.locked_edge);
+        let RangeGeometry::Arc {
+            arc, locked_edge, ..
+        } = &mut drag.geometry
+        else {
+            return None;
+        };
+        let sample = arc.sample_drag(point, drag.preview_ratio, *locked_edge);
         drag.preview_ratio = sample.ratio;
-        drag.locked_edge = sample.locked_edge;
+        *locked_edge = sample.locked_edge;
         Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
     }
 
-    /// Releases an active drag, re-verifying `(media_generation, target_id, seekable)` before
-    /// emitting AT MOST ONE `SeekAbsolute` and entering `PendingConfirm`.
-    pub fn release(
+    /// Updates preview ratio while dragging linear bar `target_id`. Emits ZERO seeks.
+    pub fn update_bar_ratio(&mut self, target_id: &str, ratio: f64) -> Option<f64> {
+        if !ratio.is_finite() {
+            return None;
+        }
+        let drag = self.dragging.as_mut()?;
+        if !drag.is_bar() || drag.target_id != target_id {
+            return None;
+        }
+        drag.preview_ratio = ratio.clamp(0.0, 1.0);
+        Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
+    }
+
+    /// Releases an active Arc drag, re-verifying `(media_generation, target_id, seekable)`
+    /// before emitting AT MOST ONE `SeekAbsolute` and entering `PendingConfirm`.
+    pub fn release_arc(
         &mut self,
         current_media_generation: Id,
         current_target_id: &str,
+        seekable: bool,
+        current_duration_secs: f64,
+        now: Instant,
+    ) -> DialReleaseOutcome {
+        if !self.is_dragging_arc() {
+            return DialReleaseOutcome::Idle;
+        }
+        self.finish_release(
+            current_media_generation,
+            current_target_id,
+            None,
+            seekable,
+            current_duration_secs,
+            now,
+        )
+    }
+
+    /// Releases an active Bar drag, re-verifying `(media_generation, target_id, seekable)`
+    /// before emitting AT MOST ONE `SeekAbsolute` and entering `PendingConfirm`.
+    pub fn release_bar(
+        &mut self,
+        current_media_generation: Id,
+        current_target_id: &str,
+        release_ratio: Option<f64>,
+        seekable: bool,
+        current_duration_secs: f64,
+        now: Instant,
+    ) -> DialReleaseOutcome {
+        if !self.is_dragging_bar() {
+            return DialReleaseOutcome::Idle;
+        }
+        self.finish_release(
+            current_media_generation,
+            current_target_id,
+            release_ratio,
+            seekable,
+            current_duration_secs,
+            now,
+        )
+    }
+
+    fn finish_release(
+        &mut self,
+        current_media_generation: Id,
+        current_target_id: &str,
+        release_ratio: Option<f64>,
         seekable: bool,
         current_duration_secs: f64,
         now: Instant,
@@ -549,8 +689,11 @@ impl WorkbenchDialState {
         {
             return DialReleaseOutcome::Cancelled;
         }
-        let target_secs =
-            (drag.preview_ratio * current_duration_secs).clamp(0.0, current_duration_secs);
+        let ratio = release_ratio
+            .filter(|r| r.is_finite())
+            .unwrap_or(drag.preview_ratio)
+            .clamp(0.0, 1.0);
+        let target_secs = (ratio * current_duration_secs).clamp(0.0, current_duration_secs);
         let target_ratio = (target_secs / current_duration_secs).clamp(0.0, 1.0);
         self.pending_confirm = Some(DialPendingConfirm {
             target_id: drag.target_id,
@@ -562,8 +705,8 @@ impl WorkbenchDialState {
         DialReleaseOutcome::SeekAbsolute(target_secs)
     }
 
-    /// Cancels an active drag (and clears pending confirm on media/target/error invalidation).
-    /// Emits ZERO seeks.
+    /// Cancels any active Arc or Bar drag (and clears pending confirm on media/target/error
+    /// invalidation). Emits ZERO seeks.
     pub fn cancel(&mut self, reason: DialCancelReason) -> bool {
         let had_drag = self.dragging.take().is_some();
         let clear_pending = matches!(
@@ -581,14 +724,15 @@ impl WorkbenchDialState {
         had_drag || had_pending
     }
 
-    /// Cancels an active drag if layout/geometry changed discontinuously underneath the pointer.
+    /// Cancels an active Arc drag if layout/geometry changed discontinuously underneath the pointer.
     pub fn on_layout_discontinuity(
         &mut self,
         current_target_id: Option<&str>,
         current_arc: Option<ArcSpec>,
     ) -> bool {
         let should_cancel = self.dragging.as_ref().is_some_and(|drag| {
-            current_target_id != Some(drag.target_id.as_str()) || current_arc != Some(drag.arc)
+            matches!(drag.geometry, RangeGeometry::Arc { arc, .. }
+                if current_target_id != Some(drag.target_id.as_str()) || current_arc != Some(arc))
         });
         if should_cancel {
             self.cancel(DialCancelReason::LayoutDiscontinuity)
@@ -600,7 +744,7 @@ impl WorkbenchDialState {
     /// Apply a keyboard or accessibility action against the last confirmed or pending position.
     /// Clamps to `[0.0, duration_secs]` and emits ZERO seeks when already at a boundary.
     #[allow(clippy::too_many_arguments)]
-    pub fn adjust_dial(
+    pub fn adjust_range(
         &mut self,
         target_id: &str,
         adjustment: DialAdjustment,
@@ -655,8 +799,31 @@ impl WorkbenchDialState {
         DialStepOutcome::SeekAbsolute(target_secs)
     }
 
+    /// Returns `(override_secs, override_ratio)` when an active Arc/Bar drag or unexpired
+    /// `PendingConfirm` matches `media_generation`.
+    pub fn effective_seek_override(
+        &self,
+        media_generation: Id,
+        now: Instant,
+    ) -> Option<(f64, f64)> {
+        if let Some(drag) = &self.dragging
+            && drag.media_generation == media_generation
+        {
+            let ratio = drag.preview_ratio.clamp(0.0, 1.0);
+            let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
+            return Some((secs, ratio));
+        }
+        if let Some(pending) = &self.pending_confirm
+            && pending.media_generation == media_generation
+            && now.saturating_duration_since(pending.submitted_at) < DIAL_CONFIRM_TIMEOUT
+        {
+            return Some((pending.target_secs, pending.target_ratio));
+        }
+        None
+    }
+
     /// Returns `(displayed_secs, displayed_ratio)` honoring live drag preview and
-    /// `PendingConfirm` anti-snapback protection against stale playback ticks.
+    /// `PendingConfirm` anti-snapback protection for matching `media_generation`.
     pub fn displayed_position(
         &self,
         playback_secs: f64,
@@ -664,15 +831,8 @@ impl WorkbenchDialState {
         media_generation: Id,
         now: Instant,
     ) -> (f64, f64) {
-        if let Some(drag) = &self.dragging {
-            let secs = (drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
-            return (secs, drag.preview_ratio.clamp(0.0, 1.0));
-        }
-        if let Some(pending) = &self.pending_confirm
-            && pending.media_generation == media_generation
-            && now.saturating_duration_since(pending.submitted_at) < DIAL_CONFIRM_TIMEOUT
-        {
-            return (pending.target_secs, pending.target_ratio);
+        if let Some(override_pos) = self.effective_seek_override(media_generation, now) {
+            return override_pos;
         }
         if duration_secs.is_finite() && duration_secs > 0.0 && playback_secs.is_finite() {
             let clamped = playback_secs.clamp(0.0, duration_secs);
@@ -700,123 +860,6 @@ impl WorkbenchDialState {
     /// the real playback position.
     pub fn on_seek_error(&mut self) {
         self.pending_confirm = None;
-    }
-}
-
-/// Active pointer drag state on a declarative `ViewNode::Range` (`RangeShape::Bar`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct BarDragState {
-    pub target_id: String,
-    pub media_generation: Id,
-    pub duration_secs: f64,
-    pub preview_ratio: f64,
-}
-
-/// Headless linear range (`RangeShape::Bar`) pointer drag state machine mirroring
-/// [`WorkbenchDialState`] invariants:
-/// - Press validates seekable + finite duration/ratio -> starts preview (0 seeks).
-/// - Move updates clamped preview ratio (0 seeks).
-/// - Release re-verifies `(media_generation, target_id, seekable, duration)` -> emits AT MOST ONE
-///   [`DialReleaseOutcome::SeekAbsolute`].
-/// - Cancel (`Esc`, media change, stop, focus loss, modal open, target replaced) -> 0 seeks.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WorkbenchBarDragState {
-    dragging: Option<BarDragState>,
-}
-
-impl WorkbenchBarDragState {
-    pub fn is_dragging(&self) -> bool {
-        self.dragging.is_some()
-    }
-
-    pub fn is_dragging_target(&self, target_id: &str) -> bool {
-        self.dragging
-            .as_ref()
-            .is_some_and(|drag| drag.target_id == target_id)
-    }
-
-    pub fn dragging(&self) -> Option<&BarDragState> {
-        self.dragging.as_ref()
-    }
-
-    /// Starts a linear bar preview drag if the media is seekable and inputs are finite.
-    /// Emits ZERO seeks.
-    pub fn press(
-        &mut self,
-        target_id: &str,
-        ratio: f64,
-        duration_secs: f64,
-        seekable: bool,
-        media_generation: Id,
-    ) -> bool {
-        if !seekable || !duration_secs.is_finite() || duration_secs <= 0.0 || !ratio.is_finite() {
-            return false;
-        }
-        self.dragging = Some(BarDragState {
-            target_id: target_id.to_owned(),
-            media_generation,
-            duration_secs,
-            preview_ratio: ratio.clamp(0.0, 1.0),
-        });
-        true
-    }
-
-    /// Updates preview ratio while dragging `target_id`. Emits ZERO seeks.
-    pub fn update_ratio(&mut self, target_id: &str, ratio: f64) -> Option<f64> {
-        if !ratio.is_finite() {
-            return None;
-        }
-        let drag = self.dragging.as_mut()?;
-        if drag.target_id != target_id {
-            return None;
-        }
-        drag.preview_ratio = ratio.clamp(0.0, 1.0);
-        Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
-    }
-
-    /// Releases an active drag, re-verifying `(media_generation, target_id, seekable, duration)`
-    /// before emitting AT MOST ONE [`DialReleaseOutcome::SeekAbsolute`].
-    pub fn release(
-        &mut self,
-        current_media_generation: Id,
-        current_target_id: &str,
-        release_ratio: Option<f64>,
-        seekable: bool,
-        current_duration_secs: f64,
-    ) -> DialReleaseOutcome {
-        let Some(drag) = self.dragging.take() else {
-            return DialReleaseOutcome::Idle;
-        };
-        if drag.media_generation != current_media_generation
-            || drag.target_id != current_target_id
-            || !seekable
-            || !current_duration_secs.is_finite()
-            || current_duration_secs <= 0.0
-        {
-            return DialReleaseOutcome::Cancelled;
-        }
-        let ratio = release_ratio
-            .filter(|r| r.is_finite())
-            .unwrap_or(drag.preview_ratio)
-            .clamp(0.0, 1.0);
-        let target_secs = (ratio * current_duration_secs).clamp(0.0, current_duration_secs);
-        DialReleaseOutcome::SeekAbsolute(target_secs)
-    }
-
-    /// Cancels an active linear bar drag with ZERO seeks.
-    pub fn cancel(&mut self) -> bool {
-        self.dragging.take().is_some()
-    }
-
-    /// Returns `(preview_secs, preview_ratio)` when an active drag matches `media_generation`.
-    pub fn preview_override(&self, media_generation: Id) -> Option<(f64, f64)> {
-        let drag = self
-            .dragging
-            .as_ref()
-            .filter(|d| d.media_generation == media_generation)?;
-        let ratio = drag.preview_ratio.clamp(0.0, 1.0);
-        let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
-        Some((secs, ratio))
     }
 }
 
@@ -944,57 +987,37 @@ pub struct ActiveCustomWorkbench {
     pub active_locale: String,
     pub pages: WorkbenchPageState,
     pub auxiliary_open: BTreeSet<String>,
-    pub dial: WorkbenchDialState,
-    pub bar_drag: WorkbenchBarDragState,
+    pub range: WorkbenchRangeState,
     pub button: WorkbenchButtonState,
     pub region_nodes: BTreeMap<String, Vec<DecorNode>>,
-    pub fault_notice: Option<String>,
 }
 
 impl ActiveCustomWorkbench {
     /// Returns `true` while either a linear bar drag or an arc dial drag is in progress.
     pub fn has_active_drag(&self) -> bool {
-        self.bar_drag.is_dragging() || self.dial.is_dragging()
+        self.range.is_dragging()
     }
 
-    /// Cancels any active linear bar drag, arc dial drag (plus invalidation-scoped
-    /// pending confirmation), and pressed button with ZERO seeks.
+    /// Cancels any active range drag (plus invalidation-scoped pending confirmation)
+    /// and pressed button with ZERO seeks.
     pub fn cancel_interactions(&mut self, reason: DialCancelReason) -> bool {
-        let mut changed = self.bar_drag.cancel();
-        changed |= self.dial.cancel(reason);
+        let mut changed = self.range.cancel(reason);
         changed |= self.button.cancel();
         changed
     }
 
-    /// Returns `(override_secs, override_ratio)` when a linear bar drag, arc dial drag,
-    /// or unexpired dial `PendingConfirm` overrides the live playback position for
-    /// `media_generation`.
+    /// Returns `(override_secs, override_ratio)` when a range drag or unexpired
+    /// `PendingConfirm` overrides the live playback position for `media_generation`.
     pub fn effective_seek_override(
         &self,
         media_generation: Id,
         now: Instant,
     ) -> Option<(f64, f64)> {
-        if let Some(bar_preview) = self.bar_drag.preview_override(media_generation) {
-            return Some(bar_preview);
-        }
-        if let Some(drag) = self.dial.dragging()
-            && drag.media_generation == media_generation
-        {
-            let ratio = drag.preview_ratio.clamp(0.0, 1.0);
-            let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
-            return Some((secs, ratio));
-        }
-        if let Some(pending) = self.dial.pending_confirm()
-            && pending.media_generation == media_generation
-            && now.saturating_duration_since(pending.submitted_at) < DIAL_CONFIRM_TIMEOUT
-        {
-            return Some((pending.target_secs, pending.target_ratio));
-        }
-        None
+        self.range.effective_seek_override(media_generation, now)
     }
 
-    /// Returns `(displayed_secs, displayed_ratio)` unifying linear bar drag preview,
-    /// arc dial drag / `PendingConfirm`, and live playback fallback.
+    /// Returns `(displayed_secs, displayed_ratio)` unifying range drag preview,
+    /// `PendingConfirm`, and live playback fallback.
     pub fn displayed_position(
         &self,
         playback_secs: f64,
@@ -1002,15 +1025,8 @@ impl ActiveCustomWorkbench {
         media_generation: Id,
         now: Instant,
     ) -> (f64, f64) {
-        if let Some(override_pos) = self.effective_seek_override(media_generation, now) {
-            return override_pos;
-        }
-        if duration_secs.is_finite() && duration_secs > 0.0 && playback_secs.is_finite() {
-            let clamped = playback_secs.clamp(0.0, duration_secs);
-            (clamped, (clamped / duration_secs).clamp(0.0, 1.0))
-        } else {
-            (0.0, 0.0)
-        }
+        self.range
+            .displayed_position(playback_secs, duration_secs, media_generation, now)
     }
     /// Validates `target_id` against `self.spec.auxiliary`, enforcing at most 1 open
     /// instance per `(window, target_id)` and the per-window auxiliary window cap.
@@ -1257,12 +1273,12 @@ mod tests {
     #[test]
     fn arc_dial_hit_test_preview_gap_lock_deadzone_single_seek_and_pending_confirm() {
         let arc = amber_arc();
-        let mut dial = WorkbenchDialState::default();
+        let mut range = WorkbenchRangeState::default();
         let now = Instant::now();
         let media_gen = Id(11);
 
         // 1. Press in bottom gap (90 deg) or far outside stroke or unseekable -> rejected, 0 seeks.
-        assert!(!dial.press(
+        assert!(!range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1272,7 +1288,7 @@ mod tests {
             true,
             media_gen,
         ));
-        assert!(!dial.press(
+        assert!(!range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1282,7 +1298,7 @@ mod tests {
             true,
             media_gen,
         ));
-        assert!(!dial.press(
+        assert!(!range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1292,10 +1308,10 @@ mod tests {
             false,
             media_gen,
         ));
-        assert!(!dial.is_dragging());
+        assert!(!range.is_dragging());
 
         // 2. Press on active arc at top (270 deg -> 50% -> 50s): starts preview (0 seeks).
-        assert!(dial.press(
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1305,48 +1321,55 @@ mod tests {
             true,
             media_gen,
         ));
-        let (preview_secs, _) = dial.displayed_position(10.0, 100.0, media_gen, now);
+        let (preview_secs, _) = range.displayed_position(10.0, 100.0, media_gen, now);
         assert!((preview_secs - 50.0).abs() < 1.0);
+        // Mismatched media generation falls back to live playback instead of leaking stale drag preview.
+        assert_eq!(
+            range.displayed_position(10.0, 100.0, Id(12), now),
+            (10.0, 0.1)
+        );
 
         // 3. Move near center dead-zone -> holds previous preview angle instead of jumping wildly!
-        let before_deadzone = dial.dragging().unwrap().preview_ratio;
-        let _ = dial.move_pointer([arc.center[0] + 1.0, arc.center[1] + 1.0]);
-        assert!((dial.dragging().unwrap().preview_ratio - before_deadzone).abs() < 1e-6);
+        let before_deadzone = range.dragging().unwrap().preview_ratio;
+        let _ = range.move_arc_pointer([arc.center[0] + 1.0, arc.center[1] + 1.0]);
+        assert!((range.dragging().unwrap().preview_ratio - before_deadzone).abs() < 1e-6);
 
         // 4. Move toward end edge (35 deg, near 45 deg end) then cross into bottom gap (80 deg) ->
         //    locks cleanly to ArcEdge::End (ratio 1.0) without wrapping to 0.0!
-        let _ = dial.move_pointer(point_on_circle(arc, 35.0, 1.0));
-        let gap_secs = dial.move_pointer(point_on_circle(arc, 80.0, 1.0)).unwrap();
-        assert_eq!(dial.dragging().unwrap().locked_edge, Some(ArcEdge::End));
+        let _ = range.move_arc_pointer(point_on_circle(arc, 35.0, 1.0));
+        let gap_secs = range
+            .move_arc_pointer(point_on_circle(arc, 80.0, 1.0))
+            .unwrap();
+        assert_eq!(range.dragging().unwrap().locked_edge(), Some(ArcEdge::End));
         assert!((gap_secs - 100.0).abs() < 1e-4);
 
         // 5. Move back onto 75% point (337.5 deg) and release -> emits AT MOST ONE SeekAbsolute!
-        let _ = dial.move_pointer(point_on_circle(arc, 337.5, 1.0));
-        let release = dial.release(media_gen, "seek-dial", true, 100.0, now);
+        let _ = range.move_arc_pointer(point_on_circle(arc, 337.5, 1.0));
+        let release = range.release_arc(media_gen, "seek-dial", true, 100.0, now);
         let target = match release {
             DialReleaseOutcome::SeekAbsolute(secs) => secs,
             other => panic!("expected SeekAbsolute, got {other:?}"),
         };
         assert!((target - 75.0).abs() < 1.5);
         assert_eq!(
-            dial.release(media_gen, "seek-dial", true, 100.0, now),
+            range.release_arc(media_gen, "seek-dial", true, 100.0, now),
             DialReleaseOutcome::Idle
         );
 
         // 6. PendingConfirm protects thumb from snapping back on stale playback ticks at 10s!
-        assert!(dial.pending_confirm().is_some());
-        dial.on_playback_tick(10.5, media_gen, now + Duration::from_millis(100));
-        assert!(dial.pending_confirm().is_some());
+        assert!(range.pending_confirm().is_some());
+        range.on_playback_tick(10.5, media_gen, now + Duration::from_millis(100));
+        assert!(range.pending_confirm().is_some());
         let (shown_secs, _) =
-            dial.displayed_position(10.5, 100.0, media_gen, now + Duration::from_millis(100));
+            range.displayed_position(10.5, 100.0, media_gen, now + Duration::from_millis(100));
         assert!((shown_secs - target).abs() < 1e-6);
 
         // 7. Landing within tolerance releases PendingConfirm.
-        dial.on_playback_tick(target + 0.2, media_gen, now + Duration::from_millis(250));
-        assert!(dial.pending_confirm().is_none());
+        range.on_playback_tick(target + 0.2, media_gen, now + Duration::from_millis(250));
+        assert!(range.pending_confirm().is_none());
 
         // 8. Timeout or seek error also releases PendingConfirm cleanly.
-        assert!(dial.press(
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1356,12 +1379,12 @@ mod tests {
             true,
             media_gen,
         ));
-        let _ = dial.release(media_gen, "seek-dial", true, 100.0, now);
-        assert!(dial.pending_confirm().is_some());
-        dial.on_playback_tick(10.0, media_gen, now + DIAL_CONFIRM_TIMEOUT);
-        assert!(dial.pending_confirm().is_none());
+        let _ = range.release_arc(media_gen, "seek-dial", true, 100.0, now);
+        assert!(range.pending_confirm().is_some());
+        range.on_playback_tick(10.0, media_gen, now + DIAL_CONFIRM_TIMEOUT);
+        assert!(range.pending_confirm().is_none());
 
-        assert!(dial.press(
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1371,9 +1394,9 @@ mod tests {
             true,
             media_gen,
         ));
-        let _ = dial.release(media_gen, "seek-dial", true, 100.0, now);
-        dial.on_seek_error();
-        assert!(dial.pending_confirm().is_none());
+        let _ = range.release_arc(media_gen, "seek-dial", true, 100.0, now);
+        range.on_seek_error();
+        assert!(range.pending_confirm().is_none());
     }
 
     #[test]
@@ -1390,8 +1413,8 @@ mod tests {
             DialCancelReason::LayoutDiscontinuity,
             DialCancelReason::TargetReplaced,
         ] {
-            let mut dial = WorkbenchDialState::default();
-            assert!(dial.press(
+            let mut range = WorkbenchRangeState::default();
+            assert!(range.press_arc(
                 "seek-dial",
                 arc,
                 24.0,
@@ -1401,16 +1424,16 @@ mod tests {
                 true,
                 media_gen,
             ));
-            assert!(dial.cancel(reason));
+            assert!(range.cancel(reason));
             assert_eq!(
-                dial.release(media_gen, "seek-dial", true, 100.0, now),
+                range.release_arc(media_gen, "seek-dial", true, 100.0, now),
                 DialReleaseOutcome::Idle
             );
         }
 
         // Release re-verification rejects media generation change, target swap, or non-seekable state.
-        let mut dial = WorkbenchDialState::default();
-        assert!(dial.press(
+        let mut range = WorkbenchRangeState::default();
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1421,11 +1444,11 @@ mod tests {
             media_gen,
         ));
         assert_eq!(
-            dial.release(Id(6), "seek-dial", true, 100.0, now),
+            range.release_arc(Id(6), "seek-dial", true, 100.0, now),
             DialReleaseOutcome::Cancelled
         );
 
-        assert!(dial.press(
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1436,11 +1459,11 @@ mod tests {
             media_gen,
         ));
         assert_eq!(
-            dial.release(media_gen, "other-dial", true, 100.0, now),
+            range.release_arc(media_gen, "other-dial", true, 100.0, now),
             DialReleaseOutcome::Cancelled
         );
 
-        assert!(dial.press(
+        assert!(range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1451,16 +1474,17 @@ mod tests {
             media_gen,
         ));
         assert_eq!(
-            dial.release(media_gen, "seek-dial", false, 100.0, now),
+            range.release_arc(media_gen, "seek-dial", false, 100.0, now),
             DialReleaseOutcome::Cancelled
         );
     }
 
     #[test]
     fn absolute_accessibility_adjustment_rejects_invalid_values_and_coalesces_repeat() {
-        let mut dial = WorkbenchDialState::default();
+        let mut range = WorkbenchRangeState::default();
         let now = Instant::now();
-        let mut adjust = |value| dial.adjust_dial("position", value, 10.0, 100.0, true, Id(9), now);
+        let mut adjust =
+            |value| range.adjust_range("position", value, 10.0, 100.0, true, Id(9), now);
         for invalid in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
             assert_eq!(adjust(DialAdjustment::To(invalid)), DialStepOutcome::Noop);
         }
@@ -1480,13 +1504,13 @@ mod tests {
 
     #[test]
     fn arc_dial_discrete_step_clamps_and_emits_zero_seeks_at_boundaries() {
-        let mut dial = WorkbenchDialState::default();
+        let mut range = WorkbenchRangeState::default();
         let now = Instant::now();
         let media_gen = Id(9);
 
         // Already at 0.0 stepping backward -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.adjust_dial(
+            range.adjust_range(
                 "seek-dial",
                 DialAdjustment::By(-5.0),
                 0.0,
@@ -1499,7 +1523,7 @@ mod tests {
         );
         // Already at duration stepping forward -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.adjust_dial(
+            range.adjust_range(
                 "seek-dial",
                 DialAdjustment::By(5.0),
                 100.0,
@@ -1512,7 +1536,7 @@ mod tests {
         );
         // Stepping forward clamps cleanly at duration.
         assert_eq!(
-            dial.adjust_dial(
+            range.adjust_range(
                 "seek-dial",
                 DialAdjustment::By(15.0),
                 92.0,
@@ -1525,7 +1549,7 @@ mod tests {
         );
         // Subsequent forward step at clamped pending boundary -> AtBoundary (0 seeks!).
         assert_eq!(
-            dial.adjust_dial(
+            range.adjust_range(
                 "seek-dial",
                 DialAdjustment::By(5.0),
                 92.0,
@@ -1613,11 +1637,9 @@ mod tests {
             active_locale: "en".into(),
             pages: WorkbenchPageState::default(),
             auxiliary_open: BTreeSet::new(),
-            dial: WorkbenchDialState::default(),
-            bar_drag: WorkbenchBarDragState::default(),
+            range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
             region_nodes: BTreeMap::new(),
-            fault_notice: None,
         };
 
         assert_eq!(
@@ -1691,68 +1713,87 @@ mod tests {
     }
 
     #[test]
-    fn bar_drag_press_move_release_reverification_and_cancel_invariants() {
-        let mut bar = WorkbenchBarDragState::default();
+    fn bar_drag_press_move_release_pending_confirm_reverification_and_cancel_invariants() {
+        let mut range = WorkbenchRangeState::default();
+        let now = Instant::now();
         let media_gen = Id(42);
 
         // Rejects non-seekable, non-positive duration, or NaN ratio (0 seeks).
-        assert!(!bar.press("seek-bar", 0.5, 100.0, false, media_gen));
-        assert!(!bar.press("seek-bar", 0.5, 0.0, true, media_gen));
-        assert!(!bar.press("seek-bar", f64::NAN, 100.0, true, media_gen));
-        assert!(!bar.is_dragging());
+        assert!(!range.press_bar("seek-bar", 0.5, 100.0, false, media_gen));
+        assert!(!range.press_bar("seek-bar", 0.5, 0.0, true, media_gen));
+        assert!(!range.press_bar("seek-bar", f64::NAN, 100.0, true, media_gen));
+        assert!(!range.is_dragging());
 
         // Press clamps ratio and reports preview override only for matching generation.
-        assert!(bar.press("seek-bar", 1.25, 200.0, true, media_gen));
-        assert!(bar.is_dragging_target("seek-bar"));
-        assert!(!bar.is_dragging_target("other-bar"));
-        assert_eq!(bar.preview_override(media_gen), Some((200.0, 1.0)));
-        assert_eq!(bar.preview_override(Id(43)), None);
+        assert!(range.press_bar("seek-bar", 1.25, 200.0, true, media_gen));
+        assert!(range.is_dragging_bar());
+        assert!(!range.is_dragging_arc());
+        assert!(range.is_dragging_target("seek-bar"));
+        assert!(!range.is_dragging_target("other-bar"));
+        assert_eq!(
+            range.effective_seek_override(media_gen, now),
+            Some((200.0, 1.0))
+        );
+        assert_eq!(range.effective_seek_override(Id(43), now), None);
 
         // Move ignores mismatched target or NaN, clamps valid ratio.
-        assert_eq!(bar.update_ratio("other-bar", 0.25), None);
-        assert_eq!(bar.update_ratio("seek-bar", f64::NAN), None);
-        assert_eq!(bar.update_ratio("seek-bar", 0.3), Some(60.0));
-        assert_eq!(bar.preview_override(media_gen), Some((60.0, 0.3)));
-
-        // Verified release emits AT MOST ONE SeekAbsolute; second release is Idle.
+        assert_eq!(range.update_bar_ratio("other-bar", 0.25), None);
+        assert_eq!(range.update_bar_ratio("seek-bar", f64::NAN), None);
+        assert_eq!(range.update_bar_ratio("seek-bar", 0.3), Some(60.0));
         assert_eq!(
-            bar.release(media_gen, "seek-bar", Some(0.5), true, 200.0),
+            range.effective_seek_override(media_gen, now),
+            Some((60.0, 0.3))
+        );
+
+        // Verified release emits AT MOST ONE SeekAbsolute AND enters PendingConfirm anti-snapback.
+        assert_eq!(
+            range.release_bar(media_gen, "seek-bar", Some(0.5), true, 200.0, now),
             DialReleaseOutcome::SeekAbsolute(100.0)
         );
         assert_eq!(
-            bar.release(media_gen, "seek-bar", Some(0.5), true, 200.0),
+            range.release_bar(media_gen, "seek-bar", Some(0.5), true, 200.0, now),
             DialReleaseOutcome::Idle
         );
+        assert!(range.pending_confirm().is_some());
+        range.on_playback_tick(25.0, media_gen, now + Duration::from_millis(100));
+        assert_eq!(
+            range.displayed_position(25.0, 200.0, media_gen, now + Duration::from_millis(100)),
+            (100.0, 0.5)
+        );
+        // Landing within tolerance releases PendingConfirm.
+        range.on_playback_tick(100.2, media_gen, now + Duration::from_millis(200));
+        assert!(range.pending_confirm().is_none());
 
         // Release rejects stale media generation, mismatched target_id, or non-seekable state.
-        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
         assert_eq!(
-            bar.release(Id(43), "seek-bar", None, true, 200.0),
+            range.release_bar(Id(43), "seek-bar", None, true, 200.0, now),
             DialReleaseOutcome::Cancelled
         );
-        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.pending_confirm().is_none());
+        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
         assert_eq!(
-            bar.release(media_gen, "wrong-bar", None, true, 200.0),
+            range.release_bar(media_gen, "wrong-bar", None, true, 200.0, now),
             DialReleaseOutcome::Cancelled
         );
-        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
         assert_eq!(
-            bar.release(media_gen, "seek-bar", None, false, 200.0),
+            range.release_bar(media_gen, "seek-bar", None, false, 200.0, now),
             DialReleaseOutcome::Cancelled
         );
 
         // Explicit cancel emits 0 seeks and returns Idle on subsequent release.
-        assert!(bar.press("seek-bar", 0.25, 200.0, true, media_gen));
-        assert!(bar.cancel());
-        assert!(!bar.cancel());
+        assert!(range.press_bar("seek-bar", 0.25, 200.0, true, media_gen));
+        assert!(range.cancel(DialCancelReason::EscapeKey));
+        assert!(!range.cancel(DialCancelReason::EscapeKey));
         assert_eq!(
-            bar.release(media_gen, "seek-bar", None, true, 200.0),
+            range.release_bar(media_gen, "seek-bar", None, true, 200.0, now),
             DialReleaseOutcome::Idle
         );
     }
 
     #[test]
-    fn active_custom_workbench_unified_cancel_and_effective_seek_override() {
+    fn active_custom_workbench_unified_cancel_mutual_exclusion_and_effective_seek_override() {
         let arc = amber_arc();
         let now = Instant::now();
         let media_gen = Id(7);
@@ -1774,22 +1815,20 @@ mod tests {
             active_locale: "en".into(),
             pages: WorkbenchPageState::default(),
             auxiliary_open: BTreeSet::new(),
-            dial: WorkbenchDialState::default(),
-            bar_drag: WorkbenchBarDragState::default(),
+            range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
             region_nodes: BTreeMap::new(),
-            fault_notice: None,
         };
 
-        // Live playback fallback when neither bar nor dial overrides.
+        // Live playback fallback when no range interaction is active.
         assert_eq!(wb.effective_seek_override(media_gen, now), None);
         assert_eq!(
             wb.displayed_position(25.0, 100.0, media_gen, now),
             (25.0, 0.25)
         );
 
-        // Dial drag overrides live playback; bar drag takes precedence if active.
-        assert!(wb.dial.press(
+        // Arc drag overrides live playback; pressing bar is mutually exclusive and replaces arc drag.
+        assert!(wb.range.press_arc(
             "seek-dial",
             arc,
             24.0,
@@ -1799,13 +1838,23 @@ mod tests {
             true,
             media_gen,
         ));
+        assert!(wb.range.is_dragging_arc());
         let dial_override = wb
             .effective_seek_override(media_gen, now)
             .expect("dial override");
         assert!((dial_override.0 - 50.0).abs() < 1.0);
 
-        assert!(wb.bar_drag.press("seek-bar", 0.8, 100.0, true, media_gen));
+        assert!(wb.range.press_bar("seek-bar", 0.8, 100.0, true, media_gen));
         assert!(wb.has_active_drag());
+        assert!(wb.range.is_dragging_bar());
+        assert!(!wb.range.is_dragging_arc());
+        // Attempting to release arc while bar is dragging is Idle and does NOT disturb bar drag.
+        assert_eq!(
+            wb.range
+                .release_arc(media_gen, "seek-dial", true, 100.0, now),
+            DialReleaseOutcome::Idle
+        );
+        assert!(wb.range.is_dragging_bar());
         assert_eq!(
             wb.effective_seek_override(media_gen, now),
             Some((80.0, 0.8))
@@ -1815,30 +1864,13 @@ mod tests {
             (80.0, 0.8)
         );
 
-        wb.button.press(ButtonMeaning {
-            node_id: "play".into(),
-            action: ViewAction::TogglePlayback,
-            target: None,
-            semantic_token: "play".into(),
-        });
-
-        // `cancel_interactions` clears bar_drag, dial, and button in one call across reasons.
+        // `cancel_interactions` clears range drag and button in one call across reasons.
         for reason in [
             DialCancelReason::EscapeKey,
             DialCancelReason::MediaChanged,
             DialCancelReason::ModalOpened,
         ] {
-            let _ = wb.bar_drag.press("seek-bar", 0.3, 100.0, true, media_gen);
-            let _ = wb.dial.press(
-                "seek-dial",
-                arc,
-                24.0,
-                point_on_circle(arc, 270.0, 1.0),
-                25.0,
-                100.0,
-                true,
-                media_gen,
-            );
+            let _ = wb.range.press_bar("seek-bar", 0.3, 100.0, true, media_gen);
             wb.button.press(ButtonMeaning {
                 node_id: "play".into(),
                 action: ViewAction::TogglePlayback,
@@ -1847,10 +1879,33 @@ mod tests {
             });
             assert!(wb.cancel_interactions(reason));
             assert!(!wb.has_active_drag());
-            assert!(!wb.bar_drag.is_dragging());
-            assert!(!wb.dial.is_dragging());
+            assert!(!wb.range.is_dragging());
             assert!(wb.button.pressed().is_none());
             assert_eq!(wb.effective_seek_override(media_gen, now), None);
         }
+    }
+
+    #[test]
+    fn workbench_page_state_bounds_history_to_shared_depth() {
+        let mut pages = WorkbenchPageState {
+            available_pages: vec!["home".into(), "catalog".into(), "detail".into()],
+            history: NavigationHistory::with_initial(
+                WorkbenchPageEntry {
+                    page_id: "home".into(),
+                    visit_id: None,
+                    selected_entry: None,
+                },
+                MAX_NAVIGATION_HISTORY_DEPTH,
+            ),
+        };
+        for i in 0..(MAX_NAVIGATION_HISTORY_DEPTH + 10) {
+            let target = if i % 2 == 0 { "catalog" } else { "detail" };
+            assert!(pages.navigate_to(target, Some(i as u64), None));
+        }
+        assert_eq!(pages.back_stack().len(), MAX_NAVIGATION_HISTORY_DEPTH);
+        assert!(pages.can_go_back());
+        assert!(!pages.can_go_forward());
+        assert!(pages.navigate_back().is_some());
+        assert!(pages.can_go_forward());
     }
 }

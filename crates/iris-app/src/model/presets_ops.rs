@@ -14,7 +14,7 @@ use iris_plugin_host::PluginStatus;
 
 use super::AppModel;
 use crate::playback::SessionPort;
-use crate::plugins::{ActiveSource, PluginBatchOutcome, WorkbenchExitReason};
+use crate::plugins::{ActiveSource, PluginBatchOutcome};
 use crate::workbench::{PresetSwitchStep, WorkbenchDomainChanges};
 
 /// Outcome of a stream-guarded workspace preset switch.
@@ -180,7 +180,6 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PresetSwitchOutcome {
         let mut plugin_outcome = PluginBatchOutcome::default();
-        let mut cleared_sidebar_plugins = Vec::new();
         let mut command_errors = Vec::new();
 
         // 1. Notify outgoing plugin preset of deactivation (strictly scoped to owner).
@@ -196,63 +195,22 @@ impl<S: SessionPort> AppModel<S> {
 
         // 2. Reconcile plugin enablement delta (only built-in / custom presets emit these).
         let active_disabled = self.workbench.settings.disabled_plugins.clone();
-        let mut toggled_any = false;
-        let plugin_toggles: Vec<(String, bool)> = self
-            .plugins
-            .list()
-            .iter()
-            .filter_map(|p| {
-                let want_enabled = !active_disabled.iter().any(|d| d == &p.id);
-                (p.enabled != want_enabled).then(|| (p.id.clone(), want_enabled))
-            })
-            .collect();
-        for (pid, want_enabled) in &plugin_toggles {
-            toggled_any = true;
-            if !*want_enabled {
-                cleared_sidebar_plugins.push(pid.clone());
-                self.playback.release_automation_owner(pid);
-                if self
-                    .custom_workbench
-                    .as_ref()
-                    .is_some_and(|wb| wb.plugin_id == *pid)
-                {
-                    let _ = self.exit_custom_workbench(WorkbenchExitReason::PluginDisabled);
-                }
-            }
-            let out = self.with_plugin_ctx(|ctrl, ctx| {
-                ctrl.toggle_plugin_enabled(ctx, pid, *want_enabled, now)
-            });
-            plugin_outcome.merge(out);
-        }
-        if toggled_any {
+        let (plugin_toggles, cleared_sidebar_plugins, toggle_out) =
+            self.reconcile_plugin_enablement_delta(&active_disabled, now);
+        plugin_outcome.merge(toggle_out);
+        if !plugin_toggles.is_empty() {
             step.changes.theme_changed = true;
             step.changes.layout_changed = true;
         }
 
         // 3. Reconcile active visual theme against plugin UiTheme grant without corrupting baseline.
-        let theme_id = self.workbench.settings.theme_id.clone();
-        if self.plugins.select_theme(&theme_id).is_err() {
-            let baseline_theme = self.workbench.baseline_settings().theme_id.clone();
-            let fallback = if baseline_theme != theme_id
-                && self.plugins.select_theme(&baseline_theme).is_ok()
-            {
-                baseline_theme
-            } else {
-                let _ = self.plugins.select_theme("graphite");
-                "graphite".to_owned()
-            };
-            log::warn!(
-                "preset theme `{theme_id}` rejected or unavailable; falling back to `{fallback}`"
-            );
-            self.workbench.fallback_rejected_preset_theme(&fallback);
+        if self.reconcile_selected_theme(true).1 {
             step.changes.theme_changed = true;
         }
 
         // 4. Push updated playback settings, speed, and aspect onto the live playback session.
         let active_settings = self.workbench.settings.clone();
-        if !active_settings.on_eof.is_loop_file() {
-            self.last_non_loop_on_eof = active_settings.on_eof;
-        }
+        self.sync_last_non_loop_on_eof();
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = step.transition.speed {
             if let Err(err) = self
@@ -643,7 +601,7 @@ impl<S: SessionPort> AppModel<S> {
                 let prev_mode = self.catalog.sidebar_mode();
                 let (_, browse_out) =
                     self.browse_plugin_source(&src_pid, &src_id, None, None, None, now);
-                self.set_sidebar_mode(prev_mode);
+                self.catalog.restore_sidebar_mode(prev_mode);
                 let active_id = self.workbench.settings.active_preset.clone();
                 let active_name = self
                     .find_preset(&active_id)

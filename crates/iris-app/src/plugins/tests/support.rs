@@ -71,6 +71,7 @@ pub(super) enum RecordedOp {
 
 pub(super) struct FakePlayer {
     pub state: PlaybackState,
+    pub loaded: bool,
     pub local_path: Option<PathBuf>,
     pub uri: Option<MediaUri>,
     pub title: Option<String>,
@@ -89,11 +90,11 @@ impl Default for FakePlayer {
     fn default() -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 120.0,
                 time_pos: 12.5,
                 ..Default::default()
             },
+            loaded: true,
             local_path: None,
             uri: None,
             title: None,
@@ -114,7 +115,7 @@ impl FakePlayer {
     /// Mirrors `Session::apply(&SessionEvent::Loaded)` for `PluginScoped` playback,
     /// promoting `loaded = true` and installing initial `ScopedPlayback.chapters`.
     pub fn simulate_loaded(&mut self) {
-        self.state.loaded = true;
+        self.loaded = true;
         if let Some(scoped) = &self.scoped
             && let Some((_, chapters)) = &scoped.chapters
         {
@@ -154,6 +155,10 @@ impl SessionPort for FakePlayer {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn has_scoped_stream(&self) -> bool {
@@ -205,7 +210,7 @@ impl SessionPort for FakePlayer {
             resume,
         });
         // Mirrors real `Session::open_scoped` -> `PlayerMachine::begin_load`.
-        self.state.loaded = false;
+        self.loaded = false;
         self.state.chapters.clear();
         self.state.current_chapter = -1;
         self.title = Some(scoped.title.clone());
@@ -223,7 +228,7 @@ impl SessionPort for FakePlayer {
         if let Some(s) = self.scoped.take() {
             s.stream.stop();
         }
-        self.state.loaded = false;
+        self.loaded = false;
         self.state.chapters.clear();
         self.state.current_chapter = -1;
         self.ops.push(RecordedOp::Stop);
@@ -243,7 +248,7 @@ impl SessionPort for FakePlayer {
             count: chapters.len(),
         });
         if self.fail_timeline
-            || !self.state.loaded
+            || !self.loaded
             || chapters.len() > 1000
             || !chapters.iter().all(|c| c.time.is_finite() && c.time >= 0.)
             || !chapters.windows(2).all(|w| w[0].time < w[1].time)

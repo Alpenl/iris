@@ -20,6 +20,7 @@ use super::sources::{
     find_plugin_playlist_index_any, remote_search_query, save_player_progress_sync,
     select_url_resolver, validate_resolve_args,
 };
+use crate::state_util::IndexedStep;
 
 /// Parameters for [`PluginController::browse_source`].
 #[derive(Clone, Debug)]
@@ -60,15 +61,12 @@ struct SourceMeta {
 
 impl SourceMeta {
     fn apply_to(self, ps: &mut PluginSourceView) {
-        ps.plugin_name = self.plugin_name;
-        if ps.source_name != self.source_name {
-            if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
-                ps.title = self.source_name.clone();
-            }
-            ps.source_name = self.source_name;
-        }
-        ps.supports_search = self.supports_search;
-        ps.auth_command_id = self.auth_command_id;
+        ps.sync_metadata(
+            &self.plugin_name,
+            &self.source_name,
+            self.supports_search,
+            self.auth_command_id.as_deref(),
+        );
     }
 
     fn into_loading_view(
@@ -726,61 +724,16 @@ impl PluginController {
             );
             Some(PluginPlaylistStep::Outcome(out))
         };
-        if len == 1 {
-            return if wrap {
-                Some(PluginPlaylistStep::ReplayCurrent)
-            } else {
-                end_of_playlist_outcome(self.locale)
-            };
-        }
-        let target_idx = if shuffle {
-            if self.stream.playlist_shuffle_plan.len() != len {
-                self.stream.playlist_shuffle_plan =
-                    iris_core::catalog::build_shuffle_plan(len, self.stream.playlist_shuffle_seed);
-            }
-            let cur_slot = self
+        let target_idx =
+            match self
                 .stream
-                .playlist_shuffle_plan
-                .iter()
-                .position(|&ix| ix == index)
-                .unwrap_or(0);
-            let next_slot = cur_slot as isize + delta;
-            if (0..len as isize).contains(&next_slot) {
-                self.stream.playlist_shuffle_plan[next_slot as usize]
-            } else if !wrap {
-                return end_of_playlist_outcome(self.locale);
-            } else {
-                self.stream.playlist_shuffle_seed =
-                    self.stream.playlist_shuffle_seed.wrapping_add(1);
-                self.stream.playlist_shuffle_plan = if delta < 0 {
-                    iris_core::catalog::build_shuffle_plan_avoiding_last(
-                        len,
-                        self.stream.playlist_shuffle_seed,
-                        Some(index),
-                    )
-                } else {
-                    iris_core::catalog::build_shuffle_plan_avoiding_first(
-                        len,
-                        self.stream.playlist_shuffle_seed,
-                        Some(index),
-                    )
-                };
-                if delta < 0 {
-                    *self.stream.playlist_shuffle_plan.last()?
-                } else {
-                    *self.stream.playlist_shuffle_plan.first()?
-                }
-            }
-        } else {
-            let next = index as isize + delta;
-            if !wrap && !(0..len as isize).contains(&next) {
-                return end_of_playlist_outcome(self.locale);
-            }
-            next.rem_euclid(len as isize) as usize
-        };
-        if target_idx == index && wrap {
-            return Some(PluginPlaylistStep::ReplayCurrent);
-        }
+                .playlist_shuffle
+                .step(len, Some(index), delta, wrap, shuffle)
+            {
+                IndexedStep::Replay => return Some(PluginPlaylistStep::ReplayCurrent),
+                IndexedStep::End => return end_of_playlist_outcome(self.locale),
+                IndexedStep::Open(ix) => ix,
+            };
         let item = self.stream.playlist[target_idx].clone();
         Some(PluginPlaylistStep::Outcome(self.resolve_entry(
             ctx,
@@ -931,16 +884,8 @@ impl PluginController {
         if let Err(err) = ctx.player.stop() {
             log::warn!("stop playback command failed: {err:#}");
         }
-        let (advanced, adv_out) = self.advance_media(ctx.player);
+        let (_, adv_out) = self.advance_media(ctx.player);
         out.merge(adv_out);
-        if !advanced {
-            self.drop_stale_pending_intents_on_media_change();
-            self.stream.stream_plugin = None;
-            self.stream.active_stream_meta = None;
-            self.stream.clear_playlist();
-            self.stream.clear_resolved_timeline();
-            out.merge(self.reset_timed_overlays());
-        }
         self.window.clear_active_stream();
         self.stream.scoped_released = false;
         self.bind_current_file(ctx.player);
@@ -1034,7 +979,7 @@ impl PluginController {
                 self.stream
                     .playlist
                     .retain(|entry| entry.source_id != target_sid);
-                self.stream.playlist_shuffle_plan.clear();
+                self.stream.playlist_shuffle.clear();
                 if self
                     .stream
                     .playlist_current

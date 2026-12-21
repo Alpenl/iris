@@ -240,10 +240,12 @@ impl PluginController {
     pub fn finish_host_annotation(
         &mut self,
         store: &mut Store,
+        job_id: u64,
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> (bool, PluginBatchOutcome) {
-        self.annotations.finish(store, saving, result, self.locale)
+        self.annotations
+            .finish(store, job_id, saving, result, self.locale)
     }
 
     pub fn invoke_command<P: SessionPort>(
@@ -1229,6 +1231,7 @@ impl PluginController {
         self.selected_theme_plugin = None;
         self.refresh_window_slot_cache();
         out.merge(self.reconcile_active_source(active_source));
+        self.modal.on_cancel();
         self.modal.mark_focus_pending();
         out.domain.modal_changed = true;
         out.domain.theme_changed = true;

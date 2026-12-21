@@ -75,11 +75,11 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
     assert_eq!(disk_locations.bookmarks.len(), 3);
 
     assert_eq!(
-        rig.catalog.prepare_open_bookmark(&bm1),
+        rig.catalog.prepare_open_bookmark(&mut rig.plugins, &bm1).0,
         BookmarkAction::OpenLocal(movies_dir)
     );
     assert_eq!(
-        rig.catalog.prepare_open_bookmark(&bm3),
+        rig.catalog.prepare_open_bookmark(&mut rig.plugins, &bm3).0,
         BookmarkAction::BrowsePlugin {
             plugin_id: "iris.webdav".into(),
             source_id: "dav-slot".into(),
@@ -113,7 +113,9 @@ fn bookmarks_persistence_and_background_webdav_migration_sync() {
     rig.catalog.active_source = make_plugin_view("/Movies");
     assert_eq!(rig.catalog.current_location_bookmark_id(), None);
     assert_eq!(
-        rig.catalog.prepare_open_bookmark(&bm2_reused),
+        rig.catalog
+            .prepare_open_bookmark(&mut rig.plugins, &bm2_reused)
+            .0,
         BookmarkAction::OpenDirectStream {
             url: "https://live.example.com/ch2.m3u8".into(),
             title: Some("Backup Stream".into()),
@@ -580,4 +582,174 @@ fn pin_and_remove_report_write_failure_and_keep_the_last_committed_bookmarks() {
         std::fs::read_to_string(rig.locations_file()).unwrap(),
         "broken"
     );
+}
+
+#[test]
+fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
+    let mut rig = CatalogRig::new("store-flush-fencing");
+    let ep1 = rig.dir.0.join("ep1.mkv");
+    let ep2 = rig.dir.0.join("ep2.mkv");
+    std::fs::write(&ep1, b"1").unwrap();
+    std::fs::write(&ep2, b"2").unwrap();
+
+    let t0 = rig.catalog.last_save();
+    let prog1 = Some(PlayerProgress::Local {
+        path: ep1.clone(),
+        pos: 40.0,
+        dur: 120.0,
+        eof: false,
+    });
+    let intent1 = rig
+        .catalog
+        .maybe_periodic_flush(prog1, true, false, false, t0 + SAVE_EVERY)
+        .expect("flush #1 starts");
+    assert!(rig.catalog.is_store_flush_in_flight());
+    assert!(rig.catalog.store().is_dirty());
+
+    // Case A: Synchronous save while flush #1 is in flight commits on disk, aborts flush #1,
+    // and receipt #1 is still forwarded safely to `Store::finish_progress_flush` so subsequent
+    // async flushes NEVER deadlock `prepare_progress_flush`.
+    rig.catalog.save_progress_sync(
+        None,
+        true,
+        false,
+        false,
+        t0 + SAVE_EVERY + Duration::from_secs(1),
+    );
+    assert!(!rig.catalog.is_store_flush_in_flight());
+    assert!(!rig.catalog.store().is_dirty());
+    let receipt1 = intent1.run();
+    assert!(!receipt1.succeeded());
+    assert!(rig.catalog.complete_store_flush(receipt1).is_none());
+    assert!(!rig.catalog.is_store_flush_in_flight());
+
+    // Case B: While flush #2 is in flight, mutate progress (`dirty == true`), contend
+    // `records.lock`, and call `save_progress_sync` -> `Store::save()` fails with WouldBlock,
+    // yet `is_store_flush_in_flight()` MUST stay true so no overlapping flush #3 launches!
+    let prog2 = Some(PlayerProgress::Local {
+        path: ep1.clone(),
+        pos: 60.0,
+        dur: 120.0,
+        eof: false,
+    });
+    let t_flush2 = t0 + SAVE_EVERY * 2 + Duration::from_secs(2);
+    let intent2 = rig
+        .catalog
+        .maybe_periodic_flush(prog2, true, false, false, t_flush2)
+        .expect("flush #2 starts");
+    assert!(rig.catalog.is_store_flush_in_flight());
+
+    let prog3 = Some(PlayerProgress::Local {
+        path: ep2.clone(),
+        pos: 75.0,
+        dur: 180.0,
+        eof: false,
+    });
+    let lock = iris_base::fs_util::lock_file(&rig.data_dir().join("records.lock")).unwrap();
+    rig.catalog.save_progress_sync(
+        prog3.clone(),
+        true,
+        false,
+        false,
+        t_flush2 + Duration::from_secs(1),
+    );
+    assert!(
+        rig.catalog.is_store_flush_in_flight(),
+        "WouldBlock save must keep flush #2 slot occupied"
+    );
+    assert!(
+        rig.catalog
+            .maybe_periodic_flush(
+                prog3.clone(),
+                true,
+                false,
+                false,
+                t_flush2 + SAVE_EVERY + Duration::from_secs(2)
+            )
+            .is_none(),
+        "overlapping flush must be blocked until receipt #2 settles"
+    );
+    // Run aborted flush #2, then release lock and settle receipt #2 -> slot clears without
+    // tight-looping on failure, and the next periodic tick launches flush #3 without deadlock!
+    let receipt2 = intent2.run();
+    assert!(!receipt2.succeeded());
+    drop(lock);
+    assert!(rig.catalog.complete_store_flush(receipt2).is_none());
+    assert!(!rig.catalog.is_store_flush_in_flight());
+    let cont = rig
+        .catalog
+        .maybe_periodic_flush(
+            prog3,
+            true,
+            false,
+            false,
+            t_flush2 + SAVE_EVERY * 2 + Duration::from_secs(3),
+        )
+        .expect("next tick schedules flush #3 cleanly without deadlock");
+    let receipt3 = cont.run();
+    assert!(receipt3.succeeded());
+    assert!(rig.catalog.complete_store_flush(receipt3).is_none());
+    assert!(!rig.catalog.is_store_flush_in_flight());
+    let disk = Store::load_from_dir(&rig.data_dir());
+    assert!((disk.resume_path(&ep2) - 75.0).abs() < 0.01);
+
+    // Case C: Calling `reconcile_plugin_store_edits` while flush #4 is in flight and store is
+    // still dirty (or write-blocked) MUST NOT prematurely clear the in-flight slot.
+    let prog4 = Some(PlayerProgress::Local {
+        path: ep2.clone(),
+        pos: 90.0,
+        dur: 180.0,
+        eof: false,
+    });
+    let intent4 = rig
+        .catalog
+        .maybe_periodic_flush(
+            prog4,
+            true,
+            false,
+            false,
+            t_flush2 + SAVE_EVERY * 3 + Duration::from_secs(5),
+        )
+        .expect("flush #4 starts");
+    rig.catalog.reconcile_plugin_store_edits();
+    assert!(
+        rig.catalog.is_store_flush_in_flight(),
+        "reconcile_plugin_store_edits must keep in-flight slot while store is dirty"
+    );
+    let receipt4 = intent4.run();
+    assert!(receipt4.succeeded());
+    assert!(rig.catalog.complete_store_flush(receipt4).is_none());
+    assert!(!rig.catalog.is_store_flush_in_flight());
+}
+
+#[test]
+fn privacy_guard_holds_progress_and_suppression_for_active_private_media() {
+    let mut rig = CatalogRig::new("catalog-private-media-guard");
+    let clip = rig.dir.0.join("secret.mkv");
+    std::fs::write(&clip, b"secret").unwrap();
+    let uri = MediaUri::Local(clip.clone());
+
+    assert!(rig.catalog.sync_queue_privacy(true));
+    rig.catalog
+        .record_media_opened(Some(uri.clone()), true, None, true);
+    // Leaving privacy mode while the private media is STILL open keeps progress suppressed.
+    assert!(rig.catalog.sync_queue_privacy(false));
+    assert!(rig.catalog.store().playback_progress_suppressed());
+    let prog = Some(PlayerProgress::Local {
+        path: clip.clone(),
+        pos: 50.0,
+        dur: 120.0,
+        eof: false,
+    });
+    assert!(
+        !rig.catalog
+            .record_progress(prog.clone(), true, false, false),
+        "record_progress must still respect current_media_private after leaving privacy mode"
+    );
+
+    // Opening a public media clears `current_media_private` and re-enables recording.
+    rig.catalog
+        .record_media_opened(Some(uri), true, None, false);
+    assert!(!rig.catalog.store().playback_progress_suppressed());
+    assert!(rig.catalog.record_progress(prog, true, false, false));
 }

@@ -75,6 +75,7 @@ impl Drop for TempAppDir {
 
 struct MockAppSession {
     state: PlaybackState,
+    loaded: bool,
     kind: Option<Kind>,
     local_path: Option<PathBuf>,
     title: Option<String>,
@@ -90,7 +91,6 @@ impl MockAppSession {
     fn new(local_path: PathBuf, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
         Self {
             state: PlaybackState {
-                loaded: true,
                 duration: 240.0,
                 time_pos: 64.5,
                 volume: 72.0,
@@ -99,6 +99,7 @@ impl MockAppSession {
                 hwdec: "auto-safe".into(),
                 ..Default::default()
             },
+            loaded: true,
             kind: Some(Kind::Video),
             local_path: Some(local_path),
             title: Some("Sample Clip".into()),
@@ -121,6 +122,10 @@ impl SessionPort for MockAppSession {
 
     fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn kind(&self) -> Option<Kind> {
@@ -183,7 +188,7 @@ impl SessionPort for MockAppSession {
     fn apply_update<'a>(&mut self, update: &'a SessionEvent) -> Option<&'a SessionEvent> {
         match update {
             SessionEvent::Loaded => {
-                self.state.loaded = true;
+                self.loaded = true;
                 self.state.ended = false;
             }
             SessionEvent::Paused(paused) => self.state.paused = *paused,
@@ -319,7 +324,7 @@ impl SessionPort for MockAppSession {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.state.loaded = false;
+        self.loaded = false;
         Ok(())
     }
 
@@ -327,7 +332,7 @@ impl SessionPort for MockAppSession {
         if self.has_scoped {
             self.has_scoped = false;
             self.local_path = None;
-            self.state.loaded = false;
+            self.loaded = false;
         }
     }
 
@@ -487,7 +492,7 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
     let b = dir.join("B.jpg");
     std::fs::write(&a, b"original").unwrap();
     app.playback.session_mut().kind = Some(Kind::Photo);
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     for edit in [
         AnnotationEdit::Color {
             color: Some(ColorLabel::Green),
@@ -501,14 +506,19 @@ fn photo_rating_and_colour_follow_the_original_file_across_navigation() {
         } else {
             0
         };
-        let (target, uri, edit, cancel, job) =
-            app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        let pending = app.begin_host_annotation(Some(edit)).unwrap().unwrap();
+        let job_id = pending.job_id;
         assert!(app.advance_plugin_media().0);
         app.playback.session_mut().local_path = Some(b.clone());
         // Start the actual storage transaction only *after* changing the session.
-        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        let (result, _lease) = pending.host_job.run(
+            &pending.target,
+            &pending.uri,
+            pending.edit.as_ref(),
+            &pending.cancel,
+        );
         assert!(result.is_ok(), "navigation cancelled a confirmed edit");
-        app.finish_host_annotation(true, result);
+        app.finish_host_annotation(job_id, true, result);
         let disk = Store::load_from_dir(&store_dir);
         for store in [&disk, app.catalog.store()] {
             let saved = store.annotations(&MediaUri::Local(a.clone())).unwrap();
@@ -528,9 +538,9 @@ fn photo_edits_are_rejected_during_local_and_remote_loads_and_before_decode() {
     let (mut app, _, store_dir, _) = build_test_app_model(&dir, Rc::default());
     app.playback.session_mut().kind = Some(Kind::Photo);
     let rate = Some(AnnotationEdit::Rating { rating: 4 });
-    app.playback.session_mut().state.loaded = false;
+    app.playback.session_mut().loaded = false;
     assert!(app.begin_host_annotation(rate.clone()).is_err());
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.begin_local_open(Some(dir.join("B.jpg")));
     assert!(app.begin_host_annotation(rate.clone()).is_err());
     app.cancel_in_flight_media_loads();
@@ -573,9 +583,9 @@ fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes()
         if boundary != "video" {
             app.playback.session_mut().kind = Some(Kind::Photo);
         }
-        app.playback.session_mut().state.loaded = true;
+        app.playback.session_mut().loaded = true;
         let edit = (boundary != "refresh").then_some(AnnotationEdit::Rating { rating: 4 });
-        let (target, uri, edit, cancel, job) = app.begin_host_annotation(edit).unwrap().unwrap();
+        let pending = app.begin_host_annotation(edit).unwrap().unwrap();
         match boundary {
             "refresh" | "video" => assert!(app.advance_plugin_media().0),
             "privacy" => {
@@ -584,7 +594,12 @@ fn photo_navigation_cancels_reads_and_privacy_and_shutdown_still_cancel_writes()
             "shutdown" => app.shutdown_plugins(),
             _ => unreachable!(),
         }
-        let (result, _lease) = job.run(&target, &uri, edit.as_ref(), &cancel);
+        let (result, _lease) = pending.host_job.run(
+            &pending.target,
+            &pending.uri,
+            pending.edit.as_ref(),
+            &pending.cancel,
+        );
         assert!(matches!(result, Err(ErrorCode::Cancelled)), "{boundary}");
         assert!(!store_dir.join("annotations.json").exists());
     }
@@ -1650,7 +1665,7 @@ fn play_queue_eof_auto_advances_across_orders_while_preserving_loop_file_and_sin
     let fire_eof = |app: &mut AppModel<MockAppSession>, path: &Path, loop_file: bool| {
         let sess = app.playback.session_mut();
         sess.local_path = Some(path.to_path_buf());
-        sess.state.loaded = true;
+        sess.loaded = true;
         sess.state.duration = 120.0;
         sess.state.ended = false;
         sess.state.loop_file = loop_file;
@@ -1915,7 +1930,7 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     let now = Instant::now();
 
     app.playback_mut().session_mut().has_scoped = true;
-    app.playback_mut().session_mut().state.loaded = true;
+    app.playback_mut().session_mut().loaded = true;
     app.playback_mut().session_mut().state.paused = false;
     assert!(app.playback().should_prevent_sleep());
 
@@ -1923,7 +1938,7 @@ fn advance_plugin_media_and_resolve_started_stop_scoped_playback_and_clear_now_p
     assert!(ok);
     assert!(out.domain.playback_changed);
     assert!(!app.playback().session().has_scoped_stream());
-    assert!(!app.playback().session().state().loaded);
+    assert!(!app.playback().session().is_loaded());
     assert!(!app.playback().should_prevent_sleep());
 
     let (loading_gen, np_update) =
@@ -2711,13 +2726,13 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     );
     assert!(!win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = None;
-    win_a.playback.session_mut().state.loaded = false;
+    win_a.playback.session_mut().loaded = false;
     win_a.playback.session_mut().local_path = None;
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Idle);
     assert!(!win_a.window_occupancy().is_protected());
     // Restore video state for shutdown progress flush check.
     win_a.playback.session_mut().kind = Some(Kind::Video);
-    win_a.playback.session_mut().state.loaded = true;
+    win_a.playback.session_mut().loaded = true;
     win_a.playback.session_mut().local_path = Some(video_a.clone());
     win_a.playback.session_mut().state.time_pos = 33.0;
     win_a.playback.session_mut().state.duration = 120.0;
@@ -3066,7 +3081,7 @@ fn unified_playback_modes_cycle_toggle_loop_queue_stop_after_current_and_snapsho
     //     must not misreport `effective_playback_mode() == OnEof::Loop`.
     let _ = app.set_playback_mode(OnEof::Next);
     let _ = app.set_playback_mode(OnEof::Loop);
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.playback.session_mut().state.loop_file = false;
     assert_eq!(app.effective_playback_mode(), OnEof::Next);
     app.playback.session_mut().state.is_live = true;
@@ -3743,7 +3758,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     let photo_gen = w2.begin_local_open(Some(dir2.join("still.jpg")));
     assert!(w2.playback.accept_prepared_load(photo_gen));
     w2.playback.session_mut().kind = Some(Kind::Photo);
-    w2.playback.session_mut().state.loaded = true;
+    w2.playback.session_mut().loaded = true;
     w2.playback.session_mut().state.paused = false;
     w2.finish_media_open();
     assert!(!w2.should_claim_playback_after_open());
@@ -3754,7 +3769,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     let vid2_gen = w2.begin_local_open(Some(dir2.join("cut-in.mp4")));
     assert!(w2.playback.accept_prepared_load(vid2_gen));
     w2.playback.session_mut().kind = Some(Kind::Video);
-    w2.playback.session_mut().state.loaded = false;
+    w2.playback.session_mut().loaded = false;
     w2.playback.session_mut().state.paused = false;
     w2.finish_media_open();
     assert!(w2.should_claim_playback_after_open());
@@ -3781,7 +3796,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     assert!(w1.playback.accept_prepared_load(remote_gen2));
     w1.catalog.cancel_remote_load();
     w1.playback.session_mut().kind = Some(Kind::Video);
-    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().loaded = false;
     w1.playback.session_mut().state.paused = false;
     w1.finish_media_open();
     assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
@@ -3800,7 +3815,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     // `begin_local_open` / `playback.yield_playback(true)`.
     assert!(w1.playback.yield_playback(true));
     w1.playback.session_mut().kind = Some(Kind::Audio);
-    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().loaded = false;
     w1.playback.session_mut().state.paused = false;
     let _ = w1.apply_plugin_media_side_effect(&PluginSideEffect::MediaOpenSucceeded, now);
     assert_eq!(w1.playback.session().commands, ["SetPaused(true)"]);
@@ -3816,7 +3831,7 @@ fn exclusive_playback_coordinates_two_windows_across_opens_photos_and_slow_loads
     let fresh_gen = w1.begin_local_open(Some(media1));
     assert!(w1.playback.accept_prepared_load(fresh_gen));
     w1.playback.session_mut().kind = Some(Kind::Video);
-    w1.playback.session_mut().state.loaded = false;
+    w1.playback.session_mut().loaded = false;
     w1.playback.session_mut().state.paused = false;
     w1.finish_media_open();
     assert!(w1.playback.session().commands.is_empty());
@@ -3975,6 +3990,153 @@ fn exclusive_playback_propagates_plugin_resume_pause_toggle_and_stop_claims() {
     let stop = run_cmd(&mut app, "cmd_stop");
     assert!(!stop.claimed_playback);
     assert!(!app.holds_active_playback_claim());
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_flight_play() {
+    use crate::plugins::{CatalogEntryKey, PluginSideEffect, WorkbenchEnterOutcome};
+    use iris_core::backup::BackupSelection;
+
+    let dir = TempAppDir::new("app-model-regressions");
+    let (mut app, _, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // 1. `last_non_loop_on_eof` stays synced across `apply_workbench_sync_snapshot`,
+    //    `import_profile_bundle_bytes`, and `reset_appearance`.
+    let _ = app.set_playback_mode(OnEof::Next);
+    assert_eq!(app.last_non_loop_on_eof, OnEof::Next);
+    let mut snap = app.export_workbench_sync_snapshot();
+    snap.active_settings.on_eof = OnEof::RepeatAll;
+    let _ = app.apply_workbench_sync_snapshot(&snap);
+    assert_eq!(app.last_non_loop_on_eof, OnEof::RepeatAll);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::RepeatAll);
+
+    // Import bundle setting `on_eof = shuffle` updates `last_non_loop_on_eof`.
+    let bundle = br#"{
+        "schema_version": 1,
+        "app_version": "0.0.54",
+        "sections": { "settings_conf": "on_eof = shuffle\n" }
+    }"#;
+    let sel = BackupSelection {
+        settings: true,
+        keymap: false,
+        bookmarks: false,
+        presets: false,
+    };
+    let _ = app
+        .import_profile_bundle_bytes(bundle, sel, now)
+        .expect("import on_eof");
+    assert_eq!(app.last_non_loop_on_eof, OnEof::Shuffle);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Loop);
+    assert_eq!(app.toggle_single_loop().0, OnEof::Shuffle);
+
+    // 2. `catalog_visits.in_flight_play` is cancelled across local/remote cancels and plugin failures.
+    let key = CatalogEntryKey::new("inst-1", "src-1", "ep-1");
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    app.cancel_in_flight_media_loads();
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    app.cancel_remote_media_load();
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key.clone(), now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    let _ = app.apply_plugin_media_side_effect(&PluginSideEffect::MediaLoadCancelled, now);
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    assert!(matches!(
+        app.catalog_visits_mut()
+            .begin_play_entry("demo.plug", key, now),
+        crate::plugins::PlayEntryGate::Submit { .. }
+    ));
+    let _ = app.apply_plugin_media_side_effect(
+        &PluginSideEffect::MediaOpenFailed { show_toast: false },
+        now,
+    );
+    assert!(app.catalog_visits().in_flight_play().is_none());
+
+    // 3. Internal custom workbench exit (e.g. `reset_appearance`) stashes `WorkbenchExitOutcome`
+    //    so `reconcile_custom_workbench()` delivers `closed_auxiliary` and `restore_normal_size`,
+    //    and uninstalling prunes `approved_custom_workbenches`.
+    let wb_zip = wave3::make_workbench_zip(
+        "vendor.stash-wb",
+        "Stash Workbench",
+        "frameless",
+        [480, 320],
+        true,
+        None,
+    );
+    let pkg = dir.join("vendor.stash-wb.irisplugin");
+    std::fs::write(&pkg, wb_zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("stash-wb review arrives", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("stash-wb installed", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.stash-wb")
+    });
+    let prompt = match app
+        .select_custom_workbench("vendor.stash-wb", Some((1280, 720)), None)
+        .unwrap()
+    {
+        WorkbenchEnterOutcome::ConsentRequired(p) => *p,
+        other => panic!("expected consent prompt, got {other:?}"),
+    };
+    let entered = app
+        .select_custom_workbench("vendor.stash-wb", Some((1280, 720)), Some(&prompt))
+        .unwrap();
+    assert!(matches!(entered, WorkbenchEnterOutcome::Entered { .. }));
+    let _ = app.open_auxiliary_window("inspector");
+    assert!(
+        app.approved_custom_workbenches
+            .contains_key("vendor.stash-wb")
+    );
+
+    // `reset_appearance` exits the workbench internally and stashes its outcome.
+    let _ = app.reset_appearance(now);
+    assert!(app.active_custom_workbench().is_none());
+    let exit = app
+        .reconcile_custom_workbench()
+        .expect("stashed exit outcome must be delivered by reconcile_custom_workbench");
+    assert_eq!(exit.exited_plugin_id, "vendor.stash-wb");
+    assert_eq!(exit.restore_normal_size, Some((1280, 720)));
+    assert_eq!(exit.closed_auxiliary, vec!["inspector".to_owned()]);
+    assert!(app.reconcile_custom_workbench().is_none());
+
+    // Uninstalling prunes `approved_custom_workbenches`.
+    let _ = app.uninstall_plugin("vendor.stash-wb", false, now);
+    wait_until_app("stash-wb uninstalled", || {
+        let _ = app.poll_plugins(Instant::now());
+        !app.plugins()
+            .list()
+            .iter()
+            .any(|p| p.id == "vendor.stash-wb")
+    });
+    assert!(
+        !app.approved_custom_workbenches
+            .contains_key("vendor.stash-wb")
+    );
 
     app.shutdown_plugins();
 }

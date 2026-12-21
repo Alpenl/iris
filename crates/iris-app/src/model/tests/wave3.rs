@@ -14,7 +14,7 @@ use crate::plugins::{
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchController};
 
-fn make_workbench_zip(
+pub(super) fn make_workbench_zip(
     id: &str,
     name: &str,
     frame: &str,
@@ -191,7 +191,7 @@ fn playback_view_current_sub_text_privacy_and_readable_subtitle_revisions() {
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
     let now = Instant::now();
 
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.playback.session_mut().state.current_sub_text = Some("Hello subtitle".into());
     app.playback.session_mut().state.tracks = vec![
         Track {
@@ -365,7 +365,7 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
     let mut mock_session =
         MockAppSession::new(photo_file.clone(), Rc::new(RefCell::new(Vec::new())));
     mock_session.kind = Some(Kind::Photo);
-    mock_session.state.loaded = true;
+    mock_session.loaded = true;
     let playback = PlaybackOrchestrator::new(mock_session, now);
     let mut app = AppModel::from_parts_with_mode(
         playback,
@@ -380,7 +380,6 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
         app.launch_mode(),
         LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt)
     );
-    assert!(app.is_startup_settled());
     assert!(app.plugins().github_updater_handle().is_none());
     assert_eq!(app.check_github_plugin_updates(true, None, now), (false, 0));
     assert!(!app.refresh_plugin_directory());
@@ -758,7 +757,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     app.workbench.preset_rt = iris_core::preset::PresetRuntime::new(
         app.workbench.settings.clone(),
         Some(settings_file.clone()),
-        false,
+        iris_core::write_guard::WriteBlock::None,
     );
 
     // 1. Plugin A automation applies speed 1.5x.
@@ -1344,11 +1343,11 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     let media_gen = app.plugins().generation().media;
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.bar_drag.press("seek-bar", 0.4, 120.0, true, media_gen));
+        assert!(wb.range.press_bar("seek-bar", 0.4, 120.0, true, media_gen));
         assert!(wb.has_active_drag());
     }
 
-    // `PlaybackStopped` cancels `bar_drag` automatically inside `iris-app`.
+    // `PlaybackStopped` cancels `range` bar drag automatically inside `iris-app`.
     app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
     assert!(
         !app.active_custom_workbench()
@@ -1357,17 +1356,17 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
         "PlaybackStopped must cancel active bar_drag"
     );
 
-    // `finish_media_open` also cancels `bar_drag` automatically.
+    // `finish_media_open` also cancels `range` bar drag automatically.
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.bar_drag.press("seek-bar", 0.6, 120.0, true, media_gen));
-        assert!(wb.bar_drag.is_dragging());
+        assert!(wb.range.press_bar("seek-bar", 0.6, 120.0, true, media_gen));
+        assert!(wb.range.is_dragging());
     }
     app.finish_media_open();
     assert!(
         !app.active_custom_workbench()
             .expect("workbench remains open")
-            .bar_drag
+            .range
             .is_dragging(),
         "finish_media_open must cancel active bar_drag"
     );

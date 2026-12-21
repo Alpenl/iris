@@ -73,6 +73,10 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
         self.session.state()
     }
 
+    pub fn is_loaded(&self) -> bool {
+        self.session.is_loaded()
+    }
+
     pub fn kind(&self) -> Option<Kind> {
         self.session.kind()
     }
@@ -82,13 +86,13 @@ impl<'a, S: SessionPort> PlaybackView<'a, S> {
     }
 
     pub fn is_actively_playing(&self) -> bool {
-        super::state::is_actively_playing(self.kind(), self.state())
+        super::state::is_actively_playing(self.kind(), self.is_loaded(), self.state())
     }
 
     /// Preparation may have finished while the first frame is still decoding.
     /// A failed photo will never deliver that frame.
     pub fn photo_decode_pending(&self) -> bool {
-        self.kind() == Some(Kind::Photo) && !self.state().loaded && !self.is_failed()
+        self.kind() == Some(Kind::Photo) && !self.is_loaded() && !self.is_failed()
     }
 
     /// A failed source retains its media kind but no longer accepts transforms.

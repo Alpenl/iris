@@ -425,9 +425,12 @@ impl<S: SessionPort> AppModel<S> {
     ///    preserving queue auto-advance even under default standalone `OnEof::Pause`.
     /// 3. Outside `PlayQueue`, uses `settings.on_eof` directly.
     pub fn effective_playback_mode(&self) -> OnEof {
-        let st = self.playback.session().state();
+        let session = self.playback.session();
+        let st = session.state();
         if st.loop_file
-            || (!st.loaded && !st.is_live && self.workbench.settings.on_eof.is_loop_file())
+            || (!session.is_loaded()
+                && !st.is_live
+                && self.workbench.settings.on_eof.is_loop_file())
         {
             return OnEof::Loop;
         }
@@ -574,7 +577,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(wb) = self.custom_workbench.as_mut() {
             let st = self.playback.session().state();
             let media_gen = self.plugins.generation().media;
-            wb.dial.on_playback_tick(st.time_pos, media_gen, now);
+            wb.range.on_playback_tick(st.time_pos, media_gen, now);
         }
         if report.eof_outcome == EofOutcome::SaveAndSettle
             && report.eof_natural_settle

@@ -39,18 +39,18 @@ pub use crate::i18n::error_code_label;
 pub use catalog_visits::{
     CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
     CatalogVisit, CatalogVisitEntry, CatalogVisitManager, InFlightPlayEntry,
-    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PageApplyOutcome, PlayEntryGate,
-    StaleCursorRecoveryAction,
+    MAX_STALE_REQUERY_PAGES, NewCatalogVisit, PLAY_ENTRY_IN_FLIGHT_TTL, PageApplyOutcome,
+    PlayEntryGate, StaleCursorRecoveryAction, VisitPaginationState,
 };
 pub use commands::{PluginPlaylistStep, ResolveEntryParams, SourceBrowseParams};
 pub use consent::REVIEW_EXPIRY;
 pub use custom_workbench::{
-    ActiveCustomWorkbench, AuxiliaryAction, BarDragState, ButtonMeaning, ButtonReleaseOutcome,
+    ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome,
     DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialAdjustment, DialCancelReason,
-    DialDragState, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome,
-    MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, WorkbenchBarDragState, WorkbenchButtonState,
-    WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome, WorkbenchExitOutcome,
-    WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState, build_workbench_consent_prompt,
+    DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
+    RangeDragState, RangeGeometry, WorkbenchButtonState, WorkbenchConsentPrompt,
+    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry,
+    WorkbenchPageState, WorkbenchRangeState, build_workbench_consent_prompt,
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 pub use directory::{

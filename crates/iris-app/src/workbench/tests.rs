@@ -1302,7 +1302,7 @@ fn pending_settings_save_survives_sync_and_retries_only_the_baseline() {
     assert!(second.retry_settings_save());
     assert!(!second.settings_save_pending());
     let disk = Settings::load_from_checked(&path);
-    assert!(!disk.write_blocked);
+    assert!(!disk.is_write_blocked());
     assert!(disk.settings.privacy_mode);
     assert_eq!(disk.settings.theme_id, expected_base.theme_id);
     assert_eq!(disk.settings.active_preset, "cinema");
@@ -1398,7 +1398,7 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         assert_eq!(second.baseline_settings().ui_size, expected_base);
         second.set_privacy_mode(true);
         let disk = Settings::load_from_checked(&path);
-        assert!(!disk.write_blocked && disk.settings.privacy_mode);
+        assert!(!disk.is_write_blocked() && disk.settings.privacy_mode);
         assert_eq!(disk.settings.ui_size, expected_base);
         assert_eq!(disk.settings.theme_id, Settings::default().theme_id);
 

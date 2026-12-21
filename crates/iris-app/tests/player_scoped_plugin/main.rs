@@ -141,7 +141,7 @@ fn native_receipts_hold_revoked_attachments_and_release_accounting() {
     player.open(prepare(&path, None).unwrap(), 0.).unwrap();
     wait_until(Duration::from_secs(8), "media load", || {
         drain(&mut player, &mut events);
-        player.state().loaded
+        player.is_loaded()
     });
 
     let track1 = prepare_attachment_effect(&mut window, "demo.sub", "attach_1");
@@ -231,7 +231,7 @@ fn monitor_lut_artifact_loads_through_session_and_releases_ledger() {
         .unwrap();
     wait_until(Duration::from_secs(5), "lut video load", || {
         drain(&mut session, &mut events);
-        session.state().loaded
+        session.is_loaded()
     });
 
     session.set_monitor_lut(Some(lut)).unwrap();
@@ -296,7 +296,7 @@ fn rapid_lut_replacements_and_stop_hold_artifacts_until_native_receipts() {
         .unwrap();
     wait_until(Duration::from_secs(5), "rapid lut video load", || {
         drain(&mut session, &mut events);
-        session.state().loaded
+        session.is_loaded()
     });
 
     session.set_monitor_lut(Some(lut1)).unwrap();
@@ -374,7 +374,7 @@ fn actual_mpv_opens_scoped_video_audio_and_subtitles_then_restores_reference_pol
         "scoped video/audio/sub load",
         || {
             drain(&mut player, &mut events);
-            player.state().loaded && player.backend_diagnostics().track_count >= 3
+            player.is_loaded() && player.backend_diagnostics().track_count >= 3
         },
     );
     let diag = player.backend_diagnostics();
@@ -472,7 +472,7 @@ fn real_hls_decode_through_scoped_rewritten_manifest() {
         let (mut samples, mut sought) = (Vec::<f64>::new(), false);
         loop {
             drain(&mut player, &mut events);
-            if player.state().loaded && player.state().time_pos > 0.5 {
+            if player.is_loaded() && player.state().time_pos > 0.5 {
                 let sync = player.backend_diagnostics().avsync.expect("finite avsync");
                 samples.push(sync.abs());
                 assert_eq!(player.state().video_size.0, 160);
@@ -488,7 +488,7 @@ fn real_hls_decode_through_scoped_rewritten_manifest() {
             assert!(
                 Instant::now() < deadline,
                 "{name} stalled: loaded={} position={} format={:?}",
-                player.state().loaded,
+                player.is_loaded(),
                 player.state().time_pos,
                 player.backend_diagnostics().file_format
             );
@@ -677,13 +677,13 @@ fn resolved_media_chapters_survive_real_session_open_scoped_to_loaded() {
         )
         .unwrap();
     assert!(
-        !player.state().loaded,
+        !player.is_loaded(),
         "open_scoped starts in Opening state before mpv emits Loaded"
     );
     wait_until(Duration::from_secs(8), "chaptered clip load", || {
         drain(&mut player, &mut events);
         player.flush_deferred();
-        player.state().loaded
+        player.is_loaded()
     });
     // Subsequent ChaptersChanged + flush_deferred must not overwrite plugin chapters with empty mpv list.
     player.apply(&SessionEvent::ChaptersChanged);

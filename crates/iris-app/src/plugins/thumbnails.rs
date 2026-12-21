@@ -160,15 +160,25 @@ fn with_widget_key<R>(
     f(&scope, &item)
 }
 
+struct PendingThumbnailFetch {
+    fetch_id: u64,
+    plugin_id: String,
+}
+
+struct ThumbnailCooldownEntry {
+    until: Instant,
+    plugin_id: Option<String>,
+}
+
 /// Generic LRU cache + concurrency/cooldown tracker for decoded remote plugin thumbnails.
 pub struct ThumbnailCache<T> {
     cache: HashMap<ThumbKey, CachedThumbnail<T>>,
     order: VecDeque<ThumbKey>,
-    pending: HashMap<ThumbKey, u64>,
+    pending: HashMap<ThumbKey, PendingThumbnailFetch>,
     next_fetch_id: u64,
-    cooldown: HashMap<ThumbKey, Instant>,
+    cooldown: HashMap<ThumbKey, ThumbnailCooldownEntry>,
     source_cancel: HttpCancel,
-    widget_cancel: HttpCancel,
+    widget_cancels: HashMap<String, HttpCancel>,
 }
 
 impl<T> Default for ThumbnailCache<T> {
@@ -180,7 +190,7 @@ impl<T> Default for ThumbnailCache<T> {
             next_fetch_id: 0,
             cooldown: HashMap::new(),
             source_cancel: HttpCancel::default(),
-            widget_cancel: HttpCancel::default(),
+            widget_cancels: HashMap::new(),
         }
     }
 }
@@ -188,7 +198,9 @@ impl<T> Default for ThumbnailCache<T> {
 impl<T> Drop for ThumbnailCache<T> {
     fn drop(&mut self) {
         self.source_cancel.cancel();
-        self.widget_cancel.cancel();
+        for cancel in self.widget_cancels.values() {
+            cancel.cancel();
+        }
     }
 }
 
@@ -227,15 +239,30 @@ impl<T> ThumbnailCache<T> {
         }
     }
 
-    /// Evicts all cached, pending, and cooled-down thumbnail entries for `plugin_id`.
+    /// Evicts all cached, pending, and cooled-down thumbnail entries (both `SourcePage` and
+    /// widget fetches) for `plugin_id` and cancels its in-flight fetch tokens.
     pub fn evict_plugin(&mut self, plugin_id: &str) {
         let prefix = widget_key_prefix(plugin_id);
+        if let Some(cancel) = self.widget_cancels.remove(plugin_id) {
+            cancel.cancel();
+        }
+        let had_source_pending = self
+            .pending
+            .iter()
+            .any(|(k, entry)| !is_widget_key(k) && entry.plugin_id == plugin_id);
+        if had_source_pending {
+            self.source_cancel.cancel();
+            self.source_cancel = HttpCancel::default();
+        }
         self.cache.retain(|k, entry| {
             entry.binding.installed.plugin_id != plugin_id && !k.0.starts_with(&prefix)
         });
         self.order.retain(|k| self.cache.contains_key(k));
-        self.pending.retain(|k, _| !k.0.starts_with(&prefix));
-        self.cooldown.retain(|k, _| !k.0.starts_with(&prefix));
+        self.pending
+            .retain(|k, entry| entry.plugin_id != plugin_id && !k.0.starts_with(&prefix));
+        self.cooldown.retain(|k, entry| {
+            entry.plugin_id.as_deref() != Some(plugin_id) && !k.0.starts_with(&prefix)
+        });
     }
 
     fn alloc_fetch_id(&mut self) -> u64 {
@@ -256,7 +283,10 @@ impl<T> ThumbnailCache<T> {
         let lookup: &dyn PairKey = &(first, second);
         self.pending.len() < MAX_REMOTE_THUMB_CONCURRENT
             && !self.pending.contains_key(lookup)
-            && self.cooldown.get(lookup).is_none_or(|&until| now >= until)
+            && self
+                .cooldown
+                .get(lookup)
+                .is_none_or(|entry| now >= entry.until)
     }
 
     pub fn can_start(&self, key: &ThumbKey, now: Instant) -> bool {
@@ -264,15 +294,30 @@ impl<T> ThumbnailCache<T> {
     }
 
     pub fn record_cooldown(&mut self, key: ThumbKey, now: Instant) {
+        self.record_cooldown_for_plugin(key, None, now);
+    }
+
+    fn record_cooldown_for_plugin(
+        &mut self,
+        key: ThumbKey,
+        plugin_id: Option<String>,
+        now: Instant,
+    ) {
         if self.cooldown.len() >= 128 {
-            self.cooldown.retain(|_, &mut until| now < until);
+            self.cooldown.retain(|_, entry| now < entry.until);
             if self.cooldown.len() >= 128
                 && let Some(first) = self.cooldown.keys().next().cloned()
             {
                 self.cooldown.remove(&first);
             }
         }
-        self.cooldown.insert(key, now + QUOTA_RETRY_COOLDOWN);
+        self.cooldown.insert(
+            key,
+            ThumbnailCooldownEntry {
+                until: now + QUOTA_RETRY_COOLDOWN,
+                plugin_id,
+            },
+        );
     }
 
     fn live_widget_binding<'a>(
@@ -321,13 +366,19 @@ impl<T> ThumbnailCache<T> {
             Ok(Some(started)) => started,
             Ok(None) => return None,
             Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure) => {
-                self.record_cooldown(key, now);
+                self.record_cooldown_for_plugin(key, Some(plugin_id), now);
                 return None;
             }
             Err(_) => return None,
         };
         let fetch_id = self.alloc_fetch_id();
-        self.pending.insert(key.clone(), fetch_id);
+        self.pending.insert(
+            key.clone(),
+            PendingThumbnailFetch {
+                fetch_id,
+                plugin_id: plugin_id.clone(),
+            },
+        );
         Some(StartedThumbnailFetch {
             plugin_id,
             view,
@@ -347,10 +398,14 @@ impl<T> ThumbnailCache<T> {
         outcome: Result<Result<BackgroundResult<RetainedThumbnail<T>>, ErrorCode>, Canceled>,
         now: Instant,
     ) -> bool {
-        if self.pending.get(&ticket.key) != Some(&ticket.fetch_id) {
+        if self
+            .pending
+            .get(&ticket.key)
+            .is_none_or(|p| p.fetch_id != ticket.fetch_id)
+        {
             return false;
         }
-        self.pending.remove(&ticket.key);
+        let pending = self.pending.remove(&ticket.key);
         self.prune_dead();
         if !still_valid {
             return false;
@@ -364,7 +419,8 @@ impl<T> ThumbnailCache<T> {
                 changed
             }
             Ok(Err(ErrorCode::QuotaExceeded | ErrorCode::Backpressure)) => {
-                self.record_cooldown(ticket.key, now);
+                let owner = pending.map(|p| p.plugin_id);
+                self.record_cooldown_for_plugin(ticket.key, owner, now);
                 false
             }
             Ok(Err(_)) | Err(_) => false,
@@ -556,11 +612,16 @@ impl<T> ThumbnailCache<T> {
         }
         let binding = binding.clone();
         let key = widget_thumb_key(plugin_id, &binding.installed.installation_id, &resource);
+        let cancel = self
+            .widget_cancels
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .clone();
         let spawned = ctrl.window().spawn_widget_thumbnail_fetch(
             plugin_id,
             binding.clone(),
             resource,
-            &self.widget_cancel,
+            &cancel,
             decode,
         );
         self.register_spawned_fetch(plugin_id.to_owned(), Id(0), binding, key, now, spawned)
@@ -656,13 +717,31 @@ mod tests {
         let w_key = widget_thumb_key("demo.a", "inst-1", &res);
         let w_key_other = widget_thumb_key("demo.b", "inst-2", &res);
 
-        cache.pending.insert(src_key.clone(), 1);
-        cache.pending.insert(w_key.clone(), 2);
-        cache.pending.insert(w_key_other.clone(), 3);
+        cache.pending.insert(
+            src_key.clone(),
+            PendingThumbnailFetch {
+                fetch_id: 1,
+                plugin_id: "demo.a".into(),
+            },
+        );
+        cache.pending.insert(
+            w_key.clone(),
+            PendingThumbnailFetch {
+                fetch_id: 2,
+                plugin_id: "demo.a".into(),
+            },
+        );
+        cache.pending.insert(
+            w_key_other.clone(),
+            PendingThumbnailFetch {
+                fetch_id: 3,
+                plugin_id: "demo.b".into(),
+            },
+        );
         assert!(!cache.can_start(&("nas".into(), "video-2".into()), now));
 
-        cache.record_cooldown(src_key.clone(), now);
-        cache.record_cooldown(w_key.clone(), now);
+        cache.record_cooldown_for_plugin(src_key.clone(), Some("demo.a".into()), now);
+        cache.record_cooldown_for_plugin(w_key.clone(), Some("demo.a".into()), now);
 
         // Resetting source entries clears only source pending/cooldown while preserving widget keys.
         cache.reset_source_entries();
@@ -672,8 +751,35 @@ mod tests {
         assert!(cache.cooldown.contains_key(&w_key));
         assert!(cache.pending.contains_key(&w_key_other));
 
-        // Evicting plugin demo.a clears only demo.a widget keys, preserving demo.b.
+        // Re-add a source pending/cooldown + widget cancel for demo.a; evicting demo.a must
+        // clear BOTH SourcePage and widget pending/cooldown and cancel its tokens without touching demo.b.
+        let src_cancel_before = cache.source_cancel.clone();
+        let w_cancel_a = cache
+            .widget_cancels
+            .entry("demo.a".into())
+            .or_default()
+            .clone();
+        let w_cancel_b = cache
+            .widget_cancels
+            .entry("demo.b".into())
+            .or_default()
+            .clone();
+        cache.pending.insert(
+            src_key.clone(),
+            PendingThumbnailFetch {
+                fetch_id: 4,
+                plugin_id: "demo.a".into(),
+            },
+        );
+        cache.record_cooldown_for_plugin(src_key.clone(), Some("demo.a".into()), now);
+
         cache.evict_plugin("demo.a");
+        assert!(src_cancel_before.is_cancelled());
+        assert!(!cache.source_cancel.is_cancelled());
+        assert!(w_cancel_a.is_cancelled());
+        assert!(!w_cancel_b.is_cancelled());
+        assert!(!cache.pending.contains_key(&src_key));
+        assert!(!cache.cooldown.contains_key(&src_key));
         assert!(!cache.pending.contains_key(&w_key));
         assert!(!cache.cooldown.contains_key(&w_key));
         assert!(cache.pending.contains_key(&w_key_other));
@@ -729,24 +835,39 @@ mod tests {
 
         let id1 = cache.alloc_fetch_id();
         assert_eq!(id1, 1);
-        cache.pending.insert(key.clone(), id1);
+        cache.pending.insert(
+            key.clone(),
+            PendingThumbnailFetch {
+                fetch_id: id1,
+                plugin_id: "demo.src".into(),
+            },
+        );
 
         // Resetting source entries clears pending and advances fetch_id so a late completion
         // carrying `id1` can never remove or overwrite the replacement `id2`.
         cache.reset_source_entries();
         let id2 = cache.alloc_fetch_id();
         assert_eq!(id2, 2);
-        cache.pending.insert(key.clone(), id2);
+        cache.pending.insert(
+            key.clone(),
+            PendingThumbnailFetch {
+                fetch_id: id2,
+                plugin_id: "demo.src".into(),
+            },
+        );
 
         let stale_ticket = ThumbnailFetchKey {
             key: key.clone(),
             fetch_id: id1,
         };
         assert_ne!(
-            cache.pending.get(stale_ticket.thumb_key()),
-            Some(&stale_ticket.fetch_id())
+            cache
+                .pending
+                .get(stale_ticket.thumb_key())
+                .map(|p| p.fetch_id),
+            Some(stale_ticket.fetch_id())
         );
-        assert_eq!(cache.pending.get(&key), Some(&id2));
+        assert_eq!(cache.pending.get(&key).map(|p| p.fetch_id), Some(id2));
 
         // Full `reset()` must also preserve monotonic `next_fetch_id` to prevent ABA reuse.
         cache.reset();

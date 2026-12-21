@@ -88,7 +88,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let Some(folder) = file.parent() else { return };
         let rule = lookup(folder);
         self.folder_playback = Some(FolderPlayback {
-            generation: self.load_generation,
+            generation: self.load.committed_generation,
             file: file.to_owned(),
             rule,
             opening: rule.is_some_and(|r| resume < f64::from(r.intro_seconds)),
@@ -105,7 +105,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     pub(crate) fn current_folder_skip(&self) -> Option<(&Path, Option<FolderSkip>)> {
         let active = self.folder_playback.as_ref()?;
-        if active.generation != self.load_generation
+        if active.generation != self.load.committed_generation
             || self.session.current()? != active.file
             || self.session.kind() != Some(Kind::Video)
             || self.session.is_failed()
@@ -138,14 +138,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return;
         }
         if blocked
+            || self.load.pending_path.is_some()
             || active.awaiting_seek
             || active.unseekable
-            || !st.loaded
+            || !self.session.is_loaded()
             || st.buffering
             || st.paused
             || st.ended
             || st.is_live
-            || active.generation != self.load_generation
+            || active.generation != self.load.committed_generation
             || self.session.current() != Some(active.file.as_path())
             || self.session.kind() != Some(Kind::Video)
             || self.session.is_failed()

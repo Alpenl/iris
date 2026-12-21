@@ -347,6 +347,10 @@ mod tests {
             &self.state
         }
 
+        fn is_loaded(&self) -> bool {
+            false
+        }
+
         fn current(&self) -> Option<&Path> {
             None
         }

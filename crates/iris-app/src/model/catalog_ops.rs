@@ -62,12 +62,14 @@ impl<S: SessionPort> AppModel<S> {
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
+        self.catalog_visits.cancel_in_flight_play();
         self.playback
             .cancel_in_flight_load(was_resolving || was_remote)
     }
 
     pub fn cancel_remote_media_load(&mut self) -> bool {
         let was_remote = self.catalog.cancel_remote_load();
+        self.catalog_visits.cancel_in_flight_play();
         self.playback.cancel_in_flight_load(was_remote)
     }
 
@@ -508,8 +510,13 @@ impl<S: SessionPort> AppModel<S> {
         self.catalog.remove_bookmark(id)
     }
 
-    pub fn prepare_open_bookmark(&mut self, bm: &PinnedBookmark) -> BookmarkAction {
-        self.catalog.prepare_open_bookmark(bm)
+    pub fn prepare_open_bookmark(
+        &mut self,
+        bm: &PinnedBookmark,
+    ) -> (BookmarkAction, PluginBatchOutcome) {
+        let (action, mut out) = self.catalog.prepare_open_bookmark(&mut self.plugins, bm);
+        self.reconcile_plugin_outcome(&mut out);
+        (action, out)
     }
 
     /// Saves current edits, including an explicit retry after a transient I/O error.
@@ -811,6 +818,7 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
+        self.catalog_visits.cancel_in_flight_play();
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -948,6 +956,7 @@ impl AppModel<Session> {
             }
             Err(error) => {
                 log::warn!("open_remote failed: {error:#}");
+                self.catalog_visits.cancel_in_flight_play();
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {
                     message: self

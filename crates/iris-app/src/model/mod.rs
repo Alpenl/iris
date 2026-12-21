@@ -32,7 +32,10 @@ use crate::playback::{
     PlaybackOrchestrator, PlaybackView, ReadableSubtitleTrack, SessionPort, VideoAttachSlot,
     WindowShutdownCoordinator,
 };
-use crate::plugins::{ActiveCustomWorkbench, CatalogVisitManager, PluginContext, PluginController};
+use crate::plugins::{
+    ActiveCustomWorkbench, CatalogVisitManager, PluginContext, PluginController,
+    WorkbenchExitOutcome,
+};
 use crate::updater::{UpdaterController, UpdaterTransition};
 use crate::window_routing::WindowOccupancy;
 use crate::workbench::{
@@ -66,8 +69,8 @@ pub struct AppModel<S = Session> {
     pub(crate) workbench: WorkbenchController,
     pub(crate) updater: UpdaterController,
     pub(crate) launch_mode: LaunchMode,
-    startup_settled: bool,
     pub(crate) custom_workbench: Option<ActiveCustomWorkbench>,
+    pub(crate) pending_workbench_exit: Option<WorkbenchExitOutcome>,
     pub(crate) approved_custom_workbenches: BTreeMap<String, (String, [u8; 32])>,
     pub(crate) last_workbench_fault_notice: Option<String>,
     pub(crate) catalog_visits: CatalogVisitManager,
@@ -134,7 +137,6 @@ impl AppModel<Session> {
         let mut model =
             Self::from_parts_with_mode(playback, catalog, plugins, workbench, launch_mode);
         model.apply_startup_session_settings();
-        model.startup_settled = true;
         Ok((model, session_rx, plugin_wake_rx))
     }
 
@@ -171,7 +173,6 @@ impl AppModel<Session> {
             LaunchMode::SafeMode(reason),
         );
         model.apply_startup_session_settings();
-        model.startup_settled = true;
         Ok((model, session_rx, plugin_wake_rx))
     }
 
@@ -228,8 +229,8 @@ impl<S> AppModel<S> {
             workbench,
             updater: UpdaterController::disabled(),
             launch_mode,
-            startup_settled: true,
             custom_workbench: None,
+            pending_workbench_exit: None,
             approved_custom_workbenches: BTreeMap::new(),
             last_workbench_fault_notice: None,
             catalog_visits: CatalogVisitManager::new(),
@@ -252,15 +253,10 @@ impl<S> AppModel<S> {
         self.launch_mode.is_safe_mode() || self.plugins.is_safe_mode()
     }
 
-    /// Returns `true` once the initial window shell has settled (or safely fallen back to default UI),
-    /// without waiting for remote login, network fetches, or media buffering.
-    pub const fn is_startup_settled(&self) -> bool {
-        self.startup_settled
-    }
-
-    /// Marks the initial window shell as settled after startup fallback / first layout completion.
-    pub fn mark_startup_settled(&mut self) {
-        self.startup_settled = true;
+    pub(super) fn sync_last_non_loop_on_eof(&mut self) {
+        if !self.workbench.settings.on_eof.is_loop_file() {
+            self.last_non_loop_on_eof = self.workbench.settings.on_eof;
+        }
     }
 
     /// Reads installed plugin metadata on disk without instantiating or running any plugin code.
@@ -544,14 +540,15 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Classifies this window's current media occupancy for multi-window open routing.
     pub fn window_occupancy(&self) -> WindowOccupancy {
-        let st = self.playback.session().state();
+        let session = self.playback.session();
+        let st = session.state();
         WindowOccupancy::from_state(
-            self.playback.session().kind(),
-            st.loaded,
+            session.kind(),
+            session.is_loaded(),
             st.paused,
             st.ended,
             self.has_media_load_pending(),
-            self.playback.session().is_failed(),
+            session.is_failed(),
         )
     }
 
@@ -571,6 +568,7 @@ impl<S: SessionPort> AppModel<S> {
         let previous_settings = self.workbench.settings.clone();
         let mut changes = self.workbench.apply_sync_snapshot(snap);
         changes.changed |= self.inherit_workbench_write_blocks(snap);
+        self.sync_last_non_loop_on_eof();
         self.sync_privacy();
         if changes.locale_changed {
             let loc = self.ui_locale(self.system_locale_tag.as_deref());
@@ -624,7 +622,7 @@ impl<S: SessionPort> AppModel<S> {
         // draining them, keeping the surface alive until native teardown.
         let session = self.playback.session_mut();
         let state = session.state();
-        if state.loaded && !state.paused && !state.ended {
+        if session.is_loaded() && !state.paused && !state.ended {
             let _ = session.execute(Command::SetPaused(true));
         }
         let effective_window_state = sanitize_window_state_for_custom_workbench(

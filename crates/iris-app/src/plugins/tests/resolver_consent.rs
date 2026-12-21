@@ -647,8 +647,11 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     wrong_digest[0] ^= 0xFF;
 
     let mut consent = HostConsentState {
-        review: Some(review_b.clone()),
-        review_created: Some(Instant::now()),
+        review: Some(crate::plugins::consent::ActiveReview {
+            summary: review_b.clone(),
+            created_at: Instant::now(),
+            keep_identity: false,
+        }),
         ..Default::default()
     };
     consent.consent_busy.insert(review_b.id);
@@ -665,7 +668,6 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     );
     assert!(!out_other.domain.consent_changed);
     assert!(consent.review.is_some());
-    assert!(consent.review_created.is_some());
     assert!(consent.is_busy(review_b.id));
     assert!(out_other.effects.iter().any(|e| matches!(
         e,
@@ -683,10 +685,9 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     );
     assert!(!out_wrong_digest.domain.consent_changed);
     assert!(consent.review.is_some());
-    assert!(consent.review_created.is_some());
     assert!(consent.is_busy(review_b.id));
 
-    // 3. Matching (plugin_id, digest) clears review_b, review_created, and consent_busy.
+    // 3. Matching (plugin_id, digest) clears review_b and consent_busy.
     let out_match = consent.on_installed(
         "demo.review_b",
         expected_digest,
@@ -697,6 +698,5 @@ fn on_installed_for_unrelated_plugin_or_digest_preserves_active_review() {
     );
     assert!(out_match.domain.consent_changed);
     assert!(consent.review.is_none());
-    assert!(consent.review_created.is_none());
     assert!(!consent.is_busy(review_b.id));
 }

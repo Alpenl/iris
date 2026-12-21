@@ -1924,3 +1924,150 @@ fn refresh_shared_stores_invalidates_favorites_cache_for_rescan() {
         vec!["f1.mp4", "f2.mp4"]
     );
 }
+
+#[test]
+fn capture_sort_source_switch_bookmark_local_browse_close_and_queue_return_guards() {
+    let mut rig = CatalogRig::new("capture-sort-and-queue-return");
+    let media_dir = rig.dir.0.join("photos");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let p1 = media_dir.join("p1.jpg");
+    let p2 = media_dir.join("p2.jpg");
+    std::fs::write(&p1, b"jpg1").unwrap();
+    std::fs::write(&p2, b"jpg2").unwrap();
+    let u1 = MediaUri::Local(p1.clone());
+
+    let scan = library::scan_local_or_share(&media_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(media_dir.clone()),
+            entries: scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&u1),
+        Some(p1.as_path()),
+    );
+
+    // 1. CaptureSort started on Local must NOT stay wedged in `Running` if the source switches
+    //    to a plugin source before completion arrives and then switches back to Local.
+    rig.catalog.set_sort(
+        SortBy::DateTaken,
+        SortOrder::Asc,
+        &rig.plugins,
+        Some(&u1),
+        Some(p1.as_path()),
+    );
+    let job1 = rig
+        .catalog
+        .begin_capture_sort()
+        .expect("capture sort starts");
+    assert!(rig.catalog.begin_capture_sort().is_none());
+    let fake_plugin_source = || {
+        crate::ActiveSource::Plugin(Box::new(crate::PluginSourceView {
+            plugin_id: "demo.nas".into(),
+            plugin_name: "NAS".into(),
+            source_id: "nas".into(),
+            source_name: "NAS".into(),
+            supports_search: false,
+            auth_command_id: None,
+            folder_id: None,
+            parent_id: None,
+            title: "NAS".into(),
+            breadcrumbs: Vec::new(),
+            next_page: None,
+            authenticated: true,
+            auth_hint: None,
+            loading: false,
+            error: None,
+            has_loaded: true,
+            stale_listing: false,
+            remote_search_query: None,
+        }))
+    };
+    rig.catalog.active_source = fake_plugin_source();
+    let completed1 = job1.run();
+    assert!(!rig.catalog.finish_capture_sort(completed1, Some(&u1)));
+    let _ = rig
+        .catalog
+        .browse_local_source(&mut rig.plugins, Some(&u1), Some(p1.as_path()));
+    let job2 = rig
+        .catalog
+        .begin_capture_sort()
+        .expect("capture sort must not stay wedged in Running after source switch");
+    // Un-EXIF'd synthetic JPEGs return `false` (no permutation applied) and transition to `Done`.
+    assert!(!rig.catalog.finish_capture_sort(job2.run(), Some(&u1)));
+
+    // 2. `prepare_open_bookmark(Local)` closes active plugin browse state.
+    rig.catalog.active_source = fake_plugin_source();
+    let local_bm = rig
+        .catalog
+        .pin_bookmark("Photos".into(), MediaUri::Local(media_dir.clone()), None)
+        .unwrap();
+    let (action, _) = rig
+        .catalog
+        .prepare_open_bookmark(&mut rig.plugins, &local_bm);
+    assert_eq!(action, crate::BookmarkAction::OpenLocal(media_dir.clone()));
+    assert!(rig.catalog.active_source().is_local());
+    assert!(rig.plugins.active_browse_view().is_none());
+
+    // 3. `remove_queue_at` / `remove_queue_uri` emptying queue clears `queue_return` & `queue_played`;
+    //    `can_step_media(1)` validates `current` membership and return-source capacity.
+    let solo_dir = rig.dir.0.join("solo");
+    std::fs::create_dir_all(&solo_dir).unwrap();
+    let solo_file = solo_dir.join("only.mp4");
+    std::fs::write(&solo_file, b"mp4").unwrap();
+    let solo_uri = MediaUri::Local(solo_file.clone());
+    let solo_scan = library::scan_local_or_share(&solo_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(solo_dir),
+            entries: solo_scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&solo_uri),
+        Some(solo_file.as_path()),
+    );
+    let q_item = MediaUri::HttpUrl("https://example.com/cutin.mp4".into());
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
+    );
+    rig.catalog
+        .begin_queue_cut_in(&rig.plugins, Some(&solo_uri));
+    assert_eq!(rig.catalog.queue_return_anchor(), Some(&solo_uri));
+    // Solo local folder + single-item cut-in queue: no next item after `q_item`!
+    assert!(
+        !rig.catalog.can_step_media(&rig.plugins, Some(&q_item), 1),
+        "single-item cut-in queue from single-item source must report can_step_media(1) == false"
+    );
+    // Stepping back to the anchor is still possible.
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q_item), -1));
+    // Emptying queue via `remove_queue_at` clears `queue_return` and `queue_played`.
+    assert!(rig.catalog.remove_queue_at(0).is_some());
+    assert!(rig.catalog.queue_return_anchor().is_none());
+    assert!(rig.catalog.queue_played().is_empty());
+    assert!(!rig.catalog.can_step_media(&rig.plugins, Some(&solo_uri), 1));
+
+    // Emptying queue via `remove_queue_uri` also clears `queue_return` and `queue_played`.
+    let scan = library::scan_local_or_share(&media_dir);
+    rig.catalog.set_local_directory(
+        LocalDirectory {
+            folder: Some(media_dir),
+            entries: scan.entries,
+            subfolders: Vec::new(),
+        },
+        &rig.plugins,
+        Some(&u1),
+        Some(p1.as_path()),
+    );
+    assert!(
+        rig.catalog
+            .push_queue_item(QueueItem::new(q_item.clone(), "CutIn", Kind::Video,))
+    );
+    rig.catalog.begin_queue_cut_in(&rig.plugins, Some(&u1));
+    assert!(rig.catalog.can_step_media(&rig.plugins, Some(&q_item), 1));
+    assert!(rig.catalog.remove_queue_uri(&q_item));
+    assert!(rig.catalog.queue_return_anchor().is_none());
+    assert!(rig.catalog.queue_played().is_empty());
+}

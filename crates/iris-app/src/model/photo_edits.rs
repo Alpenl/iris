@@ -42,6 +42,7 @@ impl Entry {
 }
 
 struct Pending {
+    job_id: u64,
     entry: Entry,
     replay: Option<PhotoHistoryAction>,
     saw_after: bool,
@@ -209,7 +210,7 @@ impl<S: SessionPort> AppModel<S> {
     pub fn can_replay_photo_edit(&self, action: PhotoHistoryAction) -> bool {
         self.can_cull_photos()
             && !self.has_media_load_pending()
-            && self.playback.session().state().loaded
+            && self.playback.session().is_loaded()
             && !self.playback.session().is_failed()
             && self.photo_edits.pending.is_none()
             && self.photo_edits.next(action).is_some()
@@ -235,12 +236,13 @@ impl<S: SessionPort> AppModel<S> {
         let Some(mut job) = self.begin_host_annotation(Some(AnnotationEdit::Photo(change)))? else {
             return Ok(None);
         };
-        job.1 = entry.uri.clone();
+        job.uri = entry.uri.clone();
         self.photo_edits.pending = Some(Pending {
+            job_id: job.job_id,
             entry,
             replay: Some(action),
             saw_after: false,
-            cancel: job.3.clone(),
+            cancel: job.cancel.clone(),
             advance_from: None,
         });
         Ok(Some(job))
@@ -259,12 +261,12 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     pub(super) fn guard_local_photo_edit(&mut self, job: &mut PendingHostAnnotation) {
-        let (_, uri, edit, cancel, _) = job;
-        if self.playback.session().kind() != Some(Kind::Photo) || uri.as_local_path().is_none() {
+        if self.playback.session().kind() != Some(Kind::Photo) || job.uri.as_local_path().is_none()
+        {
             return;
         }
-        let saved = self.catalog.store().annotations(uri);
-        let change = match edit {
+        let saved = self.catalog.store().annotations(&job.uri);
+        let change = match &job.edit {
             Some(AnnotationEdit::Rating { rating }) => PhotoMarkChange::Rating {
                 before: saved.map_or(0, |v| v.rating),
                 after: *rating,
@@ -294,16 +296,17 @@ impl<S: SessionPort> AppModel<S> {
         } else {
             None
         };
-        *edit = Some(AnnotationEdit::Photo(change));
+        job.edit = Some(AnnotationEdit::Photo(change));
         self.photo_edits.pending = Some(Pending {
+            job_id: job.job_id,
             entry: Entry {
-                uri: uri.clone(),
+                uri: job.uri.clone(),
                 change,
                 conflicted: false,
             },
             replay: None,
             saw_after: false,
-            cancel: cancel.clone(),
+            cancel: job.cancel.clone(),
             advance_from,
         });
     }
@@ -326,14 +329,23 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn finish_host_annotation(
         &mut self,
+        job_id: u64,
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> HostAnnotationCompletion {
-        let pending = self
+        let pending = if self
             .photo_edits
             .pending
-            .take()
-            .filter(|edit| edit.entry.conflicted || !edit.cancel.is_cancelled());
+            .as_ref()
+            .is_some_and(|edit| edit.job_id == job_id)
+        {
+            self.photo_edits
+                .pending
+                .take()
+                .filter(|edit| edit.entry.conflicted || !edit.cancel.is_cancelled())
+        } else {
+            None
+        };
         let replay = pending.as_ref().and_then(|p| p.replay);
         let rejection = pending.as_ref().and_then(|p| match p.entry.change {
             PhotoMarkChange::Rejected { after, .. } => Some(after),
@@ -343,6 +355,7 @@ impl<S: SessionPort> AppModel<S> {
         let conflict = matches!(result, Err(ErrorCode::StaleHandle));
         let (mut refresh, mut outcome) = self.catalog.finish_host_annotation(
             &mut self.plugins,
+            job_id,
             saving && replay.is_none() && rejection.is_none(),
             result,
         );

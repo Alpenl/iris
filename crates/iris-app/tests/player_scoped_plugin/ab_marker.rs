@@ -24,7 +24,7 @@ fn observe_loops(path: &Path) -> Vec<(u128, f64)> {
     session.open(prepare(path, None).unwrap(), 0.).unwrap();
     wait_until(Duration::from_secs(5), "load sparse GOP", || {
         drain(&mut session, &mut events);
-        session.state().loaded && session.state().duration >= END && session.state().paused
+        session.is_loaded() && session.state().duration >= END && session.state().paused
     });
     assert_eq!(session.current(), Some(path));
     session

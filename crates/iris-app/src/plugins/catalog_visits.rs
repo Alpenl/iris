@@ -21,10 +21,12 @@
 //!   column reflows (e.g. 6 -> 3 columns).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iris_api::GridMetrics;
 use iris_api::v2::source::SourceEntry;
+
+use crate::state_util::{NavigationHistory, SingleFlightSlot};
 
 /// Strict upper bound on automatic pages fetched during stale-cursor recovery
 /// (1 initial page + 1 follow-up page) before prompting the user with "继续加载".
@@ -33,8 +35,9 @@ pub const MAX_STALE_REQUERY_PAGES: u8 = 2;
 /// Maximum number of concurrent catalog visits retained per window.
 pub const MAX_CATALOG_VISITS_PER_WINDOW: usize = 32;
 
-/// Maximum number of navigation history snapshots retained per window.
-pub const MAX_CATALOG_HISTORY_ENTRIES: usize = 64;
+/// Upper bound before an uncompleted `play_entry` guard expires so a lost load callback
+/// never wedges clicks permanently.
+pub const PLAY_ENTRY_IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 
 /// Strict 3-part provenance key for every remote catalog entry.
 /// Identical `entry_id` values across distinct installations or sources NEVER collide.
@@ -77,6 +80,27 @@ pub enum CatalogPaginationError {
     SourceFailed(String),
 }
 
+/// Closed pagination state machine for a [`CatalogVisit`], structurally preventing
+/// contradictory flag combinations (e.g. `Failed` + `next_cursor`, `Exhausted` + `StaleRequery`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VisitPaginationState {
+    #[default]
+    Idle,
+    Paging {
+        next_cursor: String,
+    },
+    StaleRequery {
+        pages_used: u8,
+        next_cursor: Option<String>,
+    },
+    PromptLoadMore {
+        next_cursor: String,
+        pages_used: u8,
+    },
+    Exhausted,
+    Failed(CatalogPaginationError),
+}
+
 /// Outcome of applying an incoming page response onto a [`CatalogVisit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageApplyOutcome {
@@ -89,6 +113,8 @@ pub enum PageApplyOutcome {
         stale_requery_paused_for_user: bool,
     },
     StoppedWithError(CatalogPaginationError),
+    /// Response carried a superseded `page_generation` or mismatched request cursor.
+    StaleGeneration,
     UnknownVisit,
 }
 
@@ -119,6 +145,7 @@ pub enum PlayEntryGate {
 /// In-flight `play_entry` guard entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InFlightPlayEntry {
+    pub plugin_id: String,
     pub key: CatalogEntryKey,
     pub generation: u64,
     pub submitted_at: Instant,
@@ -175,26 +202,68 @@ pub struct CatalogVisit {
     pub scroll_anchor_entry_id: Option<CatalogEntryKey>,
     pub focus_entry_id: Option<CatalogEntryKey>,
     pub entries: Vec<CatalogVisitEntry>,
-    pub next_cursor: Option<String>,
-    pub stale_requery_pages_used: u8,
-    pub exhausted: bool,
-    pub error: Option<CatalogPaginationError>,
+    pagination: VisitPaginationState,
+    page_generation: u64,
     seen_cursors: BTreeSet<String>,
-    stale_requery_active: bool,
-    load_more_prompt_visible: bool,
 }
 
 impl CatalogVisit {
+    pub fn pagination(&self) -> &VisitPaginationState {
+        &self.pagination
+    }
+
+    pub const fn page_generation(&self) -> u64 {
+        self.page_generation
+    }
+
+    pub fn next_cursor(&self) -> Option<&str> {
+        match &self.pagination {
+            VisitPaginationState::Paging { next_cursor }
+            | VisitPaginationState::PromptLoadMore { next_cursor, .. } => Some(next_cursor),
+            VisitPaginationState::StaleRequery { next_cursor, .. } => next_cursor.as_deref(),
+            VisitPaginationState::Idle
+            | VisitPaginationState::Exhausted
+            | VisitPaginationState::Failed(_) => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&CatalogPaginationError> {
+        match &self.pagination {
+            VisitPaginationState::Failed(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    pub const fn is_exhausted(&self) -> bool {
+        matches!(self.pagination, VisitPaginationState::Exhausted)
+    }
+
+    pub const fn stale_requery_pages_used(&self) -> u8 {
+        match self.pagination {
+            VisitPaginationState::StaleRequery { pages_used, .. }
+            | VisitPaginationState::PromptLoadMore { pages_used, .. } => pages_used,
+            _ => 0,
+        }
+    }
+
     /// Returns `true` when bounded stale-cursor recovery stopped auto-fetching and
     /// the UI should show an explicit "继续加载" (`Load more`) control.
     pub const fn should_show_load_more_prompt(&self) -> bool {
-        self.load_more_prompt_visible && !self.exhausted && self.next_cursor.is_some()
+        matches!(self.pagination, VisitPaginationState::PromptLoadMore { .. })
     }
 
     /// Returns `true` when stale-cursor automatic recovery is currently active and
     /// has remaining page budget (`stale_requery_pages_used < MAX_STALE_REQUERY_PAGES`).
     pub const fn is_stale_requery_in_progress(&self) -> bool {
-        self.stale_requery_active && self.stale_requery_pages_used < MAX_STALE_REQUERY_PAGES
+        matches!(
+            self.pagination,
+            VisitPaginationState::StaleRequery { pages_used, .. } if pages_used < MAX_STALE_REQUERY_PAGES
+        )
+    }
+
+    fn bump_page_generation(&mut self) -> u64 {
+        self.page_generation = self.page_generation.wrapping_add(1).max(1);
+        self.page_generation
     }
 
     /// Looks up an entry by strict provenance key `(provider_installation_id, source_id, entry_id)`.
@@ -283,11 +352,8 @@ pub struct CatalogVisitManager {
     visits: BTreeMap<u64, CatalogVisit>,
     tab_order: Vec<u64>,
     active_visit_id: Option<u64>,
-    back_stack: Vec<CatalogHistorySnapshot>,
-    forward_stack: Vec<CatalogHistorySnapshot>,
-    current_history: Option<CatalogHistorySnapshot>,
-    next_play_generation: u64,
-    in_flight_play: Option<InFlightPlayEntry>,
+    history: NavigationHistory<CatalogHistorySnapshot>,
+    in_flight_play: SingleFlightSlot<InFlightPlayEntry>,
 }
 
 impl CatalogVisitManager {
@@ -322,13 +388,9 @@ impl CatalogVisitManager {
             scroll_anchor_entry_id: None,
             focus_entry_id: None,
             entries: Vec::new(),
-            next_cursor: None,
-            stale_requery_pages_used: 0,
-            exhausted: false,
-            error: None,
+            pagination: VisitPaginationState::Idle,
+            page_generation: 1,
             seen_cursors: BTreeSet::new(),
-            stale_requery_active: false,
-            load_more_prompt_visible: false,
         };
         self.visits.insert(visit_id, visit);
         self.tab_order.push(visit_id);
@@ -352,15 +414,7 @@ impl CatalogVisitManager {
                 };
             }
         }
-        self.back_stack.retain(|s| s.visit_id != Some(visit_id));
-        self.forward_stack.retain(|s| s.visit_id != Some(visit_id));
-        if self
-            .current_history
-            .as_ref()
-            .is_some_and(|s| s.visit_id == Some(visit_id))
-        {
-            self.current_history = None;
-        }
+        self.history.retain(|s| s.visit_id != Some(visit_id));
         true
     }
 
@@ -424,11 +478,13 @@ impl CatalogVisitManager {
         true
     }
 
-    /// Applies an incoming page to `visit_id`, enforcing strict 3-part entry provenance,
-    /// non-advancing / duplicate cursor guards, and bounded stale-cursor re-query limits.
+    /// Applies an incoming page to `visit_id`, enforcing monotonic `request_generation` and
+    /// expected cursor fencing, strict 3-part entry provenance, non-advancing / duplicate
+    /// cursor guards, and bounded stale-cursor re-query limits.
     pub fn apply_page(
         &mut self,
         visit_id: u64,
+        request_generation: u64,
         request_cursor: Option<&str>,
         new_entries: Vec<SourceEntry>,
         next_cursor: Option<String>,
@@ -436,34 +492,42 @@ impl CatalogVisitManager {
         let Some(visit) = self.visits.get_mut(&visit_id) else {
             return PageApplyOutcome::UnknownVisit;
         };
+        if visit.page_generation != request_generation {
+            return PageApplyOutcome::StaleGeneration;
+        }
         let normalized_next = next_cursor.and_then(|c| {
             let trimmed = c.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
 
-        match request_cursor {
+        let stale_requery_pages_after: Option<u8> = match request_cursor {
             None => {
+                let stale_pages = match &visit.pagination {
+                    VisitPaginationState::StaleRequery {
+                        pages_used: 0,
+                        next_cursor: None,
+                    } => Some(1),
+                    VisitPaginationState::StaleRequery { .. } => {
+                        return PageApplyOutcome::StaleGeneration;
+                    }
+                    _ => None,
+                };
                 visit.entries.clear();
                 visit.seen_cursors.clear();
-                visit.error = None;
-                visit.exhausted = false;
-                visit.load_more_prompt_visible = false;
-                if visit.stale_requery_active {
-                    visit.stale_requery_pages_used = 1;
-                } else {
-                    visit.stale_requery_pages_used = 0;
-                }
+                stale_pages
             }
             Some(req_cursor) => {
                 let req_trimmed = req_cursor.trim();
+                let expected = visit.next_cursor();
+                if expected != Some(req_trimmed) {
+                    return PageApplyOutcome::StaleGeneration;
+                }
                 if normalized_next.as_deref() == Some(req_trimmed) {
                     let err = CatalogPaginationError::NonAdvancingCursor {
                         cursor: req_trimmed.to_owned(),
                     };
-                    visit.error = Some(err.clone());
-                    visit.next_cursor = None;
-                    visit.stale_requery_active = false;
-                    visit.load_more_prompt_visible = false;
+                    visit.pagination = VisitPaginationState::Failed(err.clone());
+                    visit.bump_page_generation();
                     return PageApplyOutcome::StoppedWithError(err);
                 }
                 if let Some(next) = normalized_next.as_deref()
@@ -472,22 +536,21 @@ impl CatalogVisitManager {
                     let err = CatalogPaginationError::DuplicateCursor {
                         cursor: next.to_owned(),
                     };
-                    visit.error = Some(err.clone());
-                    visit.next_cursor = None;
-                    visit.stale_requery_active = false;
-                    visit.load_more_prompt_visible = false;
+                    visit.pagination = VisitPaginationState::Failed(err.clone());
+                    visit.bump_page_generation();
                     return PageApplyOutcome::StoppedWithError(err);
                 }
                 if !req_trimmed.is_empty() {
                     visit.seen_cursors.insert(req_trimmed.to_owned());
                 }
-                visit.error = None;
-                if visit.stale_requery_active {
-                    visit.stale_requery_pages_used =
-                        visit.stale_requery_pages_used.saturating_add(1);
+                match visit.pagination {
+                    VisitPaginationState::StaleRequery { pages_used, .. } => {
+                        Some(pages_used.saturating_add(1))
+                    }
+                    _ => None,
                 }
             }
-        }
+        };
 
         let existing_keys: BTreeSet<CatalogEntryKey> =
             visit.entries.iter().map(|e| e.key.clone()).collect();
@@ -505,71 +568,71 @@ impl CatalogVisitManager {
             }
         }
 
-        visit.next_cursor = normalized_next;
-        visit.exhausted = visit.next_cursor.is_none();
-
         let mut stale_requery_paused_for_user = false;
-        if visit.stale_requery_active {
-            if visit.exhausted {
-                visit.stale_requery_active = false;
-                visit.load_more_prompt_visible = false;
-            } else if visit.stale_requery_pages_used >= MAX_STALE_REQUERY_PAGES {
-                visit.stale_requery_active = false;
-                visit.load_more_prompt_visible = true;
+        let has_more = normalized_next.is_some();
+        visit.pagination = match (normalized_next, stale_requery_pages_after) {
+            (None, _) => VisitPaginationState::Exhausted,
+            (Some(cursor), Some(pages_used)) if pages_used >= MAX_STALE_REQUERY_PAGES => {
                 stale_requery_paused_for_user = true;
+                VisitPaginationState::PromptLoadMore {
+                    next_cursor: cursor,
+                    pages_used,
+                }
             }
-        } else {
-            visit.load_more_prompt_visible = false;
-        }
+            (Some(cursor), Some(pages_used)) => VisitPaginationState::StaleRequery {
+                pages_used,
+                next_cursor: Some(cursor),
+            },
+            (Some(cursor), None) => VisitPaginationState::Paging {
+                next_cursor: cursor,
+            },
+        };
 
         PageApplyOutcome::Applied {
             added_entries,
             total_entries: visit.entries.len(),
-            has_more: !visit.exhausted,
+            has_more,
             stale_requery_paused_for_user,
         }
     }
 
-    /// Records a source failure on `visit_id`, stopping auto-pagination and surfacing Retry.
+    /// Records a source failure on `visit_id`, stopping auto-pagination, clearing any
+    /// cursor, fencing superseded in-flight pages, and surfacing Retry.
     pub fn record_visit_error(&mut self, visit_id: u64, message: impl Into<String>) -> bool {
         let Some(visit) = self.visits.get_mut(&visit_id) else {
             return false;
         };
-        visit.error = Some(CatalogPaginationError::SourceFailed(message.into()));
-        visit.stale_requery_active = false;
-        visit.load_more_prompt_visible = false;
+        visit.pagination =
+            VisitPaginationState::Failed(CatalogPaginationError::SourceFailed(message.into()));
+        visit.bump_page_generation();
         true
     }
 
-    /// Clears a pagination error on `visit_id` so the UI can retry cleanly.
+    /// Clears a pagination error on `visit_id` and bumps `page_generation` so the UI can retry cleanly.
     pub fn retry_visit(&mut self, visit_id: u64) -> bool {
         let Some(visit) = self.visits.get_mut(&visit_id) else {
             return false;
         };
-        visit.error = None;
         visit.seen_cursors.clear();
-        visit.next_cursor = None;
-        visit.exhausted = false;
-        visit.stale_requery_active = false;
-        visit.stale_requery_pages_used = 0;
-        visit.load_more_prompt_visible = false;
+        visit.pagination = VisitPaginationState::Idle;
+        visit.bump_page_generation();
         true
     }
 
     /// Invoked when returning to `visit_id` and discovering its cursor was evicted
-    /// by a single-folder provider (e.g. WebDAV). Discards the stale cursor and
-    /// begins bounded recovery (`<= MAX_STALE_REQUERY_PAGES`).
+    /// by a single-folder provider (e.g. WebDAV). Discards the stale cursor, bumps
+    /// `page_generation` to fence in-flight responses, and begins bounded recovery
+    /// (`<= MAX_STALE_REQUERY_PAGES`).
     pub fn on_stale_cursor_evicted(&mut self, visit_id: u64) -> StaleCursorRecoveryAction {
         let Some(visit) = self.visits.get_mut(&visit_id) else {
             return StaleCursorRecoveryAction::Complete;
         };
-        visit.next_cursor = None;
         visit.seen_cursors.clear();
-        visit.error = None;
-        visit.exhausted = false;
-        visit.stale_requery_active = true;
-        visit.stale_requery_pages_used = 0;
-        visit.load_more_prompt_visible = false;
+        visit.pagination = VisitPaginationState::StaleRequery {
+            pages_used: 0,
+            next_cursor: None,
+        };
+        visit.bump_page_generation();
         StaleCursorRecoveryAction::FetchInitialPage
     }
 
@@ -578,92 +641,105 @@ impl CatalogVisitManager {
         let Some(visit) = self.visits.get(&visit_id) else {
             return StaleCursorRecoveryAction::Complete;
         };
-        if visit.exhausted {
-            return StaleCursorRecoveryAction::Complete;
-        }
-        if visit.stale_requery_active && visit.stale_requery_pages_used < MAX_STALE_REQUERY_PAGES {
-            if visit.stale_requery_pages_used == 0 {
-                return StaleCursorRecoveryAction::FetchInitialPage;
+        match &visit.pagination {
+            VisitPaginationState::Idle
+            | VisitPaginationState::Exhausted
+            | VisitPaginationState::Failed(_) => StaleCursorRecoveryAction::Complete,
+            VisitPaginationState::StaleRequery {
+                pages_used,
+                next_cursor,
+            } if *pages_used < MAX_STALE_REQUERY_PAGES => {
+                if *pages_used == 0 {
+                    StaleCursorRecoveryAction::FetchInitialPage
+                } else if let Some(cursor) = next_cursor {
+                    StaleCursorRecoveryAction::FetchFollowUpPage {
+                        cursor: cursor.clone(),
+                    }
+                } else {
+                    StaleCursorRecoveryAction::Complete
+                }
             }
-            if let Some(cursor) = &visit.next_cursor {
-                return StaleCursorRecoveryAction::FetchFollowUpPage {
-                    cursor: cursor.clone(),
-                };
+            VisitPaginationState::StaleRequery {
+                next_cursor: Some(cursor),
+                ..
             }
-            return StaleCursorRecoveryAction::Complete;
-        }
-        if visit.load_more_prompt_visible || visit.next_cursor.is_some() {
-            StaleCursorRecoveryAction::ShowLoadMorePrompt {
-                next_cursor: visit.next_cursor.clone(),
+            | VisitPaginationState::PromptLoadMore {
+                next_cursor: cursor,
+                ..
             }
-        } else {
-            StaleCursorRecoveryAction::Complete
+            | VisitPaginationState::Paging {
+                next_cursor: cursor,
+            } => StaleCursorRecoveryAction::ShowLoadMorePrompt {
+                next_cursor: Some(cursor.clone()),
+            },
+            VisitPaginationState::StaleRequery {
+                next_cursor: None, ..
+            } => StaleCursorRecoveryAction::Complete,
         }
     }
 
     /// Single-flight gate for `play_entry`: rapid double-clicks targeting the same
-    /// entry while a playback submit is already in flight are suppressed so
+    /// entry while a playback submit is still active (and unexpired) are suppressed so
     /// playback is submitted AT MOST ONCE.
-    pub fn begin_play_entry(&mut self, key: CatalogEntryKey, now: Instant) -> PlayEntryGate {
+    pub fn begin_play_entry(
+        &mut self,
+        plugin_id: impl Into<String>,
+        key: CatalogEntryKey,
+        now: Instant,
+    ) -> PlayEntryGate {
+        if self.in_flight_play.active().is_some_and(|active| {
+            now.saturating_duration_since(active.submitted_at) >= PLAY_ENTRY_IN_FLIGHT_TTL
+        }) {
+            self.in_flight_play.clear_active();
+        }
         if self
             .in_flight_play
-            .as_ref()
+            .active()
             .is_some_and(|active| active.key == key)
         {
             return PlayEntryGate::SuppressedDuplicate;
         }
-        self.next_play_generation = self.next_play_generation.saturating_add(1).max(1);
-        let generation = self.next_play_generation;
-        self.in_flight_play = Some(InFlightPlayEntry {
-            key,
-            generation,
-            submitted_at: now,
-        });
+        let plugin_id = plugin_id.into();
+        let generation = self
+            .in_flight_play
+            .start_with(|generation| InFlightPlayEntry {
+                plugin_id,
+                key,
+                generation,
+                submitted_at: now,
+            });
         PlayEntryGate::Submit { generation }
     }
 
     /// Completes an in-flight `play_entry` submission (only if `generation` matches).
     pub fn finish_play_entry(&mut self, generation: u64) {
-        if self
-            .in_flight_play
-            .as_ref()
-            .is_some_and(|active| active.generation == generation)
-        {
-            self.in_flight_play = None;
-        }
+        let _ = self.in_flight_play.finish_if(generation, |_| true);
     }
 
-    /// Cancels any in-flight `play_entry` guard (e.g. on media change or user cancel).
+    /// Cancels any in-flight `play_entry` guard (e.g. on media change, load failure, or cancel).
     pub fn cancel_in_flight_play(&mut self) {
-        self.in_flight_play = None;
+        self.in_flight_play.clear_active();
     }
 
     pub fn in_flight_play(&self) -> Option<&InFlightPlayEntry> {
-        self.in_flight_play.as_ref()
+        self.in_flight_play.active()
     }
 
     /// Records a pure navigation transition onto the history stack, clearing any
     /// forward stack. Stores ONLY presentation/visit restoration state (zero side effects).
     pub fn navigate_to(&mut self, next: CatalogHistorySnapshot) {
-        if let Some(prev) = self.current_history.replace(next.clone()) {
-            if self.back_stack.len() >= MAX_CATALOG_HISTORY_ENTRIES {
-                self.back_stack.remove(0);
-            }
-            self.back_stack.push(prev);
-        }
-        self.forward_stack.clear();
-        if let Some(visit_id) = next.visit_id {
-            self.apply_snapshot_to_visit(visit_id, &next);
+        let visit_id = next.visit_id;
+        let snap_for_visit = next.clone();
+        self.history.push(next);
+        if let Some(visit_id) = visit_id {
+            self.apply_snapshot_to_visit(visit_id, &snap_for_visit);
         }
     }
 
     /// Navigates Back to the prior page/visit snapshot WITHOUT replaying `play_entry`
     /// or `translate_track` actions.
     pub fn navigate_back(&mut self) -> Option<CatalogHistorySnapshot> {
-        let prev = self.back_stack.pop()?;
-        if let Some(cur) = self.current_history.replace(prev.clone()) {
-            self.forward_stack.push(cur);
-        }
+        let prev = self.history.go_back()?;
         if let Some(visit_id) = prev.visit_id {
             self.apply_snapshot_to_visit(visit_id, &prev);
         }
@@ -673,10 +749,7 @@ impl CatalogVisitManager {
     /// Navigates Forward to the next page/visit snapshot WITHOUT replaying `play_entry`
     /// or `translate_track` actions.
     pub fn navigate_forward(&mut self) -> Option<CatalogHistorySnapshot> {
-        let next = self.forward_stack.pop()?;
-        if let Some(cur) = self.current_history.replace(next.clone()) {
-            self.back_stack.push(cur);
-        }
+        let next = self.history.go_forward()?;
         if let Some(visit_id) = next.visit_id {
             self.apply_snapshot_to_visit(visit_id, &next);
         }
@@ -684,18 +757,19 @@ impl CatalogVisitManager {
     }
 
     pub fn current_history(&self) -> Option<&CatalogHistorySnapshot> {
-        self.current_history.as_ref()
+        self.history.current()
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.back_stack.is_empty()
+        self.history.can_go_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        !self.forward_stack.is_empty()
+        self.history.can_go_forward()
     }
 
-    /// Clears all visits, history, and in-flight play guards for a plugin (e.g. when disabled/uninstalled).
+    /// Clears all visits, history, and in-flight play guards owned by `plugin_id`
+    /// without disturbing unrelated plugins' in-flight play guards.
     pub fn clear_for_plugin(&mut self, plugin_id: &str) {
         let doomed: Vec<u64> = self
             .visits
@@ -706,13 +780,9 @@ impl CatalogVisitManager {
         for id in doomed {
             self.close_visit(id);
         }
-        if self.in_flight_play.as_ref().is_some_and(|p| {
-            self.visits
-                .values()
-                .all(|v| v.provider_installation_id != p.key.provider_installation_id)
-        }) {
-            self.in_flight_play = None;
-        }
+        let _ = self
+            .in_flight_play
+            .clear_if(|active| active.plugin_id == plugin_id);
     }
 
     fn apply_snapshot_to_visit(&mut self, visit_id: u64, snap: &CatalogHistorySnapshot) {
@@ -779,10 +849,13 @@ mod tests {
             sort: Some("name_asc".into()),
         });
 
+        let movies_gen = mgr.visit(movies).unwrap().page_generation();
+        let music_gen = mgr.visit(music).unwrap().page_generation();
         assert_eq!(mgr.active_visit_id(), Some(music));
         assert_eq!(
             mgr.apply_page(
                 movies,
+                movies_gen,
                 None,
                 vec![sample_entry("m-1", "Dune.mkv")],
                 Some("cur-m2".into()),
@@ -797,6 +870,7 @@ mod tests {
         assert_eq!(
             mgr.apply_page(
                 music,
+                music_gen,
                 None,
                 vec![sample_entry("a-1", "KindOfBlue.flac")],
                 None,
@@ -819,7 +893,7 @@ mod tests {
         assert_eq!(mv.tab_label, "电影");
         assert_eq!(mv.folder_id.as_deref(), Some("/Movies"));
         assert_eq!(mv.query.as_deref(), Some("sci-fi"));
-        assert_eq!(mv.next_cursor.as_deref(), Some("cur-m2"));
+        assert_eq!(mv.next_cursor(), Some("cur-m2"));
         assert_eq!(mv.selected_entry_id, Some(movie_key));
         assert_eq!(mv.focus_entry_id, None);
         assert_eq!(mv.entries.len(), 1);
@@ -827,8 +901,8 @@ mod tests {
         assert_eq!(mu.tab_label, "音乐");
         assert_eq!(mu.folder_id.as_deref(), Some("/Music"));
         assert_eq!(mu.query.as_deref(), Some("jazz"));
-        assert_eq!(mu.next_cursor, None);
-        assert!(mu.exhausted);
+        assert_eq!(mu.next_cursor(), None);
+        assert!(mu.is_exhausted());
         assert_eq!(mu.selected_entry_id, None);
         assert_eq!(mu.focus_entry_id, Some(music_key));
         assert_eq!(mu.entries.len(), 1);
@@ -847,8 +921,9 @@ mod tests {
         let entries: Vec<SourceEntry> = (0..10_000)
             .map(|i| sample_entry(&format!("item-{i:05}"), &format!("Movie {i:05}")))
             .collect();
+        let page_gen = mgr.visit(visit_id).unwrap().page_generation();
         assert_eq!(
-            mgr.apply_page(visit_id, None, entries, None),
+            mgr.apply_page(visit_id, page_gen, None, entries, None),
             PageApplyOutcome::Applied {
                 added_entries: 10_000,
                 total_entries: 10_000,
@@ -901,14 +976,18 @@ mod tests {
             ..Default::default()
         });
 
+        let gen_a = mgr.visit(tab_a).unwrap().page_generation();
+        let gen_b = mgr.visit(tab_b).unwrap().page_generation();
         let _ = mgr.apply_page(
             tab_a,
+            gen_a,
             None,
             vec![sample_entry("ep-01", "Source A Ep 1")],
             None,
         );
         let _ = mgr.apply_page(
             tab_b,
+            gen_b,
             None,
             vec![sample_entry("ep-01", "Source B Ep 1")],
             None,
@@ -951,14 +1030,22 @@ mod tests {
         });
 
         // Initial page -> cursor "p2"
+        let gen1 = mgr.visit(vid).unwrap().page_generation();
         assert!(matches!(
-            mgr.apply_page(vid, None, vec![sample_entry("e1", "E1")], Some("p2".into())),
+            mgr.apply_page(
+                vid,
+                gen1,
+                None,
+                vec![sample_entry("e1", "E1")],
+                Some("p2".into())
+            ),
             PageApplyOutcome::Applied { .. }
         ));
         // Non-advancing cursor: requested "p2", plugin returned "p2" again -> stops with Retry error!
         assert_eq!(
             mgr.apply_page(
                 vid,
+                gen1,
                 Some("p2"),
                 vec![sample_entry("e2", "E2")],
                 Some("p2".into()),
@@ -967,17 +1054,32 @@ mod tests {
                 cursor: "p2".into(),
             })
         );
-        assert!(mgr.visit(vid).unwrap().error.is_some());
-        assert_eq!(mgr.visit(vid).unwrap().next_cursor, None);
+        assert!(mgr.visit(vid).unwrap().error().is_some());
+        assert_eq!(mgr.visit(vid).unwrap().next_cursor(), None);
 
-        // Retry resets error and cursor history cleanly.
+        // Retry resets error and cursor history cleanly and bumps page_generation.
         assert!(mgr.retry_visit(vid));
-        assert!(mgr.visit(vid).unwrap().error.is_none());
+        let gen2 = mgr.visit(vid).unwrap().page_generation();
+        assert_ne!(gen2, gen1);
+        assert!(mgr.visit(vid).unwrap().error().is_none());
+
+        // Late response from pre-retry generation is rejected as StaleGeneration.
+        assert_eq!(
+            mgr.apply_page(vid, gen1, None, vec![sample_entry("stale", "Stale")], None),
+            PageApplyOutcome::StaleGeneration
+        );
 
         // Page 1 -> "p2", Page 2 ("p2") -> "p3", Page 3 ("p3") -> "p2" (duplicate cycle!).
-        let _ = mgr.apply_page(vid, None, vec![sample_entry("e1", "E1")], Some("p2".into()));
         let _ = mgr.apply_page(
             vid,
+            gen2,
+            None,
+            vec![sample_entry("e1", "E1")],
+            Some("p2".into()),
+        );
+        let _ = mgr.apply_page(
+            vid,
+            gen2,
             Some("p2"),
             vec![sample_entry("e2", "E2")],
             Some("p3".into()),
@@ -985,6 +1087,7 @@ mod tests {
         assert_eq!(
             mgr.apply_page(
                 vid,
+                gen2,
                 Some("p3"),
                 vec![sample_entry("e3", "E3")],
                 Some("p2".into()),
@@ -1005,8 +1108,10 @@ mod tests {
             source_id: "nas".into(),
             ..Default::default()
         });
+        let gen1 = mgr.visit(vid).unwrap().page_generation();
         let _ = mgr.apply_page(
             vid,
+            gen1,
             None,
             vec![sample_entry("e1", "E1")],
             Some("evicted-cursor".into()),
@@ -1017,10 +1122,24 @@ mod tests {
             mgr.on_stale_cursor_evicted(vid),
             StaleCursorRecoveryAction::FetchInitialPage
         );
+        let gen2 = mgr.visit(vid).unwrap().page_generation();
+        assert_ne!(gen2, gen1);
+        // Late response from evicted generation cannot mutate recovery state.
+        assert_eq!(
+            mgr.apply_page(
+                vid,
+                gen1,
+                Some("evicted-cursor"),
+                vec![sample_entry("late", "Late")],
+                Some("late-next".into()),
+            ),
+            PageApplyOutcome::StaleGeneration
+        );
         // Recovery Page 1 (initial):
         assert_eq!(
             mgr.apply_page(
                 vid,
+                gen2,
                 None,
                 vec![sample_entry("e1", "E1"), sample_entry("e2", "E2")],
                 Some("fresh-p2".into()),
@@ -1042,6 +1161,7 @@ mod tests {
         assert_eq!(
             mgr.apply_page(
                 vid,
+                gen2,
                 Some("fresh-p2"),
                 vec![sample_entry("e3", "E3"), sample_entry("e4", "E4")],
                 Some("fresh-p3".into()),
@@ -1054,7 +1174,7 @@ mod tests {
             }
         );
         let visit = mgr.visit(vid).unwrap();
-        assert_eq!(visit.stale_requery_pages_used, MAX_STALE_REQUERY_PAGES);
+        assert_eq!(visit.stale_requery_pages_used(), MAX_STALE_REQUERY_PAGES);
         assert!(visit.should_show_load_more_prompt());
         assert!(!visit.is_stale_requery_in_progress());
         assert_eq!(
@@ -1066,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn source_failure_hides_stale_load_more_prompt_and_keeps_retry_error() {
+    fn source_failure_hides_stale_load_more_prompt_clears_cursor_and_stops_requery() {
         let mut mgr = CatalogVisitManager::new();
         let vid = mgr.open_visit(NewCatalogVisit {
             tab_label: "NAS".into(),
@@ -1075,21 +1195,26 @@ mod tests {
             source_id: "nas".into(),
             ..Default::default()
         });
+        let gen1 = mgr.visit(vid).unwrap().page_generation();
         let _ = mgr.apply_page(
             vid,
+            gen1,
             None,
             vec![sample_entry("e1", "E1")],
             Some("next".into()),
         );
         mgr.on_stale_cursor_evicted(vid);
+        let gen2 = mgr.visit(vid).unwrap().page_generation();
         let _ = mgr.apply_page(
             vid,
+            gen2,
             None,
             vec![sample_entry("e1", "E1")],
             Some("fresh".into()),
         );
         let _ = mgr.apply_page(
             vid,
+            gen2,
             Some("fresh"),
             vec![sample_entry("e2", "E2")],
             Some("fresh-2".into()),
@@ -1099,14 +1224,20 @@ mod tests {
         assert!(mgr.record_visit_error(vid, "network unavailable"));
         let visit = mgr.visit(vid).unwrap();
         assert!(matches!(
-            visit.error,
-            Some(CatalogPaginationError::SourceFailed(ref message)) if message == "network unavailable"
+            visit.error(),
+            Some(CatalogPaginationError::SourceFailed(message)) if message == "network unavailable"
         ));
+        assert_eq!(visit.next_cursor(), None);
         assert!(!visit.should_show_load_more_prompt());
+        assert_eq!(
+            mgr.next_stale_requery_action(vid),
+            StaleCursorRecoveryAction::Complete
+        );
     }
 
     #[test]
-    fn rapid_double_click_play_entry_is_single_flight_and_history_never_replays_actions() {
+    fn rapid_double_click_play_entry_is_single_flight_ttl_bounded_plugin_isolated_and_history_safe()
+    {
         let mut mgr = CatalogVisitManager::new();
         let now = Instant::now();
         let vid = mgr.open_visit(NewCatalogVisit {
@@ -1119,33 +1250,55 @@ mod tests {
         let key = CatalogEntryKey::new("inst-1", "movies", "ep-1");
 
         // Rapid double-click submits playback AT MOST ONCE.
-        let first = mgr.begin_play_entry(key.clone(), now);
+        let first = mgr.begin_play_entry("vendor.src", key.clone(), now);
         let play_gen = match first {
             PlayEntryGate::Submit { generation } => generation,
             PlayEntryGate::SuppressedDuplicate => panic!("first click must submit"),
         };
         assert_eq!(
-            mgr.begin_play_entry(key.clone(), now),
+            mgr.begin_play_entry("vendor.src", key.clone(), now),
             PlayEntryGate::SuppressedDuplicate
         );
-        mgr.finish_play_entry(play_gen);
+        // Closing plugin A's visit and clearing unrelated plugin B must NOT clear plugin A's in-flight play!
+        assert!(mgr.close_visit(vid));
+        mgr.clear_for_plugin("unrelated.plugin");
+        assert!(mgr.in_flight_play().is_some());
+        // Clearing plugin A DOES clear plugin A's in-flight play.
+        mgr.clear_for_plugin("vendor.src");
+        assert!(mgr.in_flight_play().is_none());
+
+        // Re-submit and verify TTL expiration clears an abandoned guard.
+        let second = mgr.begin_play_entry("vendor.src", key.clone(), now);
+        let play_gen2 = match second {
+            PlayEntryGate::Submit { generation } => generation,
+            PlayEntryGate::SuppressedDuplicate => panic!("must submit after clear"),
+        };
+        assert_ne!(play_gen2, play_gen);
         assert!(matches!(
-            mgr.begin_play_entry(key.clone(), now),
+            mgr.begin_play_entry("vendor.src", key.clone(), now + PLAY_ENTRY_IN_FLIGHT_TTL),
             PlayEntryGate::Submit { .. }
         ));
+        mgr.finish_play_entry(play_gen2);
         mgr.cancel_in_flight_play();
 
         // Back / Forward history restores visit/page snapshots ONLY, with zero in-flight play triggered.
+        let vid2 = mgr.open_visit(NewCatalogVisit {
+            tab_label: "Movies".into(),
+            provider_installation_id: "inst-1".into(),
+            plugin_id: "vendor.src".into(),
+            source_id: "movies".into(),
+            ..Default::default()
+        });
         let catalog_snap = CatalogHistorySnapshot {
             page_id: "catalog".into(),
-            visit_id: Some(vid),
+            visit_id: Some(vid2),
             selected_entry_id: Some(key.clone()),
             scroll_anchor_entry_id: Some(key.clone()),
             focus_entry_id: Some(key.clone()),
         };
         let detail_snap = CatalogHistorySnapshot {
             page_id: "detail".into(),
-            visit_id: Some(vid),
+            visit_id: Some(vid2),
             selected_entry_id: Some(key.clone()),
             scroll_anchor_entry_id: None,
             focus_entry_id: Some(key),

@@ -17,7 +17,7 @@ fn album(dir: &TempAppDir) -> App {
     std::fs::write(&a, b"unchanged").unwrap();
     app.playback.session_mut().kind = Some(Kind::Photo);
     app.playback.session_mut().local_path = Some(a.clone());
-    app.playback.session_mut().state.loaded = true;
+    app.playback.session_mut().loaded = true;
     app.catalog.set_local_directory(
         LocalDirectory {
             folder: Some(dir.path.clone()),
@@ -34,15 +34,20 @@ fn album(dir: &TempAppDir) -> App {
     app
 }
 
-fn run(job: PendingHostAnnotation) -> Result<AnnotationSnapshot, ErrorCode> {
-    let (target, uri, edit, cancel, job) = job;
-    job.run(&target, &uri, edit.as_ref(), &cancel).0
+fn run(job: PendingHostAnnotation) -> (u64, Result<AnnotationSnapshot, ErrorCode>) {
+    let job_id = job.job_id;
+    let res = job
+        .host_job
+        .run(&job.target, &job.uri, job.edit.as_ref(), &job.cancel)
+        .0;
+    (job_id, res)
 }
 
 fn save(app: &mut App, edit: AnnotationEdit) -> HostAnnotationCompletion {
     let job = app.begin_host_annotation(Some(edit)).unwrap().unwrap();
-    let snapshot = run(job).unwrap();
-    app.finish_host_annotation(true, Ok(snapshot))
+    let (job_id, result) = run(job);
+    let snapshot = result.unwrap();
+    app.finish_host_annotation(job_id, true, Ok(snapshot))
 }
 
 fn rate(app: &mut App, rating: u8) -> HostAnnotationCompletion {
@@ -59,8 +64,9 @@ fn reject(app: &mut App, rejected: bool) -> HostAnnotationCompletion {
 
 fn replay(app: &mut App, action: crate::PhotoHistoryAction) {
     let job = app.begin_photo_history(action).unwrap().unwrap();
-    let snapshot = run(job).unwrap();
-    let done = app.finish_host_annotation(true, Ok(snapshot));
+    let (job_id, result) = run(job);
+    let snapshot = result.unwrap();
+    let done = app.finish_host_annotation(job_id, true, Ok(snapshot));
     assert!(done.shared.is_some());
     assert!(done.advance.is_none());
 }
@@ -138,8 +144,13 @@ fn photo_history_keeps_the_original_uri_and_only_committed_changes() {
         .unwrap()
         .unwrap();
     assert!(app.begin_photo_history(Redo).unwrap().is_none());
-    job.3.cancel();
-    assert!(app.finish_host_annotation(true, run(job)).advance.is_none());
+    job.cancel.cancel();
+    let (job_id, result) = run(job);
+    assert!(
+        app.finish_host_annotation(job_id, true, result)
+            .advance
+            .is_none()
+    );
     assert!(app.can_replay_photo_edit(Redo));
     replay(&mut app, Redo);
     let mark = app.catalog.store().annotations(&a).unwrap();
@@ -168,9 +179,10 @@ fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
         .unwrap();
     app.begin_local_open(Some(dir.join("b.jpg")));
     app.cancel_in_flight_media_loads();
-    let snapshot = run(job).unwrap();
+    let (job_id, result) = run(job);
+    let snapshot = result.unwrap();
     assert!(
-        app.finish_host_annotation(true, Ok(snapshot))
+        app.finish_host_annotation(job_id, true, Ok(snapshot))
             .advance
             .is_none()
     );
@@ -179,9 +191,9 @@ fn photo_auto_advance_requires_success_and_the_same_selection_generation() {
         .unwrap()
         .unwrap();
     std::fs::write(dir.join("store/annotations.json"), b"bad input").unwrap();
-    let error = run(job);
+    let (job_id, error) = run(job);
     assert!(error.is_err());
-    let failed = app.finish_host_annotation(true, error);
+    let failed = app.finish_host_annotation(job_id, true, error);
     assert!(failed.advance.is_none() && failed.shared.is_none());
     assert_eq!(
         std::fs::read(dir.join("store/annotations.json")).unwrap(),
@@ -203,9 +215,9 @@ fn annotation_io_failure_blocks_until_disk_refresh_repairs_the_file() {
         .unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    let error = run(job);
+    let (job_id, error) = run(job);
     assert!(matches!(&error, Err(ErrorCode::IoError)));
-    app.finish_host_annotation(true, error);
+    app.finish_host_annotation(job_id, true, error);
     assert!(!app.catalog.store().annotations_available());
     assert!(
         app.begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
@@ -224,9 +236,9 @@ fn annotation_io_failure_blocks_until_disk_refresh_repairs_the_file() {
         .unwrap()
         .unwrap();
     std::fs::write(&path, b"broken").unwrap();
-    let error = run(job);
+    let (job_id, error) = run(job);
     assert!(matches!(&error, Err(ErrorCode::IoError)));
-    app.finish_host_annotation(true, error);
+    app.finish_host_annotation(job_id, true, error);
     assert!(!app.catalog.store().annotations_available());
 
     std::fs::write(&path, valid).unwrap();
@@ -270,7 +282,8 @@ fn photo_auto_advance_cannot_retarget_a_slow_save_to_a_new_selection() {
             }
             _ => unreachable!(),
         }
-        let done = app.finish_host_annotation(true, run(job));
+        let (job_id, result) = run(job);
+        let done = app.finish_host_annotation(job_id, true, result);
         assert!(done.advance.is_none(), "{changed}");
         assert!(done.shared.is_some() && app.can_replay_photo_edit(Undo));
         let a = MediaUri::Local(dir.join("a.jpg"));
@@ -288,12 +301,13 @@ fn photo_history_does_not_reappear_after_an_in_flight_privacy_transition() {
         .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
         .unwrap()
         .unwrap();
-    let already_published = run(job).unwrap();
+    let (job_id, result) = run(job);
+    let already_published = result.unwrap();
     app.set_privacy_mode(true);
     assert!(!app.accept_shared_photo_annotations(peer));
     assert!(app.begin_photo_history(Undo).unwrap().is_none());
     app.set_privacy_mode(false);
-    let done = app.finish_host_annotation(true, Ok(already_published));
+    let done = app.finish_host_annotation(job_id, true, Ok(already_published));
     assert!(done.shared.is_none() && done.advance.is_none());
     assert!(!app.photo_auto_advance());
     assert!(!app.can_replay_photo_edit(Undo));
@@ -325,7 +339,12 @@ fn photo_history_keeps_both_sides_of_a_conflicting_rating_and_rejects_busy_edits
         .is_err()
     );
     assert!(app.begin_photo_history(Undo).unwrap().is_none());
-    assert!(app.finish_host_annotation(true, run(job)).shared.is_some());
+    let (job_id, result) = run(job);
+    assert!(
+        app.finish_host_annotation(job_id, true, result)
+            .shared
+            .is_some()
+    );
     let mark = app.catalog.store().annotations(&a).unwrap();
     assert_eq!((mark.rating, mark.color), (4, Some(ColorLabel::Red)));
     label(&mut app, Some(ColorLabel::Blue));
@@ -334,9 +353,9 @@ fn photo_history_keeps_both_sides_of_a_conflicting_rating_and_rejects_busy_edits
     let mut peer = album(&dir);
     let newer = rate(&mut peer, 2).shared.unwrap();
     let job = app.begin_photo_history(Undo).unwrap().unwrap();
-    let conflict = run(job);
+    let (job_id, conflict) = run(job);
     assert!(matches!(conflict, Err(ErrorCode::StaleHandle)));
-    assert!(app.finish_host_annotation(true, conflict).refresh);
+    assert!(app.finish_host_annotation(job_id, true, conflict).refresh);
     assert!(app.accept_shared_photo_annotations(newer));
     assert!(app.can_replay_photo_edit(Undo) && app.can_replay_photo_edit(Redo));
     replay(&mut app, Undo);
@@ -365,9 +384,9 @@ fn two_windows_share_marks_but_conflicts_never_overwrite_or_copy_history() {
     let a = MediaUri::Local(dir.join("a.jpg"));
     let pending = app.begin_photo_history(Undo).unwrap().unwrap();
     let newer = rate(&mut peer, 5).shared.unwrap();
-    let result = run(pending);
+    let (job_id, result) = run(pending);
     assert!(matches!(result, Err(ErrorCode::StaleHandle)));
-    let done = app.finish_host_annotation(true, result);
+    let done = app.finish_host_annotation(job_id, true, result);
     assert!(done.refresh && done.shared.is_none());
     assert!(!app.can_replay_photo_edit(Undo));
     assert!(app.accept_shared_photo_annotations(newer));
@@ -418,9 +437,9 @@ fn photo_redo_rejects_a_color_round_trip_seen_through_a_read_or_disk_refresh() {
         let mut peer = album(&dir);
         label(&mut peer, Some(ColorLabel::Blue));
         if host_read {
-            let snapshot = run(app.begin_host_annotation(None).unwrap().unwrap());
+            let (job_id, snapshot) = run(app.begin_host_annotation(None).unwrap().unwrap());
             assert!(
-                app.finish_host_annotation(false, snapshot)
+                app.finish_host_annotation(job_id, false, snapshot)
                     .outcome
                     .domain
                     .annotations_changed
@@ -451,10 +470,10 @@ fn photo_history_cancels_a_queued_undo_even_if_the_peer_temporarily_set_its_targ
         for rating in [intermediate, 3] {
             assert!(app.accept_shared_photo_annotations(rate(&mut peer, rating).shared.unwrap()));
         }
-        assert!(job.3.is_cancelled());
-        let result = run(job);
+        assert!(job.cancel.is_cancelled());
+        let (job_id, result) = run(job);
         assert!(matches!(result, Err(ErrorCode::Cancelled)));
-        let done = app.finish_host_annotation(true, result);
+        let done = app.finish_host_annotation(job_id, true, result);
         assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
         assert!(!app.can_replay_photo_edit(Undo));
         let a = MediaUri::Local(dir.join("a.jpg"));
@@ -473,11 +492,12 @@ fn photo_history_does_not_republish_a_late_save_after_a_peer_restores_the_old_ra
         .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
         .unwrap()
         .unwrap();
-    let result = run(job).unwrap();
+    let (job_id, res) = run(job);
+    let result = res.unwrap();
     let mut peer = album(&dir);
     // Same value as the cached 3, but newer than the queued receipt for 4.
     assert!(!app.accept_shared_photo_annotations(rate(&mut peer, 3).shared.unwrap()));
-    let done = app.finish_host_annotation(true, Ok(result));
+    let done = app.finish_host_annotation(job_id, true, Ok(result));
     assert!(done.refresh && done.shared.is_none() && done.advance.is_none());
     assert!(!app.can_replay_photo_edit(Undo));
     let a = MediaUri::Local(dir.join("a.jpg"));
@@ -495,7 +515,8 @@ fn photo_history_accepts_its_own_publication_before_the_receipt_across_repeated_
         .begin_host_annotation(Some(AnnotationEdit::Rating { rating: 4 }))
         .unwrap()
         .unwrap();
-    let result = run(save).unwrap();
+    let (job_id, res) = run(save);
+    let result = res.unwrap();
     let mut peer = album(&dir);
     assert!(
         app.accept_shared_photo_annotations(
@@ -503,7 +524,7 @@ fn photo_history_accepts_its_own_publication_before_the_receipt_across_repeated_
         )
     );
     assert!(
-        app.finish_host_annotation(true, Ok(result))
+        app.finish_host_annotation(job_id, true, Ok(result))
             .shared
             .is_some()
     );
@@ -517,10 +538,11 @@ fn photo_history_accepts_its_own_publication_before_the_receipt_across_repeated_
         (Redo, 4),
     ] {
         let job = app.begin_photo_history(action).unwrap().unwrap();
-        let result = run(job).unwrap();
+        let (job_id, res) = run(job);
+        let result = res.unwrap();
         app.refresh_shared_stores();
         assert!(
-            app.finish_host_annotation(true, Ok(result))
+            app.finish_host_annotation(job_id, true, Ok(result))
                 .shared
                 .is_some()
         );
@@ -620,9 +642,9 @@ fn photo_rejection_shares_a_standalone_flag_and_blocks_observed_and_unseen_confl
         .unwrap()
         .unwrap();
     let original = reject(&mut app, true).shared.unwrap();
-    let result = run(delayed);
+    let (job_id, result) = run(delayed);
     assert!(matches!(result, Err(ErrorCode::StaleHandle)));
-    assert!(peer.finish_host_annotation(true, result).refresh);
+    assert!(peer.finish_host_annotation(job_id, true, result).refresh);
     assert!(peer.accept_shared_photo_annotations(original));
     assert!(!peer.can_replay_photo_edit(Undo));
     assert!(
@@ -671,13 +693,17 @@ fn photo_rejection_requires_an_available_local_photo_and_cancels_on_privacy_chan
     assert!(app.set_photo_filter(hide));
     let pending = app.begin_host_annotation(edit()).unwrap().unwrap();
     app.set_privacy_mode(true);
-    assert!(pending.3.is_cancelled());
+    assert!(pending.cancel.is_cancelled());
     assert!(!app.catalog.photo_filter().active());
     assert!(!app.set_photo_filter(hide));
     assert!(app.begin_host_annotation(edit()).is_err());
-    let result = run(pending);
+    let (job_id, result) = run(pending);
     assert!(matches!(result, Err(ErrorCode::Cancelled)));
-    assert!(app.finish_host_annotation(true, result).shared.is_none());
+    assert!(
+        app.finish_host_annotation(job_id, true, result)
+            .shared
+            .is_none()
+    );
     app.set_privacy_mode(false);
     assert!(!app.can_replay_photo_edit(Undo));
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -879,12 +905,13 @@ fn photo_filter_ignores_reads_older_than_a_shared_store_refresh() {
     let mut app = album(&dir);
     let mut peer = album(&dir);
     filter(&mut app, Rating::Unrated, Color::Any);
-    let stale = run(app.begin_host_annotation(None).unwrap().unwrap()).unwrap();
+    let (job_id, res) = run(app.begin_host_annotation(None).unwrap().unwrap());
+    let stale = res.unwrap();
     let newer = rate(&mut peer, 4).shared.unwrap();
     assert!(app.accept_shared_photo_annotations(newer));
     assert_eq!(app.matching_photo_count(), 2);
     app.refresh_shared_stores();
-    let completed = app.finish_host_annotation(false, Ok(stale));
+    let completed = app.finish_host_annotation(job_id, false, Ok(stale));
     assert!(!completed.outcome.domain.annotations_changed);
     assert_eq!(app.matching_photo_count(), 2);
     let a = MediaUri::Local(dir.join("a.jpg"));

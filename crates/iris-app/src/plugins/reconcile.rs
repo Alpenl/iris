@@ -299,27 +299,12 @@ impl PluginController {
             .iter()
             .find(|(pid, _, sid, _, _, _)| pid == &ps.plugin_id && sid == &ps.source_id)
         {
-            let mut updated = false;
-            if ps.plugin_name != *fresh_pname {
-                ps.plugin_name = fresh_pname.clone();
-                updated = true;
-            }
-            if ps.source_name != *fresh_name {
-                if ps.folder_id.is_none() || ps.folder_id.as_deref() == Some("/") {
-                    ps.title = fresh_name.clone();
-                }
-                ps.source_name = fresh_name.clone();
-                updated = true;
-            }
-            if ps.supports_search != *fresh_search {
-                ps.supports_search = *fresh_search;
-                updated = true;
-            }
-            if ps.auth_command_id != *fresh_auth {
-                ps.auth_command_id = fresh_auth.clone();
-                updated = true;
-            }
-            if updated {
+            if ps.sync_metadata(
+                fresh_pname,
+                fresh_name,
+                *fresh_search,
+                fresh_auth.as_deref(),
+            ) {
                 out.domain.catalog_changed = true;
             }
         } else if self.has_pending_browse_intent_for(&ps.plugin_id, &ps.source_id)
@@ -339,39 +324,34 @@ impl PluginController {
     }
 
     /// Advances the media generation, releasing any active `ScopedStream` and resetting
-    /// timed overlays while preserving context-scoped `Origin` consent prompts.
+    /// per-media stream/overlay state symmetrically while preserving context-scoped `Origin`
+    /// consent prompts. On `WindowSession::advance_media` failure while media remains loaded,
+    /// preserves `subtitle_track_revisions` so subtitle translation does not hit `StaleHandle`.
     pub fn advance_media<P: SessionPort>(&mut self, player: &mut P) -> (bool, PluginBatchOutcome) {
         self.annotations.media_changed();
         self.clear_last_state_snapshot();
-        self.subtitle_track_revisions.clear();
         let mut out = PluginBatchOutcome::default();
-        let had_scoped = player.has_scoped_stream();
-        if had_scoped {
+        if player.has_scoped_stream() {
             player.release_scoped();
+            self.stream.scoped_released = true;
+            out.domain.playback_changed = true;
         }
+        self.stream.stream_plugin = None;
+        if self.stream.active_stream_meta.take().is_some() {
+            out.domain.stream_meta_cleared = true;
+        }
+        self.stream.clear_playlist();
+        self.stream.clear_resolved_timeline();
+        out.merge(self.reset_timed_overlays());
         match self.window.advance_media() {
             Ok(()) => {
                 self.drop_stale_pending_intents_on_media_change();
-                if had_scoped {
-                    self.stream.scoped_released = true;
-                    out.domain.playback_changed = true;
-                }
-                self.stream.stream_plugin = None;
-                if self.stream.active_stream_meta.take().is_some() {
-                    out.domain.stream_meta_cleared = true;
-                }
-                self.stream.clear_playlist();
-                self.stream.clear_resolved_timeline();
-                out.merge(self.reset_timed_overlays());
+                self.subtitle_track_revisions.clear();
                 (true, out)
             }
             Err(error) => {
-                if had_scoped {
-                    self.stream.scoped_released = true;
-                    out.domain.playback_changed = true;
-                    if self.stream.active_stream_meta.take().is_some() {
-                        out.domain.stream_meta_cleared = true;
-                    }
+                if !player.is_loaded() {
+                    self.subtitle_track_revisions.clear();
                 }
                 log::warn!("advance_plugin_media failed: {error:?}");
                 let prefix = self
@@ -410,7 +390,7 @@ impl PluginController {
         self.window.update_overlay_clock(
             st.time_pos,
             st.speed,
-            st.paused || st.ended || !st.loaded,
+            st.paused || st.ended || !player.is_loaded(),
             st.buffering,
             st.duration,
             now,
@@ -453,7 +433,7 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         let (media_loaded, position_ms) = {
             let st = ctx.player.state();
-            (st.loaded, (st.time_pos.max(0.) * 1000.) as u64)
+            (ctx.player.is_loaded(), (st.time_pos.max(0.) * 1000.) as u64)
         };
         let (revoked, reports) = self
             .window
@@ -488,7 +468,7 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let media_loaded = ctx.player.state().loaded;
+        let media_loaded = ctx.player.is_loaded();
         let mut out = PluginBatchOutcome::default();
         for report in self.window.update_overlay_window(media_loaded, now) {
             out.merge(self.apply_poll_report_ref(&mut ctx, report, now));
@@ -509,7 +489,7 @@ impl PluginController {
         ctx: &mut PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let media_loaded = ctx.player.state().loaded;
+        let media_loaded = ctx.player.is_loaded();
         let (reports, mut out) =
             step_overlay_frame_inner(&mut self.window, media_loaded, &mut self.overlay_frame, now);
         for report in reports {

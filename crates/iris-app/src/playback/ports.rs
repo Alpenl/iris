@@ -45,6 +45,7 @@ pub trait SessionPort {
     type Update;
 
     fn state(&self) -> &PlaybackState;
+    fn is_loaded(&self) -> bool;
     fn current(&self) -> Option<&Path>;
     fn current_media_uri(&self) -> Option<MediaUri>;
     fn current_title(&self) -> Option<&str>;
@@ -181,6 +182,10 @@ impl SessionPort for Session {
 
     fn state(&self) -> &PlaybackState {
         Session::state(self)
+    }
+
+    fn is_loaded(&self) -> bool {
+        Session::is_loaded(self)
     }
 
     fn kind(&self) -> Option<Kind> {

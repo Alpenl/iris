@@ -9,7 +9,7 @@ use iris_api::v2::ErrorCode;
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 use iris_core::store::{
-    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushOutcome, QueueStoreError, Store,
+    AnnotationEdit, AnnotationSnapshot, ProgressFlush, ProgressFlushReceipt, QueueStoreError, Store,
 };
 
 use super::CatalogController;
@@ -17,6 +17,7 @@ use crate::plugins::{
     PendingHostAnnotation, PlayerProgress, PluginBatchOutcome, PluginController, SessionPort,
     should_record_progress,
 };
+use crate::state_util::CoalescingJobSlot;
 
 /// Interval between periodic background progress flushes during active playback.
 pub const SAVE_EVERY: Duration = Duration::from_secs(5);
@@ -26,19 +27,17 @@ pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Executed off the UI thread via [`Self::run`], producing a [`StoreFlushReceipt`]
 /// handed back to [`CatalogController::complete_store_flush`].
 pub struct StoreFlushIntent {
-    id: u64,
     flush: ProgressFlush,
 }
 
 impl StoreFlushIntent {
     pub const fn id(&self) -> u64 {
-        self.id
+        self.flush.id()
     }
 
     pub fn run(self) -> StoreFlushReceipt {
         StoreFlushReceipt {
-            id: self.id,
-            outcome: self.flush.run(),
+            receipt: self.flush.run(),
         }
     }
 }
@@ -46,53 +45,51 @@ impl StoreFlushIntent {
 /// Completion receipt returned by [`StoreFlushIntent::run`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoreFlushReceipt {
-    id: u64,
-    outcome: ProgressFlushOutcome,
+    receipt: ProgressFlushReceipt,
 }
 
 impl StoreFlushReceipt {
     pub const fn id(&self) -> u64 {
-        self.id
+        self.receipt.flush_id
     }
 
     pub const fn succeeded(&self) -> bool {
-        matches!(self.outcome, ProgressFlushOutcome::Committed { .. })
+        self.receipt.is_committed()
     }
 }
 
 #[derive(Default, Debug)]
 pub(super) struct StoreFlushState {
     queue_error: Option<QueueStoreError>,
-    next_id: u64,
-    in_flight_id: Option<u64>,
-    mutated_during_flush: bool,
+    slot: CoalescingJobSlot<u64>,
 }
 
 impl CatalogController {
     pub fn is_store_flush_in_flight(&self) -> bool {
-        self.flush_state.in_flight_id.is_some()
+        self.jobs.flush.slot.is_active()
     }
 
     pub fn mutated_during_store_flush(&self) -> bool {
-        self.flush_state.mutated_during_flush
+        self.jobs.flush.slot.is_rerun_pending()
     }
 
-    /// Reconciles `flush_state` after a synchronous `Store` operation (`save()`, plugin command,
-    /// or annotation commit).
+    /// Reconciles `flush` after a synchronous `Store` operation (`save()`, plugin command,
+    /// or annotation commit). Clears the in-flight slot ONLY when `Store` is neither dirty
+    /// nor write-blocked (meaning the synchronous sync actually cleared `active_flush` and
+    /// persisted all edits); otherwise marks a coalesced rerun and lets the in-flight receipt
+    /// complete `Store::finish_progress_flush`.
     pub(crate) fn reconcile_plugin_store_edits(&mut self) {
-        if self.flush_state.in_flight_id.is_some() {
-            if !self.store.is_dirty() {
-                // Synchronous `Store::save()` already aborted `in_flight_abort` and wrote all edits.
-                self.flush_state.in_flight_id = None;
-                self.flush_state.mutated_during_flush = false;
+        if self.jobs.flush.slot.is_active() {
+            if !self.store.is_dirty() && !self.store.is_records_write_blocked() {
+                self.jobs.flush.slot.clear();
             } else {
-                self.flush_state.mutated_during_flush = true;
+                self.jobs.flush.slot.mark_rerun();
             }
         }
     }
 
     /// Records `progress` into in-memory `Store` edits when
-    /// `resume_playback && !scoped_released && !privacy_mode`.
+    /// `resume_playback && !scoped_released && !privacy_mode && !current_media_private`.
     pub fn record_progress(
         &mut self,
         progress: Option<PlayerProgress>,
@@ -100,7 +97,10 @@ impl CatalogController {
         scoped_released: bool,
         privacy_mode: bool,
     ) -> bool {
-        if privacy_mode || !should_record_progress(resume_playback, scoped_released) {
+        if privacy_mode
+            || self.current_media_private
+            || !should_record_progress(resume_playback, scoped_released)
+        {
             return false;
         }
         let Some(progress) = progress else {
@@ -118,8 +118,8 @@ impl CatalogController {
                 self.store.remember(&parsed, pos, dur, eof)
             }
         };
-        if changed && self.flush_state.in_flight_id.is_some() && self.store.is_dirty() {
-            self.flush_state.mutated_during_flush = true;
+        if changed && self.jobs.flush.slot.is_active() && self.store.is_dirty() {
+            self.jobs.flush.slot.mark_rerun();
         }
         changed
     }
@@ -158,37 +158,32 @@ impl CatalogController {
         if !self.store.is_dirty() {
             return None;
         }
-        if self.flush_state.in_flight_id.is_some() {
-            self.flush_state.mutated_during_flush = true;
+        if self.jobs.flush.slot.is_active() {
+            self.jobs.flush.slot.mark_rerun();
             return None;
         }
         let Some(flush) = self.store.prepare_progress_flush() else {
             self.store.save();
             return None;
         };
-        self.flush_state.next_id = self.flush_state.next_id.wrapping_add(1);
-        let id = self.flush_state.next_id;
-        self.flush_state.in_flight_id = Some(id);
-        self.flush_state.mutated_during_flush = false;
-        Some(StoreFlushIntent { id, flush })
+        self.jobs.flush.slot.start(flush.id());
+        Some(StoreFlushIntent { flush })
     }
 
     /// Applies a [`StoreFlushReceipt`] from a completed background [`StoreFlushIntent`]:
     ///
+    /// - Always forwards `receipt` to `Store::finish_progress_flush` (which strictly fences on
+    ///   `flush_id`) so `Store::active_flush` can never deadlock even if local state diverged.
     /// - Stale receipts (superseded by synchronous `save()` or `flush_on_shutdown()`) are ignored.
     /// - Failed writes are retried on later ticks. Corrupt records block writes until refresh.
     /// - Successful writes that observed concurrent mutations (`mutated_during_flush`) immediately
     ///   emit a follow-up [`StoreFlushIntent`] (or sync save) so new edits are persisted promptly.
     pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
-        if self.flush_state.in_flight_id != Some(receipt.id) {
-            return None;
-        }
-        self.flush_state.in_flight_id = None;
-        let had_concurrent_mutation = self.flush_state.mutated_during_flush;
-        self.flush_state.mutated_during_flush = false;
-
+        let receipt_id = receipt.id();
         let succeeded = receipt.succeeded();
-        self.store.finish_progress_flush(receipt.outcome);
+        self.store.finish_progress_flush(receipt.receipt);
+        let (_, had_concurrent_mutation) =
+            self.jobs.flush.slot.finish_if(|&id| id == receipt_id)?;
         if succeeded && had_concurrent_mutation && self.store.is_dirty() {
             self.begin_store_flush()
         } else {
@@ -243,10 +238,10 @@ impl CatalogController {
             return false;
         }
         // The history store uses the same privacy gate as queue snapshots.
-        // Restore it immediately when leaving privacy mode, even before the
-        // next media-open callback runs. Otherwise progress and recent edits
-        // remain suppressed until another item is opened.
-        self.store.suppress_playback_progress(private);
+        // Restore it immediately when leaving privacy mode unless the still-playing
+        // item itself was opened privately (`current_media_private`).
+        self.store
+            .suppress_playback_progress(private || self.current_media_private);
         if private {
             self.queue_before_privacy = Some(self.queue.clone());
         } else if let Some(queue) = self.queue_before_privacy.take() {
@@ -266,7 +261,7 @@ impl CatalogController {
         } else if self.queue_store.is_write_blocked() {
             Some(QueueStoreError::WriteBlocked)
         } else {
-            self.flush_state.queue_error
+            self.jobs.flush.queue_error
         }
     }
 
@@ -277,12 +272,12 @@ impl CatalogController {
         }
         let res = self.queue_store.sync_from_queue(&self.queue);
         if let Err(err) = &res
-            && Some(*err) != self.flush_state.queue_error
+            && Some(*err) != self.jobs.flush.queue_error
             && *err != QueueStoreError::WriteBlocked
         {
             log::warn!("saving persistent queue failed: {err}");
         }
-        self.flush_state.queue_error = res.err();
+        self.jobs.flush.queue_error = res.err();
         res
     }
 
@@ -310,10 +305,9 @@ impl CatalogController {
             scoped_released,
             privacy_mode || self.current_media_private,
         );
-        self.flush_state.in_flight_id = None;
-        self.flush_state.mutated_during_flush = false;
         if self.store.is_dirty() {
             save(&mut self.store);
+            self.reconcile_plugin_store_edits();
         }
         let _ = self.save_queue_if_allowed(privacy_mode);
         self.last_save = now;
@@ -450,10 +444,11 @@ impl CatalogController {
     pub fn finish_host_annotation(
         &mut self,
         plugins: &mut PluginController,
+        job_id: u64,
         saving: bool,
         result: Result<AnnotationSnapshot, ErrorCode>,
     ) -> (bool, PluginBatchOutcome) {
-        let out = plugins.finish_host_annotation(&mut self.store, saving, result);
+        let out = plugins.finish_host_annotation(&mut self.store, job_id, saving, result);
         self.reconcile_plugin_store_edits();
         out
     }

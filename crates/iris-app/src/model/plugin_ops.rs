@@ -109,11 +109,12 @@ impl<S: SessionPort> AppModel<S> {
             self.playback.bump_all_subtitle_track_revisions(false);
             self.sync_subtitle_track_revisions_to_plugins();
         }
-        if out.domain.workbench_region_changed
+        if (out.domain.workbench_region_changed
             || out.status_changed
-            || out.domain.uninstalled_changed
+            || out.domain.uninstalled_changed)
+            && let Some(exit) = self.reconcile_custom_workbench()
         {
-            let _ = self.reconcile_custom_workbench();
+            self.pending_workbench_exit = Some(exit);
         }
         if ((out.domain.modal_changed && self.plugins.active_modal().is_some())
             || (out.domain.consent_changed && self.plugins.has_host_consent()))
@@ -369,6 +370,7 @@ impl<S: SessionPort> AppModel<S> {
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
+                self.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -380,6 +382,7 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
+                self.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
@@ -777,7 +780,7 @@ impl<S: SessionPort> AppModel<S> {
                 .as_ref()
                 .is_some_and(|wb| wb.plugin_id == id)
             {
-                let _ = self.exit_custom_workbench(WorkbenchExitReason::PluginDisabled);
+                self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginDisabled);
             }
         }
         self.workbench.set_plugin_enabled_preference(id, enabled);
@@ -807,12 +810,13 @@ impl<S: SessionPort> AppModel<S> {
         out: &mut PluginBatchOutcome,
     ) -> WorkbenchDomainChanges {
         self.playback.release_automation_owner(id);
+        self.approved_custom_workbenches.remove(id);
         if self
             .custom_workbench
             .as_ref()
             .is_some_and(|wb| wb.plugin_id == id)
         {
-            let _ = self.exit_custom_workbench(WorkbenchExitReason::PluginUninstalled);
+            self.exit_and_stash_custom_workbench(WorkbenchExitReason::PluginUninstalled);
         }
         let mut wb = WorkbenchDomainChanges::empty();
         // If the uninstalled plugin owned the active (or pending startup) plugin preset, fall back
@@ -846,10 +850,7 @@ impl<S: SessionPort> AppModel<S> {
         let uninstall_wb = self.workbench.on_plugin_uninstalled(id);
         wb.merge(uninstall_wb);
         if wb.theme_changed {
-            let cur_theme = self.workbench.settings.theme_id.clone();
-            if self.plugins.select_theme(&cur_theme).is_err() {
-                let _ = self.plugins.select_theme("graphite");
-            }
+            let _ = self.reconcile_selected_theme(false);
             out.domain.theme_changed = true;
         }
         wb
@@ -920,7 +921,7 @@ impl<S: SessionPort> AppModel<S> {
                 ))
             } else if edit.is_some() && self.has_media_load_pending() {
                 Some(loc.pick("照片切换中，请稍后标记", "Wait for the next photo to load"))
-            } else if edit.is_some() && (player.is_failed() || !player.state().loaded) {
+            } else if edit.is_some() && (player.is_failed() || !player.is_loaded()) {
                 Some(loc.pick("请先成功打开照片再标记", "Load the photo before marking it"))
             } else {
                 None

@@ -108,13 +108,17 @@ pub const fn should_recover_after_gpu_reset(
 
 /// Pure predicate identifying active timed (`Video` / `Audio`) playback.
 /// Still photos, unloaded/opening media, paused items, and EOF-settled items return `false`.
-pub const fn is_actively_playing(kind: Option<Kind>, state: &PlaybackState) -> bool {
-    matches!(kind, Some(Kind::Video | Kind::Audio)) && state.loaded && !state.paused && !state.ended
+pub const fn is_actively_playing(kind: Option<Kind>, loaded: bool, state: &PlaybackState) -> bool {
+    matches!(kind, Some(Kind::Video | Kind::Audio)) && loaded && !state.paused && !state.ended
 }
 
 /// Pure target-state calculation for the platform display sleep preventer (`IOPMAssertion` / `SetThreadExecutionState`).
-pub const fn should_prevent_display_sleep(kind: Option<Kind>, state: &PlaybackState) -> bool {
-    matches!(kind, Some(Kind::Video)) && state.loaded && !state.paused && !state.ended
+pub const fn should_prevent_display_sleep(
+    kind: Option<Kind>,
+    loaded: bool,
+    state: &PlaybackState,
+) -> bool {
+    matches!(kind, Some(Kind::Video)) && loaded && !state.paused && !state.ended
 }
 
 /// Computes the target Now Playing metadata snapshot for `session`, or `None` when idle/photo/unloaded.
@@ -122,7 +126,7 @@ pub fn compute_now_playing<S: SessionPort>(
     session: PlaybackView<'_, S>,
 ) -> Option<NowPlayingSnapshot> {
     match session.kind() {
-        Some(kind @ (Kind::Video | Kind::Audio)) if session.state().loaded => {
+        Some(kind @ (Kind::Video | Kind::Audio)) if session.is_loaded() => {
             let title = session.current_title().map(str::to_owned).or_else(|| {
                 session
                     .current()
@@ -160,6 +164,57 @@ pub enum PlaybackClaimState {
         /// `Loaded` bounce-backs).
         awaiting_pause_ack: bool,
     },
+}
+
+impl PlaybackClaimState {
+    /// Clears `awaiting_pause_ack` once mpv reports `Paused(true)` while preserving any
+    /// `load_generation` yield mark for an in-flight or not-yet-loaded timed file.
+    pub(super) fn acknowledge_pause(&mut self) {
+        if let Self::Yielded {
+            load_generation,
+            awaiting_pause_ack: true,
+        } = *self
+        {
+            *self = match load_generation {
+                Some(gen_id) => Self::Yielded {
+                    load_generation: Some(gen_id),
+                    awaiting_pause_ack: false,
+                },
+                None => Self::Active,
+            };
+        }
+    }
+}
+
+/// External media load lifecycle and generation fencing owned outside [`Session`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct MediaLoadState {
+    pub(super) generation: u64,
+    /// Generation of the currently committed (opened) media item; advances only on
+    /// commit/stop so starting and cancelling a new load keeps `FolderPlayback` alive
+    /// for the still-playing file.
+    pub(super) committed_generation: u64,
+    pub(super) pending_path: Option<PathBuf>,
+    /// Failed preparation is a navigation anchor, never the playing identity.
+    pub(super) failed_photo: Option<PathBuf>,
+    pub(super) loading_visible: bool,
+    pub(super) pending_photo_actual: bool,
+}
+
+/// Deferred OSD announcement latches awaiting mpv property confirmation events.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DeferredOsdAnnouncements {
+    pub(super) audio: bool,
+    pub(super) sub: bool,
+    pub(super) volume: Option<Instant>,
+}
+
+impl DeferredOsdAnnouncements {
+    pub(super) fn clear(&mut self) {
+        self.audio = false;
+        self.sub = false;
+        self.volume = None;
+    }
 }
 
 /// Tracks user scrub-seek and forward frame-step interactions that must suppress
@@ -244,21 +299,14 @@ impl EofAdvanceGuard {
 pub struct PlaybackOrchestrator<S = Session> {
     pub(super) session: S,
     pub(super) surface_attached: bool,
-    pub(super) load_generation: u64,
-    pub(super) pending_path: Option<PathBuf>,
-    /// Failed preparation is a navigation anchor, never the playing identity.
-    pub(super) failed_photo: Option<PathBuf>,
+    pub(super) load: MediaLoadState,
     pub(super) pending_subtitles: PendingSubtitles,
-    pub(super) loading_visible: bool,
-    pub(super) pending_photo_actual: bool,
     pub(super) cached_stats: Option<MediaStats>,
     pub(super) last_stats_refresh: Instant,
     /// Last list from [`SessionEvent::AudioDevices`](iris_core::player::SessionEvent), so
     /// rendering never blocks on the mpv core.
     pub(super) audio_devices: Vec<AudioDevice>,
-    pub(super) announce_audio: bool,
-    pub(super) announce_volume: Option<Instant>,
-    pub(super) announce_sub: bool,
+    pub(super) deferred_osd: DeferredOsdAnnouncements,
     pub(super) last_nonzero_volume: f64,
     pub(super) speed_ramp: Option<SpeedShortcutRamp>,
     pub(super) last_now_playing: Instant,
@@ -307,21 +355,15 @@ impl<S> PlaybackOrchestrator<S> {
         Self {
             session,
             surface_attached: false,
-            load_generation: 0,
-            pending_path: None,
-            failed_photo: None,
+            load: MediaLoadState::default(),
             pending_subtitles: PendingSubtitles::default(),
-            loading_visible: false,
-            pending_photo_actual: false,
             cached_stats: None,
             last_stats_refresh: now,
             audio_devices: vec![AudioDevice {
                 name: "auto".into(),
                 description: String::new(),
             }],
-            announce_audio: false,
-            announce_volume: None,
-            announce_sub: false,
+            deferred_osd: DeferredOsdAnnouncements::default(),
             last_nonzero_volume: 50.0,
             speed_ramp: None,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
@@ -412,37 +454,37 @@ impl<S> PlaybackOrchestrator<S> {
     }
 
     pub const fn load_generation(&self) -> u64 {
-        self.load_generation
+        self.load.generation
     }
 
     pub fn failed_photo(&self) -> Option<&Path> {
-        self.failed_photo.as_deref()
+        self.load.failed_photo.as_deref()
     }
 
     pub(crate) fn remember_failed_photo(&mut self, path: PathBuf) {
-        self.failed_photo = Some(path);
+        self.load.failed_photo = Some(path);
     }
 
     pub fn dismiss_failed_photo(&mut self) {
-        self.failed_photo = None;
+        self.load.failed_photo = None;
     }
 
     pub fn pending_path(&self) -> Option<&Path> {
-        self.pending_path.as_deref()
+        self.load.pending_path.as_deref()
     }
 
     /// A superseded prepare must not borrow the newer target.
     pub fn pending_path_for(&self, generation: u64) -> Option<&Path> {
         self.pending_path()
-            .filter(|_| self.load_generation == generation)
+            .filter(|_| self.load.generation == generation)
     }
 
     pub const fn loading_visible(&self) -> bool {
-        self.loading_visible
+        self.load.loading_visible
     }
 
     pub fn take_pending_photo_actual(&mut self) -> bool {
-        std::mem::replace(&mut self.pending_photo_actual, false)
+        std::mem::replace(&mut self.load.pending_photo_actual, false)
     }
 
     /// Output devices as last reported by mpv; `auto` until the first report arrives.
@@ -509,7 +551,7 @@ impl<S> PlaybackOrchestrator<S> {
                 awaiting_pause_ack,
             } => {
                 awaiting_pause_ack
-                    || matches!(load_generation, Some(generation) if generation == self.load_generation)
+                    || matches!(load_generation, Some(generation) if generation == self.load.generation)
             }
             PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => false,
         }
@@ -588,12 +630,20 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Target state for the platform display sleep preventer.
     pub fn should_prevent_sleep(&self) -> bool {
-        should_prevent_display_sleep(self.session.kind(), self.session.state())
+        should_prevent_display_sleep(
+            self.session.kind(),
+            self.session.is_loaded(),
+            self.session.state(),
+        )
     }
 
     /// Returns `true` when this orchestrator is actively playing timed (`Video` / `Audio`) media.
     pub fn is_actively_playing(&self) -> bool {
-        is_actively_playing(self.session.kind(), self.session.state())
+        is_actively_playing(
+            self.session.kind(),
+            self.session.is_loaded(),
+            self.session.state(),
+        )
     }
 
     pub(super) fn is_timed_media(&self) -> bool {

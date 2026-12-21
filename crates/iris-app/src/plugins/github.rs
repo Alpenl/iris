@@ -51,6 +51,28 @@ struct EscalatedGithubUpgrade {
     meta: Option<PendingGithubReviewMeta>,
 }
 
+struct ActiveGithubInstall {
+    label: String,
+    parsed: Option<GithubPluginSpec>,
+}
+
+impl ActiveGithubInstall {
+    fn from_label(label: String) -> Self {
+        let parsed = parse_github_plugin_spec(&label).ok();
+        Self { label, parsed }
+    }
+}
+
+enum GithubUpgradePhase {
+    DeferredIdle(StagedIdleUpdate),
+    Applying {
+        meta: PendingGithubReviewMeta,
+        retry_card: Option<PluginGithubCardState>,
+    },
+    Escalated(EscalatedGithubUpgrade),
+    FetchingReview(EscalatedGithubUpgrade),
+}
+
 /// Lightweight app-wide mirror of GitHub installer / community directory state synced
 /// across open windows so Settings → Plugins reflects shared background progress.
 #[derive(Clone, Debug, Default)]
@@ -65,15 +87,11 @@ pub struct PluginGithubMirror {
 #[derive(Default)]
 pub(super) struct GithubPluginOrchestrator {
     pub handle: Option<Arc<PluginUpdaterHandle>>,
-    pub installing_spec: Option<String>,
-    pub installing_parsed: Option<GithubPluginSpec>,
+    active_install: Option<ActiveGithubInstall>,
     pub checking_updates: bool,
     pub last_auto_check: Option<Instant>,
-    deferred_idle: BTreeMap<String, StagedIdleUpdate>,
-    in_flight_upgrade_meta: BTreeMap<String, PendingGithubReviewMeta>,
+    upgrades: BTreeMap<String, GithubUpgradePhase>,
     blocked_auto_updates: BTreeSet<String>,
-    escalated: BTreeMap<String, EscalatedGithubUpgrade>,
-    fetching_review: BTreeMap<String, EscalatedGithubUpgrade>,
 }
 
 impl PluginController {
@@ -106,7 +124,7 @@ impl PluginController {
 
     pub fn export_github_mirror(&self) -> PluginGithubMirror {
         PluginGithubMirror {
-            installing_spec: self.github.installing_spec.clone(),
+            installing_spec: self.github.active_install.as_ref().map(|i| i.label.clone()),
             checking_updates: self.github.checking_updates,
             directory_registry: self.directory.registry.clone(),
             directory_loading: self.directory.loading,
@@ -116,11 +134,16 @@ impl PluginController {
 
     pub fn apply_github_mirror(&mut self, mirror: &PluginGithubMirror) -> bool {
         let mut changed = false;
-        if self.github.installing_spec != mirror.installing_spec {
-            self.github.installing_spec = mirror.installing_spec.clone();
-            if self.github.installing_spec.is_none() {
-                self.github.installing_parsed = None;
-            }
+        let current_label = self
+            .github
+            .active_install
+            .as_ref()
+            .map(|i| i.label.as_str());
+        if current_label != mirror.installing_spec.as_deref() {
+            self.github.active_install = mirror
+                .installing_spec
+                .clone()
+                .map(ActiveGithubInstall::from_label);
             changed = true;
         }
         if self.github.checking_updates != mirror.checking_updates {
@@ -151,7 +174,7 @@ impl PluginController {
     pub fn active_playing_plugin_ids<P: SessionPort>(&self, player: &P) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         let st = player.state();
-        if !st.loaded || st.ended {
+        if !player.is_loaded() || st.ended {
             return ids;
         }
         if let Some(MediaUri::Plugin { plugin_id, .. }) = player.current_media_uri() {
@@ -177,7 +200,10 @@ impl PluginController {
     }
 
     pub fn is_github_installing(&self) -> Option<&str> {
-        self.github.installing_spec.as_deref()
+        self.github
+            .active_install
+            .as_ref()
+            .map(|install| install.label.as_str())
     }
 
     /// Returns `true` when `raw_spec` matches an install currently fetching or queued.
@@ -189,8 +215,9 @@ impl PluginController {
                 .is_some_and(|handle| handle.is_install_in_flight(&spec))
                 || self
                     .github
-                    .installing_parsed
+                    .active_install
                     .as_ref()
+                    .and_then(|cur| cur.parsed.as_ref())
                     .is_some_and(|cur| cur.matches_same_package(&spec))
         })
     }
@@ -200,14 +227,17 @@ impl PluginController {
     }
 
     pub fn github_card_state(&self, plugin_id: &str) -> Option<PluginGithubCardState> {
-        if let Some(esc) = self.github.escalated.get(plugin_id) {
-            return Some(esc.card.clone());
-        }
-        self.github.deferred_idle.get(plugin_id).map(|st| {
-            PluginGithubCardState::PendingPlaybackIdle {
-                version: st.version.clone(),
+        match self.github.upgrades.get(plugin_id)? {
+            GithubUpgradePhase::Escalated(esc) | GithubUpgradePhase::FetchingReview(esc) => {
+                Some(esc.card.clone())
             }
-        })
+            GithubUpgradePhase::DeferredIdle(st) => {
+                Some(PluginGithubCardState::PendingPlaybackIdle {
+                    version: st.version.clone(),
+                })
+            }
+            GithubUpgradePhase::Applying { .. } => None,
+        }
     }
 
     /// Validates an npm-style GitHub specifier synchronously, then starts an asynchronous
@@ -225,7 +255,7 @@ impl PluginController {
                 )
                 .to_owned());
         }
-        if self.github.installing_spec.is_some() {
+        if self.github.active_install.is_some() {
             return Err(self
                 .locale
                 .pick(
@@ -243,8 +273,10 @@ impl PluginController {
         let spec = parse_github_plugin_spec(raw_spec)?;
         let label = spec.display_spec();
         handle.start_install(spec.clone())?;
-        self.github.installing_spec = Some(label.clone());
-        self.github.installing_parsed = Some(spec);
+        self.github.active_install = Some(ActiveGithubInstall {
+            label: label.clone(),
+            parsed: Some(spec),
+        });
         let mut out = PluginBatchOutcome {
             status_changed: true,
             ..Default::default()
@@ -363,7 +395,21 @@ impl PluginController {
 
     pub fn open_plugin_github_review(&mut self, plugin_id: &str) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        let Some(entry) = self.github.escalated.remove(plugin_id) else {
+        if matches!(
+            self.github.upgrades.get(plugin_id),
+            Some(GithubUpgradePhase::FetchingReview(_))
+        ) {
+            out.push_toast(
+                self.locale.pick(
+                    "正在拉取插件升级审核包，请稍候",
+                    "Fetching plugin upgrade package for review…",
+                ),
+                false,
+            );
+            return out;
+        }
+        let Some(GithubUpgradePhase::Escalated(entry)) = self.github.upgrades.remove(plugin_id)
+        else {
             out.push_toast(
                 self.locale.pick(
                     "当前没有待审核的插件权限升级，请重新检查更新",
@@ -376,7 +422,9 @@ impl PluginController {
         let (Some(meta), PluginGithubCardState::PendingPermissionReview { version, .. }) =
             (entry.meta.clone(), &entry.card)
         else {
-            self.github.escalated.insert(plugin_id.to_owned(), entry);
+            self.github
+                .upgrades
+                .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
             out.push_toast(
                 self.locale.pick(
                     "无法打开插件升级权限审核，请重新检查更新",
@@ -387,7 +435,9 @@ impl PluginController {
             return out;
         };
         let Some(handle) = self.github.handle.as_ref() else {
-            self.github.escalated.insert(plugin_id.to_owned(), entry);
+            self.github
+                .upgrades
+                .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
             out.push_toast(
                 self.locale.pick(
                     "插件更新服务未启用，无法打开权限审核",
@@ -404,13 +454,16 @@ impl PluginController {
             meta.source,
         ) {
             Ok(()) => {
-                self.github
-                    .fetching_review
-                    .insert(plugin_id.to_owned(), entry);
+                self.github.upgrades.insert(
+                    plugin_id.to_owned(),
+                    GithubUpgradePhase::FetchingReview(entry),
+                );
                 out.status_changed = true;
             }
             Err(err) => {
-                self.github.escalated.insert(plugin_id.to_owned(), entry);
+                self.github
+                    .upgrades
+                    .insert(plugin_id.to_owned(), GithubUpgradePhase::Escalated(entry));
                 let prefix = self.locale.pick(
                     "无法打开插件升级权限审核",
                     "Unable to open plugin upgrade review",
@@ -422,7 +475,12 @@ impl PluginController {
     }
 
     pub(super) fn on_github_policy_updated(&mut self, plugin_id: &str, allowed: bool) {
-        self.github.deferred_idle.remove(plugin_id);
+        if matches!(
+            self.github.upgrades.get(plugin_id),
+            Some(GithubUpgradePhase::DeferredIdle(_))
+        ) {
+            self.github.upgrades.remove(plugin_id);
+        }
         // Notices can arrive before the refreshed catalog is published.
         if allowed {
             self.github.blocked_auto_updates.remove(plugin_id);
@@ -435,10 +493,7 @@ impl PluginController {
 
     pub(super) fn clear_plugin_github_state(&mut self, plugin_id: &str) {
         self.github.blocked_auto_updates.remove(plugin_id);
-        self.github.deferred_idle.remove(plugin_id);
-        self.github.in_flight_upgrade_meta.remove(plugin_id);
-        self.github.escalated.remove(plugin_id);
-        self.github.fetching_review.remove(plugin_id);
+        self.github.upgrades.remove(plugin_id);
     }
 
     pub(super) fn record_github_escalated(
@@ -448,27 +503,23 @@ impl PluginController {
         new_permissions: Vec<Capability>,
         network_changed: bool,
     ) {
-        self.github.deferred_idle.remove(&plugin_id);
-        let meta = self
-            .github
-            .in_flight_upgrade_meta
-            .remove(&plugin_id)
-            .or_else(|| {
-                self.github
-                    .escalated
-                    .get(&plugin_id)
-                    .and_then(|e| e.meta.clone())
-            });
-        self.github.escalated.insert(
+        let meta = match self.github.upgrades.remove(&plugin_id) {
+            Some(GithubUpgradePhase::Applying { meta, .. }) => Some(meta),
+            Some(GithubUpgradePhase::Escalated(e) | GithubUpgradePhase::FetchingReview(e)) => {
+                e.meta
+            }
+            Some(GithubUpgradePhase::DeferredIdle(_)) | None => None,
+        };
+        self.github.upgrades.insert(
             plugin_id,
-            EscalatedGithubUpgrade {
+            GithubUpgradePhase::Escalated(EscalatedGithubUpgrade {
                 card: PluginGithubCardState::PendingPermissionReview {
                     version,
                     new_permissions,
                     network_changed,
                 },
                 meta,
-            },
+            }),
         );
     }
 
@@ -478,7 +529,7 @@ impl PluginController {
         plugin_id: &str,
     ) -> bool {
         let st = player.state();
-        if !st.loaded || st.ended {
+        if !player.is_loaded() || st.ended {
             return false;
         }
         let owns_uri = matches!(
@@ -507,13 +558,13 @@ impl PluginController {
         active_plugins_elsewhere: Option<&BTreeSet<String>>,
     ) -> PluginBatchOutcome {
         let mut out = PluginBatchOutcome::default();
-        if self.github.deferred_idle.is_empty() {
-            return out;
-        }
         let ready_ids: Vec<String> = self
             .github
-            .deferred_idle
-            .keys()
+            .upgrades
+            .iter()
+            .filter_map(|(pid, phase)| {
+                matches!(phase, GithubUpgradePhase::DeferredIdle(_)).then_some(pid)
+            })
             .filter(|pid| {
                 !active_plugins_elsewhere.is_some_and(|active| active.contains(*pid))
                     && !self.is_plugin_actively_playing(player, pid)
@@ -521,27 +572,39 @@ impl PluginController {
             .cloned()
             .collect();
         for pid in ready_ids {
-            if let Some(staged) = self.github.deferred_idle.remove(&pid) {
+            if let Some(GithubUpgradePhase::DeferredIdle(staged)) =
+                self.github.upgrades.remove(&pid)
+            {
                 if self.window.list().iter().all(|info| info.id != pid) {
                     self.clear_plugin_github_state(&pid);
                     continue;
                 }
-                self.github.in_flight_upgrade_meta.insert(
+                let meta = PendingGithubReviewMeta {
+                    download_url: staged.download_url,
+                    source: staged.source.clone(),
+                };
+                self.github.upgrades.insert(
                     pid.clone(),
-                    PendingGithubReviewMeta {
-                        download_url: staged.download_url,
-                        source: staged.source.clone(),
+                    GithubUpgradePhase::Applying {
+                        meta,
+                        retry_card: staged.retry_card,
                     },
                 );
                 if let Err(err) =
                     self.window
                         .apply_github_update(staged.bytes, staged.source, staged.manual)
                 {
-                    let meta = self.github.in_flight_upgrade_meta.remove(&pid);
-                    if let Some(card) = staged.retry_card {
-                        self.github
-                            .escalated
-                            .insert(pid.clone(), EscalatedGithubUpgrade { card, meta });
+                    if let Some(GithubUpgradePhase::Applying { meta, retry_card }) =
+                        self.github.upgrades.remove(&pid)
+                        && let Some(card) = retry_card
+                    {
+                        self.github.upgrades.insert(
+                            pid.clone(),
+                            GithubUpgradePhase::Escalated(EscalatedGithubUpgrade {
+                                card,
+                                meta: Some(meta),
+                            }),
+                        );
                     }
                     log::warn!("GitHub update submission failed for {pid}: {err:?}");
                     let err_label = crate::i18n::error_code_label(self.locale, err);
@@ -585,13 +648,17 @@ impl PluginController {
         for ev in events {
             match ev {
                 PluginUpdaterEvent::InstallStarted { spec_label } => {
-                    self.github.installing_spec = Some(spec_label);
+                    self.github.active_install = Some(ActiveGithubInstall::from_label(spec_label));
                     out.status_changed = true;
                 }
                 PluginUpdaterEvent::InstallFetched { spec_label, result } => {
-                    if self.github.installing_spec.as_deref() == Some(spec_label.as_str()) {
-                        self.github.installing_spec = None;
-                        self.github.installing_parsed = None;
+                    if self
+                        .github
+                        .active_install
+                        .as_ref()
+                        .is_some_and(|cur| cur.label == spec_label)
+                    {
+                        self.github.active_install = None;
                     }
                     out.status_changed = true;
                     match result {
@@ -653,45 +720,45 @@ impl PluginController {
                     // A background batch may complete while a user-requested
                     // upgrade is waiting for playback. Preserve the user's choice.
                     if !manual
-                        && self
-                            .github
-                            .deferred_idle
-                            .get(&plugin_id)
-                            .is_some_and(|u| u.manual)
+                        && matches!(
+                            self.github.upgrades.get(&plugin_id),
+                            Some(GithubUpgradePhase::DeferredIdle(u)) if u.manual
+                        )
                     {
                         continue;
                     }
-                    let retry_card = if manual
-                        && self
-                            .github
-                            .fetching_review
-                            .get(&plugin_id)
-                            .and_then(|entry| entry.meta.as_ref())
-                            .is_some_and(|m| m.source == source)
-                    {
-                        self.github
-                            .fetching_review
-                            .remove(&plugin_id)
-                            .map(|r| r.card)
-                    } else {
-                        None
+                    let retry_card = match self.github.upgrades.remove(&plugin_id) {
+                        Some(GithubUpgradePhase::FetchingReview(entry))
+                            if manual
+                                && entry.meta.as_ref().is_some_and(|m| m.source == source) =>
+                        {
+                            Some(entry.card)
+                        }
+                        _ => None,
                     };
-                    self.github.deferred_idle.insert(
+                    self.github.upgrades.insert(
                         plugin_id,
-                        StagedIdleUpdate {
+                        GithubUpgradePhase::DeferredIdle(StagedIdleUpdate {
                             manual,
                             retry_card,
                             version: new_version,
                             download_url,
                             bytes,
                             source,
-                        },
+                        }),
                     );
                     out.status_changed = true;
                 }
                 PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error } => {
-                    if let Some(entry) = self.github.fetching_review.remove(&plugin_id) {
-                        self.github.escalated.insert(plugin_id, entry);
+                    if matches!(
+                        self.github.upgrades.get(&plugin_id),
+                        Some(GithubUpgradePhase::FetchingReview(_))
+                    ) && let Some(GithubUpgradePhase::FetchingReview(entry)) =
+                        self.github.upgrades.remove(&plugin_id)
+                    {
+                        self.github
+                            .upgrades
+                            .insert(plugin_id, GithubUpgradePhase::Escalated(entry));
                     }
                     out.status_changed = true;
                     let prefix = self.locale.pick(
@@ -792,9 +859,9 @@ mod tests {
                 release_tag: Some("v2".into()),
                 archive_sha256: None,
             };
-            ctrl.github.deferred_idle.insert(
+            ctrl.github.upgrades.insert(
                 "test.github".into(),
-                StagedIdleUpdate {
+                GithubUpgradePhase::DeferredIdle(StagedIdleUpdate {
                     manual: false,
                     retry_card: None,
                     version: "2".into(),
@@ -803,14 +870,68 @@ mod tests {
                             .into(),
                     bytes: vec![],
                     source,
-                },
+                }),
             );
             ctrl.on_github_policy_updated("test.github", false);
-            assert!(!ctrl.github.deferred_idle.contains_key("test.github"));
+            assert!(!ctrl.github.upgrades.contains_key("test.github"));
             assert!(ctrl.github_card_state("test.github").is_none());
             assert!(ctrl.github.blocked_auto_updates.contains("test.github"));
             ctrl.on_github_policy_updated("test.github", true);
             assert!(!ctrl.github.blocked_auto_updates.contains("test.github"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn github_mirror_syncs_parsed_spec_and_fetching_review_preserves_card_state() {
+        let root = std::env::temp_dir().join(format!(
+            "iris-github-state-machine-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let host =
+                PluginHost::open_in(&root, CredentialVault::in_memory(), &[], false).unwrap();
+            let (mut ctrl, _wake) =
+                PluginController::open_window(host, &[], "graphite", Instant::now());
+
+            // Sibling window receiving mirror must match `is_github_spec_installing` across
+            // alternate specifier forms and ASCII casing for the same package target.
+            let mirror = PluginGithubMirror {
+                installing_spec: Some("github:owner/demo-plugin#v1.0.0".into()),
+                ..Default::default()
+            };
+            assert!(ctrl.apply_github_mirror(&mirror));
+            assert!(ctrl.is_github_spec_installing("OWNER/demo-plugin@v1.0.0"));
+            assert!(ctrl.is_github_spec_installing("owner/demo-plugin#v1.0.0"));
+            assert!(!ctrl.is_github_spec_installing("owner/demo-plugin#v2.0.0"));
+
+            // FetchingReview retains card state and duplicate open click returns gentle progress toast.
+            let card = PluginGithubCardState::PendingPermissionReview {
+                version: "2.0.0".into(),
+                new_permissions: vec![Capability::NetHttp],
+                network_changed: false,
+            };
+            ctrl.github.upgrades.insert(
+                "demo.plug".into(),
+                GithubUpgradePhase::FetchingReview(EscalatedGithubUpgrade {
+                    card: card.clone(),
+                    meta: None,
+                }),
+            );
+            assert_eq!(ctrl.github_card_state("demo.plug"), Some(card));
+            let dup = ctrl.open_plugin_github_review("demo.plug");
+            assert!(dup.effects.iter().any(|e| matches!(
+                e,
+                crate::plugins::PluginSideEffect::ShowToast {
+                    is_error: false,
+                    ..
+                }
+            )));
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -233,7 +233,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         .clone();
 
     // 2. v0.0.2 has unchanged capabilities. Keep v0.0.1 live while playing.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: "demo.github".into(),
@@ -303,7 +303,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
         st.versioned_asset_name = "demo.github-v0.0.3.irisplugin".into();
         st.zip_bytes = zip_v3_escalated;
     }
-    rig.player.state.loaded = false;
+    rig.player.loaded = false;
     rig.player.uri = None;
     let t2 = t1 + PLUGIN_AUTO_CHECK_INTERVAL + Duration::from_secs(10);
     assert_eq!(rig.ctrl.check_github_updates(false, None, t2), (true, 1));
@@ -332,7 +332,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
     );
 
     // Starting playback after escalation must also protect the review re-fetch.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: "demo.github".into(),
@@ -346,7 +346,7 @@ fn github_npm_install_silent_auto_update_playback_deferral_and_escalation_gate()
             Some(PluginGithubCardState::PendingPlaybackIdle { version }) if version == "0.0.3")
     });
     assert!(!rig.ctrl.has_host_consent());
-    rig.player.state.loaded = false;
+    rig.player.loaded = false;
     rig.player.uri = None;
     wait_until("escalated review sheet opens", || {
         let _ = rig.poll(Instant::now());
@@ -444,7 +444,7 @@ fn manual_update_waits_for_every_window_and_remains_manual_after_idle() {
     );
 
     // Playback transfers from the other window to this one.
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.ended = false;
     rig.player.uri = Some(MediaUri::Plugin {
         plugin_id: id.into(),

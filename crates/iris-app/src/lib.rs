@@ -9,6 +9,7 @@ pub mod model;
 pub mod playback;
 pub mod plugins;
 pub mod sidebar_pages;
+pub(crate) mod state_util;
 pub mod text_match;
 pub mod updater;
 pub mod window_routing;
@@ -57,29 +58,29 @@ pub use playback::{
 };
 pub use plugins::{
     ActiveCustomWorkbench, ActiveSource, ActiveStreamMeta, AuditCapabilityGroup, AuxiliaryAction,
-    BarDragState, ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry, CapabilityAuditGroup,
+    ButtonMeaning, ButtonReleaseOutcome, CapabilityAuditEntry, CapabilityAuditGroup,
     CatalogEntryKey, CatalogGridWindow, CatalogHistorySnapshot, CatalogPaginationError,
     CatalogVisit, CatalogVisitEntry, CatalogVisitManager, DEFAULT_PLUGIN_REGISTRY_URL,
     DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DiagnosticSource, DialAdjustment,
-    DialCancelReason, DialDragState, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome,
-    InFlightPlayEntry, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN,
-    MAX_DIAGNOSTIC_PLUGINS, MAX_PENDING_INTENTS, MAX_STALE_REQUERY_PAGES, NewCatalogVisit,
-    OpenUrlOutcome, PENDING_INTENT_TTL, PLUGIN_AUTO_CHECK_INTERVAL, PageApplyOutcome,
+    DialCancelReason, DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, InFlightPlayEntry,
+    MAX_AUXILIARY_WINDOWS_PER_WORKBENCH, MAX_DIAGNOSTIC_LOGS_PER_PLUGIN, MAX_DIAGNOSTIC_PLUGINS,
+    MAX_PENDING_INTENTS, MAX_STALE_REQUERY_PAGES, NewCatalogVisit, OpenUrlOutcome,
+    PENDING_INTENT_TTL, PLAY_ENTRY_IN_FLIGHT_TTL, PLUGIN_AUTO_CHECK_INTERVAL, PageApplyOutcome,
     PendingHostAnnotation, PendingIntentKind, PlayEntryGate, PluginBatchOutcome, PluginContext,
     PluginController, PluginDiagnosticsSnapshot, PluginDirectoryState, PluginDomainChanges,
     PluginGithubCardState, PluginGithubMirror, PluginLogEntry, PluginModalState, PluginRegistry,
     PluginSideEffect, PluginSourceView, PluginThemeOption, PluginThemeStatus, QuotaItem,
-    RegistryEntry, RegistryKind, ResolveEntryParams, RuntimeReason, RuntimeState,
-    SafeModePluginRecord, ScopedPendingIntent, SourceBrowseParams, SourceEntryActionParams,
-    SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction, StartedThumbnailFetch,
-    ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot, WorkbenchBarDragState,
-    WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchDialState, WorkbenchEnterOutcome,
+    RangeDragState, RangeGeometry, RegistryEntry, RegistryKind, ResolveEntryParams, RuntimeReason,
+    RuntimeState, SafeModePluginRecord, ScopedPendingIntent, SourceBrowseParams,
+    SourceEntryActionParams, SourceError, SourceErrorKind, SourceHealth, StaleCursorRecoveryAction,
+    StartedThumbnailFetch, ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot,
+    VisitPaginationState, WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchEnterOutcome,
     WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState,
-    build_workbench_consent_prompt, can_seek_skip_range, capability_audit_groups, error_code_label,
-    filtered_registry_entries, find_plugin_playlist_index, format_workbench_numeric_binding,
-    plugin_theme_options, plugin_theme_status_for, remote_search_query, resolve_playlist_current,
-    resolve_workbench_text, run_view_timer, should_record_progress,
-    should_suppress_playback_error_toast,
+    WorkbenchRangeState, build_workbench_consent_prompt, can_seek_skip_range,
+    capability_audit_groups, error_code_label, filtered_registry_entries,
+    find_plugin_playlist_index, format_workbench_numeric_binding, plugin_theme_options,
+    plugin_theme_status_for, remote_search_query, resolve_playlist_current, resolve_workbench_text,
+    run_view_timer, should_record_progress, should_suppress_playback_error_toast,
 };
 pub use sidebar_pages::{BrowseRecentItem, browse_home_recent_items};
 pub use updater::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterController, UpdaterTransition};

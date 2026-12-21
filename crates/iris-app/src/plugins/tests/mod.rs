@@ -60,13 +60,13 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
     );
     let [a, b] = ["a.jpg", "b.jpg"].map(|name| dir.0.join(name));
     let player = app.playback_mut().session_mut();
-    player.state.loaded = false;
+    player.loaded = false;
     player.uri = Some(MediaUri::Local(a));
     assert!(app.advance_plugin_media().0);
     let generation = app.begin_local_open(Some(b.clone()));
 
     // A finishes after the plugin generation has advanced for B.
-    app.playback_mut().session_mut().state.loaded = true;
+    app.playback_mut().session_mut().loaded = true;
     app.announce_plugin_media_if_loaded(now);
     assert!(app.plugins().last_state_media_uri.is_none());
 
@@ -650,7 +650,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     }));
     // `open_scoped` starts in `Opening` (`loaded == false`) and carries chapters on `ScopedPlayback`
     // rather than prematurely calling `set_plugin_timeline` before `Loaded`.
-    assert!(!rig.player.state.loaded);
+    assert!(!rig.player.loaded);
     assert!(
         !rig.player
             .ops
@@ -667,7 +667,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
         Some(2)
     );
     rig.player.simulate_loaded();
-    assert!(rig.player.state.loaded);
+    assert!(rig.player.loaded);
     assert_eq!(rig.player.state.chapters.len(), 2);
     assert_eq!(rig.player.state.chapters[0].title, "Intro");
     assert_eq!(rig.player.state.chapters[1].title, "Main");
@@ -840,7 +840,7 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     // Single-item plugin playlist (`len == 1`) under RepeatAll / Shuffle replays in place
     // (`ReplayCurrent`) without calling `resolve_entry` or tearing down the active stream.
     rig.ctrl.stream.playlist.truncate(1);
-    rig.ctrl.stream.playlist_shuffle_plan.clear();
+    rig.ctrl.stream.playlist_shuffle.clear();
     assert!(!rig.ctrl.can_step_playlist(Some(&target_uri), 1));
     for shuffle in [false, true] {
         assert!(matches!(
@@ -959,7 +959,7 @@ fn state_changed_zero_alloc_fast_path_matches_meaningful_diff_and_notice_presets
     let local_path = rig.dir.0.join("sample.mkv");
     rig.player.local_path = Some(local_path.clone());
     rig.player.uri = Some(MediaUri::Local(local_path));
-    rig.player.state.loaded = true;
+    rig.player.loaded = true;
     rig.player.state.duration = 600.0;
     rig.player.state.time_pos = 10.0;
     rig.player.state.cache_duration = 5.0;
@@ -1267,4 +1267,186 @@ fn dormant_wasm_manifest_theme_preserves_mode_and_shell_hints_until_disabled() {
         let _ = rig.poll(Instant::now());
         rig.ctrl.active_theme_summary().is_none()
     });
+}
+
+#[test]
+fn consent_error_propagates_modal_changed_busy_review_never_expires_and_reset_cancels_modal() {
+    use iris_plugin_host::ReviewSummary;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::plugins::consent::{ActiveReview, HostConsentState, REVIEW_EXPIRY};
+    use crate::plugins::modal::PluginModalState;
+
+    // 1. Busy review must NOT expire while `consent_busy` holds its id, and `on_request_error`
+    //    must report `modal_changed = true` when closing the active review sheet.
+    let mut rig = AppRig::new("consent-busy-and-modal-reset");
+    let empty = serde_json::to_string(&Reply::Ok::<HostCommand> { ok: Vec::new() }).unwrap();
+    let wat = build_routed_wat(&[], &empty);
+    let zip = package_zip(
+        "demo.consent_guard",
+        &[Capability::UiTheme],
+        &[],
+        &[],
+        None,
+        &wat,
+    );
+    let pkg_path = rig.dir.0.join("demo.consent_guard.irisplugin");
+    std::fs::write(&pkg_path, &zip).unwrap();
+    let _ = rig.ctrl.review_package_path(pkg_path);
+    wait_until("review summary arrives", || {
+        let _ = rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    let summary: Arc<ReviewSummary> = Arc::clone(rig.ctrl.review_summary().unwrap());
+    let created = Instant::now();
+    let mut consent = HostConsentState {
+        review: Some(ActiveReview {
+            summary: summary.clone(),
+            created_at: created,
+            keep_identity: false,
+        }),
+        ..Default::default()
+    };
+    consent.consent_busy.insert(summary.id);
+    let mut modal = PluginModalState::default();
+
+    // Even well past `REVIEW_EXPIRY`, busy approval must NOT auto-dismiss the review.
+    let reconcile_out = consent.reconcile(
+        rig.ctrl.window(),
+        rig.ctrl.generation(),
+        false,
+        &mut modal,
+        created + REVIEW_EXPIRY + Duration::from_secs(30),
+    );
+    assert!(!reconcile_out.domain.consent_changed && !reconcile_out.domain.modal_changed);
+    assert!(consent.review.is_some());
+
+    // RequestError for that review clears it and signals BOTH `consent_changed` and `modal_changed`.
+    let (err_consent, err_modal) = consent.on_request_error(
+        Some(summary.id),
+        iris_api::v2::ErrorCode::Internal,
+        true,
+        &mut modal,
+    );
+    assert!(err_consent && err_modal);
+    assert!(consent.review.is_none());
+    assert!(modal.take_focus_pending());
+
+    // 2. `reset_theme_plugins_and_modals` resets `modal` via `on_cancel()` (clearing owner/submitting/feedback).
+    let sample_modal = PluginModal {
+        id: "m1".into(),
+        title: "Settings".into(),
+        subtitle: None,
+        widgets: Vec::new(),
+        submit_label: Some("Save".into()),
+        cancel_label: None,
+        secondary_actions: Vec::new(),
+        status: None,
+        width: None,
+        max_height: None,
+        hide_footer: false,
+        timer: None,
+    };
+    let _ = rig
+        .ctrl
+        .modal
+        .begin_submit("demo.modal", &sample_modal, BTreeMap::new());
+    assert!(rig.ctrl.modal.is_submitting("demo.modal", "m1"));
+    assert!(
+        rig.ctrl
+            .modal
+            .fail_submission_for("demo.modal", Some("failed"))
+    );
+    assert_eq!(rig.ctrl.modal.error(), Some("failed"));
+    let _ = rig.ctrl.reset_theme_plugins_and_modals(
+        &mut rig.player,
+        &mut rig.store,
+        &mut rig.settings,
+        &mut rig.active_source,
+        Instant::now(),
+    );
+    assert!(!rig.ctrl.modal.is_submitting("demo.modal", "m1"));
+    assert!(rig.ctrl.modal.error().is_none());
+    assert!(rig.ctrl.modal.take_focus_pending());
+}
+
+#[test]
+fn annotation_media_changed_detaches_cancelled_read_so_next_media_edit_succeeds() {
+    use iris_core::store::AnnotationEdit;
+
+    let mut rig = AppRig::new("annotation-detach-read");
+    let photo_a = rig.dir.0.join("a.jpg");
+    let photo_b = rig.dir.0.join("b.jpg");
+    std::fs::write(&photo_a, b"a").unwrap();
+    std::fs::write(&photo_b, b"b").unwrap();
+
+    rig.player.local_path = Some(photo_a.clone());
+    rig.player.uri = Some(MediaUri::Local(photo_a));
+    rig.player.loaded = true;
+
+    // Start a read job on photo A.
+    let read_job = rig
+        .ctrl
+        .begin_host_annotation(&rig.player, &rig.store, None)
+        .expect("read starts")
+        .expect("pending read job");
+    let read_id = read_job.job_id;
+    assert!(!read_job.cancel.is_cancelled());
+
+    // Switch media -> `advance_media()` cancels AND detaches the in-flight read immediately.
+    let (ok, _) = rig.ctrl.advance_media(&mut rig.player);
+    assert!(ok);
+    assert!(read_job.cancel.is_cancelled());
+
+    // Immediate edit on photo B MUST succeed without failing as "Annotations are saving".
+    rig.player.local_path = Some(photo_b.clone());
+    rig.player.uri = Some(MediaUri::Local(photo_b));
+    let edit_job = rig
+        .ctrl
+        .begin_host_annotation(
+            &rig.player,
+            &rig.store,
+            Some(AnnotationEdit::Rating { rating: 5 }),
+        )
+        .expect("edit on next media must not be blocked by detached read")
+        .expect("pending edit job");
+    let edit_id = edit_job.job_id;
+    assert_ne!(read_id, edit_id);
+
+    // Late completion of the detached read's `read_id` is fenced out and does NOT clear `edit_job`.
+    let (stale_refresh, stale_out) = rig.ctrl.finish_host_annotation(
+        &mut rig.store,
+        read_id,
+        false,
+        Err(iris_api::v2::ErrorCode::Cancelled),
+    );
+    assert!(!stale_refresh);
+    assert!(stale_out.effects.is_empty());
+    // Edit slot is still occupied (`edit_job` protected from overlapping saves).
+    assert!(
+        rig.ctrl
+            .begin_host_annotation(
+                &rig.player,
+                &rig.store,
+                Some(AnnotationEdit::Rating { rating: 3 }),
+            )
+            .is_err()
+    );
+
+    // Completing the active edit settles cleanly.
+    let (res, _lease) = edit_job.host_job.run(
+        &edit_job.target,
+        &edit_job.uri,
+        edit_job.edit.as_ref(),
+        &edit_job.cancel,
+    );
+    let (_refresh, _out) = rig
+        .ctrl
+        .finish_host_annotation(&mut rig.store, edit_id, true, res);
+    assert!(
+        rig.ctrl
+            .begin_host_annotation(&rig.player, &rig.store, None)
+            .is_ok()
+    );
 }

@@ -21,6 +21,7 @@ use iris_core::preset::{
 use iris_core::settings::{
     AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad,
 };
+use iris_core::write_guard::WriteBlock;
 
 pub use backup::BackupImportOutcome;
 pub use presets::{PresetDeleteStep, PresetSaveStep, PresetSwitchStep};
@@ -346,7 +347,7 @@ pub struct WorkbenchController {
 impl WorkbenchController {
     /// In-memory workbench controller (no disk writes to user config directories).
     pub fn new(settings: Settings, keymap: Keymap) -> Self {
-        let preset_rt = PresetRuntime::new(settings.clone(), None, false);
+        let preset_rt = PresetRuntime::new(settings.clone(), None, WriteBlock::None);
         Self {
             settings,
             presets: PresetManager::in_memory(),
@@ -365,10 +366,17 @@ impl WorkbenchController {
         presets: PresetManager,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        let mut settings = loaded.settings;
         // Only new() explicitly requests an in-memory workbench. A live
         // profile without a resolvable destination cannot report a saved edit.
-        let blocked = loaded.write_blocked || settings_path.is_none();
+        let write_block = if settings_path.is_none() {
+            match loaded.write_block() {
+                WriteBlock::RestoreConflict => WriteBlock::RestoreConflict,
+                WriteBlock::None | WriteBlock::LoadError => WriteBlock::LoadError,
+            }
+        } else {
+            loaded.write_block()
+        };
+        let mut settings = loaded.settings;
         let wanted = settings.active_preset.trim().to_owned();
         if wanted.is_empty()
             || wanted == "default"
@@ -378,7 +386,8 @@ impl WorkbenchController {
         {
             settings.active_preset = "default".into();
         }
-        let mut preset_rt = PresetRuntime::new(settings.clone(), settings_path.clone(), blocked);
+        let mut preset_rt =
+            PresetRuntime::new(settings.clone(), settings_path.clone(), write_block);
         let mut pending_startup_preset = None;
         let mut startup_preset_transition = None;
         let mut pending_startup_open_source = None;

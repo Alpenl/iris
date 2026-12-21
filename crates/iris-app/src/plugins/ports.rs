@@ -210,17 +210,65 @@ impl PluginBatchOutcome {
             let had_unpause = self.claimed_playback
                 || matches!(
                     self.playback_mutation,
-                    Some(PluginPlaybackMutation::Resumed)
+                    Some(
+                        PluginPlaybackMutation::Resumed
+                            | PluginPlaybackMutation::Toggled {
+                                was_paused: true,
+                                ..
+                            }
+                            | PluginPlaybackMutation::Toggled {
+                                was_ended: true,
+                                ..
+                            }
+                    )
                 );
-            self.playback_mutation = Some(match next {
-                PluginPlaybackMutation::Paused { superseded_unpause } => {
+            let merged = match (self.playback_mutation, next) {
+                (
+                    Some(PluginPlaybackMutation::Resumed),
+                    PluginPlaybackMutation::Paused { .. } | PluginPlaybackMutation::Toggled { .. },
+                ) => PluginPlaybackMutation::Paused {
+                    superseded_unpause: true,
+                },
+                (
+                    Some(PluginPlaybackMutation::Paused {
+                        superseded_unpause: prev_sup,
+                    }),
+                    PluginPlaybackMutation::Paused { superseded_unpause },
+                ) => PluginPlaybackMutation::Paused {
+                    superseded_unpause: prev_sup || superseded_unpause,
+                },
+                (
+                    Some(PluginPlaybackMutation::Paused { .. }),
+                    PluginPlaybackMutation::Toggled { .. },
+                ) => PluginPlaybackMutation::Resumed,
+                (
+                    Some(PluginPlaybackMutation::Toggled {
+                        was_paused,
+                        was_ended,
+                    }),
+                    PluginPlaybackMutation::Toggled { .. },
+                ) => {
+                    if was_paused || was_ended {
+                        PluginPlaybackMutation::Paused {
+                            superseded_unpause: true,
+                        }
+                    } else {
+                        PluginPlaybackMutation::Resumed
+                    }
+                }
+                (_, PluginPlaybackMutation::Paused { superseded_unpause }) => {
                     PluginPlaybackMutation::Paused {
                         superseded_unpause: superseded_unpause || had_unpause,
                     }
                 }
-                other_mut => other_mut,
-            });
-            self.claimed_playback = other.claimed_playback;
+                (_, other_mut) => other_mut,
+            };
+            self.claimed_playback = match merged {
+                PluginPlaybackMutation::Resumed => self.claimed_playback || other.claimed_playback,
+                PluginPlaybackMutation::Paused { .. } | PluginPlaybackMutation::Stopped => false,
+                PluginPlaybackMutation::Toggled { .. } => other.claimed_playback,
+            };
+            self.playback_mutation = Some(merged);
         } else {
             self.claimed_playback |= other.claimed_playback;
         }
@@ -242,4 +290,80 @@ pub enum OpenUrlOutcome {
     ResolvedByPlugin,
     OpenDirect { url: String },
     ValidationError(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_outcome_merge_composes_same_batch_resume_and_toggle_without_clobber() {
+        let mut out = PluginBatchOutcome {
+            claimed_playback: true,
+            playback_mutation: Some(PluginPlaybackMutation::Resumed),
+            ..Default::default()
+        };
+        let toggle = PluginBatchOutcome {
+            claimed_playback: true,
+            playback_mutation: Some(PluginPlaybackMutation::Toggled {
+                was_paused: true,
+                was_ended: false,
+            }),
+            ..Default::default()
+        };
+        out.merge(toggle);
+        assert_eq!(
+            out.playback_mutation,
+            Some(PluginPlaybackMutation::Paused {
+                superseded_unpause: true
+            })
+        );
+        assert!(!out.claimed_playback);
+
+        // Two toggles in one batch from paused state also settle to Paused { superseded_unpause: true }.
+        let mut two_toggles = PluginBatchOutcome {
+            claimed_playback: true,
+            playback_mutation: Some(PluginPlaybackMutation::Toggled {
+                was_paused: true,
+                was_ended: false,
+            }),
+            ..Default::default()
+        };
+        two_toggles.merge(PluginBatchOutcome {
+            claimed_playback: true,
+            playback_mutation: Some(PluginPlaybackMutation::Toggled {
+                was_paused: true,
+                was_ended: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            two_toggles.playback_mutation,
+            Some(PluginPlaybackMutation::Paused {
+                superseded_unpause: true
+            })
+        );
+        assert!(!two_toggles.claimed_playback);
+
+        // Pause followed by Toggle settles to Resumed.
+        let mut pause_then_toggle = PluginBatchOutcome {
+            claimed_playback: false,
+            playback_mutation: Some(PluginPlaybackMutation::Paused {
+                superseded_unpause: false,
+            }),
+            ..Default::default()
+        };
+        pause_then_toggle.merge(PluginBatchOutcome {
+            claimed_playback: false,
+            playback_mutation: Some(PluginPlaybackMutation::Toggled {
+                was_paused: false,
+                was_ended: false,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            pause_then_toggle.playback_mutation,
+            Some(PluginPlaybackMutation::Resumed)
+        );
+    }
 }

@@ -13,22 +13,42 @@ use iris_core::photo::{CaptureTime, probe_capture_time_with_buf};
 use super::{BuiltSourceBase, CatalogController};
 
 #[derive(Default)]
-pub(super) enum CaptureSort {
+pub(super) struct CaptureSortTracker {
+    next_gen: u64,
+    state: CaptureSort,
+}
+
+impl CaptureSortTracker {
+    pub(super) fn reset(&mut self) -> bool {
+        if matches!(self.state, CaptureSort::Idle) {
+            return false;
+        }
+        self.state = CaptureSort::Idle;
+        true
+    }
+}
+
+#[derive(Default)]
+enum CaptureSort {
     #[default]
     Idle,
-    Running(Arc<CancelToken>),
+    Running {
+        generation: u64,
+        cancel: Arc<CancelToken>,
+    },
     Ready,
 }
 
 impl Drop for CaptureSort {
     fn drop(&mut self) {
-        if let Self::Running(cancel) = self {
+        if let Self::Running { cancel, .. } = self {
             cancel.cancel();
         }
     }
 }
 
 pub struct CaptureSortJob {
+    generation: u64,
     cancel: Arc<CancelToken>,
     folder: PathBuf,
     order: SortOrder,
@@ -37,13 +57,14 @@ pub struct CaptureSortJob {
 }
 
 pub struct CompletedCaptureSort {
-    cancel: Arc<CancelToken>,
+    generation: u64,
     destinations: Vec<usize>,
 }
 
 impl CaptureSortJob {
     /// Run off the UI thread. Only one 32 KiB header buffer and file handle are live at a time.
     pub fn run(self) -> CompletedCaptureSort {
+        let generation = self.generation;
         let cancel = self.cancel;
         let mut dated: Vec<(CaptureTime, usize)> = Vec::new();
         if !self.photos.is_empty()
@@ -68,7 +89,7 @@ impl CaptureSortJob {
         }
         if cancel.is_cancelled() || dated.is_empty() {
             return CompletedCaptureSort {
-                cancel,
+                generation,
                 destinations: Vec::new(),
             };
         }
@@ -93,7 +114,7 @@ impl CaptureSortJob {
             }
         }
         CompletedCaptureSort {
-            cancel,
+            generation,
             destinations,
         }
     }
@@ -102,17 +123,19 @@ impl CaptureSortJob {
 impl CatalogController {
     pub(crate) fn begin_capture_sort(&mut self) -> Option<CaptureSortJob> {
         if self.active_sort() != Some((SortBy::DateTaken, self.sort_order))
-            || !matches!(self.capture_sort, CaptureSort::Idle)
-            || self.built_source_base != Some(BuiltSourceBase::Local(self.local_source_rev))
-            || self.counts.photo == 0
+            || !matches!(self.jobs.capture_sort.state, CaptureSort::Idle)
+            || self.cache.built_source_base
+                != Some(BuiltSourceBase::Local(self.cache.local_source_rev))
+            || self.cache.counts.photo == 0
         {
             return None;
         }
         let folder = self.local_dir.folder()?.to_owned();
         let start = self
+            .cache
             .sorted_source_items
             .partition_point(CatalogItem::is_folder);
-        let media = &self.sorted_source_items[start..];
+        let media = &self.cache.sorted_source_items[start..];
         let photos = media
             .iter()
             .enumerate()
@@ -123,9 +146,15 @@ impl CatalogController {
                 Some((i, item.uri.as_local_path()?.to_owned()))
             })
             .collect();
+        self.jobs.capture_sort.next_gen = self.jobs.capture_sort.next_gen.wrapping_add(1);
+        let generation = self.jobs.capture_sort.next_gen;
         let cancel = Arc::new(CancelToken::new());
-        self.capture_sort = CaptureSort::Running(cancel.clone());
+        self.jobs.capture_sort.state = CaptureSort::Running {
+            generation,
+            cancel: cancel.clone(),
+        };
         Some(CaptureSortJob {
+            generation,
             cancel,
             folder,
             order: self.sort_order,
@@ -142,19 +171,23 @@ impl CatalogController {
         completed: CompletedCaptureSort,
         current: Option<&MediaUri>,
     ) -> bool {
-        let CaptureSort::Running(cancel) = &self.capture_sort else {
+        let CaptureSort::Running { generation, .. } = &self.jobs.capture_sort.state else {
             return false;
         };
-        if !self.active_source.is_local() || !Arc::ptr_eq(cancel, &completed.cancel) {
+        if *generation != completed.generation {
             return false;
         }
-        self.capture_sort = CaptureSort::Ready;
+        if !self.active_source.is_local() {
+            self.jobs.capture_sort.state = CaptureSort::Idle;
+            return false;
+        }
+        self.jobs.capture_sort.state = CaptureSort::Ready;
         let mut destinations = completed.destinations;
         if destinations.is_empty() || destinations.iter().enumerate().all(|(i, &d)| i == d) {
             return false;
         }
-        let start = self.sorted_source_items.len() - destinations.len();
-        let source = Arc::make_mut(&mut self.sorted_source_items);
+        let start = self.cache.sorted_source_items.len() - destinations.len();
+        let source = Arc::make_mut(&mut self.cache.sorted_source_items);
         let media = &mut source[start..];
         // Each swap puts one row in its final slot. Preserve the original
         // LocalDirectory snapshot used by same-folder opens and explicit queues.
@@ -165,17 +198,16 @@ impl CatalogController {
                 destinations.swap(i, j);
             }
         }
-        self.catalog_shuffle_plan.clear();
+        self.catalog_shuffle.clear();
         self.filter_rows(current);
         true
     }
 
     pub(crate) fn invalidate_capture_sort(&mut self) -> bool {
-        if matches!(self.capture_sort, CaptureSort::Idle) {
+        if !self.jobs.capture_sort.reset() {
             return false;
         }
-        self.capture_sort = CaptureSort::Idle;
-        self.built_source_key = None;
+        self.cache.built_source_key = None;
         true
     }
 }
@@ -274,6 +306,7 @@ mod tests {
 
         // Desc: newest first (2), then stable tie (1, 3), then undated/non-photo/outside (0, 4, 5).
         let desc = CaptureSortJob {
+            generation: 1,
             cancel: Arc::new(CancelToken::new()),
             folder: dir.0.clone(),
             order: SortOrder::Desc,
@@ -285,6 +318,7 @@ mod tests {
 
         // Asc: earliest tie first in natural order (1, 3), then newest (2), then undated (0, 4, 5).
         let asc = CaptureSortJob {
+            generation: 2,
             cancel: Arc::new(CancelToken::new()),
             folder: dir.0.clone(),
             order: SortOrder::Asc,
@@ -298,6 +332,7 @@ mod tests {
         let cancelled = Arc::new(CancelToken::new());
         cancelled.cancel();
         let aborted = CaptureSortJob {
+            generation: 3,
             cancel: cancelled,
             folder: dir.0.clone(),
             order: SortOrder::Asc,
@@ -309,6 +344,7 @@ mod tests {
 
         // Slow network path skips probing altogether.
         let slow = CaptureSortJob {
+            generation: 4,
             cancel: Arc::new(CancelToken::new()),
             folder: PathBuf::from(r"\\nas\share\photos"),
             order: SortOrder::Asc,
@@ -320,6 +356,7 @@ mod tests {
 
         // Empty photo list skips probing and returns empty destinations.
         let empty = CaptureSortJob {
+            generation: 5,
             cancel: Arc::new(CancelToken::new()),
             folder: dir.0.clone(),
             order: SortOrder::Asc,
@@ -346,6 +383,7 @@ mod tests {
         }
 
         let asc = CaptureSortJob {
+            generation: 6,
             cancel: Arc::new(CancelToken::new()),
             folder: dir.0.clone(),
             order: SortOrder::Asc,

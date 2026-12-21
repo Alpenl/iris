@@ -74,7 +74,7 @@ impl PluginController {
         mut ctx: PluginContext<'_, P>,
         now: Instant,
     ) -> PluginBatchOutcome {
-        if !ctx.player.state().loaded {
+        if !ctx.player.is_loaded() {
             return PluginBatchOutcome::default();
         }
         self.bind_current_file(ctx.player);
@@ -998,7 +998,7 @@ impl PluginController {
         self.stream.playlist = playlist;
         self.stream.playlist_binding = Some(binding.clone());
         if !same_playlist {
-            self.stream.playlist_shuffle_plan.clear();
+            self.stream.playlist_shuffle.clear();
         }
         self.stream.clear_resolved_timeline();
         if has_resolved_chapters {
@@ -1123,11 +1123,14 @@ impl PluginController {
         }
         let mut out = PluginBatchOutcome::default();
         let has_modal = self.window.active_modal().is_some();
-        if self
-            .consent
-            .on_request_error(request, code, has_modal, &mut self.modal)
-        {
+        let (consent_changed, modal_changed) =
+            self.consent
+                .on_request_error(request, code, has_modal, &mut self.modal);
+        if consent_changed {
             out.domain.consent_changed = true;
+            if modal_changed {
+                out.domain.modal_changed = true;
+            }
         } else if request.is_none()
             && let Some(pid) = plugin.as_deref()
             && self.modal.fail_submission_for(pid, None)

@@ -289,11 +289,11 @@ impl PluginController {
     }
 
     pub fn review_summary(&self) -> Option<&Arc<ReviewSummary>> {
-        self.consent.review.as_ref()
+        self.consent.review.as_ref().map(|r| &r.summary)
     }
 
     pub fn origin_summary(&self) -> Option<&Arc<OriginSummary>> {
-        self.consent.origin.as_ref()
+        self.consent.origin.as_ref().map(|o| &o.summary)
     }
 
     pub fn active_consent_id(&self) -> Option<Id> {
@@ -305,7 +305,7 @@ impl PluginController {
     }
 
     pub fn insecure_auth(&self) -> bool {
-        self.consent.insecure_auth
+        self.consent.insecure_auth()
     }
 
     pub fn toggle_insecure_auth(&mut self, origin_id: Id) -> bool {
@@ -313,7 +313,7 @@ impl PluginController {
     }
 
     pub fn keep_identity(&self) -> bool {
-        self.consent.keep_identity
+        self.consent.keep_identity()
     }
 
     pub fn toggle_keep_identity(&mut self, review_id: Id) -> bool {

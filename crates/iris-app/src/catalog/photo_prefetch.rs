@@ -141,8 +141,8 @@ impl CatalogController {
     ) -> PhotoPrefetchPlan {
         compute_photo_prefetch_plan(
             self.dir_generation(),
-            &self.photo_paths,
-            self.filmstrip_index,
+            self.photo_paths(),
+            self.filmstrip_index(),
             direction,
             budget_bytes,
             cached,
