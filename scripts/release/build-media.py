@@ -157,7 +157,13 @@ def source_archive(source, destination, epoch):
                     tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
 
 
-def macos_libmpv_meson(text):
+def macos_libmpv_sources(meson, stream):
+    # --resume reuses the extracted sources. Fail on a changed or ambiguous site.
+    def adapt(text, upstream, embedded, feature):
+        if text.count(upstream) + text.count(embedded) != 1:
+            raise RuntimeError(f"Review the pinned mpv {feature} build requirements")
+        return text.replace(upstream, embedded)
+
     # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
     # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
     # VideoToolbox interop without importing mpv's UI or its Swift runtime.
@@ -171,10 +177,15 @@ videotoolbox_gl = get_option('videotoolbox-gl').require(
     darwin and plain_gl.allowed() and not features['cocoa'],
     error_message: 'Iris requires embedded macOS OpenGL without the mpv application UI',
 )"""
-    # --resume reuses the extracted source tree.
-    if text.count(upstream) + text.count(embedded) != 1:
-        raise RuntimeError("Review the pinned mpv VideoToolbox build requirements")
-    return text.replace(upstream, embedded)
+    meson = adapt(meson, upstream, embedded, "VideoToolbox")
+    # Finder launches need CFLocale preferences for automatic subtitle selection.
+    meson = adapt(meson, "sources += files('osdep/language-posix.c')",
+                  "sources += files('osdep/language-mac.c')", "language")
+    # Darwin's network-volume read-ahead control is independent of the UI.
+    read_ahead = "\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0)"
+    stream = adapt(stream, "#if HAVE_COCOA" + read_ahead,
+                   "#if HAVE_DARWIN && defined(F_RDAHEAD)" + read_ahead, "read-ahead")
+    return meson, stream
 
 
 def main():
@@ -299,10 +310,14 @@ def main():
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")
     patched_mpv_meson = mpv_meson_text.replace(", '-L/usr/local/lib'", "")
-    if not windows:
-        patched_mpv_meson = macos_libmpv_meson(patched_mpv_meson)
     if "'-L/usr/local/lib'" in patched_mpv_meson:
         raise RuntimeError("Unexpected -L/usr/local/lib flag in mpv/meson.build")
+    if not windows:
+        stream = src / "mpv/stream/stream_file.c"
+        stream_text = stream.read_text(encoding="utf-8")
+        patched_mpv_meson, patched_stream = macos_libmpv_sources(patched_mpv_meson, stream_text)
+        if patched_stream != stream_text:
+            stream.write_text(patched_stream, encoding="utf-8", newline="\n")
     if patched_mpv_meson != mpv_meson_text:
         mpv_meson.write_text(patched_mpv_meson, encoding="utf-8", newline="\n")
     # Explicit vendoring, not network-capable Meson/CMake fallback downloads.

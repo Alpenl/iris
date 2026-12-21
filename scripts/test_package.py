@@ -891,6 +891,31 @@ class NotarizationAndArchiveTests(unittest.TestCase):
                 package.verify_vendor_archive(archive_path)
 
 
+class MacLibmpvSourceTests(unittest.TestCase):
+    meson = """if posix and not features['cocoa']
+    sources += files('osdep/language-posix.c')
+endif
+videotoolbox_gl = get_option('videotoolbox-gl').require(
+    features['gl-cocoa'] or features['ios-gl'],
+    error_message: 'gl-cocoa nor ios-gl could be found!',
+)"""
+    stream = "#if HAVE_COCOA\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0) {"
+
+    def test_embedded_mpv_preserves_native_language_and_network_reads_on_resume(self):
+        meson, stream = build_media.macos_libmpv_sources(self.meson, self.stream)
+        self.assertIn("sources += files('osdep/language-mac.c')", meson)
+        self.assertNotIn("language-posix.c", meson)
+        self.assertIn("darwin and plain_gl.allowed() and not features['cocoa']", meson)
+        self.assertEqual(stream, "#if HAVE_DARWIN && defined(F_RDAHEAD)\n        if (fcntl(p->fd, F_RDAHEAD, 0) < 0) {")
+        self.assertEqual(build_media.macos_libmpv_sources(meson, stream), (meson, stream))
+
+    def test_embedded_mpv_rejects_changed_or_ambiguous_upstream_sources(self):
+        with self.assertRaisesRegex(RuntimeError, "language"):
+            build_media.macos_libmpv_sources(self.meson.replace("language-posix", "unknown"), self.stream)
+        with self.assertRaisesRegex(RuntimeError, "read-ahead"):
+            build_media.macos_libmpv_sources(self.meson, self.stream * 2)
+
+
 class MacDependencyTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
