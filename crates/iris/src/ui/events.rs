@@ -3,96 +3,24 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{BackgroundExecutor, Context, Task, Window};
+use gpui::{Context, Task, Window};
 use iris_app::{
-    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenBatchPlan,
-    OpenMediaBatchAction, SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome, plan_open_paths,
+    EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
+    SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome,
 };
-use iris_core::catalog::LocalDirectory;
 use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
 
 use super::WindowShell;
-use super::native_photo::{DecodeScope, Decoded, LaunchDecode, PhotoRequest};
+use super::native_photo::LaunchDecode;
 use super::views::should_repaint_playback;
-use super::window_manager::WindowManager;
+use super::window_manager::{LaunchPaths, LocalOpen, WindowManager};
 use crate::platform;
 
 const MIN_BAR_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const LOCAL_LOAD_DELAY: Duration = Duration::from_millis(150);
-
-struct LocalOpen {
-    prepared: anyhow::Result<player::Prepared>,
-    decoded: Option<(DecodeScope, Decoded)>,
-}
-
-impl LocalOpen {
-    fn spawn(
-        path: PathBuf,
-        cached: Option<Arc<LocalDirectory>>,
-        request: Option<PhotoRequest>,
-        executor: &BackgroundExecutor,
-    ) -> Task<Self> {
-        executor.spawn(async move {
-            let prepared = player::prepare(&path, cached);
-            Self::decode(prepared, request).await
-        })
-    }
-
-    async fn decode(
-        prepared: anyhow::Result<player::Prepared>,
-        request: Option<PhotoRequest>,
-    ) -> Self {
-        let decoded = match (request, &prepared) {
-            (Some(req), Ok(item)) => {
-                let scope = req.scope.clone();
-                req.decode_open(item).await.map(|frame| (scope, frame))
-            }
-            _ => None,
-        };
-        Self { prepared, decoded }
-    }
-
-    // Clearing history can revoke an already completed decode before UI commit.
-    fn select(mut self) -> (anyhow::Result<player::Prepared>, Option<Decoded>) {
-        let frame = self.decoded.and_then(|(scope, result)| {
-            (scope.live()
-                && self
-                    .prepared
-                    .as_mut()
-                    .is_ok_and(|item| result.frame.select(item)))
-            .then_some(result)
-        });
-        (self.prepared, frame)
-    }
-}
-
-/// A new window has no directory or photo cache yet. Its first decode can
-/// run alongside session and window creation, before the shell exists.
-pub(crate) struct LaunchPaths {
-    plan: OpenBatchPlan,
-    opening: Option<(LaunchDecode, Task<LocalOpen>)>,
-}
-
-impl LaunchPaths {
-    pub(super) fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            plan: plan_open_paths(paths),
-            opening: None,
-        }
-    }
-
-    pub(super) fn start(&mut self, executor: &BackgroundExecutor) {
-        if let OpenMediaBatchAction::SinglePath(path) = &self.plan.media_action {
-            let (scope, request) = LaunchDecode::begin();
-            let task = LocalOpen::spawn(path.clone(), None, Some(request), executor);
-            self.opening = Some((scope, task));
-        }
-    }
-}
 
 impl WindowShell {
     pub(super) fn on_events(&mut self, batch: Vec<SessionUpdate>, cx: &mut Context<Self>) {
@@ -321,6 +249,36 @@ impl WindowShell {
         self.failed_photo_path().is_some()
     }
 
+    /// Resets transient media-scoped UI interactions (viewport drag capture, timeline scrub,
+    /// hover preview, workbench dial/bar drag, and media-scoped trusted modals).
+    /// When `stopped` is true, also resets image zoom/pan, stops any active slideshow, and
+    /// clears native photo viewer state. Returns `true` if a trusted modal was dismissed.
+    pub(in crate::ui) fn reset_ui_for_media_stop_or_change(
+        &mut self,
+        stopped: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        {
+            let vp = self.active_mut();
+            vp.drag_origin = None;
+            vp.pending_win_drag_origin = None;
+            vp.pending_click_origin = None;
+            if stopped {
+                vp.image.reset();
+            }
+        }
+        self.chrome.render.reset();
+        self.chrome.scrub.reset_for_media_change();
+        let modal_dismissed = self.trusted_modals.clear_media_scoped();
+        let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
+        self.video_preview.clear_hover();
+        if stopped {
+            self.stop_slideshow();
+            self.photos.clear_viewer();
+        }
+        modal_dismissed
+    }
+
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
@@ -338,18 +296,7 @@ impl WindowShell {
         }
         self.chrome.feedback.dismiss_media_toast();
         self.refresh_annotations(cx);
-        {
-            let vp = self.active_mut();
-            vp.drag_origin = None;
-            vp.pending_win_drag_origin = None;
-            vp.pending_click_origin = None;
-        }
-        self.chrome.render.reset();
-        self.chrome.scrub.reset_for_media_change();
-        self.pending_subtitle_transfer = None;
-        self.pending_automation_conflict = None;
-        let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
-        self.video_preview.clear_hover();
+        self.reset_ui_for_media_stop_or_change(false, cx);
         self.sync_favorite_scan_handle();
         self.scan_visible_favorites(cx);
         self.scroll_directory_to_current();

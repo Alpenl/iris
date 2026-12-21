@@ -51,53 +51,9 @@ pub(super) fn rect_approx_eq_within(a: WindowRect, b: WindowRect, tol: f32) -> b
         && (a.h - b.h).abs() <= tol
 }
 
-/// Clamps a desired window size inside a display work area leaving `(24, 48)` margin.
-pub(in crate::ui) fn clamp_centered_size_in_display(
-    desired: (f32, f32),
-    display_w: f32,
-    display_h: f32,
-    enforce_min: bool,
-) -> (f32, f32) {
-    let w = desired.0.min((display_w - 24.).max(480.));
-    let h = desired.1.min((display_h - 48.).max(300.));
-    if enforce_min {
-        (w.max(480.), h.max(300.))
-    } else {
-        (w, h)
-    }
-}
-
-/// Returns whether a windowed candidate rect keeps a usable titlebar overlap (`>= 120px` wide)
-/// on `display` (relative to `min_y`).
-pub(in crate::ui) fn rect_overlaps_display(
-    rect: FitWindowRect,
-    display: FitWindowRect,
-    min_y: f32,
-) -> bool {
-    let overlap_x = (rect.x + rect.w).min(display.x + display.w) - rect.x.max(display.x);
-    let max_y = (display.y + display.h - 60.).max(min_y);
-    overlap_x >= 120. && rect.y >= display.y - 8. && rect.y <= max_y
-}
-
-/// Clamps a windowed rect's size (`>= 480x300`, `<= display`) and vertical origin (`>= min_y`)
-/// so the titlebar stays reachable on `display`.
-pub(in crate::ui) fn clamp_rect_on_display(
-    origin: (f32, f32),
-    desired: (f32, f32),
-    display: FitWindowRect,
-    top_inset: f32,
-) -> FitWindowRect {
-    let w = desired.0.clamp(480., display.w.max(480.));
-    let h = desired.1.clamp(300., display.h.max(300.));
-    let min_y = display.y + top_inset.max(0.);
-    let max_y = (display.y + display.h - 60.).max(min_y);
-    FitWindowRect {
-        x: origin.0,
-        y: origin.1.clamp(min_y, max_y),
-        w,
-        h,
-    }
-}
+pub(in crate::ui) use crate::ui::state::{
+    clamp_centered_size_in_display, clamp_rect_on_display, rect_overlaps_display,
+};
 
 /// GPUI restore placement for State 2. Never stores Fullscreen or Maximized.
 #[derive(Clone, Copy, Debug, PartialEq)]

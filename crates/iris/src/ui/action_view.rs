@@ -656,25 +656,12 @@ impl WindowShell {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;
         }
+        if let Some(kind) = self.trusted_modals.top_kind() {
+            self.dismiss_top_trusted_modal(kind, window, cx);
+            return;
+        }
         if self.workbench_ui.entry_menu.is_some() {
             self.close_entry_menu(window, cx);
-            return;
-        }
-        if self.pending_subtitle_transfer.is_some() {
-            self.cancel_subtitle_transfer_prompt(window, cx);
-            return;
-        }
-        if self.pending_automation_conflict.take().is_some() {
-            self.reconcile_input_focus(window, cx);
-            self.notify_ui(cx);
-            return;
-        }
-        if self.pending_workbench_consent.is_some() {
-            self.cancel_custom_workbench_consent(window, cx);
-            return;
-        }
-        if self.pending_preset_stream_guard.is_some() {
-            self.cancel_preset_stream_guard(window, cx);
             return;
         }
         let modal_layer = if self.has_floating_plugin_modal() {

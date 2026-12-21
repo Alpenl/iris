@@ -115,7 +115,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn mark_secret(&self) {
+    pub(in crate::ui) fn mark_secret(&self) {
         self.secret.set(true);
     }
 
@@ -214,7 +214,7 @@ impl TextInputState {
         self.selection_reversed = false;
     }
 
-    pub(super) fn select_word_at_display(&mut self, display_byte: usize) {
+    pub(in crate::ui) fn select_word_at_display(&mut self, display_byte: usize) {
         self.marked_range = None;
         if self.content.is_empty() {
             self.selected_range = 0..0;
@@ -310,7 +310,7 @@ impl TextInputState {
     }
 
     /// Copy without a selection copies the whole field. Cut requires a selection.
-    pub(super) fn clipboard_text(&self, whole_if_unselected: bool) -> Option<&str> {
+    pub(in crate::ui) fn clipboard_text(&self, whole_if_unselected: bool) -> Option<&str> {
         if self.secret.get() {
             return None;
         }
@@ -323,7 +323,7 @@ impl TextInputState {
         (!text.is_empty()).then_some(text)
     }
 
-    pub(super) fn native_text_for_range(
+    pub(in crate::ui) fn native_text_for_range(
         &self,
         requested: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
@@ -495,7 +495,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
+    pub(in crate::ui) fn display_range(&self, content_range: &Range<usize>) -> Range<usize> {
         let range = self.clamped_range(content_range.clone());
         self.display_offset(range.start)..self.display_offset(range.end)
     }
@@ -506,7 +506,7 @@ impl TextInputState {
 
     /// Maps a UTF-8 byte index in [`Self::display_text`] back to a grapheme boundary
     /// in `self.content`.
-    pub(super) fn content_offset_from_display(&self, display_byte: usize) -> usize {
+    pub(in crate::ui) fn content_offset_from_display(&self, display_byte: usize) -> usize {
         if self.secret.get() {
             let mask_len = '•'.len_utf8();
             let target_grapheme = display_byte.saturating_add(mask_len / 2) / mask_len;
@@ -536,7 +536,7 @@ impl TextInputState {
         }
     }
 
-    pub(super) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
+    pub(in crate::ui) fn set_cursor_from_display(&mut self, display_byte: usize, extend: bool) {
         let pos = self.content_offset_from_display(display_byte);
         self.move_to(pos, extend);
     }

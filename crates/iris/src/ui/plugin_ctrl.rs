@@ -12,10 +12,28 @@ use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
 use super::actions::{TakeScreenshot, ToggleFullscreen};
-use super::chrome::DirectoryPopup;
-use super::state::{BrowsePage, InlinePluginForm};
+use super::state::{BrowsePage, DirectoryPopup, InlinePluginForm};
 use super::views::should_repaint_plugin_outcome;
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
+
+use super::workbench_view::{TrustedModal, TrustedModalKind};
+
+#[derive(Default)]
+struct PluginEffectFlags {
+    dirty: bool,
+    workspace_dirty: bool,
+    queue_dirty: bool,
+    state_dirty: bool,
+    focus_reconcile: bool,
+}
+
+struct PluginOutcomeSummary<'a> {
+    domain: &'a iris_app::PluginDomainChanges,
+    dirty_slots: iris_plugin_host::DirtySlots,
+    status_changed: bool,
+    sidebar_plugins_visible: bool,
+    now: Instant,
+}
 
 fn sidebar_slider_drag_owner(scope: &str) -> Option<&str> {
     let rest = scope.strip_prefix("sb:")?;
@@ -95,11 +113,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn has_trusted_workbench_modal(&self) -> bool {
-        self.pending_workbench_consent.is_some()
-            || self.workbench_ui.entry_menu.is_some()
-            || self.pending_subtitle_transfer.is_some()
-            || self.pending_preset_stream_guard.is_some()
-            || self.pending_automation_conflict.is_some()
+        !self.trusted_modals.is_empty() || self.workbench_ui.entry_menu.is_some()
     }
 
     pub(in crate::ui) fn has_trusted_modal(&self) -> bool {
@@ -158,29 +172,50 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let d = outcome.domain;
         if outcome.claimed_playback {
             WindowManager::defer_claim_active_playback(self.window_id, cx);
         }
-
         let sidebar_plugins_visible = self.visible_plugin_panel().is_some();
-        let mut dirty = should_repaint_plugin_outcome(
-            outcome.dirty_slots,
-            outcome.status_changed,
-            &d,
-            self.dock_is_visible(),
-            sidebar_plugins_visible,
-        ) || outcome.dirty_slots.workbench_region
-            || d.workbench_region_changed;
+        let mut flags = self.apply_plugin_domain_phase(&outcome, sidebar_plugins_visible, cx);
+        let now = Instant::now();
+        self.apply_plugin_side_effects(outcome.effects, now, &mut window, &mut flags, cx);
+        self.finalize_plugin_outcome(
+            PluginOutcomeSummary {
+                domain: &outcome.domain,
+                dirty_slots: outcome.dirty_slots,
+                status_changed: outcome.status_changed,
+                sidebar_plugins_visible,
+                now,
+            },
+            window,
+            flags,
+            cx,
+        );
+    }
+
+    fn apply_plugin_domain_phase(
+        &mut self,
+        outcome: &PluginBatchOutcome,
+        sidebar_plugins_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> PluginEffectFlags {
+        let d = &outcome.domain;
+        let mut flags = PluginEffectFlags {
+            dirty: should_repaint_plugin_outcome(
+                outcome.dirty_slots,
+                outcome.status_changed,
+                d,
+                self.dock_is_visible(),
+                sidebar_plugins_visible,
+            ) || outcome.dirty_slots.workbench_region
+                || d.workbench_region_changed,
+            workspace_dirty: d.theme_changed,
+            ..Default::default()
+        };
 
         if d.close_overlays {
             if self.catalog_ui.inline_form.is_some() {
-                self.overlays.close_menus();
-                self.overlays.close_settings();
-                self.overlays.palette_open = false;
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.overlays.pending_confirm = None;
+                self.overlays.close_overlays_keep_dir_popup();
             } else {
                 self.overlays.close_all();
             }
@@ -198,7 +233,7 @@ impl WindowShell {
                 };
                 self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
             }
-            dirty = true;
+            flags.dirty = true;
         }
         if self.has_trusted_modal() || self.has_floating_plugin_modal() {
             self.overlays.close_app_menu();
@@ -243,12 +278,18 @@ impl WindowShell {
         if d.catalog_changed && self.app.active_custom_workbench().is_some() {
             self.sync_custom_workbench_catalog_visit(d.catalog_pagination, cx);
         }
+        flags
+    }
 
-        let now = Instant::now();
-        let mut workspace_dirty = d.theme_changed;
-        let mut queue_dirty = false;
-        let mut state_dirty = false;
-        for effect in outcome.effects {
+    fn apply_plugin_side_effects(
+        &mut self,
+        effects: Vec<PluginSideEffect>,
+        now: Instant,
+        window: &mut Option<&mut Window>,
+        flags: &mut PluginEffectFlags,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
             let (loading_gen, np_update) = self.app.apply_plugin_media_side_effect(&effect, now);
             if let Some(generation) = loading_gen {
                 self.schedule_loading_indicator(generation, cx);
@@ -256,322 +297,389 @@ impl WindowShell {
             if let Some(np) = np_update {
                 self.apply_now_playing_snapshot(np, cx);
             }
-            match effect {
-                PluginSideEffect::ShowToast { message, is_error } => {
-                    if is_error {
-                        self.show_error_toast(message, cx);
-                    } else {
-                        self.show_toast(message, cx);
-                    }
-                    dirty = true;
+            self.apply_single_plugin_effect(effect, now, window, flags, cx);
+        }
+    }
+
+    fn apply_single_plugin_effect(
+        &mut self,
+        effect: PluginSideEffect,
+        now: Instant,
+        window: &mut Option<&mut Window>,
+        flags: &mut PluginEffectFlags,
+        cx: &mut Context<Self>,
+    ) {
+        match effect {
+            PluginSideEffect::ShowToast { message, is_error } => {
+                if is_error {
+                    self.show_error_toast(message, cx);
+                } else {
+                    self.show_toast(message, cx);
                 }
-                PluginSideEffect::ShowOsd { message } => {
-                    self.show_osd(message, cx);
-                    dirty = true;
-                }
-                PluginSideEffect::FocusSidebar { open, mode } => {
-                    if let Some(mode) = mode {
-                        self.app.set_sidebar_mode(mode);
-                    }
-                    if open == Some(false) {
-                        self.catalog_ui.source_tab_dropdown_open = false;
-                        if self.sidebar_floats() {
-                            self.overlays.dir_popup = DirectoryPopup::Hidden;
-                        } else if let Some(wb) =
-                            self.app.workbench_mut().set_docked_directory_open(false)
-                        {
-                            self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-                        }
-                    } else if open == Some(true) || mode.is_some() {
-                        if mode.is_none() && !self.sidebar_is_visible() {
-                            self.app.apply_default_sidebar_mode_on_open();
-                        }
-                        if self.sidebar_floats() {
-                            self.overlays.dir_popup = DirectoryPopup::Manual;
-                            self.wake_cursor(cx);
-                        } else if let Some(wb) =
-                            self.app.workbench_mut().set_docked_directory_open(true)
-                        {
-                            self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-                        }
-                    }
-                    workspace_dirty = true;
-                    dirty = true;
-                }
-                PluginSideEffect::CopyToClipboard { text } => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-                PluginSideEffect::SetAlwaysOnTop { enabled } => {
-                    if let Some(wb) = self.app.workbench_mut().set_always_on_top(enabled) {
-                        self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-                    }
-                    workspace_dirty = true;
-                    dirty = true;
-                }
-                PluginSideEffect::QueueRemove { index } => {
-                    if self.app.remove_queue_at(index as usize).is_some() {
-                        queue_dirty = true;
-                        dirty = true;
-                    }
-                }
-                PluginSideEffect::QueueClear => {
-                    self.app.clear_queue();
-                    queue_dirty = true;
-                    dirty = true;
-                }
-                PluginSideEffect::QueuePlayIndex { index } => {
-                    if let Some(item) = self.catalog().queue().get(index as usize).cloned() {
-                        self.open_media_uri(&item.uri, Some(item.title), cx);
-                        queue_dirty = true;
-                        dirty = true;
-                    }
-                }
-                PluginSideEffect::SetQueueOrder { order } => {
-                    let wb = self.app.set_queue_order(order);
+                flags.dirty = true;
+            }
+            PluginSideEffect::ShowOsd { message } => {
+                self.show_osd(message, cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::FocusSidebar { open, mode } => {
+                self.apply_plugin_focus_sidebar(open, mode, window.as_deref_mut(), cx);
+                flags.workspace_dirty = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::CopyToClipboard { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            PluginSideEffect::SetAlwaysOnTop { enabled } => {
+                if let Some(wb) = self.app.workbench_mut().set_always_on_top(enabled) {
                     self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
-                    queue_dirty = true;
-                    state_dirty = true;
-                    dirty = true;
                 }
-                PluginSideEffect::QueueAdd { items, play_next } => {
-                    if play_next {
-                        for item in items.into_iter().rev() {
-                            let _ = self.app.insert_queue_next(item);
-                        }
-                    } else {
-                        for item in items {
-                            let _ = self.app.push_queue_item(item);
-                        }
-                    }
-                    queue_dirty = true;
-                    dirty = true;
+                flags.workspace_dirty = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::QueueRemove { .. }
+            | PluginSideEffect::QueueClear
+            | PluginSideEffect::QueuePlayIndex { .. }
+            | PluginSideEffect::SetQueueOrder { .. }
+            | PluginSideEffect::QueueAdd { .. } => {
+                self.apply_plugin_queue_effect(effect, window.as_deref_mut(), flags, cx);
+            }
+            PluginSideEffect::OpenSourceEntry {
+                plugin_id,
+                source_id,
+                entry_id,
+                variant,
+                title,
+            } => {
+                self.resolve_plugin_entry(&plugin_id, &source_id, &entry_id, title, variant, cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::OpenSourceFolder {
+                plugin_id,
+                source_id,
+                folder_id,
+            } => {
+                self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
+                self.set_sidebar_mode(SidebarMode::Browse, cx);
+                flags.workspace_dirty = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::SwitchVariant { variant_id } => {
+                self.switch_stream_variant(&variant_id, cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::StepMedia { delta, wrap } => {
+                self.step(delta, wrap, cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::RefreshSource {
+                plugin_id,
+                source_id,
+            } => {
+                self.refresh_plugin_source(&plugin_id, &source_id, cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::TakeScreenshot => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.take_screenshot(&TakeScreenshot, w, cx);
+                    flags.dirty = true;
                 }
-                PluginSideEffect::OpenSourceEntry {
-                    plugin_id,
-                    source_id,
-                    entry_id,
-                    variant,
-                    title,
-                } => {
-                    self.resolve_plugin_entry(
-                        &plugin_id, &source_id, &entry_id, title, variant, cx,
+            }
+            PluginSideEffect::ToggleFullscreen => {
+                if let Some(w) = window.as_deref_mut() {
+                    self.toggle_fullscreen(&ToggleFullscreen, w, cx);
+                    flags.dirty = true;
+                }
+            }
+            PluginSideEffect::OpenExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            PluginSideEffect::ScheduleBrowseTimeout {
+                plugin_id,
+                request_id,
+                timeout,
+            } => {
+                self.plugin_ui.browse_timeout =
+                    Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
+            }
+            PluginSideEffect::ScheduleResolveTimeout {
+                plugin_id,
+                request_id,
+                timeout,
+            } => {
+                self.plugin_ui.resolve_timeout =
+                    Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
+            }
+            PluginSideEffect::MediaResolveStarted
+            | PluginSideEffect::MediaLoadCancelled
+            | PluginSideEffect::MediaOpenSucceeded
+            | PluginSideEffect::MediaOpenFailed { .. }
+            | PluginSideEffect::PlaybackStopped => {
+                self.apply_plugin_media_lifecycle_effect(effect, flags, cx);
+            }
+            PluginSideEffect::ScheduleOverlayWake { delay } => {
+                arm_overlay_wake(&mut self.plugin_ui.overlay_wake, || {
+                    let timer = cx.background_executor().timer(delay);
+                    cx.spawn(async move |this, cx| {
+                        timer.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.plugin_ui.overlay_wake = None;
+                            this.step_timed_overlay_frame(cx);
+                        });
+                    })
+                });
+            }
+            PluginSideEffect::ClearOverlayWake => {
+                self.plugin_ui.overlay_wake = None;
+            }
+            PluginSideEffect::ClearOwnerGlyphs(owner) => {
+                self.plugin_ui.glyphs.clear_owner(&owner);
+                self.plugin_ui.inline_svgs.evict_owner(&owner);
+            }
+            PluginSideEffect::ClearAllGlyphs => {
+                self.plugin_ui.glyphs.clear();
+            }
+            PluginSideEffect::ResetThumbnails => {
+                self.plugin_ui.thumbnails.reset();
+            }
+            PluginSideEffect::PluginUninstalled(pid) => {
+                self.clear_plugin_sidebar_runtime(&pid);
+                self.clear_plugin_workbench_pending(&pid);
+                if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
+                    self.overlays.plugin_detail = None;
+                    self.overlays.reset_settings_scroll();
+                }
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    WindowManager::broadcast_plugin_lifecycle(
+                        wid,
+                        PluginLifecycleBroadcast::Uninstalled(pid),
+                        cx,
                     );
-                    dirty = true;
-                }
-                PluginSideEffect::OpenSourceFolder {
-                    plugin_id,
-                    source_id,
-                    folder_id,
-                } => {
-                    self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
-                    self.set_sidebar_mode(SidebarMode::Browse, cx);
-                    workspace_dirty = true;
-                    dirty = true;
-                }
-                PluginSideEffect::SwitchVariant { variant_id } => {
-                    self.switch_stream_variant(&variant_id, cx);
-                    dirty = true;
-                }
-                PluginSideEffect::StepMedia { delta, wrap } => {
-                    self.step(delta, wrap, cx);
-                    dirty = true;
-                }
-                PluginSideEffect::RefreshSource {
-                    plugin_id,
-                    source_id,
-                } => {
-                    self.refresh_plugin_source(&plugin_id, &source_id, cx);
-                    dirty = true;
-                }
-                PluginSideEffect::TakeScreenshot => {
-                    if let Some(w) = window.as_deref_mut() {
-                        self.take_screenshot(&TakeScreenshot, w, cx);
-                        dirty = true;
-                    }
-                }
-                PluginSideEffect::ToggleFullscreen => {
-                    if let Some(w) = window.as_deref_mut() {
-                        self.toggle_fullscreen(&ToggleFullscreen, w, cx);
-                        dirty = true;
-                    }
-                }
-                PluginSideEffect::OpenExternalUrl(url) => {
-                    cx.open_url(&url);
-                }
-                PluginSideEffect::ScheduleBrowseTimeout {
-                    plugin_id,
-                    request_id,
-                    timeout,
-                } => {
-                    self.plugin_ui.browse_timeout =
-                        Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
-                }
-                PluginSideEffect::ScheduleResolveTimeout {
-                    plugin_id,
-                    request_id,
-                    timeout,
-                } => {
-                    self.plugin_ui.resolve_timeout =
-                        Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
-                }
-                PluginSideEffect::MediaResolveStarted => {
-                    self.catalog_ui.remote_load = None;
-                    self.sleep_preventer
-                        .set_active(self.app.playback().should_prevent_sleep());
-                    dirty = true;
-                }
-                PluginSideEffect::MediaLoadCancelled => {
-                    self.plugin_ui.resolve_timeout = None;
-                    self.app.catalog_visits_mut().cancel_in_flight_play();
-                    dirty = true;
-                }
-                PluginSideEffect::MediaOpenSucceeded => {
-                    self.plugin_ui.resolve_timeout = None;
-                    self.catalog_ui.remote_load = None;
-                    self.app.catalog_visits_mut().cancel_in_flight_play();
-                    self.overlays.close_menus();
-                    self.active_mut().image.reset();
-                    self.on_media_opened_ui(cx);
-                    dirty = true;
-                }
-                PluginSideEffect::MediaOpenFailed { .. } => {
-                    self.plugin_ui.resolve_timeout = None;
-                    self.catalog_ui.remote_load = None;
-                    self.app.catalog_visits_mut().cancel_in_flight_play();
-                    self.overlays.close_menus();
-                    self.video_preview.clear_hover();
-                    self.on_media_open_failed_ui(cx);
-                    dirty = true;
-                }
-                PluginSideEffect::PlaybackStopped => {
-                    self.video_preview.clear_hover();
-                    self.active_mut().image.reset();
-                    self.sleep_preventer
-                        .set_active(self.app.playback().should_prevent_sleep());
-                    self.sync_now_playing(true, cx);
-                    cx.defer(WindowManager::maybe_flush_deferred_github_updates);
-                    dirty = true;
-                }
-                PluginSideEffect::ScheduleOverlayWake { delay } => {
-                    arm_overlay_wake(&mut self.plugin_ui.overlay_wake, || {
-                        let timer = cx.background_executor().timer(delay);
-                        cx.spawn(async move |this, cx| {
-                            timer.await;
-                            let _ = this.update(cx, |this, cx| {
-                                this.plugin_ui.overlay_wake = None;
-                                this.step_timed_overlay_frame(cx);
-                            });
-                        })
-                    });
-                }
-                PluginSideEffect::ClearOverlayWake => {
-                    self.plugin_ui.overlay_wake = None;
-                }
-                PluginSideEffect::ClearOwnerGlyphs(owner) => {
-                    self.plugin_ui.glyphs.clear_owner(&owner);
-                    self.plugin_ui.inline_svgs.evict_owner(&owner);
-                }
-                PluginSideEffect::ClearAllGlyphs => {
-                    self.plugin_ui.glyphs.clear();
-                }
-                PluginSideEffect::ResetThumbnails => {
-                    self.plugin_ui.thumbnails.reset();
-                }
-                PluginSideEffect::PluginUninstalled(pid) => {
-                    self.clear_plugin_sidebar_runtime(&pid);
-                    self.clear_plugin_workbench_pending(&pid);
-                    if self.overlays.plugin_detail.as_deref() == Some(pid.as_str()) {
-                        self.overlays.plugin_detail = None;
-                        self.overlays.reset_settings_scroll();
-                    }
-                    let wid = self.window_id;
-                    cx.defer(move |cx| {
-                        WindowManager::broadcast_plugin_lifecycle(
-                            wid,
-                            PluginLifecycleBroadcast::Uninstalled(pid),
-                            cx,
-                        );
-                    });
-                }
-                PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
-                    let win_size = self.current_window_size_for_preset(window.as_deref());
-                    if let Some(switch_out) = self
+                });
+            }
+            PluginSideEffect::ActivatePluginPreset { plugin_id, active } => {
+                let win_size = self.current_window_size_for_preset(window.as_deref());
+                if let Some(switch_out) = self
+                    .app
+                    .apply_plugin_preset_request(&plugin_id, active, win_size, now)
+                {
+                    let loc = self.ui_locale();
+                    let name = self
                         .app
-                        .apply_plugin_preset_request(&plugin_id, active, win_size, now)
-                    {
-                        let loc = self.ui_locale();
-                        let name = self
-                            .app
-                            .find_preset(&switch_out.active_preset_id)
-                            .map(|p| super::strings::presets::preset_display_name(loc, &p))
-                            .unwrap_or_else(|| switch_out.active_preset_name.clone());
-                        self.apply_preset_switch_outcome(
-                            switch_out,
-                            window.as_deref_mut(),
-                            cx,
-                            Some(super::strings::presets::switched_toast(loc, &name)),
-                        );
-                        dirty = true;
-                    }
+                        .find_preset(&switch_out.active_preset_id)
+                        .map(|p| super::strings::presets::preset_display_name(loc, &p))
+                        .unwrap_or_else(|| switch_out.active_preset_name.clone());
+                    self.apply_preset_switch_outcome(
+                        switch_out,
+                        window.as_deref_mut(),
+                        cx,
+                        Some(super::strings::presets::switched_toast(loc, &name)),
+                    );
+                    flags.dirty = true;
                 }
-                PluginSideEffect::AutomationConflict {
+            }
+            PluginSideEffect::AutomationConflict {
+                key,
+                active_owner,
+                challenger,
+            } => {
+                let notice = iris_app::i18n::automation_conflict_notice(
+                    self.ui_locale(),
+                    key,
+                    &active_owner,
+                    &challenger,
+                );
+                self.trusted_modals.push(TrustedModal::AutomationConflict {
                     key,
                     active_owner,
                     challenger,
-                } => {
-                    let notice = iris_app::i18n::automation_conflict_notice(
-                        self.ui_locale(),
-                        key,
-                        &active_owner,
-                        &challenger,
-                    );
-                    self.pending_automation_conflict = Some((key, active_owner, challenger));
-                    self.show_toast(notice, cx);
-                    dirty = true;
-                }
-                PluginSideEffect::SubtitleTranslationStarted { track_id, .. } => {
-                    log::info!("subtitle translation started for track {track_id}");
-                    dirty = true;
-                }
+                });
+                self.show_toast(notice, cx);
+                flags.focus_reconcile = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::SubtitleTranslationStarted { track_id, .. } => {
+                log::info!("subtitle translation started for track {track_id}");
+                flags.dirty = true;
             }
         }
-        if outcome.dirty_slots.preset
-            || outcome.status_changed
-            || d.uninstalled_changed
-            || d.presets_changed
-        {
+    }
+
+    fn apply_plugin_focus_sidebar(
+        &mut self,
+        open: Option<bool>,
+        mode: Option<SidebarMode>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mode) = mode {
+            self.app.set_sidebar_mode(mode);
+        }
+        if open == Some(false) {
+            self.catalog_ui.source_tab_dropdown_open = false;
+            if self.sidebar_floats() {
+                self.overlays.dir_popup = DirectoryPopup::Hidden;
+            } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false) {
+                self.apply_workbench_changes(wb, window, cx);
+            }
+        } else if open == Some(true) || mode.is_some() {
+            if mode.is_none() && !self.sidebar_is_visible() {
+                self.app.apply_default_sidebar_mode_on_open();
+            }
+            if self.sidebar_floats() {
+                self.overlays.dir_popup = DirectoryPopup::Manual;
+                self.wake_cursor(cx);
+            } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
+                self.apply_workbench_changes(wb, window, cx);
+            }
+        }
+    }
+
+    fn apply_plugin_queue_effect(
+        &mut self,
+        effect: PluginSideEffect,
+        window: Option<&mut Window>,
+        flags: &mut PluginEffectFlags,
+        cx: &mut Context<Self>,
+    ) {
+        match effect {
+            PluginSideEffect::QueueRemove { index } => {
+                if self.app.remove_queue_at(index as usize).is_some() {
+                    flags.queue_dirty = true;
+                    flags.dirty = true;
+                }
+            }
+            PluginSideEffect::QueueClear => {
+                self.app.clear_queue();
+                flags.queue_dirty = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::QueuePlayIndex { index } => {
+                if let Some(item) = self.catalog().queue().get(index as usize).cloned() {
+                    self.open_media_uri(&item.uri, Some(item.title), cx);
+                    flags.queue_dirty = true;
+                    flags.dirty = true;
+                }
+            }
+            PluginSideEffect::SetQueueOrder { order } => {
+                let wb = self.app.set_queue_order(order);
+                self.apply_workbench_changes(wb, window, cx);
+                flags.queue_dirty = true;
+                flags.state_dirty = true;
+                flags.dirty = true;
+            }
+            PluginSideEffect::QueueAdd { items, play_next } => {
+                if play_next {
+                    for item in items.into_iter().rev() {
+                        let _ = self.app.insert_queue_next(item);
+                    }
+                } else {
+                    for item in items {
+                        let _ = self.app.push_queue_item(item);
+                    }
+                }
+                flags.queue_dirty = true;
+                flags.dirty = true;
+            }
+            _ => unreachable!("non-queue plugin side effect"),
+        }
+    }
+
+    fn apply_plugin_media_lifecycle_effect(
+        &mut self,
+        effect: PluginSideEffect,
+        flags: &mut PluginEffectFlags,
+        cx: &mut Context<Self>,
+    ) {
+        match effect {
+            PluginSideEffect::MediaResolveStarted => {
+                self.catalog_ui.remote_load = None;
+                self.sleep_preventer
+                    .set_active(self.app.playback().should_prevent_sleep());
+                flags.dirty = true;
+            }
+            PluginSideEffect::MediaLoadCancelled => {
+                self.plugin_ui.resolve_timeout = None;
+                self.app.catalog_visits_mut().cancel_in_flight_play();
+                flags.dirty = true;
+            }
+            PluginSideEffect::MediaOpenSucceeded => {
+                self.plugin_ui.resolve_timeout = None;
+                self.catalog_ui.remote_load = None;
+                self.app.catalog_visits_mut().cancel_in_flight_play();
+                self.overlays.close_menus();
+                self.active_mut().image.reset();
+                self.on_media_opened_ui(cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::MediaOpenFailed { .. } => {
+                self.plugin_ui.resolve_timeout = None;
+                self.catalog_ui.remote_load = None;
+                self.app.catalog_visits_mut().cancel_in_flight_play();
+                self.overlays.close_menus();
+                self.video_preview.clear_hover();
+                self.on_media_open_failed_ui(cx);
+                flags.dirty = true;
+            }
+            PluginSideEffect::PlaybackStopped => {
+                if self.reset_ui_for_media_stop_or_change(true, cx) {
+                    flags.focus_reconcile = true;
+                }
+                self.sync_viewport_effects(cx);
+                self.sleep_preventer
+                    .set_active(self.app.playback().should_prevent_sleep());
+                self.sync_now_playing(true, cx);
+                cx.defer(WindowManager::maybe_flush_deferred_github_updates);
+                flags.dirty = true;
+            }
+            _ => unreachable!("non-media-lifecycle plugin side effect"),
+        }
+    }
+
+    fn finalize_plugin_outcome(
+        &mut self,
+        summary: PluginOutcomeSummary<'_>,
+        mut window: Option<&mut Window>,
+        mut flags: PluginEffectFlags,
+        cx: &mut Context<Self>,
+    ) {
+        let PluginOutcomeSummary {
+            domain: d,
+            dirty_slots,
+            status_changed,
+            sidebar_plugins_visible,
+            now,
+        } = summary;
+        if dirty_slots.preset || status_changed || d.uninstalled_changed || d.presets_changed {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
         }
-        if outcome.status_changed && self.app.active_custom_workbench().is_some() {
+        if status_changed && self.app.active_custom_workbench().is_some() {
             self.sync_custom_workbench_assets();
         }
-        if outcome.status_changed || d.uninstalled_changed {
+        if status_changed || d.uninstalled_changed {
             self.reconcile_plugin_workbench_pending(None);
         }
-        if outcome.dirty_slots.workbench_region
+        if dirty_slots.workbench_region
             || d.workbench_region_changed
-            || outcome.status_changed
+            || status_changed
             || d.uninstalled_changed
         {
-            dirty |= self.reconcile_custom_workbench_ui(window.as_deref_mut(), cx);
+            flags.dirty |= self.reconcile_custom_workbench_ui(window.as_deref_mut(), cx);
         }
-        if outcome.status_changed
-            || outcome.dirty_slots.sidebar
-            || outcome.dirty_slots.modal
-            || d.modal_changed
-        {
+        if status_changed || dirty_slots.sidebar || dirty_slots.modal || d.modal_changed {
             self.prune_inline_svgs();
         }
-        if workspace_dirty {
+        if flags.workspace_dirty {
             self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
         }
-        if queue_dirty {
+        if flags.queue_dirty {
             self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
             if let Some(warning) = self.queue_save_warning() {
                 self.show_error_toast(warning, cx);
             }
         }
-        if state_dirty {
+        if flags.state_dirty {
             let state_out = self.app.broadcast_plugin_state_changed(now);
             if state_out.status_changed
                 || state_out.claimed_playback
@@ -586,10 +694,11 @@ impl WindowShell {
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
         // A deferred modal dismissal may be consumed by a later, unrelated poll.
         let needs_focus_reconcile = self.chrome.pending_focus_reconcile
+            || flags.focus_reconcile
             || needs_modal_sync
             || d.modal_changed
             || d.close_overlays
-            || (outcome.dirty_slots.sidebar && sidebar_plugins_visible)
+            || (dirty_slots.sidebar && sidebar_plugins_visible)
             || d.stream_meta_cleared;
         if let Some(window) = window {
             self.chrome.pending_focus_reconcile = false;
@@ -601,7 +710,7 @@ impl WindowShell {
             }
         } else if needs_focus_reconcile {
             self.chrome.pending_focus_reconcile = true;
-            dirty = true;
+            flags.dirty = true;
         }
         if (d.modal_changed || d.consent_changed || d.close_overlays)
             && !self.has_blocking_overlay()
@@ -609,7 +718,7 @@ impl WindowShell {
             self.wake_cursor(cx);
         }
         self.sync_view_timer(cx);
-        if dirty {
+        if flags.dirty {
             self.notify_ui(cx);
         }
     }
@@ -682,12 +791,7 @@ impl WindowShell {
                 None
             }
             Some((pid, _)) if self.is_inline_form_expecting(pid) => {
-                self.overlays.close_menus();
-                self.overlays.close_settings();
-                self.overlays.palette_open = false;
-                self.overlays.dialog = None;
-                self.overlays.dialog_error = None;
-                self.overlays.pending_confirm = None;
+                self.overlays.close_overlays_keep_dir_popup();
                 self.app.set_sidebar_mode(SidebarMode::Browse);
                 self.catalog_ui.browse_page = BrowsePage::InlineForm;
                 self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
@@ -959,7 +1063,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_automation_conflict = None;
+        self.trusted_modals
+            .remove_kind(TrustedModalKind::AutomationConflict);
         if self.is_plugin_enabled_live(&winner.plugin_id) {
             self.app.resolve_automation_conflict(key, winner);
         }
@@ -967,15 +1072,36 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
+    pub(in crate::ui) fn confirm_pending_automation_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, _active_owner, challenger)) = self.trusted_modals.take_automation_conflict()
+        else {
+            return;
+        };
+        if self.is_plugin_enabled_live(&challenger.plugin_id) {
+            self.app.resolve_automation_conflict(key, challenger);
+        }
+        self.reconcile_input_focus(window, cx);
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn cancel_pending_automation_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trusted_modals.take_automation_conflict().is_some() {
+            self.reconcile_input_focus(window, cx);
+            self.notify_ui(cx);
+        }
+    }
+
     fn clear_plugin_workbench_pending(&mut self, plugin_id: &str) {
         self.app.catalog_visits_mut().clear_for_plugin(plugin_id);
-        reconcile_pending_workbench_modals(
-            &mut self.pending_workbench_consent,
-            &mut self.pending_preset_stream_guard,
-            &mut self.pending_subtitle_transfer,
-            &mut self.pending_automation_conflict,
-            |pid| pid != plugin_id,
-        );
+        self.trusted_modals.prune_for_plugin(|pid| pid != plugin_id);
     }
 
     fn reconcile_plugin_workbench_pending(&mut self, enabled_ids: Option<&[String]>) {
@@ -1001,27 +1127,17 @@ impl WindowShell {
                 )
             })
             .collect();
-        reconcile_pending_workbench_modals(
-            &mut self.pending_workbench_consent,
-            &mut self.pending_preset_stream_guard,
-            &mut self.pending_subtitle_transfer,
-            &mut self.pending_automation_conflict,
-            |pid| live_plugins.iter().any(|(id, _)| id == pid),
+        self.trusted_modals
+            .prune_for_plugin(|pid| live_plugins.iter().any(|(id, _)| id == pid));
+        let plugins = self.app.plugins();
+        self.trusted_modals.retain_matching_identities(
+            |pid, digest| {
+                live_plugins
+                    .iter()
+                    .any(|(id, live_digest)| id == pid && *live_digest == Some(digest))
+            },
+            |pid, inst_id, digest| plugins.plugin_identity(pid) == Some((inst_id, digest)),
         );
-        if self.pending_workbench_consent.as_ref().is_some_and(|p| {
-            !live_plugins
-                .iter()
-                .any(|(id, digest)| id == &p.plugin_id && *digest == Some(p.content_digest))
-        }) {
-            self.pending_workbench_consent = None;
-        }
-        if self.pending_subtitle_transfer.as_ref().is_some_and(|p| {
-            !p.all_routes_match(|pid, inst_id, digest| {
-                self.plugins().plugin_identity(pid) == Some((inst_id, digest))
-            })
-        }) {
-            self.pending_subtitle_transfer = None;
-        }
     }
 
     fn sync_custom_workbench_catalog_visit(&mut self, pagination: bool, cx: &mut Context<Self>) {
@@ -1169,7 +1285,8 @@ impl WindowShell {
             .or_else(|| self.app.last_workbench_fault_notice().map(str::to_owned));
 
         self.workbench_assets = None;
-        self.pending_subtitle_transfer = None;
+        self.trusted_modals
+            .remove_kind(TrustedModalKind::SubtitleTransfer);
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
         self.refresh_cached_shell_config();
@@ -1420,49 +1537,11 @@ fn is_plugin_info_live(info: &iris_plugin_host::PluginInfo) -> bool {
         )
 }
 
-fn reconcile_pending_workbench_modals(
-    pending_workbench_consent: &mut Option<iris_app::WorkbenchConsentPrompt>,
-    pending_preset_stream_guard: &mut Option<(String, Vec<String>)>,
-    pending_subtitle_transfer: &mut Option<super::workbench_view::SubtitleTransferPromptState>,
-    pending_automation_conflict: &mut Option<(
-        iris_core::ownership::ControlledStateKey,
-        iris_core::ownership::AutomationOwner,
-        iris_core::ownership::AutomationOwner,
-    )>,
-    mut keep_plugin: impl FnMut(&str) -> bool,
-) {
-    if pending_workbench_consent
-        .as_ref()
-        .is_some_and(|p| !keep_plugin(&p.plugin_id))
-    {
-        *pending_workbench_consent = None;
-    }
-    if pending_preset_stream_guard
-        .as_ref()
-        .is_some_and(|(_, affected)| affected.iter().any(|pid| !keep_plugin(pid)))
-    {
-        *pending_preset_stream_guard = None;
-    }
-    if pending_subtitle_transfer
-        .as_ref()
-        .is_some_and(|p| p.involves_any(|pid| !keep_plugin(pid)))
-    {
-        *pending_subtitle_transfer = None;
-    }
-    if pending_automation_conflict
-        .as_ref()
-        .is_some_and(|(_, active, challenger)| {
-            !keep_plugin(&active.plugin_id) || !keep_plugin(&challenger.plugin_id)
-        })
-    {
-        *pending_automation_conflict = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::workbench_view::TrustedModalStack;
     use super::{
-        arm_overlay_wake, is_plugin_info_live, reconcile_pending_workbench_modals,
+        TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live,
         should_clear_slider_drag, sidebar_slider_drag_owner,
     };
 
@@ -1575,64 +1654,47 @@ mod tests {
             boundary_guarantees: Vec::new(),
         };
 
-        let mut consent = Some(make_consent("plugin.a"));
-        let mut stream_guard = Some((
-            "preset.1".to_owned(),
-            vec!["plugin.b".to_owned(), "plugin.c".to_owned()],
-        ));
-        let mut sub_transfer = Some(
+        let mut stack = TrustedModalStack::default();
+        stack.push(TrustedModal::WorkbenchConsent(Box::new(make_consent(
+            "plugin.a",
+        ))));
+        stack.push(TrustedModal::PresetStreamGuard {
+            preset_id: "preset.1".to_owned(),
+            affected_plugins: vec!["plugin.b".to_owned(), "plugin.c".to_owned()],
+        });
+        stack.push(TrustedModal::SubtitleTransfer(
             super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
-        );
-        let mut conflict = Some((
-            ControlledStateKey::PlaybackSpeed,
-            AutomationOwner::new("plugin.a", "rule.1"),
-            AutomationOwner::new("plugin.b", "rule.2"),
         ));
+        stack.push(TrustedModal::AutomationConflict {
+            key: ControlledStateKey::PlaybackSpeed,
+            active_owner: AutomationOwner::new("plugin.a", "rule.1"),
+            challenger: AutomationOwner::new("plugin.b", "rule.2"),
+        });
 
         // Disabling an unrelated plugin leaves all 4 pending modals intact.
-        reconcile_pending_workbench_modals(
-            &mut consent,
-            &mut stream_guard,
-            &mut sub_transfer,
-            &mut conflict,
-            |pid| pid != "plugin.other",
-        );
-        assert!(consent.is_some());
-        assert!(stream_guard.is_some());
-        assert!(sub_transfer.is_some());
-        assert!(conflict.is_some());
+        stack.prune_for_plugin(|pid| pid != "plugin.other");
+        assert!(stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(stack.has(TrustedModalKind::PresetStreamGuard));
+        assert!(stack.has(TrustedModalKind::SubtitleTransfer));
+        assert!(stack.has(TrustedModalKind::AutomationConflict));
 
-        // Disabling plugin.b clears both pending_preset_stream_guard and pending_automation_conflict
+        // Disabling plugin.b clears both PresetStreamGuard and AutomationConflict
         // (matching challenger), while keeping unrelated consent and subtitle transfer.
-        reconcile_pending_workbench_modals(
-            &mut consent,
-            &mut stream_guard,
-            &mut sub_transfer,
-            &mut conflict,
-            |pid| pid != "plugin.b",
-        );
-        assert!(consent.is_some());
-        assert!(stream_guard.is_none());
-        assert!(sub_transfer.is_some());
-        assert!(conflict.is_none());
+        stack.prune_for_plugin(|pid| pid != "plugin.b");
+        assert!(stack.has(TrustedModalKind::WorkbenchConsent));
+        assert!(!stack.has(TrustedModalKind::PresetStreamGuard));
+        assert!(stack.has(TrustedModalKind::SubtitleTransfer));
+        assert!(!stack.has(TrustedModalKind::AutomationConflict));
 
         // Reload leaving only plugin.c enabled clears consent (plugin.a), subtitle transfer
         // (plugin.d), and any conflict where active_owner is disabled.
-        let mut conflict_active_dead = Some((
-            ControlledStateKey::PlaybackSpeed,
-            AutomationOwner::new("plugin.a", "rule.1"),
-            AutomationOwner::new("plugin.c", "rule.2"),
-        ));
-        reconcile_pending_workbench_modals(
-            &mut consent,
-            &mut stream_guard,
-            &mut sub_transfer,
-            &mut conflict_active_dead,
-            |pid| pid == "plugin.c",
-        );
-        assert!(consent.is_none());
-        assert!(sub_transfer.is_none());
-        assert!(conflict_active_dead.is_none());
+        stack.push(TrustedModal::AutomationConflict {
+            key: ControlledStateKey::PlaybackSpeed,
+            active_owner: AutomationOwner::new("plugin.a", "rule.1"),
+            challenger: AutomationOwner::new("plugin.c", "rule.2"),
+        });
+        stack.prune_for_plugin(|pid| pid == "plugin.c");
+        assert!(stack.is_empty());
     }
 
     #[test]

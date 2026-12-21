@@ -416,10 +416,7 @@ impl WindowShell {
         let had_custom_workbench = self.app.active_custom_workbench().is_some();
         self.overlays.close_all();
         self.overlays.focus = Default::default();
-        self.pending_workbench_consent = None;
-        self.pending_preset_stream_guard = None;
-        self.pending_subtitle_transfer = None;
-        self.pending_automation_conflict = None;
+        self.trusted_modals.clear_all();
         self.workbench_assets = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
@@ -494,7 +491,10 @@ impl WindowShell {
         {
             Ok(WorkbenchEnterOutcome::ConsentRequired(prompt)) => {
                 self.overlays.close_menus();
-                self.pending_workbench_consent = Some(*prompt);
+                self.trusted_modals
+                    .push(super::workbench_view::TrustedModal::WorkbenchConsent(
+                        prompt,
+                    ));
                 self.reconcile_input_focus(window, cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
@@ -505,7 +505,8 @@ impl WindowShell {
                 closed_auxiliary,
                 ..
             }) => {
-                self.pending_workbench_consent = None;
+                self.trusted_modals
+                    .remove_kind(super::workbench_view::TrustedModalKind::WorkbenchConsent);
                 self.overlays.close_all();
                 if let Some(previous_id) = previous_id
                     && !closed_auxiliary.is_empty()
@@ -568,7 +569,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(prompt) = self.pending_workbench_consent.take() else {
+        let Some(prompt) = self.trusted_modals.take_workbench_consent() else {
             return;
         };
         self.enter_custom_workbench_inner(&prompt.plugin_id, Some(&prompt), window, cx);
@@ -580,7 +581,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_workbench_consent.take().is_some() {
+        if self.trusted_modals.take_workbench_consent().is_some() {
             self.reconcile_input_focus(window, cx);
             self.notify_ui(cx);
         }
@@ -597,8 +598,7 @@ impl WindowShell {
     ) {
         let wid = self.window_id;
         let outcome = self.app.exit_custom_workbench(reason);
-        self.pending_workbench_consent = None;
-        self.pending_subtitle_transfer = None;
+        self.trusted_modals.clear_workbench_scoped();
         self.workbench_assets = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
@@ -717,7 +717,8 @@ impl WindowShell {
                 || self.workbench_ui.last_pre_enter_normal_size.is_some())
         {
             self.workbench_assets = None;
-            self.pending_subtitle_transfer = None;
+            self.trusted_modals
+                .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
             self.workbench_ui.reset_on_exit();
             self.active_mut().set_hidden_for_workbench(false);
             let wid = self.window_id;
@@ -772,7 +773,11 @@ impl WindowShell {
                 affected_plugins,
             } => {
                 self.overlays.close_menus();
-                self.pending_preset_stream_guard = Some((preset_id, affected_plugins));
+                self.trusted_modals
+                    .push(super::workbench_view::TrustedModal::PresetStreamGuard {
+                        preset_id,
+                        affected_plugins,
+                    });
                 if let Some(w) = window.as_deref_mut() {
                     self.reconcile_input_focus(w, cx);
                 } else {
@@ -782,7 +787,8 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             GuardedPresetSwitchOutcome::Switched(outcome) => {
-                self.pending_preset_stream_guard = None;
+                self.trusted_modals
+                    .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
                 let loc = self.ui_locale();
                 let name = self
                     .app
@@ -815,7 +821,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((preset_id, _)) = self.pending_preset_stream_guard.take() else {
+        let Some((preset_id, _)) = self.trusted_modals.take_preset_stream_guard() else {
             return;
         };
         self.activate_preset_inner(&preset_id, true, Some(window), cx);
@@ -827,7 +833,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_preset_stream_guard.take().is_some() {
+        if self.trusted_modals.take_preset_stream_guard().is_some() {
             self.reconcile_input_focus(window, cx);
             self.notify_ui(cx);
         }
@@ -859,7 +865,11 @@ impl WindowShell {
                 affected_plugins,
             } => {
                 self.overlays.close_menus();
-                self.pending_preset_stream_guard = Some((preset_id, affected_plugins));
+                self.trusted_modals
+                    .push(super::workbench_view::TrustedModal::PresetStreamGuard {
+                        preset_id,
+                        affected_plugins,
+                    });
                 if let Some(w) = window.as_deref_mut() {
                     self.reconcile_input_focus(w, cx);
                 } else {
@@ -869,7 +879,8 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             GuardedPresetSwitchOutcome::Switched(outcome) => {
-                self.pending_preset_stream_guard = None;
+                self.trusted_modals
+                    .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
                 let loc = self.ui_locale();
                 let name = self
                     .app

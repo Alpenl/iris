@@ -1,0 +1,1147 @@
+//! Multi-window lifecycle: launch preparation, window creation, auxiliary windows,
+//! open-request routing, close cleanup, and idempotent application shutdown.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, BackgroundExecutor, Bounds, DisplayId, Pixels, Task,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, point,
+    px, size,
+};
+use iris_api::v2::Id as WorkbenchId;
+use iris_api::workbench_view::{
+    WORKBENCH_MAX_AUXILIARY_WINDOWS, WORKBENCH_MIN_HEIGHT, WORKBENCH_MIN_WIDTH,
+};
+use iris_app::{
+    OpenBatchPlan, OpenBatchTarget, OpenMediaBatchAction, OpenOrigin, OpenRouteDecision,
+    StartupWorkbench, WindowOccupancy, classify_open_paths, plan_open_paths, route_open_request,
+};
+use iris_core::catalog::LocalDirectory;
+use iris_core::locale::UiLocale;
+use iris_core::media_uri::MediaUri;
+use iris_core::player::{self, Session};
+use iris_core::safe_mode::current_unix_ms;
+
+use super::placement::{
+    cascade_window_bounds, clamp_auxiliary_window_bounds, resolve_window_placement,
+};
+use super::{ManagedWindow, WindowManager};
+use crate::platform;
+use crate::theme::ThemeTokens;
+use crate::ui::native_photo::{DecodeScope, Decoded, LaunchDecode, PhotoRequest};
+use crate::ui::{IrisWindow, WindowInitSpec};
+
+const MAX_TOTAL_AUXILIARY_WINDOWS: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
+
+pub(in crate::ui) struct LocalOpen {
+    prepared: anyhow::Result<player::Prepared>,
+    decoded: Option<(DecodeScope, Decoded)>,
+}
+
+impl LocalOpen {
+    pub(in crate::ui) fn spawn(
+        path: PathBuf,
+        cached: Option<Arc<LocalDirectory>>,
+        request: Option<PhotoRequest>,
+        executor: &BackgroundExecutor,
+    ) -> Task<Self> {
+        executor.spawn(async move {
+            let prepared = player::prepare(&path, cached);
+            Self::decode(prepared, request).await
+        })
+    }
+
+    pub(in crate::ui) async fn decode(
+        prepared: anyhow::Result<player::Prepared>,
+        request: Option<PhotoRequest>,
+    ) -> Self {
+        let decoded = match (request, &prepared) {
+            (Some(req), Ok(item)) => {
+                let scope = req.scope.clone();
+                req.decode_open(item).await.map(|frame| (scope, frame))
+            }
+            _ => None,
+        };
+        Self { prepared, decoded }
+    }
+
+    // Clearing history can revoke an already completed decode before UI commit.
+    pub(in crate::ui) fn select(mut self) -> (anyhow::Result<player::Prepared>, Option<Decoded>) {
+        let frame = self.decoded.and_then(|(scope, result)| {
+            (scope.live()
+                && self
+                    .prepared
+                    .as_mut()
+                    .is_ok_and(|item| result.frame.select(item)))
+            .then_some(result)
+        });
+        (self.prepared, frame)
+    }
+}
+
+/// A new window has no directory or photo cache yet. Its first decode can
+/// run alongside session and window creation, before the shell exists.
+pub(crate) struct LaunchPaths {
+    pub(in crate::ui) plan: OpenBatchPlan,
+    pub(in crate::ui) opening: Option<(LaunchDecode, Task<LocalOpen>)>,
+}
+
+impl LaunchPaths {
+    pub(in crate::ui) fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            plan: plan_open_paths(paths),
+            opening: None,
+        }
+    }
+
+    pub(in crate::ui) fn start(&mut self, executor: &BackgroundExecutor) {
+        if let OpenMediaBatchAction::SinglePath(path) = &self.plan.media_action {
+            let (scope, request) = LaunchDecode::begin();
+            let task = LocalOpen::spawn(path.clone(), None, Some(request), executor);
+            self.opening = Some((scope, task));
+        }
+    }
+}
+
+/// Initial action dispatched to a newly opened window once its shell initializes.
+pub(crate) enum WindowLaunchAction {
+    /// Local files/folders/subtitles/packages (or empty for `Cmd/Ctrl+N`).
+    Paths(Box<LaunchPaths>),
+    /// Open a local, HTTP, or plugin media URI with optional display title.
+    MediaUri {
+        uri: MediaUri,
+        title: Option<String>,
+    },
+    /// Open a local or plugin folder (e.g. right-click folder -> "Open in New Window").
+    Folder {
+        uri: MediaUri,
+        folder_id: Option<String>,
+    },
+    /// Open a user-submitted stream/plugin URL from the Open URL dialog.
+    UserUrl { url: String, resolver: String },
+}
+
+impl WindowLaunchAction {
+    pub(crate) fn paths(paths: Vec<PathBuf>) -> Self {
+        Self::Paths(Box::new(LaunchPaths::new(paths)))
+    }
+
+    /// Only start a window's work after its profile has been restored.
+    pub(crate) fn start(
+        mut self,
+        executor: &BackgroundExecutor,
+    ) -> (Task<anyhow::Result<Session>>, Self) {
+        let session = executor.spawn(async { Session::new() });
+        if let Self::Paths(paths) = &mut self {
+            paths.start(executor);
+        }
+        (session, self)
+    }
+}
+
+impl WindowManager {
+    /// Records normal-mode startup completion in `startup-health.json` exactly once after
+    /// the first window settles (never writes success in Safe Mode).
+    pub(in crate::ui) fn notify_first_window_settled(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let mgr = cx.global_mut::<Self>();
+        if mgr.launch_mode.is_safe_mode() || mgr.startup_settled_recorded {
+            return;
+        }
+        mgr.startup_settled_recorded = true;
+        if let Some(health) = mgr.startup_health.as_mut() {
+            health.mark_startup_succeeded(current_unix_ms());
+        }
+    }
+
+    /// Cleanly relaunches Iris in normal mode from Safe Mode: flushes all stores/settings
+    /// via `shutdown_all_for_quit` BEFORE releasing the primary single-instance lock, then
+    /// spawns a detached normal process (with `--safe-mode` stripped) and exits cleanly so
+    /// the spawned normal process can never race profile reads against exiting Safe Mode writes.
+    pub(in crate::ui) fn relaunch_normal_from_safe_mode(cx: &mut App) {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return;
+        }
+        let loc = Self::live_windows(cx)
+            .first()
+            .and_then(|w| w.shell.upgrade())
+            .map(|s| s.read(cx).ui_locale())
+            .unwrap_or(UiLocale::En);
+        Self::shutdown_all_for_quit(cx);
+        crate::instance::release_primary_instance_lock();
+        if let Err(err) = platform::relaunch_normal() {
+            log::error!("failed to relaunch Iris in normal mode: {err:#}");
+            platform::show_profile_error(loc.pick(
+                "无法以正常模式重新启动 Iris，请手动重新打开应用。",
+                "Failed to relaunch Iris normally. Please reopen Iris manually.",
+            ));
+        }
+        cx.quit();
+    }
+
+    /// Collects plugin IDs currently actively streaming in sibling windows (excluding
+    /// `exclude_window_id`) for the global preset stream conflict guard.
+    pub(in crate::ui) fn peer_active_stream_plugins(
+        exclude_window_id: u64,
+        cx: &App,
+    ) -> BTreeSet<String> {
+        let mut active = BTreeSet::new();
+        let Some(mgr) = cx.try_global::<Self>() else {
+            return active;
+        };
+        for win in &mgr.windows {
+            if win.id != exclude_window_id
+                && win.is_live()
+                && let Some(shell) = win.shell.upgrade()
+            {
+                active.extend(shell.read(cx).app.active_playing_plugin_ids());
+            }
+        }
+        active
+    }
+
+    /// Open or focus one auxiliary view of this exact parent workbench.
+    pub(in crate::ui) fn open_or_focus_auxiliary_window(
+        parent_window_id: u64,
+        workbench_id: WorkbenchId,
+        target_id: String,
+        cx: &mut App,
+    ) {
+        cx.defer(move |cx| {
+            Self::open_or_focus_auxiliary_window_now(parent_window_id, workbench_id, target_id, cx);
+        });
+    }
+
+    fn open_or_focus_auxiliary_window_now(
+        parent_window_id: u64,
+        workbench_id: WorkbenchId,
+        target_id: String,
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let key = (parent_window_id, workbench_id, target_id.clone());
+        let mgr = cx.global::<Self>();
+        if mgr.shutting_down_app || mgr.launch_mode.is_safe_mode() {
+            return;
+        }
+        let Some(parent) = mgr
+            .windows
+            .iter()
+            .find(|w| w.id == parent_window_id && w.is_live())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(parent_shell) = parent.shell.upgrade() else {
+            return;
+        };
+        let shell = parent_shell.read(cx);
+        let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
+            wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
+        }) else {
+            return;
+        };
+        if let Some(existing) = mgr.auxiliary_windows.get(&key).copied() {
+            if let Some(handle) = existing {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            }
+            return;
+        }
+        if mgr.auxiliary_windows.len() >= MAX_TOTAL_AUXILIARY_WINDOWS {
+            parent_shell.update(cx, |shell, cx| {
+                shell.app.close_auxiliary_window(&target_id);
+                let msg = match shell.ui_locale() {
+                    UiLocale::ZhHans => {
+                        format!("辅助窗口数量已达上限（最多 {MAX_TOTAL_AUXILIARY_WINDOWS} 个）")
+                    }
+                    UiLocale::En => {
+                        format!("Maximum auxiliary windows reached ({MAX_TOTAL_AUXILIARY_WINDOWS})")
+                    }
+                };
+                shell.show_toast(msg, cx);
+            });
+            return;
+        }
+
+        let initial_size = wb
+            .spec
+            .auxiliary
+            .iter()
+            .find(|a| a.id == target_id)
+            .and_then(|a| a.initial_size)
+            .map(|[w, h]| size(px(w as f32), px(h as f32)))
+            .unwrap_or_else(|| size(px(420.), px(320.)));
+        let plugin_name = shell.plugins().display_name(&wb.plugin_id);
+        let aux_title = format!("{plugin_name} · {target_id} — Iris");
+        let options = Self::build_auxiliary_window_options(&parent, initial_size, aux_title, cx);
+
+        cx.global_mut::<Self>()
+            .auxiliary_windows
+            .insert(key.clone(), None);
+        let parent_root = parent.root.clone();
+        let key_in_builder = key.clone();
+        let open_task = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| {
+                crate::ui::workbench_view::AuxiliaryWorkbenchWindow::new(
+                    parent_root,
+                    target_id,
+                    workbench_id,
+                    cx,
+                )
+            });
+            // The parent may have switched workbenches while GPUI opened the window.
+            if cx.has_global::<Self>()
+                && let Some(slot) = cx
+                    .global_mut::<Self>()
+                    .auxiliary_windows
+                    .get_mut(&key_in_builder)
+                && slot.is_none()
+            {
+                *slot = Some(window.window_handle());
+            } else {
+                window.remove_window();
+            }
+            view
+        });
+
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            cx.update(|cx| {
+                Self::finish_open_auxiliary_window(parent, workbench_id, key, opened, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn build_auxiliary_window_options(
+        parent: &ManagedWindow,
+        initial_size: gpui::Size<Pixels>,
+        aux_title: String,
+        cx: &mut App,
+    ) -> WindowOptions {
+        let parent_geom = parent
+            .handle
+            .update(cx, |_, window, cx| {
+                let b = window.bounds();
+                let disp = window.display(cx).map(|d| (d.id(), d.visible_bounds()));
+                (b, disp)
+            })
+            .ok();
+        let fallback_display = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next())
+            .map(|d| (d.id(), d.visible_bounds()));
+        let target_display = parent_geom
+            .as_ref()
+            .and_then(|(_, disp)| *disp)
+            .or(fallback_display);
+        let bounds = clamp_auxiliary_window_bounds(
+            initial_size,
+            parent_geom.map(|(b, _)| b),
+            target_display.map(|(_, b)| b),
+        );
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id: target_display.map(|(id, _)| id),
+            titlebar: Some(TitlebarOptions {
+                title: Some(aux_title.into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            window_min_size: Some(size(
+                px(WORKBENCH_MIN_WIDTH as f32),
+                px(WORKBENCH_MIN_HEIGHT as f32),
+            )),
+            app_id: Some("app.iris.player".into()),
+            ..Default::default()
+        }
+    }
+
+    fn finish_open_auxiliary_window(
+        parent: ManagedWindow,
+        workbench_id: WorkbenchId,
+        key: (u64, WorkbenchId, String),
+        opened: anyhow::Result<WindowHandle<crate::ui::workbench_view::AuxiliaryWorkbenchWindow>>,
+        cx: &mut App,
+    ) {
+        let still_matching = parent.shell.upgrade().is_some_and(|shell| {
+            shell
+                .read(cx)
+                .app
+                .active_custom_workbench()
+                .is_some_and(|wb| {
+                    wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&key.2)
+                })
+        });
+        if !cx.has_global::<Self>() {
+            if let Ok(handle) = opened {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            return;
+        }
+        let mgr = cx.global_mut::<Self>();
+        match opened {
+            Ok(handle) => {
+                let registered = mgr.auxiliary_windows.get(&key) == Some(&Some(handle.into()));
+                if registered && !still_matching {
+                    mgr.auxiliary_windows.remove(&key);
+                }
+                let _ = handle.update(cx, |_, window, _| {
+                    if registered && still_matching {
+                        window.activate_window();
+                    } else {
+                        window.remove_window();
+                    }
+                });
+            }
+            Err(err) => {
+                log::warn!("opening auxiliary workbench window failed: {err:#}");
+                if mgr.auxiliary_windows.remove(&key).is_some()
+                    && still_matching
+                    && let Some(shell) = parent.shell.upgrade()
+                {
+                    shell.update(cx, |shell, cx| {
+                        shell.app.close_auxiliary_window(&key.2);
+                        shell.notify_ui(cx);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Closes a single auxiliary workbench window belonging to `parent_window_id`.
+    pub(in crate::ui) fn close_auxiliary_window(
+        parent_window_id: u64,
+        workbench_id: WorkbenchId,
+        target_id: &str,
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let removed = cx.global_mut::<Self>().auxiliary_windows.remove(&(
+            parent_window_id,
+            workbench_id,
+            target_id.to_owned(),
+        ));
+        if let Some(Some(handle)) = removed {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+    }
+
+    /// Closes every open auxiliary workbench window belonging to `parent_window_id`.
+    pub(in crate::ui) fn close_auxiliary_windows_for_parent(parent_window_id: u64, cx: &mut App) {
+        let handles = Self::take_auxiliary_windows_for_parent(parent_window_id, cx);
+        if !handles.is_empty() {
+            cx.defer(move |cx| {
+                for handle in handles {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }
+    }
+
+    fn take_auxiliary_windows_for_parent(
+        parent_window_id: u64,
+        cx: &mut App,
+    ) -> Vec<AnyWindowHandle> {
+        if !cx.has_global::<Self>() {
+            return Vec::new();
+        }
+        let mgr = cx.global_mut::<Self>();
+        let keys: Vec<_> = mgr
+            .auxiliary_windows
+            .keys()
+            .filter(|(pid, _, _)| *pid == parent_window_id)
+            .cloned()
+            .collect();
+        let mut handles = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(Some(handle)) = mgr.auxiliary_windows.remove(&key) {
+                handles.push(handle);
+            }
+        }
+        handles
+    }
+
+    /// Returns whether any window other than `window_id` is currently registered and alive.
+    pub(in crate::ui) fn has_other_windows(window_id: u64, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|mgr| mgr.windows.iter().any(|w| w.id != window_id && w.is_live()))
+    }
+
+    pub(super) fn live_windows(cx: &App) -> Vec<ManagedWindow> {
+        // on_window_closed owns removal and the associated child and claim cleanup.
+        cx.try_global::<Self>()
+            .into_iter()
+            .flat_map(|mgr| &mgr.windows)
+            .filter(|w| w.is_live())
+            .cloned()
+            .collect()
+    }
+
+    fn build_window_options(
+        window_bounds: WindowBounds,
+        display_id: Option<DisplayId>,
+        cx: &App,
+    ) -> WindowOptions {
+        let tokens = ThemeTokens::of(cx);
+        let traffic_light_position = platform::IS_MACOS.then(|| {
+            let tb_h = f32::from(tokens.titlebar_h);
+            let top_inset = ((tb_h - 16.) * 0.5).clamp(4., 12.);
+            point(px(12.), px(top_inset))
+        });
+        WindowOptions {
+            window_bounds: Some(window_bounds),
+            display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some("Iris".into()),
+                appears_transparent: true,
+                traffic_light_position,
+            }),
+            window_min_size: Some(size(
+                px(WORKBENCH_MIN_WIDTH as f32),
+                px(WORKBENCH_MIN_HEIGHT as f32),
+            )),
+            // GPUI 0.3.0 clears `Opaque` windows to solid white (D3D11) / alpha=1.0 black (Metal),
+            // hiding Iris's native video underlay. `Transparent` clears to alpha=0.0; on Windows,
+            // the video surface resets Win11's accent tint during attachment.
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_owns_titlebar_drag: true,
+            app_id: Some("app.iris.player".into()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn open_window_inner(
+        session: Task<anyhow::Result<Session>>,
+        startup: StartupWorkbench,
+        launch_action: WindowLaunchAction,
+        anchor_id: Option<u64>,
+        is_secondary: bool,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<u64>> {
+        // Reserve the id and keep the app alive across *both* async operations.
+        // A failed session must release this reservation just like a failed window.
+        let mgr = cx.global_mut::<Self>();
+        mgr.pending_opens += 1;
+        let window_id = mgr.next_id;
+        mgr.next_id = mgr.next_id.wrapping_add(1).max(1);
+        cx.spawn(async move |cx| {
+            let opened = match session.await {
+                Ok(session) => {
+                    cx.update(|cx| {
+                        Self::create_window(
+                            window_id,
+                            session,
+                            startup,
+                            launch_action,
+                            anchor_id,
+                            is_secondary,
+                            cx,
+                        )
+                    })
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            cx.update(|cx| {
+                let mgr = cx.global_mut::<Self>();
+                mgr.pending_opens -= 1;
+                anyhow::ensure!(!mgr.shutting_down_app, "application is shutting down");
+                let result = opened.and_then(|handle| {
+                    anyhow::ensure!(
+                        cx.global::<Self>()
+                            .windows
+                            .iter()
+                            .any(|w| w.handle == handle && w.is_live()),
+                        "window was closed or failed to initialize before activation"
+                    );
+                    handle.update(cx, |_, window, _| window.activate_window())?;
+                    cx.activate(true);
+                    Self::refresh_macos_now_playing(cx);
+                    Ok(window_id)
+                });
+                if is_secondary && result.is_err() {
+                    Self::quit_if_idle(cx);
+                }
+                result
+            })
+        })
+    }
+
+    fn resolve_new_window_placement(
+        startup: &StartupWorkbench,
+        anchor_id: Option<u64>,
+        is_secondary: bool,
+        cx: &mut App,
+    ) -> (WindowBounds, Option<DisplayId>) {
+        let displays: Vec<(DisplayId, Bounds<Pixels>)> = cx
+            .displays()
+            .into_iter()
+            .map(|d| (d.id(), d.visible_bounds()))
+            .collect();
+        let primary = cx.primary_display().map(|d| (d.id(), d.visible_bounds()));
+        if !is_secondary {
+            return resolve_window_placement(startup.initial_window_state(), &displays, primary);
+        }
+        let anchor_info = Self::resolve_anchor_geometry(anchor_id, cx);
+        let target_display = anchor_info
+            .and_then(|(_, _, disp_id)| {
+                disp_id.and_then(|did| displays.iter().copied().find(|&(id, _)| id == did))
+            })
+            .or(primary)
+            .or_else(|| displays.first().copied());
+        let sz = startup.initial_window_size();
+        let default_sz = size(px(sz.0), px(sz.1));
+        let bounds = match target_display {
+            Some((_, d_bounds)) => cascade_window_bounds(
+                anchor_info.map(|(b, _, _)| b),
+                anchor_info.is_some_and(|(_, normal, _)| normal),
+                default_sz,
+                d_bounds,
+            ),
+            None => Bounds::new(point(px(40.), px(40.)), default_sz),
+        };
+        (
+            WindowBounds::Windowed(bounds),
+            target_display.map(|(id, _)| id),
+        )
+    }
+
+    fn create_window(
+        window_id: u64,
+        session: Session,
+        startup: StartupWorkbench,
+        launch_action: WindowLaunchAction,
+        anchor_id: Option<u64>,
+        is_secondary: bool,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<WindowHandle<IrisWindow>>> {
+        let mgr = cx.global::<Self>();
+        if mgr.shutting_down_app {
+            return Task::ready(Err(anyhow::anyhow!("application is shutting down")));
+        }
+        let launch_mode = mgr.launch_mode;
+        let plugin_host = Arc::clone(&mgr.plugin_host);
+        let plugin_updater = mgr.plugin_updater.as_ref().map(Arc::clone);
+        let current_updater_state = mgr.updater.state().clone();
+        let initial_gh_mirror = (!launch_mode.is_safe_mode())
+            .then(|| {
+                mgr.windows
+                    .iter()
+                    .find(|w| w.is_live())
+                    .and_then(|w| w.shell.upgrade())
+            })
+            .flatten();
+        let gh_mirror = initial_gh_mirror.map(|e| e.read(cx).app.export_plugin_github_mirror());
+
+        let (window_bounds, display_id) =
+            Self::resolve_new_window_placement(&startup, anchor_id, is_secondary, cx);
+        let options = Self::build_window_options(window_bounds, display_id, cx);
+        let init = WindowInitSpec {
+            window_id,
+            session,
+            plugin_host,
+            plugin_updater,
+            startup,
+            launch_mode,
+        };
+        cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| IrisWindow::new_with_mode(init, window, cx));
+            let shell = view.read(cx).shell_entity();
+            if cx.global::<Self>().shutting_down_app
+                || shell.read(cx).viewport.video.borrow().is_none()
+            {
+                window.remove_window();
+                return view;
+            }
+            shell.update(cx, |m, cx| {
+                m.finish_startup(launch_action, window, cx);
+                let _ = m.app.mirror_updater_state(current_updater_state);
+                if let Some(mirror) = gh_mirror {
+                    let _ = m.app.apply_plugin_github_mirror(&mirror);
+                }
+                m.notify_ui(cx);
+            });
+            // GPUI paints and runs deferred callbacks before the task resolves. Register the
+            // root now so a peer close, settings broadcast or app quit sees the new shell.
+            let handle = window
+                .window_handle()
+                .downcast::<IrisWindow>()
+                .expect("GPUI created this window with an IrisWindow root");
+            let shutdown = shell.read(cx).shutdown.clone();
+            cx.global_mut::<Self>().windows.insert(
+                0,
+                ManagedWindow {
+                    id: window_id,
+                    handle,
+                    root: view.downgrade(),
+                    shell: shell.downgrade(),
+                    pending_workbench_edits: 0,
+                    shutdown,
+                },
+            );
+            view
+        })
+    }
+
+    fn resolve_anchor_geometry(
+        anchor_id: Option<u64>,
+        cx: &mut App,
+    ) -> Option<(Bounds<Pixels>, bool, Option<DisplayId>)> {
+        let windows = Self::live_windows(cx);
+        let target = anchor_id
+            .and_then(|id| windows.iter().find(|w| w.id == id))
+            .or_else(|| windows.first())
+            .cloned()?;
+        target
+            .handle
+            .update(cx, |iris, window, cx| {
+                let mut bounds = window.bounds();
+                let mut normal = !window.is_fullscreen() && !window.is_maximized();
+                // Cascade from the same normal size that exiting the workbench
+                // restores. Its temporary frame belongs only to the source window.
+                if normal
+                    && let Some(wb) = iris.shell_entity().read(cx).app.active_custom_workbench()
+                {
+                    if let Some((width, height)) = wb.pre_enter_normal_size {
+                        bounds.size = size(px(width as f32), px(height as f32));
+                    } else {
+                        normal = false;
+                    }
+                }
+                let display_id = window.display(cx).map(|d| d.id());
+                (bounds, normal, display_id)
+            })
+            .ok()
+    }
+
+    fn secondary_startup_for(
+        anchor_id: Option<u64>,
+        cx: &mut App,
+    ) -> std::io::Result<StartupWorkbench> {
+        let windows = Self::live_windows(cx);
+        let source = anchor_id
+            .and_then(|id| windows.iter().find(|w| w.id == id))
+            .or_else(|| windows.first())
+            .and_then(|w| w.shell.upgrade());
+        match source {
+            Some(entity) => Ok(entity.read(cx).app.clone_workbench_for_secondary_window()),
+            None => StartupWorkbench::load(),
+        }
+    }
+
+    /// Spawns an empty cascaded window (`Cmd/Ctrl+N`, File → New Window, App Menu, Palette).
+    pub(crate) fn spawn_new_empty_window(anchor_id: Option<u64>, cx: &mut App) {
+        Self::spawn_window_with_action(anchor_id, WindowLaunchAction::paths(Vec::new()), cx);
+    }
+
+    fn report_spawn_window_failure(err: &anyhow::Error, cx: &mut App) {
+        log::error!("spawning new window failed: {err:#}");
+        if let Some(mru) = Self::live_windows(cx)
+            .first()
+            .and_then(|w| w.shell.upgrade())
+        {
+            mru.update(cx, |shell, cx| {
+                let loc = shell.ui_locale();
+                shell.show_error_toast(loc.pick("新建窗口失败", "Failed to open new window"), cx);
+            });
+        }
+    }
+
+    pub(super) fn spawn_window_with_action_task(
+        anchor_id: Option<u64>,
+        action: WindowLaunchAction,
+        cx: &mut App,
+    ) -> Task<bool> {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return Task::ready(false);
+        }
+        let startup = match Self::secondary_startup_for(anchor_id, cx) {
+            Ok(startup) => startup,
+            Err(err) => {
+                Self::report_spawn_window_failure(&anyhow::Error::from(err), cx);
+                return Task::ready(false);
+            }
+        };
+        let (session, action) = action.start(cx.background_executor());
+        let open_task = Self::open_window_inner(session, startup, action, anchor_id, true, cx);
+        cx.spawn(async move |cx| {
+            if let Err(err) = open_task.await {
+                cx.update(|cx| Self::report_spawn_window_failure(&err, cx));
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Spawns a new cascaded window executing `action`.
+    pub(crate) fn spawn_window_with_action(
+        anchor_id: Option<u64>,
+        action: WindowLaunchAction,
+        cx: &mut App,
+    ) {
+        Self::spawn_window_with_action_task(anchor_id, action, cx).detach();
+    }
+
+    /// Handles macOS Dock reopen (`on_reopen`): activates the MRU window if one exists.
+    pub(crate) fn activate_or_reopen(cx: &mut App) {
+        let windows = Self::live_windows(cx);
+        if let Some(mru) = windows.first() {
+            let _ = mru.handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                cx.activate(true);
+            });
+        } else {
+            cx.activate(true);
+        }
+    }
+
+    fn collect_occupancies(windows: &[ManagedWindow], cx: &App) -> Vec<WindowOccupancy> {
+        windows
+            .iter()
+            .map(|w| {
+                w.shell
+                    .upgrade()
+                    .map_or(WindowOccupancy::Idle, |e| e.read(cx).app.window_occupancy())
+            })
+            .collect()
+    }
+
+    /// Routes an external OS open request (macOS Finder/Dock `on_open_urls`, Windows
+    /// single-instance IPC) according to the approved multi-window occupancy policy.
+    /// Resolves once routing is complete, including registration for newly opened windows.
+    pub(crate) fn route_external_open(paths: Vec<PathBuf>, cx: &mut App) -> Task<bool> {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return Task::ready(false);
+        }
+        let target = classify_open_paths(&paths);
+        let windows = Self::live_windows(cx);
+        let occupancies = Self::collect_occupancies(&windows, cx);
+        let decision = route_open_request(OpenOrigin::ExternalOs, target, None, &occupancies);
+        Self::execute_paths_route(decision, None, paths, &windows, cx)
+    }
+
+    /// Routes an in-app explicit open (`File → Open`, `Open Folder`) or drag-and-drop
+    /// originating on `source_id`.
+    pub(in crate::ui) fn route_open_paths_from_window(
+        source_id: u64,
+        origin: OpenOrigin,
+        paths: Vec<PathBuf>,
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return;
+        }
+        let target = classify_open_paths(&paths);
+        let windows = Self::live_windows(cx);
+        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let occupancies = Self::collect_occupancies(&windows, cx);
+        let decision = route_open_request(origin, target, current_ix, &occupancies);
+        Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx).detach();
+    }
+
+    fn execute_paths_route(
+        decision: OpenRouteDecision,
+        anchor_id: Option<u64>,
+        paths: Vec<PathBuf>,
+        windows: &[ManagedWindow],
+        cx: &mut App,
+    ) -> Task<bool> {
+        let target = match decision {
+            OpenRouteDecision::ActivateOnly => {
+                Self::activate_or_reopen(cx);
+                return Task::ready(true);
+            }
+            OpenRouteDecision::OpenNewWindow => None,
+            OpenRouteDecision::UseCurrentWindow => anchor_id
+                .and_then(|id| windows.iter().find(|w| w.id == id))
+                .or_else(|| windows.first()),
+            OpenRouteDecision::ReuseWindow(ix)
+            | OpenRouteDecision::AttachSubtitles(ix)
+            | OpenRouteDecision::ReviewPluginPackage(ix) => windows.get(ix),
+        };
+        let Some(win) = target else {
+            return Self::spawn_window_with_action_task(
+                anchor_id,
+                WindowLaunchAction::paths(paths),
+                cx,
+            );
+        };
+        let opened = win
+            .handle
+            .update(cx, |iris, window, cx| {
+                window.activate_window();
+                iris.open_paths(paths, window, cx);
+            })
+            .is_ok();
+        if opened {
+            cx.activate(true);
+        }
+        Task::ready(opened)
+    }
+
+    /// Routes an explicit `MediaUri` open (e.g. Sidebar Recent / Command Palette Recent)
+    /// from `source_id`: opens in a new cascaded window when `source_id` is protected.
+    pub(in crate::ui) fn route_open_media_uri_from_window(
+        source_id: u64,
+        origin: OpenOrigin,
+        uri: MediaUri,
+        title: Option<String>,
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return;
+        }
+        let windows = Self::live_windows(cx);
+        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let occupancies = Self::collect_occupancies(&windows, cx);
+        let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
+        match decision {
+            OpenRouteDecision::UseCurrentWindow => {
+                if let Some(shell) = current_ix
+                    .and_then(|ix| windows.get(ix))
+                    .and_then(|win| win.shell.upgrade())
+                {
+                    shell.update(cx, |m, cx| {
+                        m.open_media_uri(&uri, title, cx);
+                        m.notify_ui(cx);
+                    });
+                }
+            }
+            OpenRouteDecision::ReuseWindow(ix) => {
+                if let Some(win) = windows.get(ix) {
+                    let _ = win.handle.update(cx, |iris, window, cx| {
+                        window.activate_window();
+                        iris.shell_entity().update(cx, |m, cx| {
+                            m.open_media_uri(&uri, title, cx);
+                            m.notify_ui(cx);
+                        });
+                    });
+                    cx.activate(true);
+                }
+            }
+            OpenRouteDecision::OpenNewWindow => {
+                Self::spawn_window_with_action(
+                    Some(source_id),
+                    WindowLaunchAction::MediaUri { uri, title },
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Routes a user-submitted Open URL dialog request (`OpenUrl` -> `OpenOrigin::InAppExplicit`).
+    pub(in crate::ui) fn route_open_user_url_from_window(
+        source_id: u64,
+        origin: OpenOrigin,
+        url: String,
+        resolver: String,
+        cx: &mut App,
+    ) {
+        if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
+            return;
+        }
+        let windows = Self::live_windows(cx);
+        let current_ix = windows.iter().position(|w| w.id == source_id);
+        let occupancies = Self::collect_occupancies(&windows, cx);
+        let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
+        match decision {
+            OpenRouteDecision::OpenNewWindow => {
+                Self::spawn_window_with_action(
+                    Some(source_id),
+                    WindowLaunchAction::UserUrl { url, resolver },
+                    cx,
+                );
+            }
+            _ => {
+                if let Some(shell) = current_ix
+                    .and_then(|ix| windows.get(ix))
+                    .and_then(|w| w.shell.upgrade())
+                {
+                    shell.update(cx, |m, cx| {
+                        let _ = m.open_user_url(&url, &resolver, cx);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Updates MRU ordering when a window becomes active (and refreshes macOS Now Playing).
+    pub(in crate::ui) fn on_window_activated(window_id: u64, cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        {
+            let mgr = cx.global_mut::<Self>();
+            if let Some(pos) = mgr.windows.iter().position(|w| w.id == window_id)
+                && pos > 0
+            {
+                let entry = mgr.windows.remove(pos);
+                mgr.windows.insert(0, entry);
+            }
+        }
+        Self::refresh_macos_now_playing(cx);
+    }
+
+    /// Called by GPUI after removal, including windows discarded during initialization.
+    pub(super) fn on_window_closed(cx: &mut App, closed: gpui::WindowId) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let (closed_aux, closed_parent_id) = {
+            let mgr = cx.global_mut::<Self>();
+            if mgr.shutting_down_app {
+                return;
+            }
+            let aux_key = mgr.auxiliary_windows.iter().find_map(|(k, h)| {
+                h.is_some_and(|h| h.window_id() == closed)
+                    .then(|| k.clone())
+            });
+            if let Some(key) = aux_key {
+                mgr.auxiliary_windows.remove(&key);
+                let parent_shell = mgr
+                    .windows
+                    .iter()
+                    .find(|w| w.id == key.0)
+                    .map(|w| w.shell.clone());
+                (Some((key, parent_shell)), None)
+            } else if let Some(index) = mgr
+                .windows
+                .iter()
+                .position(|w| AnyWindowHandle::from(w.handle).window_id() == closed)
+            {
+                let window_id = mgr.windows.remove(index).id;
+                mgr.pending_playback_claims.retain(|&id| id != window_id);
+                if mgr.plugin_updater_target == Some(window_id) {
+                    mgr.plugin_updater_target = None;
+                }
+                if mgr.now_playing_owner == Some(window_id) {
+                    mgr.now_playing_owner = None;
+                }
+                (None, Some(window_id))
+            } else {
+                (None, None)
+            }
+        };
+
+        if let Some((key, Some(parent_shell))) = closed_aux {
+            cx.defer(move |cx| {
+                if let Some(shell) = parent_shell.upgrade()
+                    && cx
+                        .try_global::<Self>()
+                        .is_some_and(|mgr| !mgr.auxiliary_windows.contains_key(&key))
+                {
+                    shell.update(cx, |shell, cx| {
+                        if shell
+                            .app
+                            .active_custom_workbench()
+                            .is_some_and(|wb| wb.workbench_instance_id == key.1)
+                            && shell.app.close_auxiliary_window(&key.2)
+                        {
+                            shell.notify_ui(cx);
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(parent_id) = closed_parent_id {
+            let child_handles = Self::take_auxiliary_windows_for_parent(parent_id, cx);
+            for handle in child_handles {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        Self::quit_if_idle(cx);
+        Self::refresh_macos_now_playing(cx);
+    }
+
+    fn quit_if_idle(cx: &App) {
+        let mgr = cx.global::<Self>();
+        if mgr.pending_opens == 0 && (cx.windows().is_empty() || mgr.windows.is_empty()) {
+            // Only on_app_quit may tear down the shared host after normal window closure.
+            cx.quit();
+        }
+    }
+
+    /// Idempotent multi-window application quit sequence:
+    /// 1. Closes any open auxiliary workbench windows.
+    /// 2. Shuts down background windows first (`persist_settings = false`) so each flushes
+    ///    its own `Store` progress and drops `InlineSvgCache` + `VideoSurface` before `Session`,
+    ///    without overwriting `settings.conf`.
+    /// 3. Shuts down the focused/MRU window (`windows[0]`) with `persist_settings = true`
+    ///    so its final window geometry, volume, and speed win cleanly on disk.
+    /// 4. Tears down app-level singletons (`UpdaterController`, `PluginUpdaterHandle`,
+    ///    macOS `MediaKeyBridge`, and `PluginHost::shutdown()`).
+    pub(crate) fn shutdown_all_for_quit(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        let (windows, aux_handles) = {
+            let mgr = cx.global_mut::<Self>();
+            if mgr.shutting_down_app {
+                return;
+            }
+            mgr.shutting_down_app = true;
+            (
+                std::mem::take(&mut mgr.windows),
+                std::mem::take(&mut mgr.auxiliary_windows),
+            )
+        };
+        crate::instance::stop_windows_ipc_listener();
+
+        for handle in aux_handles.into_values().flatten() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+
+        // Background windows first (flush Store progress only; do not overwrite settings.conf).
+        for win in windows.iter().skip(1) {
+            let updated = win.handle.update(cx, |iris, _, cx| {
+                iris.shell_entity()
+                    .update(cx, |shell, _| shell.shutdown_with_persist(false));
+            });
+            if updated.is_err()
+                && let Some(shell) = win.shell.upgrade()
+            {
+                shell.update(cx, |shell, _| shell.shutdown_with_persist(false));
+            }
+        }
+
+        // Focused / MRU window last (persists authoritative window_state + volume + speed).
+        if let Some(mru) = windows.first() {
+            let updated = mru.handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    shell.snapshot_window_state(window, cx);
+                    shell.shutdown_with_persist(true);
+                });
+            });
+            if updated.is_err()
+                && let Some(shell) = mru.shell.upgrade()
+            {
+                shell.update(cx, |shell, _| shell.shutdown_with_persist(true));
+            }
+        }
+
+        let mgr = cx.global_mut::<Self>();
+        mgr.updater.shutdown();
+        if let Some(gh) = mgr.plugin_updater.as_ref() {
+            gh.shutdown();
+        }
+        mgr.media_keys.take();
+        mgr.now_playing_owner = None;
+        mgr.pending_playback_claims.clear();
+        mgr.plugin_host.shutdown();
+    }
+}

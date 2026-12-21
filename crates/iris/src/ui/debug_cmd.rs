@@ -78,33 +78,6 @@ impl RenderProbe {
     }
 }
 
-pub(super) fn parse_mouse_command(line: &str) -> Option<(platform::SyntheticMouse, f32, f32)> {
-    use platform::SyntheticMouse;
-    let (cmd, arg) = line.split_once(' ')?;
-    let mut it = arg.split_whitespace();
-    let action = match cmd {
-        "move" => SyntheticMouse::Move,
-        "wheel" => {
-            let ticks = it.next_back()?.parse::<i16>().ok()?;
-            // WM_MOUSEWHEEL represents the delta in a signed 16-bit word.
-            if !matches!(ticks, -200..=-1 | 1..=200) {
-                return None;
-            }
-            SyntheticMouse::Wheel(ticks)
-        }
-        "click" => SyntheticMouse::Click,
-        "double-click" => SyntheticMouse::DoubleClick,
-        "right-click" => SyntheticMouse::RightClick,
-        "drag-start" => SyntheticMouse::DragStart,
-        "drag-move" => SyntheticMouse::DragMove,
-        "drag-end" => SyntheticMouse::DragEnd,
-        _ => return None,
-    };
-    let x = it.next()?.parse::<f32>().ok()?;
-    let y = it.next()?.parse::<f32>().ok()?;
-    (x.is_finite() && y.is_finite() && it.next().is_none()).then_some((action, x, y))
-}
-
 fn parse_window_frame(raw: &str) -> Option<WindowFrame> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Some(WindowFrame::Standard),
@@ -320,12 +293,28 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let mut parts = line.splitn(2, ' ');
-        let disposable_profile =
-            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         let (cmd, arg) = (
             parts.next().unwrap_or(""),
             parts.next().unwrap_or("").trim(),
         );
+        if self.debug_cmd_window_and_nav(cmd, arg, window, cx)
+            || self.debug_cmd_snapshots(cmd, window, cx)
+            || self.debug_cmd_photo(cmd, arg, window, cx)
+            || self.debug_cmd_appearance_and_mpv(cmd, arg, window, cx)
+            || self.debug_cmd_plugins_and_workbench(cmd, arg, window, cx)
+        {
+            return;
+        }
+        eprintln!("[iris/control] unknown command: {line}");
+    }
+
+    fn debug_cmd_window_and_nav(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match cmd {
             "preview" => {
                 let state = self.preview_command(arg, window, cx);
@@ -388,7 +377,7 @@ impl WindowShell {
                     "home" => (SidebarMode::Browse, Some(super::state::BrowsePage::Home)),
                     _ => {
                         eprintln!("[iris/control] sidebar: expected playlist|browse|home");
-                        return;
+                        return true;
                     }
                 };
                 match page {
@@ -404,89 +393,321 @@ impl WindowShell {
                 eprintln!("[iris/control] filter {:?}", applied);
                 self.notify_ui(cx);
             }
-            "state" => {
-                let snap = self.app.debug_state_snapshot();
-                let vp_size = window.viewport_size();
-                eprintln!(
-                    "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
-                    snap.time_pos,
-                    snap.duration,
-                    snap.paused,
-                    snap.volume,
-                    snap.muted,
-                    snap.speed,
-                    snap.loop_file,
-                    snap.on_eof.wire_name(),
-                    snap.aspect,
-                    snap.sub_delay,
-                    snap.video_size,
-                    snap.hwdec,
-                    snap.directory_open,
-                    snap.directory_width,
-                    snap.directory_side,
-                    self.overlays.dir_popup.is_open(),
-                    self.overlays.settings_open,
-                    self.overlays.info_open,
-                    self.overlays.popover,
-                    self.chrome.dock_revealed,
-                    window.is_fullscreen(),
-                    self.active().probe.get().rect.map(|r| r.0),
-                    self.chrome.probes.dock_bounds.get().map(|b| (
-                        b.origin.x,
-                        b.origin.y,
-                        b.size.width,
-                        b.size.height
-                    )),
-                    snap.filter,
-                    snap.favorite,
-                    self.chrome.render.render_count(),
-                    f32::from(vp_size.width),
-                    f32::from(vp_size.height),
-                    platform::snapshot_backend(),
-                    platform::window_visibility(window),
-                );
-            }
-            "gallery" => {
-                eprintln!("[iris/control] gallery {}", self.gallery_debug());
-            }
-            "ui" => {
-                let snap = self.app.debug_ui_snapshot();
-                let shell = self.effective_shell_config();
-                eprintln!(
-                    "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
-                    snap.window_frame,
-                    snap.dock_style,
-                    self.shell_presentation().titlebar,
-                    shell.hide_dividers,
-                    snap.directory_open,
-                    snap.seek_step,
-                    snap.always_on_top,
-                    snap.photo_filmstrip,
-                    self.catalog_ui.thumbs.len(),
-                    snap.sidebar_mode,
-                    snap.rows_len,
-                    snap.queue_len,
-                    self.text_inputs.search_open,
-                    self.text_inputs.search_input.text(),
-                    self.overlays.palette_open,
-                    self.text_inputs.palette_input.text(),
-                    snap.keymap_scheme,
-                    snap.theme_id,
-                    self.chrome.titlebar_hover,
-                    self.overlays.context_menu.is_some(),
-                    snap.modal_open,
-                    snap.consent_open,
-                    snap.sources_len,
-                    self.chrome.feedback.osd(),
-                    self.chrome.feedback.toast(),
-                );
-            }
+            "quit" => cx.quit(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_snapshots(
+        &mut self,
+        cmd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            "state" => self.debug_dump_state(window),
+            "gallery" => eprintln!("[iris/control] gallery {}", self.gallery_debug()),
+            "ui" => self.debug_dump_ui(),
+            "interaction" => self.debug_dump_interaction(window),
+            "ui_json" => self.debug_dump_ui_json(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_dump_state(&self, window: &Window) {
+        let snap = self.app.debug_state_snapshot();
+        let vp_size = window.viewport_size();
+        eprintln!(
+            "[iris/control] state pos={:.2} dur={:.2} paused={} vol={} muted={} speed={:.2} loop={} on_eof={} aspect={:?} sub_delay={:.1} video={:?} hwdec={} dir={} dir_w={:.0} side={:?} popup={} settings={} info={} popover={:?} chrome={} fullscreen={} video_rect={:?} dock={:?} filter={:?} favorite={} renders={} win=({:.1},{:.1}) capture={} visibility={}",
+            snap.time_pos,
+            snap.duration,
+            snap.paused,
+            snap.volume,
+            snap.muted,
+            snap.speed,
+            snap.loop_file,
+            snap.on_eof.wire_name(),
+            snap.aspect,
+            snap.sub_delay,
+            snap.video_size,
+            snap.hwdec,
+            snap.directory_open,
+            snap.directory_width,
+            snap.directory_side,
+            self.overlays.dir_popup.is_open(),
+            self.overlays.settings_open,
+            self.overlays.info_open,
+            self.overlays.popover,
+            self.chrome.dock_revealed,
+            window.is_fullscreen(),
+            self.active().probe.get().rect.map(|r| r.0),
+            self.chrome.probes.dock_bounds.get().map(|b| (
+                b.origin.x,
+                b.origin.y,
+                b.size.width,
+                b.size.height
+            )),
+            snap.filter,
+            snap.favorite,
+            self.chrome.render.render_count(),
+            f32::from(vp_size.width),
+            f32::from(vp_size.height),
+            platform::snapshot_backend(),
+            platform::window_visibility(window),
+        );
+    }
+
+    fn debug_dump_ui(&self) {
+        let snap = self.app.debug_ui_snapshot();
+        let shell = self.effective_shell_config();
+        eprintln!(
+            "[iris/control] ui frame={:?} dock_style={:?} tb_mode={:?} hide_div={} dir_open={} seek_step={:.1} top={} filmstrip={} thumbs={} sb_mode={:?} rows={} queue={} search_open={} search_q={:?} palette={} palette_q={:?} scheme={:?} theme={} tb_hover={} ctx_menu={} modal={} consent={} sources={} osd={:?} toast={:?}",
+            snap.window_frame,
+            snap.dock_style,
+            self.shell_presentation().titlebar,
+            shell.hide_dividers,
+            snap.directory_open,
+            snap.seek_step,
+            snap.always_on_top,
+            snap.photo_filmstrip,
+            self.catalog_ui.thumbs.len(),
+            snap.sidebar_mode,
+            snap.rows_len,
+            snap.queue_len,
+            self.text_inputs.search_open,
+            self.text_inputs.search_input.text(),
+            self.overlays.palette_open,
+            self.text_inputs.palette_input.text(),
+            snap.keymap_scheme,
+            snap.theme_id,
+            self.chrome.titlebar_hover,
+            self.overlays.context_menu.is_some(),
+            snap.modal_open,
+            snap.consent_open,
+            snap.sources_len,
+            self.chrome.feedback.osd(),
+            self.chrome.feedback.toast(),
+        );
+    }
+
+    fn debug_dump_interaction(&self, window: &Window) {
+        // Do not dump media paths, clipboard data or user-entered text.
+        let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
+        let image = self.active().image;
+        let width_index = self
+            .photo_width_menu_index()
+            .map_or_else(|| "null".into(), |n| n.to_string());
+        let scroll_y = if image.fits_width()
+            && self.photo_ready()
+            && !self.settings().privacy_mode
+            && self.playback_view().may_share_current_identity()
+        {
+            let (viewport, media) = self.image_geometry();
+            let height = image.displayed(viewport, media)[1];
+            let extent = (height - viewport[1]).max(0.);
+            let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
+            format!("[{offset:.3},{extent:.3}]")
+        } else {
+            "null".into()
+        };
+        let zoom_label = if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+            debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
+        } else {
+            "null".to_owned()
+        };
+        let painted = self
+            .chrome
+            .probes
+            .preview_painted
+            .get()
+            .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
+        let wb = self.app.workbench();
+        let sort = self
+            .catalog()
+            .active_sort()
+            .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
+        let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
+            let controls = self
+                .chrome
+                .probes
+                .photo_buttons
+                .borrow()
+                .iter()
+                .map(|(kind, index, rect)| {
+                    format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
+                self.plugins().host_annotation_in_flight(),
+                self.app.photo_auto_advance(),
+                self.catalog().photo_filter().active(),
+                self.app.matching_photo_count(),
+                self.app
+                    .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
+                self.app
+                    .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
+            )
+        } else {
+            "null".to_owned()
+        };
+        let covers = self
+            .chrome
+            .probes
+            .directory_covers
+            .borrow()
+            .iter()
+            .map(|(row, id)| format!("[{row},{id}]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            concat!(
+                "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
+                "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                "\"add_source\":{},\"focused_form\":{},",
+                "\"dialog_open\":{},\"context_menu_scene\":{},",
+                "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
+                "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
+                "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
+                "\"exact\":{},\"fast\":{},\"previews\":{}}},",
+                "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
+                "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
+                "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
+                "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
+                "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
+                "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
+                "\"painted_preview\":{},\"timeline\":{}}}"
+            ),
+            self.window_id,
+            self.focus.is_focused(window),
+            self.text_inputs.search_focus.is_focused(window),
+            self.text_inputs.overlay_focus.is_focused(window),
+            self.text_inputs.form_focus.is_focused(window),
+            json_bounds(self.chrome.probes.add_source.get()),
+            json_bounds(self.text_inputs.focused_form_bounds(window)),
+            self.overlays.dialog.is_some(),
+            self.chrome.render.context_menu_scene.get(),
+            self.overlays.palette_open,
+            self.text_inputs.palette_focus.is_focused(window),
+            self.text_inputs.palette_input.text().chars().count(),
+            self.pause_dispatches,
+            self.settings().privacy_mode,
+            wb.settings_save_pending(),
+            self.chrome.scrub.seeking,
+            self.timeline_activity.drag_moves,
+            self.timeline_activity.exact,
+            self.timeline_activity.fast,
+            self.timeline_activity.previews,
+            wb.is_settings_write_blocked(),
+            epoch,
+            buckets,
+            thumbnails,
+            self.catalog_ui.thumbs.len(),
+            if self.photo_open_failed() {
+                false
+            } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
+                self.photo_ready()
+            } else {
+                !self.media_load_pending()
+                    && self.playback_view().state().loaded
+                    && !self.playback_view().is_failed()
+            },
+            self.photo_debug_fields(),
+            json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
+            zoom_label,
+            json_bounds(self.chrome.probes.filmstrip_bounds.get()),
+            self.catalog_ui.slideshow.is_active(),
+            self.catalog_ui.slideshow.shuffled(),
+            width_index,
+            image.fits_width(),
+            scroll_y,
+            json_bounds(self.chrome.probes.photo_sort.get()),
+            sort,
+            self.catalog_ui.capture_sort.is_some(),
+            covers,
+            culling,
+            json_bounds(self.chrome.probes.retry_settings.get()),
+            painted.as_deref().unwrap_or("null"),
+            json_bounds(self.chrome.probes.progress_bounds.get()),
+        );
+    }
+
+    fn debug_dump_ui_json(&self, window: &Window, cx: &Context<Self>) {
+        let snap = self.app.debug_ui_snapshot();
+        let shell = self.effective_shell_config();
+        let pres = self.shell_presentation();
+        let vp_size = window.viewport_size();
+        let tokens = ThemeTokens::of(cx);
+        let probes = &self.chrome.probes;
+        let toolbar_total = self.visible_toolbar_buttons().len();
+        let status_total = self.visible_status_badges().len();
+        let overlay_nodes = self.plugins().overlay_nodes().count();
+        let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
+        let dock_visible = self.dock_is_visible();
+        let layout = self
+            .current_dock_visibility(window)
+            .filter(|_| dock_visible);
+        let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
+        let json = format_ui_json(&UiJsonInput {
+            theme_id: snap.theme_id,
+            ui_size: self.settings().ui_size,
+            active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
+            shell,
+            titlebar_mode: pres.titlebar,
+            titlebar_visible: self.titlebar_visible(),
+            viewport_drag_window: pres.viewport_drag_window,
+            effective_sidebar_width: self.effective_sidebar_content_width(f32::from(vp_size.width)),
+            directory_open: snap.directory_open,
+            dock_visible,
+            chrome_visible: self.chrome.dock_revealed,
+            consent_open: snap.consent_open,
+            installed_plugins: &snap.installed_plugins,
+            renders: self.chrome.render.render_count(),
+            window_w: f32::from(vp_size.width),
+            window_h: f32::from(vp_size.height),
+            tokens,
+            bounds_settings: probes.anchor_settings.get(),
+            bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
+            bounds_dock: probes.dock_bounds.get(),
+            bounds_more_menu: probes.anchor_more.get(),
+            bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
+            bounds_info: probes.info_bounds.get(),
+            bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
+            bounds_frame_toggle: probes.anchor_frame_toggle.get(),
+            bounds_presets: probes.anchor_presets.get(),
+            toolbar_total,
+            toolbar_inline: toolbar_inline.is_some(),
+            toolbar_visible: toolbar_inline.unwrap_or_default(),
+            status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
+            toolbar_buttons: &probes.toolbar_buttons.borrow(),
+            toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
+            status_total,
+            status_buttons: &probes.status_buttons.borrow(),
+            overlay_nodes,
+            timed_cues,
+        });
+        eprintln!("[iris/control] ui_json {json}");
+    }
+
+    fn debug_cmd_photo(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(not(feature = "devtools"))]
+        let _ = window;
+        match cmd {
             #[cfg(feature = "devtools")]
             "photo-transfer" => {
                 use crate::platform::photo_transfer::Target;
                 if !matches!(Target::resolve(), Some(Target::Isolated { .. })) {
                     eprintln!("[iris/control] photo-transfer null");
-                    return;
+                    return true;
                 }
                 eprintln!(
                     r#"[iris/control] photo-transfer {{"debug":{},"active":{},"focus":"{}","rendered_menu":{},"copy":{},"export":{}}}"#,
@@ -506,7 +727,7 @@ impl WindowShell {
                     "checker" => PhotoBackground::Checker,
                     _ => {
                         eprintln!("[iris/control] photo-background invalid");
-                        return;
+                        return true;
                     }
                 };
                 if self.set_photo_background(mode, cx) {
@@ -519,13 +740,13 @@ impl WindowShell {
                 let path = Path::new(arg);
                 if !path.is_absolute() || self.settings().privacy_mode || !self.photo_ready() {
                     eprintln!("[iris/control] photo-path-matches false");
-                    return;
+                    return true;
                 }
                 let current = self.playback_view().current_media_uri();
                 let expected = iris_core::media_uri::MediaUri::from(path);
                 if current.as_ref() == Some(&expected) {
                     eprintln!("[iris/control] photo-path-matches true");
-                    return;
+                    return true;
                 }
                 // Match the identity committed by prepare(), including a
                 // required Windows verbatim prefix for long paths. Compare
@@ -540,210 +761,23 @@ impl WindowShell {
                     })
                     .detach();
             }
-            "interaction" => {
-                // Do not dump media paths, clipboard data or user-entered text.
-                let (epoch, buckets, thumbnails) = self.video_preview.debug_cache_state();
-                let image = self.active().image;
-                let width_index = self
-                    .photo_width_menu_index()
-                    .map_or_else(|| "null".into(), |n| n.to_string());
-                let scroll_y = if image.fits_width()
-                    && self.photo_ready()
-                    && !self.settings().privacy_mode
-                    && self.playback_view().may_share_current_identity()
-                {
-                    let (viewport, media) = self.image_geometry();
-                    let height = image.displayed(viewport, media)[1];
-                    let extent = (height - viewport[1]).max(0.);
-                    let offset = (extent * 0.5 - image.pan[1] * height).clamp(0., extent);
-                    format!("[{offset:.3},{extent:.3}]")
-                } else {
-                    "null".into()
-                };
-                let zoom_label =
-                    if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        debug_json_string(&self.photo_zoom_label(f64::from(window.scale_factor())))
-                    } else {
-                        "null".to_owned()
-                    };
-                let painted = self
-                    .chrome
-                    .probes
-                    .preview_painted
-                    .get()
-                    .map(|(id, sec)| format!("{{\"bucket\":{sec},\"id\":{}}}", id.0));
-                let wb = self.app.workbench();
-                let sort = self
-                    .catalog()
-                    .active_sort()
-                    .map_or_else(String::new, |(by, order)| format!("{by:?}-{order:?}"));
-                let culling = if self.app.can_cull_photos() && !self.media_load_pending() {
-                    let controls = self
-                        .chrome
-                        .probes
-                        .photo_buttons
-                        .borrow()
-                        .iter()
-                        .map(|(kind, index, rect)| {
-                            format!(r#""{kind}-{index}":{}"#, json_bounds(Some(*rect)))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(
-                        r#"{{"busy":{},"auto":{},"filter":{},"matches":{},"undo":{},"redo":{},"controls":{{{controls}}}}}"#,
-                        self.plugins().host_annotation_in_flight(),
-                        self.app.photo_auto_advance(),
-                        self.catalog().photo_filter().active(),
-                        self.app.matching_photo_count(),
-                        self.app
-                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Undo),
-                        self.app
-                            .can_replay_photo_edit(iris_app::PhotoHistoryAction::Redo),
-                    )
-                } else {
-                    "null".to_owned()
-                };
-                let covers = self
-                    .chrome
-                    .probes
-                    .directory_covers
-                    .borrow()
-                    .iter()
-                    .map(|(row, id)| format!("[{row},{id}]"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                eprintln!(
-                    concat!(
-                        "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
-                        "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
-                        "\"add_source\":{},\"focused_form\":{},",
-                        "\"dialog_open\":{},\"context_menu_scene\":{},",
-                        "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
-                        "\"pause_dispatches\":{},\"privacy\":{},\"save_pending\":{},",
-                        "\"timeline_activity\":{{\"held\":{},\"drag_moves\":{},",
-                        "\"exact\":{},\"fast\":{},\"previews\":{}}},",
-                        "\"write_blocked\":{},\"preview_epoch\":{},\"hover_buckets\":{:?},",
-                        "\"video_thumbnails\":{},\"photo_thumbnails\":{},\"media_ready\":{},{}, ",
-                        "\"photo_zoom\":{},\"photo_zoom_label\":{},\"filmstrip\":{},\"slideshow\":{},\"photo_shuffled\":{},",
-                        "\"photo_width_index\":{},\"photo_fit_width\":{},\"photo_scroll_y\":{},",
-                        "\"photo_sort_button\":{},\"photo_sort\":\"{}\",\"photo_sorting\":{},",
-                        "\"directory_covers\":[{}],\"photo_culling\":{},\"retry_settings\":{},",
-                        "\"painted_preview\":{},\"timeline\":{}}}"
-                    ),
-                    self.window_id,
-                    self.focus.is_focused(window),
-                    self.text_inputs.search_focus.is_focused(window),
-                    self.text_inputs.overlay_focus.is_focused(window),
-                    self.text_inputs.form_focus.is_focused(window),
-                    json_bounds(self.chrome.probes.add_source.get()),
-                    json_bounds(self.text_inputs.focused_form_bounds(window)),
-                    self.overlays.dialog.is_some(),
-                    self.chrome.render.context_menu_scene.get(),
-                    self.overlays.palette_open,
-                    self.text_inputs.palette_focus.is_focused(window),
-                    self.text_inputs.palette_input.text().chars().count(),
-                    self.pause_dispatches,
-                    self.settings().privacy_mode,
-                    wb.settings_save_pending(),
-                    self.chrome.scrub.seeking,
-                    self.timeline_activity.drag_moves,
-                    self.timeline_activity.exact,
-                    self.timeline_activity.fast,
-                    self.timeline_activity.previews,
-                    wb.is_settings_write_blocked(),
-                    epoch,
-                    buckets,
-                    thumbnails,
-                    self.catalog_ui.thumbs.len(),
-                    if self.photo_open_failed() {
-                        false
-                    } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo) {
-                        self.photo_ready()
-                    } else {
-                        !self.media_load_pending()
-                            && self.playback_view().state().loaded
-                            && !self.playback_view().is_failed()
-                    },
-                    self.photo_debug_fields(),
-                    json_bounds(self.chrome.probes.anchor_photo_zoom.get()),
-                    zoom_label,
-                    json_bounds(self.chrome.probes.filmstrip_bounds.get()),
-                    self.catalog_ui.slideshow.is_active(),
-                    self.catalog_ui.slideshow.shuffled(),
-                    width_index,
-                    image.fits_width(),
-                    scroll_y,
-                    json_bounds(self.chrome.probes.photo_sort.get()),
-                    sort,
-                    self.catalog_ui.capture_sort.is_some(),
-                    covers,
-                    culling,
-                    json_bounds(self.chrome.probes.retry_settings.get()),
-                    painted.as_deref().unwrap_or("null"),
-                    json_bounds(self.chrome.probes.progress_bounds.get()),
-                );
-            }
-            "ui_json" => {
-                let snap = self.app.debug_ui_snapshot();
-                let shell = self.effective_shell_config();
-                let pres = self.shell_presentation();
-                let vp_size = window.viewport_size();
-                let tokens = ThemeTokens::of(cx);
-                let probes = &self.chrome.probes;
-                let toolbar_total = self.visible_toolbar_buttons().len();
-                let status_total = self.visible_status_badges().len();
-                let overlay_nodes = self.plugins().overlay_nodes().count();
-                let timed_cues = self.plugins().overlay_frame().map_or(0, |f| f.cues.len());
-                let dock_visible = self.dock_is_visible();
-                let layout = self
-                    .current_dock_visibility(window)
-                    .filter(|_| dock_visible);
-                let toolbar_inline = layout.and_then(|v| v.toolbar_inline);
-                let json = format_ui_json(&UiJsonInput {
-                    theme_id: snap.theme_id,
-                    ui_size: self.settings().ui_size,
-                    active_plugin_theme_loaded: snap.active_plugin_theme_loaded,
-                    shell,
-                    titlebar_mode: pres.titlebar,
-                    titlebar_visible: self.titlebar_visible(),
-                    viewport_drag_window: pres.viewport_drag_window,
-                    effective_sidebar_width: self
-                        .effective_sidebar_content_width(f32::from(vp_size.width)),
-                    directory_open: snap.directory_open,
-                    dock_visible,
-                    chrome_visible: self.chrome.dock_revealed,
-                    consent_open: snap.consent_open,
-                    installed_plugins: &snap.installed_plugins,
-                    renders: self.chrome.render.render_count(),
-                    window_w: f32::from(vp_size.width),
-                    window_h: f32::from(vp_size.height),
-                    tokens,
-                    bounds_settings: probes.anchor_settings.get(),
-                    bounds_sidebar_toggle: probes.anchor_sidebar_toggle.get(),
-                    bounds_dock: probes.dock_bounds.get(),
-                    bounds_more_menu: probes.anchor_more.get(),
-                    bounds_plugin_overflow: probes.anchor_plugin_overflow.get(),
-                    bounds_info: probes.info_bounds.get(),
-                    bounds_app_menu: probes.anchor_titlebar_app_menu.get(),
-                    bounds_frame_toggle: probes.anchor_frame_toggle.get(),
-                    bounds_presets: probes.anchor_presets.get(),
-                    toolbar_total,
-                    toolbar_inline: toolbar_inline.is_some(),
-                    toolbar_visible: toolbar_inline.unwrap_or_default(),
-                    status_visible: layout.and_then(|v| v.status_inline).unwrap_or_default(),
-                    toolbar_buttons: &probes.toolbar_buttons.borrow(),
-                    toolbar_overflow_buttons: &probes.toolbar_overflow_buttons.borrow(),
-                    status_total,
-                    status_buttons: &probes.status_buttons.borrow(),
-                    overlay_nodes,
-                    timed_cues,
-                });
-                eprintln!("[iris/control] ui_json {json}");
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_appearance_and_mpv(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
             "set_theme" => {
                 let Some(target) = normalize_debug_theme_arg(arg) else {
                     eprintln!("[iris/control] set_theme failed: missing theme id");
-                    return;
+                    return true;
                 };
                 match self.app.set_theme_id(&target) {
                     Ok(wb) => {
@@ -796,6 +830,21 @@ impl WindowShell {
                     }
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_cmd_plugins_and_workbench(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let disposable_profile =
+            || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
+        match cmd {
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.
@@ -892,7 +941,7 @@ impl WindowShell {
                     .app
                     .active_custom_workbench()
                     .map_or("-", |wb| wb.plugin_id.as_str());
-                let consent = self.pending_workbench_consent.is_some();
+                let consent = self.trusted_modals.has_workbench_consent();
                 let windows = cx.windows().len();
                 eprintln!("[iris/control] workbench {active} {consent} {windows}");
             }
@@ -937,59 +986,14 @@ impl WindowShell {
                     }
                 }
             }
-            "quit" => cx.quit(),
-            _ => eprintln!("[iris/control] unknown command: {line}"),
+            _ => return false,
         }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn pointer_gestures_require_exactly_two_finite_coordinates() {
-        use super::parse_mouse_command;
-        use crate::platform::SyntheticMouse;
-        for (name, action) in [
-            ("move", SyntheticMouse::Move),
-            ("click", SyntheticMouse::Click),
-            ("double-click", SyntheticMouse::DoubleClick),
-            ("right-click", SyntheticMouse::RightClick),
-            ("drag-start", SyntheticMouse::DragStart),
-            ("drag-move", SyntheticMouse::DragMove),
-            ("drag-end", SyntheticMouse::DragEnd),
-        ] {
-            let input = format!("{name} 1.25 -2");
-            assert_eq!(parse_mouse_command(&input), Some((action, 1.25, -2.)));
-        }
-        for n in [-200, -1, 1, 200] {
-            let input = format!("wheel 150.5 280 {n}");
-            assert_eq!(
-                parse_mouse_command(&input),
-                Some((SyntheticMouse::Wheel(n), 150.5, 280.))
-            );
-        }
-        for invalid in [
-            "wheel 12 20",
-            "wheel nan 20 1",
-            "wheel 12 20 1.5",
-            "wheel 12 20 -201",
-            "wheel 12 20 201",
-            "wheel 12 20 0",
-            "wheel 12 20 1 extra",
-            "click NaN 1",
-            "move 2 inf",
-            "double-click 5",
-            "click x 1 2",
-            "right-click 1 2 3",
-            "drag-start -inf 1",
-            "drag-move 1",
-            "drag-end 0 0 extra",
-            "bogus 0 1",
-        ] {
-            assert!(parse_mouse_command(invalid).is_none());
-        }
-    }
-
     use gpui::{Bounds, point, px, size};
     use iris_app::EffectiveShellConfig;
     use iris_core::settings::{DockStyle, WindowFrame};

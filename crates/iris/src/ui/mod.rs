@@ -57,6 +57,7 @@ pub(crate) mod window_manager;
 mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,8 +67,8 @@ use futures::StreamExt;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, CursorStyle, Entity, ExternalPaths,
     FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels, Render,
-    RenderImage, Styled, Subscription, Task, WeakEntity, Window, canvas, div,
-    prelude::FluentBuilder, px,
+    RenderImage, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, canvas,
+    div, prelude::FluentBuilder, px,
 };
 use iris_app::{
     AppModel, CatalogController, InitialWindowMode, MediaKeyInput, MediaKeyOutcome, OpenOrigin,
@@ -89,12 +90,89 @@ pub(crate) use window_manager::{WindowLaunchAction, WindowManager};
 
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
-use state::{CatalogUiState, OverlayState, VideoPreviewUiState};
+use state::{
+    AutoLoadMoreKey, BrowsePage, InlinePluginForm, LiveImageSet, OverlayState, ThumbCache,
+    VideoPreviewUiState,
+};
 use viewport::Viewport;
 use views::model_listener;
 
 use crate::platform::{self, MediaKey, MediaKeyBridge, SleepPreventer};
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
+
+impl LiveImageSet for plugin_ui::InlineSvgCache {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        for image in self.images() {
+            f(image);
+        }
+    }
+}
+
+/// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
+/// `gpui::Task`s) paired with [`iris_app::CatalogController`].
+#[derive(Default)]
+pub(in crate::ui) struct CatalogUiState {
+    pub(in crate::ui) thumbs: ThumbCache,
+    pub(in crate::ui) gallery: photo_gallery::Gallery,
+    pub(in crate::ui) dir_scroll: UniformListScrollHandle,
+    pub(in crate::ui) dir_focus_index: Option<usize>,
+    pub(in crate::ui) playlist_focus: Option<sidebar::PlaylistFocusTarget>,
+    pub(in crate::ui) sidebar_kb_active: bool,
+    pub(in crate::ui) source_tab_dropdown_open: bool,
+    pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
+    pub(in crate::ui) queue_scroll: UniformListScrollHandle,
+    pub(in crate::ui) recent_history_collapsed: bool,
+    /// Last 浏览 view the user picked; any catalog navigation since
+    /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
+    pub(in crate::ui) browse_page: BrowsePage,
+    pub(in crate::ui) browse_page_gen: u64,
+    /// Active or pending inline sidebar form backed by a plugin's declarative modal.
+    pub(in crate::ui) inline_form: Option<InlinePluginForm>,
+    /// Exclusive-preset plugin whose location was last pulled in, and the
+    /// `dir_generation` right after; stops a failing browse from retrying each frame.
+    pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
+    /// 已播放 section of the playlist page is expanded.
+    pub(in crate::ui) played_expanded: bool,
+    pub(in crate::ui) slideshow: iris_app::SlideshowState,
+    pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
+    pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
+    pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
+    pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
+    /// Catalog generation owning `directory_refresh`. A stale completion must not
+    /// clear a newer refresh task that replaced this handle.
+    pub(in crate::ui) directory_refresh_gen: Option<u64>,
+    pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
+    pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
+    pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
+}
+
+impl CatalogUiState {
+    pub(in crate::ui) fn mark_pending_remote_search_clear(&self, dir_gen: u64) {
+        self.pending_remote_search_clear_gen.set(Some(dir_gen));
+    }
+
+    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {
+        self.pending_remote_search_clear_gen.set(None);
+    }
+
+    pub(in crate::ui) fn take_pending_remote_search_clear(&self, current_gen: u64) -> bool {
+        self.pending_remote_search_clear_gen.take() == Some(current_gen)
+    }
+}
+
+/// Startup parameters for constructing an [`IrisWindow`] / [`WindowShell`].
+pub(in crate::ui) struct WindowInitSpec {
+    pub(in crate::ui) window_id: u64,
+    pub(in crate::ui) session: Session,
+    pub(in crate::ui) plugin_host: Arc<PluginHost>,
+    pub(in crate::ui) plugin_updater: Option<Arc<PluginUpdaterHandle>>,
+    pub(in crate::ui) startup: StartupWorkbench,
+    pub(in crate::ui) launch_mode: iris_core::safe_mode::LaunchMode,
+}
 
 /// Window-owned GPUI shell pairing headless [`iris_app::AppModel`] (whose internal fields are all
 /// non-`pub`) with window-local focus handles, `VideoSurface`, overlays, and async executor tasks.
@@ -120,15 +198,7 @@ pub(in crate::ui) struct WindowShell {
     chrome: WindowChromeState,
     plugin_ui: plugin_runtime::PluginUiState,
     pub(in crate::ui) workbench_assets: Option<crate::assets::ScopedAssetLease>,
-    pub(in crate::ui) pending_workbench_consent: Option<iris_app::WorkbenchConsentPrompt>,
-    pub(in crate::ui) pending_preset_stream_guard: Option<(String, Vec<String>)>,
-    pub(in crate::ui) pending_subtitle_transfer:
-        Option<workbench_view::SubtitleTransferPromptState>,
-    pub(in crate::ui) pending_automation_conflict: Option<(
-        iris_core::ownership::ControlledStateKey,
-        iris_core::ownership::AutomationOwner,
-        iris_core::ownership::AutomationOwner,
-    )>,
+    pub(in crate::ui) trusted_modals: workbench_view::TrustedModalStack,
     pub(in crate::ui) workbench_ui: workbench_view::WorkbenchUiState,
     video_preview: VideoPreviewUiState,
     shutdown: WindowShutdownCoordinator,
@@ -178,18 +248,58 @@ impl WindowShell {
             if self.text_inputs.is_any_focused(window) {
                 return;
             }
-            if self.workbench_ui.entry_menu.is_some() {
+            if let Some(kind) = self.trusted_modals.top_kind() {
+                self.confirm_top_trusted_modal(kind, window, cx);
+                cx.stop_propagation();
+            } else if self.workbench_ui.entry_menu.is_some() {
                 self.confirm_entry_menu(window, cx);
                 cx.stop_propagation();
-            } else if self.pending_subtitle_transfer.is_some() {
+            }
+        }
+    }
+
+    fn confirm_top_trusted_modal(
+        &mut self,
+        kind: workbench_view::TrustedModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use workbench_view::TrustedModalKind;
+        match kind {
+            TrustedModalKind::AutomationConflict => {
+                self.confirm_pending_automation_conflict(window, cx);
+            }
+            TrustedModalKind::SubtitleTransfer => {
                 self.confirm_subtitle_transfer_prompt(window, cx);
-                cx.stop_propagation();
-            } else if self.pending_workbench_consent.is_some() {
+            }
+            TrustedModalKind::WorkbenchConsent => {
                 self.confirm_custom_workbench_consent(window, cx);
-                cx.stop_propagation();
-            } else if self.pending_preset_stream_guard.is_some() {
+            }
+            TrustedModalKind::PresetStreamGuard => {
                 self.confirm_preset_stream_guard(window, cx);
-                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub(in crate::ui) fn dismiss_top_trusted_modal(
+        &mut self,
+        kind: workbench_view::TrustedModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use workbench_view::TrustedModalKind;
+        match kind {
+            TrustedModalKind::AutomationConflict => {
+                self.cancel_pending_automation_conflict(window, cx);
+            }
+            TrustedModalKind::SubtitleTransfer => {
+                self.cancel_subtitle_transfer_prompt(window, cx);
+            }
+            TrustedModalKind::WorkbenchConsent => {
+                self.cancel_custom_workbench_consent(window, cx);
+            }
+            TrustedModalKind::PresetStreamGuard => {
+                self.cancel_preset_stream_guard(window, cx);
             }
         }
     }
@@ -223,18 +333,20 @@ impl WindowShell {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::ui) fn new_with_mode(
-        window_id: u64,
+        init: WindowInitSpec,
         window_handle: AnyWindowHandle,
-        session: Session,
-        plugin_host: Arc<PluginHost>,
-        plugin_updater: Option<Arc<PluginUpdaterHandle>>,
-        startup: StartupWorkbench,
-        launch_mode: iris_core::safe_mode::LaunchMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let WindowInitSpec {
+            window_id,
+            session,
+            plugin_host,
+            plugin_updater,
+            startup,
+            launch_mode,
+        } = init;
         let now = Instant::now();
         let initial_window = startup.initial_window_state();
         let has_saved_size = startup.settings().remember_window_size
@@ -544,10 +656,7 @@ impl WindowShell {
             ),
             plugin_ui: plugin_runtime::PluginUiState::default(),
             workbench_assets: None,
-            pending_workbench_consent: None,
-            pending_preset_stream_guard: None,
-            pending_subtitle_transfer: None,
-            pending_automation_conflict: None,
+            trusted_modals: workbench_view::TrustedModalStack::default(),
             workbench_ui: workbench_view::WorkbenchUiState::default(),
             video_preview: VideoPreviewUiState::default(),
             shutdown: WindowShutdownCoordinator::default(),
@@ -1261,31 +1370,13 @@ pub(crate) struct IrisWindow {
 }
 
 impl IrisWindow {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_mode(
-        window_id: u64,
-        session: Session,
-        plugin_host: Arc<PluginHost>,
-        plugin_updater: Option<Arc<PluginUpdaterHandle>>,
-        startup: StartupWorkbench,
-        launch_mode: iris_core::safe_mode::LaunchMode,
+    pub(in crate::ui) fn new_with_mode(
+        init: WindowInitSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let window_handle = window.window_handle();
-        let model = cx.new(|cx| {
-            WindowShell::new_with_mode(
-                window_id,
-                window_handle,
-                session,
-                plugin_host,
-                plugin_updater,
-                startup,
-                launch_mode,
-                window,
-                cx,
-            )
-        });
+        let model = cx.new(|cx| WindowShell::new_with_mode(init, window_handle, window, cx));
         let root_view = cx.weak_entity();
         model.update(cx, |m, _| m.root_view = Some(root_view));
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
@@ -1666,7 +1757,12 @@ impl Render for IrisWindow {
             })
             .child({
                 if custom_workbench_active {
-                    workbench_view::render_custom_workbench(&self.model, window, cx)
+                    workbench_view::render_custom_workbench(
+                        &self.model,
+                        |m, w, cx| viewport::render_viewport(m, w, cx).into_any_element(),
+                        window,
+                        cx,
+                    )
                 } else {
                     let sidebar = (!fullscreen && dir_open).then(|| {
                         sidebar::render_sidebar(&self.model, false, false, window, cx)

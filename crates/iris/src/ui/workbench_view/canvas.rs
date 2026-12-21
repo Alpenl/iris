@@ -143,25 +143,52 @@ enum CanvasPaintOp {
     },
 }
 
+/// Declarative geometry & content inputs for [`render_canvas`].
+pub(super) struct CanvasSpec<'a> {
+    pub(super) node_id: Option<&'a str>,
+    pub(super) logical_size: [f32; 2],
+    pub(super) background: Option<&'a Color>,
+    pub(super) children: &'a [ViewNode],
+    pub(super) allocated_w: f32,
+    pub(super) allocated_h: f32,
+}
+
+struct CanvasPlaybackFrame {
+    display_secs: f64,
+    display_ratio: f64,
+    duration_secs: f64,
+    seekable: bool,
+    is_actively_playing: bool,
+    effective_playback_secs: f64,
+}
+
+/// Shared collection context threaded through recursive canvas child traversal,
+/// holding read-only frame metadata alongside output accumulators.
+struct CanvasCollectCtx<'a> {
+    model: &'a Entity<WindowShell>,
+    shell: &'a WindowShell,
+    rctx: &'a WorkbenchRenderCtx,
+    shared_transform: &'a Rc<Cell<Option<CanvasTransform>>>,
+    canvas_size: [f32; 2],
+    playback: CanvasPlaybackFrame,
+    next_child_id: usize,
+    paint_ops: Vec<CanvasPaintOp>,
+    overlay_elements: Vec<AnyElement>,
+    arc_ranges: Vec<(String, ArcSpec)>,
+}
+
 /// Renders a `ViewNode::Canvas` using a shared aspect-fit `CanvasTransform` for both vector
 /// painting (`SvgDecor`, `Line`, `Region`, `Range` arcs/bars) and interactive AccessKit overlays.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_canvas(
     model: &Entity<WindowShell>,
     rctx: &WorkbenchRenderCtx,
-    node_id: Option<&str>,
-    logical_size: [f32; 2],
-    background: Option<&Color>,
-    children: &[ViewNode],
-    allocated_w: f32,
-    allocated_h: f32,
+    spec: &CanvasSpec<'_>,
     cx: &gpui::App,
 ) -> AnyElement {
     let t = rctx.tokens;
     let shell = model.read(cx);
     let view = shell.playback_view();
     let st = view.state();
-    let media_gen = shell.plugins().generation().media;
     let now = Instant::now();
 
     let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
@@ -170,60 +197,49 @@ pub(super) fn render_canvas(
         shell
             .workbench_ui
             .sample_effective_playback_secs(is_actively_playing, st.speed, now);
+    let (display_secs, display_ratio) = super::resolve_displayed_playback(shell, now);
 
-    let (display_secs, display_ratio) = if let Some(bar) = shell
-        .workbench_ui
-        .bar_drag
-        .as_ref()
-        .filter(|b| b.media_generation == media_gen)
-    {
-        let secs = (bar.preview_ratio * bar.duration_secs).clamp(0.0, bar.duration_secs);
-        (secs, bar.preview_ratio.clamp(0.0, 1.0))
-    } else if let Some(wb) = shell.app.active_custom_workbench() {
-        wb.dial
-            .displayed_position(st.time_pos, st.duration, media_gen, now)
-    } else if seekable {
-        let pos = st.time_pos.clamp(0.0, st.duration);
-        (pos, (pos / st.duration).clamp(0.0, 1.0))
-    } else {
-        (0.0, 0.0)
-    };
-
-    let lw = logical_size[0].max(1.0);
-    let lh = logical_size[1].max(1.0);
-    let fit_scale = (allocated_w / lw).min(allocated_h / lh).clamp(0.25, 2.0);
+    let lw = spec.logical_size[0].max(1.0);
+    let lh = spec.logical_size[1].max(1.0);
+    let fit_scale = (spec.allocated_w / lw)
+        .min(spec.allocated_h / lh)
+        .clamp(0.25, 2.0);
     let display_w = (lw * fit_scale).max(1.0);
     let display_h = (lh * fit_scale).max(1.0);
 
     let shared_transform: Rc<Cell<Option<CanvasTransform>>> = Rc::new(Cell::new(None));
-    let mut paint_ops = Vec::new();
-    let mut overlay_elements: Vec<AnyElement> = Vec::new();
-    let mut arc_ranges = Vec::new();
-
-    let mut next_child_id = 0usize;
-    for child in children {
-        collect_canvas_child(
-            model,
-            shell,
-            rctx,
-            &shared_transform,
-            child,
-            &mut next_child_id,
-            logical_size,
+    let mut collect = CanvasCollectCtx {
+        model,
+        shell,
+        rctx,
+        shared_transform: &shared_transform,
+        canvas_size: spec.logical_size,
+        playback: CanvasPlaybackFrame {
             display_secs,
             display_ratio,
-            st.duration,
+            duration_secs: st.duration,
             seekable,
             is_actively_playing,
             effective_playback_secs,
-            &mut paint_ops,
-            &mut overlay_elements,
-            &mut arc_ranges,
-        );
+        },
+        next_child_id: 0,
+        paint_ops: Vec::new(),
+        overlay_elements: Vec::new(),
+        arc_ranges: Vec::new(),
+    };
+
+    for child in spec.children {
+        collect_canvas_child(&mut collect, child);
     }
 
+    let paint_ops = collect.paint_ops;
+    let overlay_elements = collect.overlay_elements;
+    let arc_ranges = collect.arc_ranges;
+
     let tx_prepaint = shared_transform;
-    let bg_color = background.map(|c| resolve_view_color(Some(c), t.window_bg, t));
+    let bg_color = spec
+        .background
+        .map(|c| resolve_view_color(Some(c), t.window_bg, t));
     let model_weak = model.downgrade();
     let wb_id = rctx.workbench_instance_id;
 
@@ -326,13 +342,15 @@ pub(super) fn render_canvas(
                     } => {
                         paint_arc(
                             window,
-                            tx.to_screen(*center),
-                            *radius * tx.scale,
-                            *start_deg,
-                            *sweep_deg,
-                            (*width * tx.scale).max(1.0),
-                            *color,
-                            *round_cap,
+                            ArcPaintSpec {
+                                center: tx.to_screen(*center),
+                                radius: *radius * tx.scale,
+                                start_deg: *start_deg,
+                                sweep_deg: *sweep_deg,
+                                stroke_width: (*width * tx.scale).max(1.0),
+                                color: *color,
+                                round_cap: *round_cap,
+                            },
                         );
                     }
                     CanvasPaintOp::Circle {
@@ -454,7 +472,7 @@ pub(super) fn render_canvas(
     let elem_id = SharedString::from(format!(
         "wb-canvas-{}-{}",
         wb_id.0,
-        node_id.unwrap_or("root")
+        spec.node_id.unwrap_or("root")
     ));
 
     div()
@@ -475,28 +493,10 @@ fn alloc_canvas_child_id(next_child_id: &mut usize) -> usize {
     id
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_canvas_child(
-    model: &Entity<WindowShell>,
-    shell: &WindowShell,
-    rctx: &WorkbenchRenderCtx,
-    shared_transform: &Rc<Cell<Option<CanvasTransform>>>,
-    node: &ViewNode,
-    next_child_id: &mut usize,
-    canvas_size: [f32; 2],
-    display_secs: f64,
-    display_ratio: f64,
-    duration_secs: f64,
-    seekable: bool,
-    is_actively_playing: bool,
-    effective_playback_secs: f64,
-    paint_ops: &mut Vec<CanvasPaintOp>,
-    overlay_elements: &mut Vec<AnyElement>,
-    arc_ranges: &mut Vec<(String, ArcSpec)>,
-) {
-    let idx = alloc_canvas_child_id(next_child_id);
-    let t = rctx.tokens;
-    let [lw, lh] = canvas_size;
+fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
+    let idx = alloc_canvas_child_id(&mut ctx.next_child_id);
+    let t = ctx.rctx.tokens;
+    let [lw, lh] = ctx.canvas_size;
 
     match node {
         ViewNode::SvgDecor {
@@ -507,17 +507,20 @@ fn collect_canvas_child(
             rotate_clock,
             ..
         } => {
-            if let Some(svg_str) = rctx.bundle.decor_svgs.get(asset)
-                && let Some(uri) = resolve_decor_svg_uri(shell, rctx, asset)
+            if let Some(svg_str) = ctx.rctx.bundle.decor_svgs.get(asset)
+                && let Some(uri) = resolve_decor_svg_uri(ctx.shell, ctx.rctx, asset)
             {
                 let clock = rotate_clock.as_ref().unwrap_or(&DecorClock::Static);
-                let angle_deg = clock.angle_deg(effective_playback_secs, display_ratio);
-                let animate_next_frame = is_actively_playing
+                let angle_deg = clock.angle_deg(
+                    ctx.playback.effective_playback_secs,
+                    ctx.playback.display_ratio,
+                );
+                let animate_next_frame = ctx.playback.is_actively_playing
                     && matches!(clock, DecorClock::EffectivePlaybackTime { .. });
                 let sz = size.unwrap_or([lw * 0.5, lh * 0.5]);
                 let ctr = center.unwrap_or([lw * 0.5, lh * 0.5]);
                 let color = resolve_view_color(tint.as_ref(), t.accent, t);
-                paint_ops.push(CanvasPaintOp::SvgDecor {
+                ctx.paint_ops.push(CanvasPaintOp::SvgDecor {
                     uri,
                     bytes: svg_str.as_bytes().to_vec(),
                     center: ctr,
@@ -536,7 +539,7 @@ fn collect_canvas_child(
             width,
             color,
         } => {
-            paint_ops.push(CanvasPaintOp::Line {
+            ctx.paint_ops.push(CanvasPaintOp::Line {
                 x1: *x1,
                 y1: *y1,
                 x2: *x2,
@@ -547,31 +550,17 @@ fn collect_canvas_child(
         }
         ViewNode::Region { id, fallback } => {
             // Strictly decorative: non-focusable, non-interactive!
-            let live_nodes = shell.app.workbench_region_nodes(&rctx.plugin_id, id);
+            let live_nodes = ctx
+                .shell
+                .app
+                .workbench_region_nodes(&ctx.rctx.plugin_id, id);
             if !live_nodes.is_empty() {
                 for decor in live_nodes {
-                    push_decor_node_paint_op(decor, t, paint_ops);
+                    push_decor_node_paint_op(decor, t, &mut ctx.paint_ops);
                 }
             } else {
                 for fb in fallback {
-                    collect_canvas_child(
-                        model,
-                        shell,
-                        rctx,
-                        shared_transform,
-                        fb,
-                        next_child_id,
-                        canvas_size,
-                        display_secs,
-                        display_ratio,
-                        duration_secs,
-                        seekable,
-                        is_actively_playing,
-                        effective_playback_secs,
-                        paint_ops,
-                        overlay_elements,
-                        arc_ranges,
-                    );
+                    collect_canvas_child(ctx, fb);
                 }
             }
         }
@@ -589,14 +578,25 @@ fn collect_canvas_child(
             let fill_color = resolve_view_color(fill.as_ref(), rgba(DEFAULT_RANGE_FILL), t);
             let aria_label = label
                 .as_ref()
-                .map(|spec| resolve_localized_text(shell, rctx, spec, None, None))
+                .map(|spec| resolve_localized_text(ctx.shell, ctx.rctx, spec, None, None))
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| {
-                    shell
+                    ctx.shell
                         .ui_locale()
                         .pick("播放进度", "Playback Position")
                         .to_owned()
                 });
+            let range_ctx = RangeOverlayCtx {
+                wb_id: ctx.rctx.workbench_instance_id,
+                media: ctx.shell.plugins().generation().media,
+                node_id: id,
+                step: *step,
+                display_secs: ctx.playback.display_secs,
+                duration_secs: ctx.playback.duration_secs,
+                aria_label,
+                focus_color: t.accent,
+                canvas_size: ctx.canvas_size,
+            };
 
             match shape {
                 RangeShape::Arc {
@@ -614,10 +614,10 @@ fn collect_canvas_child(
                         width: *width,
                     };
                     let eff_hit = hit_width.unwrap_or(*width * 3.0).max(*width);
-                    arc_ranges.push((id.clone(), arc));
+                    ctx.arc_ranges.push((id.clone(), arc));
 
                     // Track arc + active/preview progress sweep + thumb dot
-                    paint_ops.push(CanvasPaintOp::Arc {
+                    ctx.paint_ops.push(CanvasPaintOp::Arc {
                         center: *center,
                         radius: *radius,
                         start_deg: *start_deg,
@@ -626,9 +626,9 @@ fn collect_canvas_child(
                         color: track_color,
                         round_cap: true,
                     });
-                    if display_ratio > 0.001 {
-                        let active_sweep = *sweep_deg * (display_ratio as f32);
-                        paint_ops.push(CanvasPaintOp::Arc {
+                    if ctx.playback.display_ratio > 0.001 {
+                        let active_sweep = *sweep_deg * (ctx.playback.display_ratio as f32);
+                        ctx.paint_ops.push(CanvasPaintOp::Arc {
                             center: *center,
                             radius: *radius,
                             start_deg: *start_deg,
@@ -638,13 +638,13 @@ fn collect_canvas_child(
                             round_cap: true,
                         });
                     }
-                    if seekable {
-                        let tip_deg = arc.ratio_to_deg(display_ratio).to_radians();
+                    if ctx.playback.seekable {
+                        let tip_deg = arc.ratio_to_deg(ctx.playback.display_ratio).to_radians();
                         let tip = [
                             center[0] + radius * tip_deg.cos(),
                             center[1] + radius * tip_deg.sin(),
                         ];
-                        paint_ops.push(CanvasPaintOp::Circle {
+                        ctx.paint_ops.push(CanvasPaintOp::Circle {
                             center: tip,
                             radius: (*width * 0.9).max(4.0),
                             fill: Some(fill_color),
@@ -652,20 +652,12 @@ fn collect_canvas_child(
                         });
                     }
 
-                    overlay_elements.push(render_canvas_arc_range_overlay(
-                        model,
-                        shared_transform.clone(),
-                        rctx.workbench_instance_id,
-                        shell.plugins().generation().media,
-                        id,
+                    ctx.overlay_elements.push(render_canvas_arc_range_overlay(
+                        ctx.model,
+                        ctx.shared_transform.clone(),
+                        range_ctx,
                         arc,
                         eff_hit,
-                        *step,
-                        display_secs,
-                        duration_secs,
-                        aria_label,
-                        t.accent,
-                        canvas_size,
                     ));
                 }
                 RangeShape::Bar {
@@ -674,29 +666,20 @@ fn collect_canvas_child(
                     radius,
                 } => {
                     let origin = [(lw - *width) * 0.5, (lh - *height) * 0.5];
-                    paint_ops.push(CanvasPaintOp::BarRange {
+                    ctx.paint_ops.push(CanvasPaintOp::BarRange {
                         origin,
                         width: *width,
                         height: *height,
                         radius: radius.unwrap_or(*height * 0.5),
-                        ratio: display_ratio,
+                        ratio: ctx.playback.display_ratio,
                         track: track_color,
                         fill: fill_color,
                     });
-                    overlay_elements.push(render_canvas_bar_range_overlay(
-                        model,
-                        rctx.workbench_instance_id,
-                        shell.plugins().generation().media,
-                        id,
+                    ctx.overlay_elements.push(render_canvas_bar_range_overlay(
+                        ctx.model,
+                        range_ctx,
                         origin,
-                        *width,
-                        *height,
-                        *step,
-                        display_secs,
-                        duration_secs,
-                        aria_label,
-                        t.accent,
-                        canvas_size,
+                        [*width, *height],
                     ));
                 }
             }
@@ -712,20 +695,18 @@ fn collect_canvas_child(
             icon,
             ..
         } => {
-            overlay_elements.push(render_canvas_button(
-                model,
-                shell,
-                rctx,
-                shared_transform.clone(),
-                id,
-                *action,
-                target.as_deref(),
-                label.as_ref(),
-                shape.as_ref(),
-                fill.as_ref(),
-                foreground.as_ref(),
-                icon.as_deref(),
-                canvas_size,
+            ctx.overlay_elements.push(render_canvas_button(
+                ctx,
+                &CanvasButtonSpec {
+                    node_id: id,
+                    action: *action,
+                    target: target.as_deref(),
+                    label: label.as_ref(),
+                    shape: shape.as_ref(),
+                    fill: fill.as_ref(),
+                    foreground: foreground.as_ref(),
+                    icon: icon.as_deref(),
+                },
             ));
         }
         ViewNode::Text {
@@ -743,17 +724,17 @@ fn collect_canvas_child(
                 value: value.clone(),
                 message_key: message_key.clone(),
             };
-            let text = resolve_localized_text(shell, rctx, &spec, None, *format);
+            let text = resolve_localized_text(ctx.shell, ctx.rctx, &spec, None, *format);
             let fg = resolve_view_color(foreground.as_ref(), t.text, t);
             let sz = font_size.unwrap_or(13.0);
             let [cx_l, cy_l] = center.unwrap_or([lw * 0.5, lh * 0.5]);
             let left_rel = ((cx_l - lw * 0.4) / lw).clamp(0.0, 0.9);
             let top_rel = ((cy_l - sz * 0.7) / lh).clamp(0.0, 0.95);
-            overlay_elements.push(
+            ctx.overlay_elements.push(
                 div()
                     .id(SharedString::from(format!(
                         "wb-canvas-text-{}-{}-{idx}",
-                        rctx.workbench_instance_id.0,
+                        ctx.rctx.workbench_instance_id.0,
                         id.as_deref().unwrap_or("t")
                     )))
                     .absolute()
@@ -895,39 +876,44 @@ fn range_input(
     ))
 }
 
-/// Interactive + GPUI 0.3.0 AccessKit overlay for `ViewNode::Range` (`RangeShape::Arc`).
-#[allow(clippy::too_many_arguments)]
-fn render_canvas_arc_range_overlay(
-    model: &Entity<WindowShell>,
-    shared_tx: Rc<Cell<Option<CanvasTransform>>>,
+struct RangeOverlayCtx<'a> {
     wb_id: Id,
     media: Id,
-    node_id: &str,
-    arc: ArcSpec,
-    hit_width: f32,
+    node_id: &'a str,
     step: f64,
     display_secs: f64,
     duration_secs: f64,
     aria_label: String,
     focus_color: Rgba,
     canvas_size: [f32; 2],
+}
+
+/// Interactive + GPUI 0.3.0 AccessKit overlay for `ViewNode::Range` (`RangeShape::Arc`).
+fn render_canvas_arc_range_overlay(
+    model: &Entity<WindowShell>,
+    shared_tx: Rc<Cell<Option<CanvasTransform>>>,
+    range: RangeOverlayCtx<'_>,
+    arc: ArcSpec,
+    hit_width: f32,
 ) -> AnyElement {
-    let [lw, lh] = canvas_size;
+    let [lw, lh] = range.canvas_size;
     let outer = arc.radius + hit_width * 0.5;
     let left_rel = ((arc.center[0] - outer) / lw).clamp(0.0, 1.0);
     let top_rel = ((arc.center[1] - outer) / lh).clamp(0.0, 1.0);
     let w_rel = ((outer * 2.0) / lw).min(1.0 - left_rel).max(0.01);
     let h_rel = ((outer * 2.0) / lh).min(1.0 - top_rel).max(0.01);
 
-    let max_val = if duration_secs.is_finite() && duration_secs > 0.0 {
-        duration_secs
+    let max_val = if range.duration_secs.is_finite() && range.duration_secs > 0.0 {
+        range.duration_secs
     } else {
         0.0
     };
-    let id_down = node_id.to_owned();
+    let wb_id = range.wb_id;
+    let media = range.media;
+    let id_down = range.node_id.to_owned();
 
     div()
-        .id(range_element_id(wb_id, media, node_id))
+        .id(range_element_id(wb_id, media, range.node_id))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -936,18 +922,18 @@ fn render_canvas_arc_range_overlay(
         .focusable()
         .tab_stop(true)
         .key_context("WorkbenchRange")
-        .focus_visible(|s| s.border_1().border_color(focus_color))
+        .focus_visible(|s| s.border_1().border_color(range.focus_color))
         .role(Role::Slider)
-        .aria_label(aria_label)
-        .aria_numeric_value(display_secs)
+        .aria_label(range.aria_label)
+        .aria_numeric_value(range.display_secs)
         .aria_min_numeric_value(0.0)
         .aria_max_numeric_value(max_val)
-        .aria_numeric_value_step(step)
+        .aria_numeric_value_step(range.step)
         .aria_value(format_workbench_numeric_binding(
             TextFormat::Time,
-            display_secs,
+            range.display_secs,
         ))
-        .map(|element| range_input(element, model, wb_id, media, node_id, step))
+        .map(|element| range_input(element, model, wb_id, media, range.node_id, range.step))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
@@ -990,37 +976,30 @@ fn render_canvas_arc_range_overlay(
 }
 
 /// Interactive + GPUI 0.3.0 AccessKit overlay for `ViewNode::Range` (`RangeShape::Bar`).
-#[allow(clippy::too_many_arguments)]
 fn render_canvas_bar_range_overlay(
     model: &Entity<WindowShell>,
-    wb_id: Id,
-    media: Id,
-    node_id: &str,
+    range: RangeOverlayCtx<'_>,
     origin: [f32; 2],
-    width: f32,
-    height: f32,
-    step: f64,
-    display_secs: f64,
-    duration_secs: f64,
-    aria_label: String,
-    focus_color: Rgba,
-    canvas_size: [f32; 2],
+    size_px: [f32; 2],
 ) -> AnyElement {
-    let [lw, lh] = canvas_size;
+    let [lw, lh] = range.canvas_size;
+    let [width, height] = size_px;
     let hit_h = height.max(20.0);
     let left_rel = (origin[0] / lw).clamp(0.0, 1.0);
     let top_rel = ((origin[1] - (hit_h - height) * 0.5) / lh).clamp(0.0, 1.0);
     let w_rel = (width / lw).min(1.0 - left_rel).max(0.01);
     let h_rel = (hit_h / lh).min(1.0 - top_rel).max(0.01);
 
-    let max_val = if duration_secs.is_finite() && duration_secs > 0.0 {
-        duration_secs
+    let max_val = if range.duration_secs.is_finite() && range.duration_secs > 0.0 {
+        range.duration_secs
     } else {
         0.0
     };
-    let id_down = node_id.to_owned();
-    let id_move = node_id.to_owned();
-    let id_up = node_id.to_owned();
+    let wb_id = range.wb_id;
+    let media = range.media;
+    let id_down = range.node_id.to_owned();
+    let id_move = range.node_id.to_owned();
+    let id_up = range.node_id.to_owned();
 
     let bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let b_probe = bar_bounds.clone();
@@ -1029,7 +1008,7 @@ fn render_canvas_bar_range_overlay(
     let weak_bar_capture = model.downgrade();
 
     div()
-        .id(range_element_id(wb_id, media, node_id))
+        .id(range_element_id(wb_id, media, range.node_id))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -1039,16 +1018,16 @@ fn render_canvas_bar_range_overlay(
         .focusable()
         .tab_stop(true)
         .key_context("WorkbenchRange")
-        .focus_visible(|s| s.border_1().border_color(focus_color))
+        .focus_visible(|s| s.border_1().border_color(range.focus_color))
         .role(Role::Slider)
-        .aria_label(aria_label)
-        .aria_numeric_value(display_secs)
+        .aria_label(range.aria_label)
+        .aria_numeric_value(range.display_secs)
         .aria_min_numeric_value(0.0)
         .aria_max_numeric_value(max_val)
-        .aria_numeric_value_step(step)
+        .aria_numeric_value_step(range.step)
         .aria_value(format_workbench_numeric_binding(
             TextFormat::Time,
-            display_secs,
+            range.display_secs,
         ))
         .child(
             canvas(
@@ -1125,7 +1104,7 @@ fn render_canvas_bar_range_overlay(
             .inset_0()
             .size_full(),
         )
-        .map(|element| range_input(element, model, wb_id, media, node_id, step))
+        .map(|element| range_input(element, model, wb_id, media, range.node_id, range.step))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
@@ -1205,41 +1184,46 @@ fn commit_bar_drag_release(
     }
 }
 
+struct CanvasButtonSpec<'a> {
+    node_id: &'a str,
+    action: ViewAction,
+    target: Option<&'a str>,
+    label: Option<&'a TextSpec>,
+    shape: Option<&'a ButtonShape>,
+    fill: Option<&'a Color>,
+    foreground: Option<&'a Color>,
+    icon: Option<&'a str>,
+}
+
 /// Renders a positioned `ViewNode::Button` (`Circle` or `Rect`) inside a `Canvas` with
 /// `WorkbenchButtonState` press/release meaning verification and GPUI 0.3.0 AccessKit.
-#[allow(clippy::too_many_arguments)]
-fn render_canvas_button(
-    model: &Entity<WindowShell>,
-    shell: &WindowShell,
-    rctx: &WorkbenchRenderCtx,
-    shared_tx: Rc<Cell<Option<CanvasTransform>>>,
-    node_id: &str,
-    action: ViewAction,
-    target: Option<&str>,
-    label: Option<&TextSpec>,
-    shape: Option<&ButtonShape>,
-    fill: Option<&Color>,
-    foreground: Option<&Color>,
-    icon: Option<&str>,
-    canvas_size: [f32; 2],
-) -> AnyElement {
+fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>) -> AnyElement {
+    let model = ctx.model;
+    let shell = ctx.shell;
+    let rctx = ctx.rctx;
+    let shared_tx = ctx.shared_transform.clone();
     let t = rctx.tokens;
-    let [lw, lh] = canvas_size;
+    let [lw, lh] = ctx.canvas_size;
     let wb_id = rctx.workbench_instance_id;
+    let action = spec.action;
 
-    let label_text = label
-        .map(|spec| resolve_localized_text(shell, rctx, spec, None, None))
+    let label_text = spec
+        .label
+        .map(|label_spec| resolve_localized_text(shell, rctx, label_spec, None, None))
         .unwrap_or_default();
     let aria_label = if !label_text.trim().is_empty() {
         label_text.clone()
     } else {
-        node_id.to_owned()
+        spec.node_id.to_owned()
     };
-    let bg = resolve_view_color(fill, t.accent, t);
-    let fg = resolve_view_color(foreground, t.accent_text, t);
-    let icon_uri = icon.and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
+    let bg = resolve_view_color(spec.fill, t.accent, t);
+    let fg = resolve_view_color(spec.foreground, t.accent_text, t);
+    let icon_uri = spec
+        .icon
+        .and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, action));
 
-    let (left_rel, top_rel, w_rel, h_rel, is_circle, corner_radius, circle_geom) = match shape {
+    let (left_rel, top_rel, w_rel, h_rel, is_circle, corner_radius, circle_geom) = match spec.shape
+    {
         Some(ButtonShape::Circle { center, radius }) => {
             let d = *radius * 2.0;
             (
@@ -1268,14 +1252,14 @@ fn render_canvas_button(
         None => (0.35, 0.35, 0.3, 0.3, false, 6.0, None),
     };
 
-    let elem_id = SharedString::from(format!("wb-btn-{}-{node_id}", wb_id.0));
-    let id_down = node_id.to_owned();
-    let id_up = node_id.to_owned();
-    let id_key = node_id.to_owned();
-    let target_down = target.map(str::to_owned);
-    let target_up = target.map(str::to_owned);
-    let target_key = target.map(str::to_owned);
-    let target_a11y = target.map(str::to_owned);
+    let elem_id = SharedString::from(format!("wb-btn-{}-{}", wb_id.0, spec.node_id));
+    let id_down = spec.node_id.to_owned();
+    let id_up = spec.node_id.to_owned();
+    let id_key = spec.node_id.to_owned();
+    let target_down = spec.target.map(str::to_owned);
+    let target_up = spec.target.map(str::to_owned);
+    let target_key = spec.target.map(str::to_owned);
+    let target_a11y = spec.target.map(str::to_owned);
     let tx_down = shared_tx.clone();
     let tx_up = shared_tx;
     let weak_a11y = model.downgrade();
@@ -1420,7 +1404,19 @@ pub(super) fn render_flow_region(
         id: id.to_owned(),
         fallback: fallback.to_vec(),
     }];
-    render_canvas(model, rctx, Some(id), sz, None, &single, sz[0], sz[1], cx)
+    render_canvas(
+        model,
+        rctx,
+        &CanvasSpec {
+            node_id: Some(id),
+            logical_size: sz,
+            background: None,
+            children: &single,
+            allocated_w: sz[0],
+            allocated_h: sz[1],
+        },
+        cx,
+    )
 }
 
 /// Renders a standalone `ViewNode::Line` outside of a `Canvas`.
@@ -1449,11 +1445,7 @@ pub(super) fn render_flow_line(
     .into_any_element()
 }
 
-/// Paints a smooth circular arc using `PathBuilder::arc_to` split into `<= 120°` segments
-/// (preventing 360° endpoint degeneracy and maintaining smooth curvature on all sweep angles).
-#[allow(clippy::too_many_arguments)]
-fn paint_arc(
-    window: &mut Window,
+struct ArcPaintSpec {
     center: Point<Pixels>,
     radius: f32,
     start_deg: f32,
@@ -1461,15 +1453,23 @@ fn paint_arc(
     stroke_width: f32,
     color: Rgba,
     round_cap: bool,
-) {
-    if !radius.is_finite() || radius <= 0.5 || !sweep_deg.is_finite() || sweep_deg.abs() < 0.01 {
+}
+
+/// Paints a smooth circular arc using `PathBuilder::arc_to` split into `<= 120°` segments
+/// (preventing 360° endpoint degeneracy and maintaining smooth curvature on all sweep angles).
+fn paint_arc(window: &mut Window, arc: ArcPaintSpec) {
+    if !arc.radius.is_finite()
+        || arc.radius <= 0.5
+        || !arc.sweep_deg.is_finite()
+        || arc.sweep_deg.abs() < 0.01
+    {
         return;
     }
-    let clamped_sweep = sweep_deg.clamp(-360.0, 360.0);
+    let clamped_sweep = arc.sweep_deg.clamp(-360.0, 360.0);
     let segments = (clamped_sweep.abs() / 120.0).ceil().max(1.0) as usize;
     let mut builder = PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: stroke_width.max(0.5),
-        line_cap: if round_cap {
+        line_width: arc.stroke_width.max(0.5),
+        line_cap: if arc.round_cap {
             LineCap::Round
         } else {
             LineCap::Butt
@@ -1477,25 +1477,25 @@ fn paint_arc(
         line_join: LineJoin::Round,
         miter_limit: 4.0,
     }));
-    let start_rad = start_deg.to_radians();
+    let start_rad = arc.start_deg.to_radians();
     let p0 = point(
-        center.x + px(radius * start_rad.cos()),
-        center.y + px(radius * start_rad.sin()),
+        arc.center.x + px(arc.radius * start_rad.cos()),
+        arc.center.y + px(arc.radius * start_rad.sin()),
     );
     builder.move_to(p0);
-    let radii = point(px(radius), px(radius));
+    let radii = point(px(arc.radius), px(arc.radius));
     let cw = clamped_sweep > 0.0;
     for seg in 1..=segments {
-        let deg = start_deg + clamped_sweep * (seg as f32 / segments as f32);
+        let deg = arc.start_deg + clamped_sweep * (seg as f32 / segments as f32);
         let rad = deg.to_radians();
         let to = point(
-            center.x + px(radius * rad.cos()),
-            center.y + px(radius * rad.sin()),
+            arc.center.x + px(arc.radius * rad.cos()),
+            arc.center.y + px(arc.radius * rad.sin()),
         );
         builder.arc_to(radii, px(0.0), false, cw, to);
     }
     if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, arc.color);
     }
 }
 

@@ -17,7 +17,9 @@ mod canvas;
 mod layout;
 
 pub(in crate::ui) use auxiliary::AuxiliaryWorkbenchWindow;
-pub(in crate::ui) use layout::render_trusted_workbench_modals;
+pub(in crate::ui) use layout::{
+    TrustedModal, TrustedModalKind, TrustedModalStack, render_trusted_workbench_modals,
+};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -63,26 +65,26 @@ pub(in crate::ui) struct SubtitleTransferPromptState {
     pub(in crate::ui) track_revision: u64,
     pub(in crate::ui) generation: iris_api::v2::Generation,
     pub(in crate::ui) source_lang: Option<String>,
-    target_lang: Option<&'static str>,
-    routes: Vec<TranslationRoute>,
-    selected: Option<usize>,
+    pub(super) target_lang: Option<&'static str>,
+    pub(super) routes: Vec<TranslationRoute>,
+    pub(super) selected: Option<usize>,
     pub(in crate::ui) workbench_instance_id: Option<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TranslationRoute {
-    plugin_id: String,
-    name: String,
-    installation_id: String,
-    digest: [u8; 32],
-    max_bytes: usize,
-    mode: SubtitleTransferMode,
-    destination: Option<String>,
-    disclosure: Option<String>,
+pub(super) struct TranslationRoute {
+    pub(super) plugin_id: String,
+    pub(super) name: String,
+    pub(super) installation_id: String,
+    pub(super) digest: [u8; 32],
+    pub(super) max_bytes: usize,
+    pub(super) mode: SubtitleTransferMode,
+    pub(super) destination: Option<String>,
+    pub(super) disclosure: Option<String>,
 }
 
 impl SubtitleTransferPromptState {
-    fn route(&self) -> Option<&TranslationRoute> {
+    pub(super) fn route(&self) -> Option<&TranslationRoute> {
         self.routes.get(self.selected?)
     }
 
@@ -135,7 +137,7 @@ impl SubtitleTransferPromptState {
         }
     }
 
-    fn can_submit(&self) -> bool {
+    pub(super) fn can_submit(&self) -> bool {
         self.route().is_some() && self.target_lang.is_some()
     }
 }
@@ -228,13 +230,13 @@ pub(super) struct ItemBindContext {
 pub(in crate::ui) struct EntryMenu {
     workbench_id: Id,
     visit_id: u64,
-    plugin_id: String,
+    pub(super) plugin_id: String,
     digest: [u8; 32],
     key: CatalogEntryKey,
     folder_id: Option<String>,
-    name: String,
-    choices: Vec<iris_api::v2::source::EntryActionSpec>,
-    selected: Option<usize>,
+    pub(super) name: String,
+    pub(super) choices: Vec<iris_api::v2::source::EntryActionSpec>,
+    pub(super) selected: Option<usize>,
 }
 
 impl EntryMenu {
@@ -245,6 +247,11 @@ impl EntryMenu {
         Some(&self.choices.get(self.selected?)?.id)
     }
 }
+
+/// Function pointer rendering the window's native viewport inside a custom workbench
+/// without creating a static `workbench_view -> viewport` module cycle.
+pub(in crate::ui) type ViewportRenderer =
+    fn(&Entity<WindowShell>, &Window, &mut Context<IrisWindow>) -> AnyElement;
 
 /// Shared render context threaded through recursive declarative view rendering.
 #[derive(Clone)]
@@ -257,6 +264,7 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
     pub(super) in_slot: bool,
+    pub(super) render_viewport: Option<ViewportRenderer>,
 }
 
 impl WorkbenchRenderCtx {
@@ -280,6 +288,7 @@ impl WorkbenchRenderCtx {
             system_locale: self.system_locale.clone(),
             tokens: self.tokens,
             in_slot: true,
+            render_viewport: self.render_viewport,
         })
     }
 }
@@ -292,19 +301,12 @@ pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -
     super::plugin_ui::overlay::resolve_plugin_color_alpha(color, opacity, 1.0, t)
 }
 
-/// Builds host-side reactive text bindings (strictly host-rendered; zero plaintext crosses into Wasm).
-pub(super) fn build_binding_map(
-    shell: &WindowShell,
-    item: Option<&ItemBindContext>,
-    format: Option<TextFormat>,
-) -> BTreeMap<ViewBinding, String> {
-    let mut map = BTreeMap::new();
-    let view = shell.playback_view();
-    let st = view.state();
+/// Single source of truth resolving displayed playback `(seconds, ratio)` across
+/// active linear bar drag, radial dial drag/confirm hold, and live playback state.
+pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (f64, f64) {
+    let st = shell.playback_view().state();
     let media_gen = shell.plugins().generation().media;
-    let now = Instant::now();
-
-    let (display_secs, display_ratio) = if let Some(bar) = shell
+    if let Some(bar) = shell
         .workbench_ui
         .bar_drag
         .as_ref()
@@ -315,12 +317,29 @@ pub(super) fn build_binding_map(
     } else if let Some(wb) = shell.app.active_custom_workbench() {
         wb.dial
             .displayed_position(st.time_pos, st.duration, media_gen, now)
-    } else if st.duration.is_finite() && st.duration > 0.0 && st.time_pos.is_finite() {
+    } else if st.loaded
+        && !st.is_live
+        && st.duration.is_finite()
+        && st.duration > 0.0
+        && st.time_pos.is_finite()
+    {
         let pos = st.time_pos.clamp(0.0, st.duration);
         (pos, (pos / st.duration).clamp(0.0, 1.0))
     } else {
         (0.0, 0.0)
-    };
+    }
+}
+
+/// Builds host-side reactive text bindings (strictly host-rendered; zero plaintext crosses into Wasm).
+pub(super) fn build_binding_map(
+    shell: &WindowShell,
+    item: Option<&ItemBindContext>,
+    format: Option<TextFormat>,
+) -> BTreeMap<ViewBinding, String> {
+    let mut map = BTreeMap::new();
+    let view = shell.playback_view();
+    let st = view.state();
+    let (display_secs, display_ratio) = resolve_displayed_playback(shell, Instant::now());
 
     let formatted_pos = match format.unwrap_or(TextFormat::Time) {
         TextFormat::Time => format_workbench_numeric_binding(TextFormat::Time, display_secs),
@@ -598,6 +617,7 @@ fn chapter_fingerprint(chapters: &[iris_core::player::Chapter]) -> u64 {
 /// Renders the active custom declarative workbench inside `IrisWindow`'s main content area.
 pub(in crate::ui) fn render_custom_workbench(
     model: &Entity<WindowShell>,
+    render_viewport: ViewportRenderer,
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
@@ -648,6 +668,7 @@ pub(in crate::ui) fn render_custom_workbench(
             system_locale: crate::platform::system_locale_tag(),
             tokens: t,
             in_slot: false,
+            render_viewport: Some(render_viewport),
         };
         (
             rctx,
@@ -688,13 +709,8 @@ pub(in crate::ui) fn render_custom_workbench(
 
     let content = match main_view {
         Some(doc) => layout::render_view_node(
-            model,
-            &rctx,
+            &layout::LayoutNodeCtx::root(model, &rctx, allocated_w, allocated_h),
             &doc.root,
-            None,
-            true,
-            allocated_w,
-            allocated_h,
             window,
             cx,
         ),
@@ -1441,17 +1457,19 @@ impl WindowShell {
 
         let captured_generation = self.plugins().generation();
         self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
-        self.pending_subtitle_transfer = Some(SubtitleTransferPromptState {
-            track: selected.track,
-            track_label,
-            track_revision: selected.content_revision,
-            generation: captured_generation,
-            source_lang,
-            target_lang: None,
-            selected: (routes.len() == 1).then_some(0),
-            routes,
-            workbench_instance_id,
-        });
+        self.trusted_modals.push(TrustedModal::SubtitleTransfer(
+            SubtitleTransferPromptState {
+                track: selected.track,
+                track_label,
+                track_revision: selected.content_revision,
+                generation: captured_generation,
+                source_lang,
+                target_lang: None,
+                selected: (routes.len() == 1).then_some(0),
+                routes,
+                workbench_instance_id,
+            },
+        ));
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
     }
@@ -1490,13 +1508,13 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         if !self
-            .pending_subtitle_transfer
-            .as_ref()
+            .trusted_modals
+            .subtitle_transfer()
             .is_some_and(SubtitleTransferPromptState::can_submit)
         {
             return;
         }
-        let Some(prompt) = self.pending_subtitle_transfer.take() else {
+        let Some(prompt) = self.trusted_modals.take_subtitle_transfer() else {
             return;
         };
         self.reconcile_input_focus(window, cx);
@@ -1618,7 +1636,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_subtitle_transfer.take().is_some() {
+        if self.trusted_modals.take_subtitle_transfer().is_some() {
             self.reconcile_input_focus(window, cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);

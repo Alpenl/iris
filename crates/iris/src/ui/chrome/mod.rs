@@ -117,12 +117,7 @@ pub(super) fn pointer_in_dock_reveal_zone(input: DockRevealZoneInput) -> bool {
     y >= vp_h - zone_h
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DirectoryPopup {
-    Hidden,
-    Hover,
-    Manual,
-}
+pub(super) use super::state::DirectoryPopup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectoryZone {
@@ -162,10 +157,6 @@ impl DirectoryZone {
 }
 
 impl DirectoryPopup {
-    pub(super) fn is_open(self) -> bool {
-        self != Self::Hidden
-    }
-
     fn on_pointer(self, previous: DirectoryZone, current: DirectoryZone) -> Self {
         match self {
             Self::Hidden if current == DirectoryZone::Edge && previous != DirectoryZone::Edge => {

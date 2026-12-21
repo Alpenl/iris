@@ -1,25 +1,202 @@
 //! Cohesive UI domain state structs: overlays, dialogs, window-local catalog GPUI
 //! handles, scrub/pointer tracking, escape-dismissal priority, and bounded LRU thumbnail cache.
 
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{RenderImage, ScrollHandle, SharedString, Task, UniformListScrollHandle};
+use gpui::{Pixels, Point, RenderImage, ScrollHandle, SharedString, Task};
+use iris_app::FitWindowRect;
 use iris_core::keymap::{ActionCategory, ConflictTarget};
+use iris_core::library::Kind;
+use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     MAX_HOVER_CACHE, MAX_THUMB_CACHE as MAX_VIDEO_THUMB_CACHE, PreviewEvent, VideoPreviewService,
 };
 use iris_core::preset::PresetCaptureScope;
 use iris_core::store::ColorLabel;
 
-use super::chrome::DirectoryPopup;
-use super::context_menu::ContextMenu;
 use super::kit::text_buffer::TextInputBuffers;
-use super::sidebar::PlaylistFocusTarget;
 use crate::platform::FileAssociationStatus;
+
+#[cfg(test)]
+pub(in crate::ui) use super::CatalogUiState;
+
+/// Clamps a desired window size inside a display work area leaving `(24, 48)` margin.
+pub(in crate::ui) fn clamp_centered_size_in_display(
+    desired: (f32, f32),
+    display_w: f32,
+    display_h: f32,
+    enforce_min: bool,
+) -> (f32, f32) {
+    let w = desired.0.min((display_w - 24.).max(480.));
+    let h = desired.1.min((display_h - 48.).max(300.));
+    if enforce_min {
+        (w.max(480.), h.max(300.))
+    } else {
+        (w, h)
+    }
+}
+
+/// Returns whether a windowed candidate rect keeps a usable titlebar overlap (`>= 120px` wide)
+/// on `display` (relative to `min_y`).
+pub(in crate::ui) fn rect_overlaps_display(
+    rect: FitWindowRect,
+    display: FitWindowRect,
+    min_y: f32,
+) -> bool {
+    let overlap_x = (rect.x + rect.w).min(display.x + display.w) - rect.x.max(display.x);
+    let max_y = (display.y + display.h - 60.).max(min_y);
+    overlap_x >= 120. && rect.y >= display.y - 8. && rect.y <= max_y
+}
+
+/// Clamps a windowed rect's size (`>= 480x300`, `<= display`) and vertical origin (`>= min_y`)
+/// so the titlebar stays reachable on `display`.
+pub(in crate::ui) fn clamp_rect_on_display(
+    origin: (f32, f32),
+    desired: (f32, f32),
+    display: FitWindowRect,
+    top_inset: f32,
+) -> FitWindowRect {
+    let w = desired.0.clamp(480., display.w.max(480.));
+    let h = desired.1.clamp(300., display.h.max(300.));
+    let min_y = display.y + top_inset.max(0.);
+    let max_y = (display.y + display.h - 60.).max(min_y);
+    FitWindowRect {
+        x: origin.0,
+        y: origin.1.clamp(min_y, max_y),
+        w,
+        h,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum DirectoryPopup {
+    Hidden,
+    Hover,
+    Manual,
+}
+
+impl DirectoryPopup {
+    pub(in crate::ui) fn is_open(self) -> bool {
+        self != Self::Hidden
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ui) enum ContextTarget {
+    Viewport,
+    SidebarFolder,
+    PluginSource {
+        plugin_id: String,
+        source_id: String,
+        source_name: String,
+        configurable: bool,
+        removable: bool,
+    },
+    Media {
+        uri: MediaUri,
+        title: String,
+        kind: Option<Kind>,
+        folder_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct ContextMenu {
+    pub(in crate::ui) pos: Point<Pixels>,
+    pub(in crate::ui) target: ContextTarget,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FocusTarget {
+    Viewport,
+    Search,
+    Form(String),
+}
+
+impl FocusTarget {
+    pub(super) fn validated(
+        self,
+        inputs: &TextInputBuffers,
+        search_visible: bool,
+        field_visible: impl FnOnce(&str) -> bool,
+    ) -> Self {
+        match &self {
+            Self::Search if inputs.search_open && search_visible => self,
+            Self::Form(key) if inputs.form_fields.contains_key(key) && field_visible(key) => self,
+            _ => Self::Viewport,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OverlayFocus {
+    origin: Option<FocusTarget>,
+    // Settings inputs can be covered by a dialog or the shortcut recorder.
+    // Host consent can similarly suspend a plugin field within the overlay.
+    covered_field: Option<String>,
+}
+
+impl OverlayFocus {
+    pub(super) fn active(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    pub(super) fn needs_capture(
+        &self,
+        blocking: bool,
+        trusted: bool,
+        overlay_focused: bool,
+    ) -> bool {
+        // A trusted prompt can arrive over a settings or plugin field while
+        // the outer overlay already owns the original focus target.
+        blocking && (!self.active() || (trusted && !overlay_focused))
+    }
+
+    pub(super) fn capture(&mut self, inputs: &mut TextInputBuffers, search: bool, form: bool) {
+        let target = if search && inputs.search_open {
+            inputs.search_input.marked_range = None;
+            FocusTarget::Search
+        } else if form && let Some(key) = inputs.active_form_key.take() {
+            if let Some(field) = inputs.form_fields.get_mut(&key) {
+                field.marked_range = None;
+            }
+            FocusTarget::Form(key)
+        } else {
+            FocusTarget::Viewport
+        };
+        if self.origin.is_none() {
+            self.origin = Some(target);
+        } else if let FocusTarget::Form(key) = target
+            && (key.starts_with(settings_keys::PREFIX) || key.starts_with("modal:"))
+        {
+            self.covered_field = Some(key);
+        }
+    }
+
+    pub(super) fn release(
+        &mut self,
+        blocking: bool,
+        covering_form: bool,
+        owns_handle: bool,
+        focused_field: Option<&str>,
+    ) -> Option<FocusTarget> {
+        let target = if !blocking {
+            self.covered_field = None;
+            self.origin.take()
+        } else if !covering_form {
+            self.covered_field.take().map(FocusTarget::Form)
+        } else {
+            None
+        };
+        target.filter(|_| owns_handle && focused_field.is_none())
+    }
+}
 
 /// Centralized form-field keys for Settings text inputs (`TextInputBuffers::form_fields`).
 pub(in crate::ui) mod settings_keys {
@@ -282,58 +459,6 @@ pub(in crate::ui) enum BrowsePage {
     InlineForm,
 }
 
-/// Window-local GPUI handles (`ThumbCache`, virtual-list scroll handle, and background
-/// `gpui::Task`s) paired with [`iris_app::CatalogController`].
-#[derive(Default)]
-pub(in crate::ui) struct CatalogUiState {
-    pub(in crate::ui) thumbs: ThumbCache,
-    pub(in crate::ui) gallery: super::photo_gallery::Gallery,
-    pub(in crate::ui) dir_scroll: UniformListScrollHandle,
-    pub(in crate::ui) dir_focus_index: Option<usize>,
-    pub(in crate::ui) playlist_focus: Option<PlaylistFocusTarget>,
-    pub(in crate::ui) sidebar_kb_active: bool,
-    pub(in crate::ui) source_tab_dropdown_open: bool,
-    pub(in crate::ui) auto_load_more_key: Option<AutoLoadMoreKey>,
-    pub(in crate::ui) queue_scroll: UniformListScrollHandle,
-    pub(in crate::ui) recent_history_collapsed: bool,
-    /// Last 浏览 view the user picked; any catalog navigation since
-    /// (`browse_page_gen` ≠ `dir_generation`) shows the location instead.
-    pub(in crate::ui) browse_page: BrowsePage,
-    pub(in crate::ui) browse_page_gen: u64,
-    /// Active or pending inline sidebar form backed by a plugin's declarative modal.
-    pub(in crate::ui) inline_form: Option<InlinePluginForm>,
-    /// Exclusive-preset plugin whose location was last pulled in, and the
-    /// `dir_generation` right after; stops a failing browse from retrying each frame.
-    pub(in crate::ui) exclusive_pull: Option<(String, u64)>,
-    /// 已播放 section of the playlist page is expanded.
-    pub(in crate::ui) played_expanded: bool,
-    pub(in crate::ui) slideshow: iris_app::SlideshowState,
-    pub(in crate::ui) slideshow_task: Option<gpui::Task<()>>,
-    pub(in crate::ui) favorite_scan: Option<gpui::Task<()>>,
-    pub(in crate::ui) capture_sort: Option<gpui::Task<()>>,
-    pub(in crate::ui) directory_refresh: Option<gpui::Task<()>>,
-    /// Catalog generation owning `directory_refresh`. A stale completion must not
-    /// clear a newer refresh task that replaced this handle.
-    pub(in crate::ui) directory_refresh_gen: Option<u64>,
-    pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
-    pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
-    pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
-}
-
-impl CatalogUiState {
-    pub(in crate::ui) fn mark_pending_remote_search_clear(&self, dir_gen: u64) {
-        self.pending_remote_search_clear_gen.set(Some(dir_gen));
-    }
-
-    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {
-        self.pending_remote_search_clear_gen.set(None);
-    }
-
-    pub(in crate::ui) fn take_pending_remote_search_clear(&self, current_gen: u64) -> bool {
-        self.pending_remote_search_clear_gen.take() == Some(current_gen)
-    }
-}
-
 /// Structured shortcut recording conflict kept alive until dismissed or resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShortcutConflictInfo {
@@ -347,7 +472,7 @@ pub(super) struct ShortcutConflictInfo {
 
 /// Manages mutually exclusive modals, popovers, command palette, and shortcut recorder.
 pub(super) struct OverlayState {
-    pub(super) focus: super::focus::OverlayFocus,
+    pub(super) focus: OverlayFocus,
     pub(super) dir_popup: DirectoryPopup,
     pub(super) settings_open: bool,
     pub(super) settings_tab: SettingsTab,
@@ -449,13 +574,21 @@ impl OverlayState {
     }
 
     pub(in crate::ui) fn open_app_menu(&mut self) {
-        self.close_menus();
-        self.palette_open = false;
-        self.close_settings();
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_blocking_overlays();
         self.reset_menu_scroll();
         self.app_menu = Some(AppMenuState::default());
+    }
+
+    fn close_dialog_state(&mut self) {
+        self.dialog = None;
+        self.dialog_error = None;
+    }
+
+    fn close_blocking_overlays(&mut self) {
+        self.close_menus();
+        self.close_settings();
+        self.palette_open = false;
+        self.close_dialog_state();
     }
 
     pub(super) fn close_menus(&mut self) {
@@ -553,18 +686,21 @@ impl OverlayState {
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
         self.shortcut_filter = ShortcutFilter::All;
+        self.file_association_status = None;
         self.reset_settings_scroll();
+    }
+
+    /// Closes menus, settings, command palette, built-in dialogs, and pending
+    /// confirmations while preserving an open floating directory popup (e.g., for
+    /// inline sidebar plugin forms).
+    pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
+        self.close_blocking_overlays();
+        self.pending_confirm = None;
     }
 
     pub(super) fn close_all(&mut self) {
         self.dir_popup = DirectoryPopup::Hidden;
-        self.close_menus();
-        self.close_settings();
-        self.palette_open = false;
-        self.dialog = None;
-        self.dialog_error = None;
-        self.pending_confirm = None;
-        self.file_association_status = None;
+        self.close_overlays_keep_dir_popup();
     }
 
     pub(super) fn open_settings(&mut self, tab: Option<SettingsTab>) {
@@ -606,8 +742,7 @@ impl OverlayState {
         let closing = self.popover == Some(kind);
         self.close_menus();
         self.palette_open = false;
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_dialog_state();
         if !closing {
             self.popover = Some(kind);
             self.reset_menu_scroll();
@@ -616,18 +751,13 @@ impl OverlayState {
     }
 
     pub(super) fn open_context_menu(&mut self, menu: ContextMenu) {
-        self.close_menus();
-        self.palette_open = false;
-        self.close_settings();
-        self.dialog = None;
-        self.dialog_error = None;
+        self.close_blocking_overlays();
         self.reset_menu_scroll();
         self.context_menu = Some(menu);
     }
 
     pub(super) fn open_dialog(&mut self, dialog: BuiltinDialog) {
         self.close_all();
-        self.dialog_error = None;
         self.dialog = Some(dialog);
     }
 
@@ -635,7 +765,7 @@ impl OverlayState {
         self.close_menus();
         self.palette_open = false;
         self.recording_shortcut = None;
-        self.dialog_error = None;
+        self.close_dialog_state();
         self.dialog = Some(dialog);
     }
 
@@ -876,20 +1006,211 @@ impl ScrubState {
     }
 }
 
+/// Generic bounded LRU image cache owning monotonic recency ticks (`Cell<u64>`,
+/// allowing `&self` touch during GPUI `Render`) and structural `images_rev` revision
+/// tracking (bumped only on insert, replace, evict, or clear so `PresentedImages`
+/// never rebuilds on pure cache hits).
+pub(in crate::ui) struct BoundedImageCache<K, V = Arc<RenderImage>> {
+    entries: HashMap<K, (Cell<u64>, V)>,
+    /// Monotonic LRU access counter (bumped on cache hits, inserts, and clears).
+    tick: Cell<u64>,
+    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
+    images_rev: u64,
+}
+
+impl<K, V> Default for BoundedImageCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: Cell::new(0),
+            images_rev: 0,
+        }
+    }
+}
+
+impl<K, V> BoundedImageCache<K, V> {
+    pub(in crate::ui) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)] // Part of BoundedImageCache surface for InlineSvgCache migration
+    pub(in crate::ui) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(in crate::ui) fn image_revision(&self) -> u64 {
+        self.images_rev
+    }
+
+    pub(in crate::ui) fn next_tick(&self) -> u64 {
+        let next = self.tick.get().wrapping_add(1);
+        self.tick.set(next);
+        next
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn tick(&self) -> u64 {
+        self.tick.get()
+    }
+
+    pub(in crate::ui) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    pub(in crate::ui) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, v)| v)
+    }
+
+    pub(in crate::ui) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, (_, v))| (k, v))
+    }
+
+    pub(in crate::ui) fn clear(&mut self) -> bool {
+        self.next_tick();
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.entries.clear();
+        self.images_rev = self.images_rev.wrapping_add(1);
+        true
+    }
+}
+
+impl<K: Eq + Hash, V> BoundedImageCache<K, V> {
+    pub(in crate::ui) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Pure lookup that does not touch recency or structural revision.
+    pub(in crate::ui) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    /// Lookup that bumps the entry's LRU recency tick without bumping `images_rev`.
+    pub(in crate::ui) fn touch<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (stamp, value) = self.entries.get(key)?;
+        stamp.set(self.next_tick());
+        Some(value)
+    }
+
+    #[allow(dead_code)] // Part of BoundedImageCache surface for InlineSvgCache migration
+    pub(in crate::ui) fn remove<Q>(&mut self, key: &Q, bump_rev: bool) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (_, value) = self.entries.remove(key)?;
+        if bump_rev {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        Some(value)
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedImageCache<K, V> {
+    /// Inserts `(key, value)` while enforcing `max_entries` via LRU eviction.
+    /// Always bumps `tick` and `images_rev`.
+    pub(in crate::ui) fn insert_bounded(
+        &mut self,
+        key: K,
+        value: V,
+        max_entries: usize,
+    ) -> Option<V> {
+        let stamp = self.next_tick();
+        if max_entries > 0 && self.entries.len() >= max_entries && !self.entries.contains_key(&key)
+        {
+            self.evict_oldest_internal();
+        }
+        let prev = self
+            .entries
+            .insert(key, (Cell::new(stamp), value))
+            .map(|(_, v)| v);
+        self.images_rev = self.images_rev.wrapping_add(1);
+        prev
+    }
+
+    /// Evicts oldest entries until `self.len() <= limit`, bumping `images_rev` once if any were evicted.
+    pub(in crate::ui) fn trim_to(&mut self, limit: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.entries.len() > limit && self.evict_oldest_internal().is_some() {
+            evicted += 1;
+        }
+        if evicted > 0 {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        evicted
+    }
+
+    /// Evicts the least-recently-used entry matching `pred`, bumping `images_rev` when `bump_rev` holds.
+    #[allow(dead_code)]
+    pub(in crate::ui) fn evict_oldest_matching(
+        &mut self,
+        mut pred: impl FnMut(&K, &V) -> bool,
+        bump_rev: bool,
+    ) -> Option<(K, V)> {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(k, (_, v))| pred(k, v))
+            .min_by_key(|(_, (stamp, _))| stamp.get())
+            .map(|(k, _)| k.clone())?;
+        let (_, val) = self.entries.remove(&oldest)?;
+        if bump_rev {
+            self.images_rev = self.images_rev.wrapping_add(1);
+        }
+        Some((oldest, val))
+    }
+
+    fn evict_oldest_internal(&mut self) -> Option<(K, V)> {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (stamp, _))| stamp.get())
+            .map(|(k, _)| k.clone())?;
+        self.entries.remove(&oldest).map(|(_, v)| (oldest, v))
+    }
+}
+
+/// Source of live GPUI `RenderImage`s tracked by [`PresentedImages`] for atlas retirement.
+pub(in crate::ui) trait LiveImageSet {
+    fn live_image_revision(&self) -> u64;
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>));
+}
+
+impl<K> LiveImageSet for BoundedImageCache<K, Arc<RenderImage>> {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        for image in self.values() {
+            f(image);
+        }
+    }
+}
+
 /// Bounded LRU thumbnail cache with priority decode queue and concurrency cap.
 #[derive(Default)]
 pub(in crate::ui) struct ThumbCache {
-    entries: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
+    cache: BoundedImageCache<PathBuf>,
     /// Missing paths in the latest window, including those already decoding.
     needed: Vec<PathBuf>,
     inflight: HashMap<PathBuf, ThumbDecode>,
     // One screen at the current grid density, not the size of the catalog.
     visible_capacity: usize,
     next_job: u64,
-    /// Monotonic LRU access counter (bumped on cache hits & inserts).
-    tick: u64,
-    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
-    images_rev: u64,
 }
 
 struct ThumbDecode {
@@ -900,7 +1221,7 @@ struct ThumbDecode {
 impl ThumbCache {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.cache.len()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -909,11 +1230,11 @@ impl ThumbCache {
     }
 
     pub(super) fn image_revision(&self) -> u64 {
-        self.images_rev
+        self.cache.image_revision()
     }
 
     pub(super) fn get(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.entries.get(path).map(|(_, img)| img.clone())
+        self.cache.get(path).cloned()
     }
 
     pub(super) fn enqueue_window(&mut self, prioritized: Vec<PathBuf>) {
@@ -927,22 +1248,15 @@ impl ThumbCache {
         }
         self.visible_capacity = MAX_THUMB_CACHE.max(prioritized.len());
         for path in prioritized {
-            if let Some((stamp, _)) = self.entries.get_mut(&path) {
-                self.tick += 1;
-                *stamp = self.tick;
-            } else if !self.needed.contains(&path) {
+            if self.cache.touch(&path).is_none() && !self.needed.contains(&path) {
                 self.needed.push(path);
             }
         }
-        self.trim_to(self.visible_capacity);
+        self.cache.trim_to(self.visible_capacity);
     }
 
     pub(super) fn clear(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
-        if !self.entries.is_empty() {
-            self.entries.clear();
-            self.images_rev = self.images_rev.wrapping_add(1);
-        }
+        self.cache.clear();
         self.enqueue_window(Vec::new());
     }
 
@@ -991,28 +1305,19 @@ impl ThumbCache {
         let Some(img) = decoded else {
             return false;
         };
-        self.trim_to(self.visible_capacity.saturating_sub(1));
-        self.tick = self.tick.wrapping_add(1);
-        self.entries.insert(path, (self.tick, img));
-        self.images_rev = self.images_rev.wrapping_add(1);
+        self.cache.trim_to(self.visible_capacity.saturating_sub(1));
+        self.cache.insert_bounded(path, img, self.visible_capacity);
         true
     }
+}
 
-    fn trim_to(&mut self, limit: usize) {
-        let mut evicted = false;
-        while self.entries.len() > limit
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
-                .map(|(path, _)| path.clone())
-        {
-            self.entries.remove(&oldest);
-            evicted = true;
-        }
-        if evicted {
-            self.images_rev = self.images_rev.wrapping_add(1);
-        }
+impl LiveImageSet for ThumbCache {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        self.cache.for_each_live_image(f);
     }
 }
 
@@ -1025,13 +1330,10 @@ pub(in crate::ui) struct VideoPreviewUiState {
     wake_task: Option<Task<()>>,
     clear_epoch: u64,
     hover_path: Option<PathBuf>,
-    hover_images: HashMap<u32, (u64, Arc<RenderImage>)>,
+    hover_images: BoundedImageCache<u32>,
     hover_latest: Option<Arc<RenderImage>>,
-    thumb_images: HashMap<PathBuf, (u64, Arc<RenderImage>)>,
-    /// Monotonic LRU access counter (bumped on cache hits & inserts).
-    tick: u64,
-    /// Structural image-set revision (bumped ONLY on insert, replace, evict, or clear).
-    images_rev: u64,
+    hover_latest_rev: u64,
+    thumb_images: BoundedImageCache<PathBuf>,
 }
 
 /// Paths found while rendering can cross a history clear before the next frame,
@@ -1063,11 +1365,14 @@ impl VideoPreviewUiState {
     pub(super) fn debug_hover_bucket(&self, id: gpui::ImageId) -> Option<u32> {
         self.hover_images
             .iter()
-            .find_map(|(bucket, (_, img))| (img.id == id).then_some(*bucket))
+            .find_map(|(bucket, img)| (img.id == id).then_some(*bucket))
     }
 
     pub(super) fn image_revision(&self) -> u64 {
-        self.images_rev
+        self.hover_images
+            .image_revision()
+            .wrapping_add(self.thumb_images.image_revision())
+            .wrapping_add(self.hover_latest_rev)
     }
 
     pub(in crate::ui) fn defer_thumbnails(&self, paths: Vec<PathBuf>) -> PendingVideoThumbnails {
@@ -1114,8 +1419,16 @@ impl VideoPreviewUiState {
         }
         self.hover_images
             .get(&bucket_sec)
-            .map(|(_, img)| Arc::clone(img))
+            .cloned()
             .or_else(|| self.hover_latest.clone())
+    }
+
+    fn clear_hover_storage(&mut self) {
+        let cleared_map = self.hover_images.clear();
+        let cleared_latest = self.hover_latest.take().is_some();
+        if cleared_latest && !cleared_map {
+            self.hover_latest_rev = self.hover_latest_rev.wrapping_add(1);
+        }
     }
 
     pub(in crate::ui) fn prepare_hover_request(
@@ -1124,18 +1437,10 @@ impl VideoPreviewUiState {
         bucket_sec: u32,
     ) -> Option<Arc<RenderImage>> {
         if self.hover_path.as_deref() != Some(path) {
-            self.tick = self.tick.wrapping_add(1);
             self.hover_path = Some(path.to_path_buf());
-            if !self.hover_images.is_empty() || self.hover_latest.is_some() {
-                self.hover_images.clear();
-                self.hover_latest = None;
-                self.images_rev = self.images_rev.wrapping_add(1);
-            }
+            self.clear_hover_storage();
         }
-        if let Some((stamp, img)) = self.hover_images.get_mut(&bucket_sec) {
-            self.tick = self.tick.wrapping_add(1);
-            *stamp = self.tick;
-            let hit = Arc::clone(img);
+        if let Some(hit) = self.hover_images.touch(&bucket_sec).cloned() {
             self.hover_latest = Some(Arc::clone(&hit));
             return Some(hit);
         }
@@ -1143,13 +1448,8 @@ impl VideoPreviewUiState {
     }
 
     pub(in crate::ui) fn clear_hover(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
         self.hover_path = None;
-        if !self.hover_images.is_empty() || self.hover_latest.is_some() {
-            self.hover_images.clear();
-            self.hover_latest = None;
-            self.images_rev = self.images_rev.wrapping_add(1);
-        }
+        self.clear_hover_storage();
         if let Some(svc) = &self.service {
             svc.clear_hover_cache();
         }
@@ -1157,18 +1457,10 @@ impl VideoPreviewUiState {
 
     /// Evicts all UI-held hover preview and video thumbnail images (e.g. Privacy Mode or history clear).
     pub(in crate::ui) fn clear_caches(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         self.hover_path = None;
-        if !self.hover_images.is_empty()
-            || self.hover_latest.is_some()
-            || !self.thumb_images.is_empty()
-        {
-            self.hover_images.clear();
-            self.hover_latest = None;
-            self.thumb_images.clear();
-            self.images_rev = self.images_rev.wrapping_add(1);
-        }
+        self.clear_hover_storage();
+        self.thumb_images.clear();
         if let Some(svc) = &self.service {
             svc.clear_all();
         }
@@ -1176,7 +1468,7 @@ impl VideoPreviewUiState {
 
     /// Side-effect-free lookup of a decoded local video thumbnail.
     pub(in crate::ui) fn cached_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
-        self.thumb_images.get(path).map(|(_, img)| Arc::clone(img))
+        self.thumb_images.get(path).cloned()
     }
 
     /// Side-effect-free check whether `path` should be queued for background video thumbnail decode
@@ -1223,38 +1515,14 @@ impl VideoPreviewUiState {
     }
 
     pub(in crate::ui) fn insert_hover_image(&mut self, bucket_sec: u32, img: Arc<RenderImage>) {
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
-        if self.hover_images.len() >= MAX_HOVER_CACHE
-            && !self.hover_images.contains_key(&bucket_sec)
-            && let Some(oldest) = self
-                .hover_images
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| *k)
-        {
-            self.hover_images.remove(&oldest);
-        }
         self.hover_latest = Some(Arc::clone(&img));
-        self.hover_images.insert(bucket_sec, (stamp, img));
-        self.images_rev = self.images_rev.wrapping_add(1);
+        self.hover_images
+            .insert_bounded(bucket_sec, img, MAX_HOVER_CACHE);
     }
 
     pub(in crate::ui) fn insert_thumb_image(&mut self, path: PathBuf, img: Arc<RenderImage>) {
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
-        if self.thumb_images.len() >= MAX_VIDEO_THUMB_CACHE
-            && !self.thumb_images.contains_key(&path)
-            && let Some(oldest) = self
-                .thumb_images
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-        {
-            self.thumb_images.remove(&oldest);
-        }
-        self.thumb_images.insert(path, (stamp, img));
-        self.images_rev = self.images_rev.wrapping_add(1);
+        self.thumb_images
+            .insert_bounded(path, img, MAX_VIDEO_THUMB_CACHE);
     }
 
     pub(in crate::ui) fn shutdown(&mut self) {
@@ -1263,6 +1531,20 @@ impl VideoPreviewUiState {
             svc.shutdown();
         }
         self.clear_caches();
+    }
+}
+
+impl LiveImageSet for VideoPreviewUiState {
+    fn live_image_revision(&self) -> u64 {
+        self.image_revision()
+    }
+
+    fn for_each_live_image<'a>(&'a self, f: &mut dyn FnMut(&'a Arc<RenderImage>)) {
+        self.hover_images.for_each_live_image(f);
+        self.thumb_images.for_each_live_image(f);
+        if let Some(latest) = self.hover_latest.as_ref() {
+            f(latest);
+        }
     }
 }
 
@@ -1282,37 +1564,32 @@ impl PresentedImages {
         self.images.len()
     }
 
-    pub(super) fn take_retired(
+    pub(super) fn take_retired<S: LiveImageSet>(
         &mut self,
         video: &VideoPreviewUiState,
         photos: &ThumbCache,
-        svgs: &super::plugin_ui::InlineSvgCache,
+        svgs: &S,
     ) -> Vec<Arc<RenderImage>> {
         let ticks = (
-            video.image_revision(),
-            photos.image_revision(),
-            svgs.image_revision(),
+            video.live_image_revision(),
+            photos.live_image_revision(),
+            svgs.live_image_revision(),
         );
         if self.ticks == ticks {
             return Vec::new();
         }
         self.ticks = ticks;
-        let live = video
-            .hover_images
-            .values()
-            .chain(video.thumb_images.values())
-            .chain(photos.entries.values())
-            .map(|(_, img)| img)
-            .chain(video.hover_latest.iter())
-            .chain(svgs.images());
         let mut next = HashMap::with_capacity(self.images.len());
-        for image in live {
+        let mut record = |image: &Arc<RenderImage>| {
             next.entry(image.id).or_insert_with(|| {
                 self.images
                     .remove(&image.id)
                     .unwrap_or_else(|| Arc::clone(image))
             });
-        }
+        };
+        video.for_each_live_image(&mut record);
+        photos.for_each_live_image(&mut record);
+        svgs.for_each_live_image(&mut record);
         std::mem::replace(&mut self.images, next)
             .into_values()
             .collect()
@@ -1416,7 +1693,7 @@ mod tests {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
         let mut photos = ThumbCache::default();
         let mut video = VideoPreviewUiState::default();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let mut first = super::PresentedImages::default();
         let mut second = super::PresentedImages::default();
         let path = PathBuf::from("clip.mp4");
@@ -1454,7 +1731,7 @@ mod tests {
     #[test]
     fn preview_lru_eviction_retires_the_oldest_unreferenced_image() {
         let make = || crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let mut window = super::PresentedImages::default();
         let mut video = VideoPreviewUiState::default();
         let photos = ThumbCache::default();
@@ -1503,7 +1780,7 @@ mod tests {
             assert!(active.len() <= MAX_THUMB_CONCURRENT);
         }
         assert_eq!(dispatched, photo_paths(&["a", "b", "c", "d"]));
-        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.cache.len(), 3);
         for path in photo_paths(&["b", "c", "d"]) {
             assert!(cache.get(&path).is_some());
         }
@@ -1560,7 +1837,7 @@ mod tests {
         let mut cache = ThumbCache::default();
         let mut window = super::PresentedImages::default();
         let video = VideoPreviewUiState::default();
-        let svgs = Default::default();
+        let svgs = super::BoundedImageCache::<u32>::default();
         let decode = |cache: &mut ThumbCache| {
             let (id, path) = cache.pop_next_batch().pop().unwrap();
             let image = crate::platform::render_image_from_bgra(1, 1, vec![0; 4]).unwrap();
@@ -1667,10 +1944,18 @@ mod tests {
 
     #[test]
     fn cache_lru_hits_do_not_bump_image_revision_or_trigger_presented_images_rebuild() {
+        #[derive(Default)]
+        struct EmptyLiveSet;
+        impl super::LiveImageSet for EmptyLiveSet {
+            fn live_image_revision(&self) -> u64 {
+                0
+            }
+            fn for_each_live_image<'a>(&'a self, _f: &mut dyn FnMut(&'a Arc<gpui::RenderImage>)) {}
+        }
         let mut presented = super::PresentedImages::default();
         let mut video = VideoPreviewUiState::default();
         let mut photos = ThumbCache::default();
-        let svgs = super::super::plugin_ui::InlineSvgCache::default();
+        let svgs = EmptyLiveSet;
 
         // Populate one photo thumbnail and one video hover frame.
         let photo_path = PathBuf::from("photo-0.jpg");
@@ -1688,13 +1973,13 @@ mod tests {
 
         assert!(presented.take_retired(&video, &photos, &svgs).is_empty());
         let rev_before = (video.image_revision(), photos.image_revision());
-        let tick_before = (video.tick, photos.tick);
+        let tick_before = (video.hover_images.tick(), photos.cache.tick());
 
         // Repeated LRU cache hits must update LRU ticks without bumping images_rev.
         photos.enqueue_window(vec![photo_path.clone()]);
         assert!(video.prepare_hover_request(&video_path, 2).is_some());
-        assert!(video.tick > tick_before.0);
-        assert!(photos.tick > tick_before.1);
+        assert!(video.hover_images.tick() > tick_before.0);
+        assert!(photos.cache.tick() > tick_before.1);
         assert_eq!(
             (video.image_revision(), photos.image_revision()),
             rev_before
@@ -1710,5 +1995,55 @@ mod tests {
         assert_eq!(retired.len(), 2);
         assert!(retired.iter().any(|img| img.id == photo_img.id));
         assert!(retired.iter().any(|img| img.id == hover_img.id));
+    }
+
+    #[test]
+    fn overlay_partial_clear_clears_file_association_status_while_keeping_dir_popup() {
+        let mut overlays = OverlayState::default();
+        overlays.open_settings(None);
+        overlays.dir_popup = super::DirectoryPopup::Manual;
+        overlays.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
+        assert!(overlays.file_association_status.is_some());
+
+        overlays.close_overlays_keep_dir_popup();
+        assert!(!overlays.settings_open);
+        assert!(overlays.file_association_status.is_none());
+        assert!(overlays.pending_confirm.is_none());
+        assert_eq!(overlays.dir_popup, super::DirectoryPopup::Manual);
+
+        overlays.close_all();
+        assert_eq!(overlays.dir_popup, super::DirectoryPopup::Hidden);
+    }
+
+    #[test]
+    fn bounded_image_cache_evicts_lru_and_preserves_rev_on_touch() {
+        let make = |b: u8| crate::platform::render_image_from_bgra(1, 1, vec![b; 4]).unwrap();
+        let mut cache = super::BoundedImageCache::<u32>::default();
+        let a = make(1);
+        let b = make(2);
+        let c = make(3);
+        cache.insert_bounded(1, Arc::clone(&a), 2);
+        cache.insert_bounded(2, Arc::clone(&b), 2);
+        let rev = cache.image_revision();
+        let tick = cache.tick();
+        assert!(cache.touch(&1).is_some());
+        assert!(cache.tick() > tick);
+        assert_eq!(cache.image_revision(), rev);
+        // Inserting key 3 evicts key 2 (oldest) and retains touched key 1.
+        cache.insert_bounded(3, Arc::clone(&c), 2);
+        assert!(cache.get(&1).is_some());
+        assert!(cache.get(&2).is_none());
+        assert!(cache.get(&3).is_some());
+        assert!(cache.image_revision() > rev);
+
+        // `evict_oldest_matching` & `remove` behave consistently with revision tracking.
+        let rev2 = cache.image_revision();
+        let evicted = cache.evict_oldest_matching(|&k, _| k == 1 || k == 3, true);
+        assert_eq!(evicted.map(|(k, _)| k), Some(1));
+        assert!(cache.image_revision() > rev2);
+        let rev3 = cache.image_revision();
+        assert!(cache.remove(&3, false).is_some());
+        assert_eq!(cache.image_revision(), rev3);
+        assert!(cache.is_empty());
     }
 }

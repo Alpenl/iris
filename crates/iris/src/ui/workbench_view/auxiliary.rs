@@ -85,6 +85,7 @@ impl Render for AuxiliaryWorkbenchWindow {
                 system_locale: crate::platform::system_locale_tag(),
                 tokens: t,
                 in_slot: true,
+                render_viewport: None,
             };
             (is_open, loc, rctx)
         };

@@ -6,8 +6,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
@@ -37,30 +36,7 @@ use crate::assets::Icon;
 use crate::platform::{self, reveal_in_file_manager_label};
 use crate::theme::ThemeTokens;
 
-#[derive(Clone, Debug)]
-pub(super) enum ContextTarget {
-    Viewport,
-    SidebarFolder,
-    PluginSource {
-        plugin_id: String,
-        source_id: String,
-        source_name: String,
-        configurable: bool,
-        removable: bool,
-    },
-    Media {
-        uri: MediaUri,
-        title: String,
-        kind: Option<Kind>,
-        folder_id: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ContextMenu {
-    pub(super) pos: Point<Pixels>,
-    pub(super) target: ContextTarget,
-}
+pub(super) use super::state::{ContextMenu, ContextTarget};
 
 #[derive(Clone, Debug)]
 enum ContextAction {
@@ -1247,6 +1223,52 @@ impl WindowShell {
     ) {
         self.dismiss_context_menu(cx);
         match action {
+            ContextAction::TogglePause
+            | ContextAction::CyclePlaybackMode
+            | ContextAction::ToggleLoop
+            | ContextAction::CycleAbLoop
+            | ContextAction::ClearAbLoop
+            | ContextAction::FrameBack
+            | ContextAction::FrameForward
+            | ContextAction::CycleAspect
+            | ContextAction::Photo(_)
+            | ContextAction::CopyPhoto(..)
+            | ContextAction::ExportPhotos
+            | ContextAction::CancelPhotoExport
+            | ContextAction::RotateCw
+            | ContextAction::TakeScreenshot
+            | ContextAction::ToggleInfo => {
+                self.execute_playback_context_action(action, w, cx);
+            }
+            ContextAction::PluginCommand { .. }
+            | ContextAction::PluginSourceRefresh { .. }
+            | ContextAction::PluginSourceEdit { .. }
+            | ContextAction::PluginSourceRemove { .. } => {
+                self.execute_plugin_context_action(action, w, cx);
+            }
+            ContextAction::MediaOpen { .. }
+            | ContextAction::MediaOpenInNewWindow { .. }
+            | ContextAction::MediaToggleQueue { .. }
+            | ContextAction::MediaPinBookmark { .. }
+            | ContextAction::MediaToggleFavorite(_)
+            | ContextAction::MediaResetProgress(_)
+            | ContextAction::CopyText(_) => {
+                self.execute_media_context_action(action, w, cx);
+            }
+            other => {
+                self.execute_workspace_context_action(other, w, cx);
+            }
+        }
+        self.reconcile_input_focus(w, cx);
+    }
+
+    fn execute_playback_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::TogglePause => {
                 self.notify_ui(cx);
                 self.toggle_pause(&TogglePause, w, cx);
@@ -1311,6 +1333,17 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.toggle_info(&ToggleInfo, w, cx);
             }
+            _ => unreachable!("non-playback context action"),
+        }
+    }
+
+    fn execute_workspace_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::OpenFile => {
                 self.notify_ui(cx);
                 self.open_file(&OpenFile, w, cx);
@@ -1338,60 +1371,7 @@ impl WindowShell {
                 self.show_queue_update(msg, cx);
             }
             ContextAction::QueueLocalFolder(dir_path) => {
-                let epoch = self.app.privacy_epoch();
-                cx.spawn(async move |this, cx| {
-                    let items: Vec<QueueItem> = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let resolved = library::safe_resolve_path(&dir_path);
-                            library::scan_local_or_share(&resolved)
-                                .entries
-                                .into_iter()
-                                .map(|e| QueueItem::from_local_entry(&e))
-                                .collect()
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.app.privacy_epoch() != epoch {
-                            return;
-                        }
-                        let loc = this.ui_locale();
-                        if items.is_empty() {
-                            this.show_toast(
-                                loc.pick(
-                                    "该文件夹内没有可加入队列的媒体",
-                                    "No playable media found in folder",
-                                ),
-                                cx,
-                            );
-                            return;
-                        }
-                        let idle = this.playback_view().current_media_uri().is_none()
-                            && !this.media_load_pending();
-                        let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
-                        this.broadcast_queue_changed_now(None, cx);
-                        if let Some(q) = auto_open {
-                            this.open_media_uri(&q.uri, Some(q.title), cx);
-                        }
-                        this.notify_ui(cx);
-                        let msg = if added == 0 {
-                            loc.pick(
-                                "该目录媒体已在播放队列中",
-                                "Folder items are already in queue",
-                            )
-                            .to_owned()
-                        } else {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!("已追加 {added} 个目录媒体到播放队列")
-                                }
-                                UiLocale::En => format!("Added {added} folder item(s) to queue"),
-                            }
-                        };
-                        this.show_queue_update(msg, cx);
-                    });
-                })
-                .detach();
+                self.queue_local_folder_async(dir_path, cx);
             }
             ContextAction::OpenBookmark(bm) => {
                 self.notify_ui(cx);
@@ -1432,6 +1412,103 @@ impl WindowShell {
                 cx.reveal_path(&p);
                 self.notify_ui(cx);
             }
+            ContextAction::ReturnDefaultPreset => {
+                self.activate_preset("default", Some(w), cx);
+            }
+            ContextAction::OpenPresetsPopover => {
+                self.toggle_popover(PopoverKind::Presets, w, cx);
+            }
+            ContextAction::OpenSettings => {
+                self.open_settings(&OpenSettings, w, cx);
+            }
+            ContextAction::ResetAppearance => {
+                self.reset_appearance(w, cx);
+            }
+            ContextAction::MinimizeWindow => {
+                w.minimize_window();
+                self.notify_ui(cx);
+            }
+            ContextAction::ToggleMaximize => {
+                platform::toggle_maximize(w);
+                self.notify_ui(cx);
+            }
+            ContextAction::Quit => {
+                cx.quit();
+            }
+            _ => unreachable!("non-workspace context action"),
+        }
+    }
+
+    fn queue_local_folder_async(&mut self, dir_path: PathBuf, cx: &mut Context<Self>) {
+        let epoch = self.app.privacy_epoch();
+        cx.spawn(async move |this, cx| {
+            let items: Vec<QueueItem> = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolved = library::safe_resolve_path(&dir_path);
+                    library::scan_local_or_share(&resolved)
+                        .entries
+                        .into_iter()
+                        .map(|e| QueueItem::from_local_entry(&e))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_queue_local_folder(epoch, items, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_queue_local_folder(
+        &mut self,
+        epoch: u64,
+        items: Vec<QueueItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.privacy_epoch() != epoch {
+            return;
+        }
+        let loc = self.ui_locale();
+        if items.is_empty() {
+            self.show_toast(
+                loc.pick(
+                    "该文件夹内没有可加入队列的媒体",
+                    "No playable media found in folder",
+                ),
+                cx,
+            );
+            return;
+        }
+        let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        let (added, auto_open) = self.app.extend_queue_with_idle_check(items, idle);
+        self.broadcast_queue_changed_now(None, cx);
+        if let Some(q) = auto_open {
+            self.open_media_uri(&q.uri, Some(q.title), cx);
+        }
+        self.notify_ui(cx);
+        let msg = if added == 0 {
+            loc.pick(
+                "该目录媒体已在播放队列中",
+                "Folder items are already in queue",
+            )
+            .to_owned()
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("已追加 {added} 个目录媒体到播放队列"),
+                UiLocale::En => format!("Added {added} folder item(s) to queue"),
+            }
+        };
+        self.show_queue_update(msg, cx);
+    }
+
+    fn execute_plugin_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::PluginCommand {
                 plugin_id,
                 command_id,
@@ -1472,29 +1549,17 @@ impl WindowShell {
                     self.show_browse_page(super::state::BrowsePage::Home, cx);
                 }
             }
-            ContextAction::ReturnDefaultPreset => {
-                self.activate_preset("default", Some(w), cx);
-            }
-            ContextAction::OpenPresetsPopover => {
-                self.toggle_popover(PopoverKind::Presets, w, cx);
-            }
-            ContextAction::OpenSettings => {
-                self.open_settings(&OpenSettings, w, cx);
-            }
-            ContextAction::ResetAppearance => {
-                self.reset_appearance(w, cx);
-            }
-            ContextAction::MinimizeWindow => {
-                w.minimize_window();
-                self.notify_ui(cx);
-            }
-            ContextAction::ToggleMaximize => {
-                platform::toggle_maximize(w);
-                self.notify_ui(cx);
-            }
-            ContextAction::Quit => {
-                cx.quit();
-            }
+            _ => unreachable!("non-plugin context action"),
+        }
+    }
+
+    fn execute_media_context_action(
+        &mut self,
+        action: ContextAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
             ContextAction::MediaOpen {
                 uri,
                 title,
@@ -1582,8 +1647,8 @@ impl WindowShell {
                 let loc = self.ui_locale();
                 self.show_toast(loc.pick("已复制到剪贴板", "Copied to clipboard"), cx);
             }
+            _ => unreachable!("non-media context action"),
         }
-        self.reconcile_input_focus(w, cx);
     }
 }
 

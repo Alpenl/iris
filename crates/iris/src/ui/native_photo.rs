@@ -252,9 +252,17 @@ impl NativePhotos {
         self.requested = 0;
     }
 
+    /// Resets all viewer-scoped photo state (current frame, animation, comparison pin,
+    /// view-preservation toggle, peek zoom snapshot, rejection marker, navigation direction,
+    /// and cached/in-flight decodes). Leaves `background` untouched because it caches the
+    /// renderer backdrop texture derived from the user's `photo_background` preference.
     pub(super) fn clear_viewer(&mut self) {
         self.animation = None;
         self.current = None;
+        self.keep_view = false;
+        self.peek = None;
+        self.rejected = None;
+        self.direction = 0;
         self.clear_history();
     }
 
@@ -843,3 +851,42 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod viewer_state_tests {
+    use super::NativePhotos;
+    use iris_core::geometry::ImageView;
+
+    #[test]
+    fn clear_viewer_resets_all_viewer_scoped_fields() {
+        let mut photos = NativePhotos::default();
+        photos.keep_view = true;
+        photos.peek = Some(("z".into(), ImageView::default()));
+        photos.direction = -1;
+        photos.reusable = true;
+        photos.requested = 2048;
+        photos.upgrading = true;
+        let bg = crate::video::photo_background_pixels(iris_core::photo::PhotoBackground::Dark)
+            .ok()
+            .flatten();
+        photos.background = bg.clone();
+        if let Some(px) = &bg {
+            photos.rejected = Some(std::sync::Arc::downgrade(px));
+        }
+
+        photos.clear_viewer();
+
+        assert!(photos.current.is_none());
+        assert!(photos.animation.is_none());
+        assert!(photos.reference.is_none());
+        assert!(!photos.keep_view);
+        assert!(photos.peek.is_none());
+        assert!(photos.rejected.is_none());
+        assert_eq!(photos.direction, 0);
+        assert!(!photos.reusable);
+        assert_eq!(photos.requested, 0);
+        assert!(!photos.upgrading);
+        // Backdrop texture is a window-level preference cache, not viewer-scoped media state.
+        assert_eq!(photos.background.is_some(), bg.is_some());
+    }
+}
