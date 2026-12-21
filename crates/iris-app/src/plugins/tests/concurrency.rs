@@ -11,8 +11,8 @@ use iris_api::v2::{
 };
 
 use super::{
-    ActiveSource, AppRig, PluginContext, PluginSideEffect, RecordedOp, SOURCE_TIMEOUT,
-    build_routed_wat, package_zip, wait_until,
+    ActiveSource, AppRig, PluginContext, PluginSideEffect, RecordedOp, ResolveEntryParams,
+    SOURCE_TIMEOUT, SourceBrowseParams, build_routed_wat, package_zip, wait_until,
 };
 
 #[test]
@@ -129,11 +129,13 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     // 1. Start Browse #1 (`folder_1`), then supersede it with Browse #2 (`folder_2`).
     let (ok1, out1) = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.race",
-        "src",
-        Some("folder_1".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.race",
+            source_id: "src",
+            folder_id: Some("folder_1".into()),
+            page: None,
+            query: None,
+        },
         t0,
     );
     assert!(ok1 && rig.ctrl.has_pending_browse());
@@ -160,11 +162,13 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
     // Supersede Browse #1 with Browse #2 (`folder_2`).
     let (ok2, _) = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.race",
-        "src",
-        Some("folder_2".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.race",
+            source_id: "src",
+            folder_id: Some("folder_2".into()),
+            page: None,
+            query: None,
+        },
         t0,
     );
     assert!(ok2);
@@ -215,11 +219,13 @@ fn cancelled_and_timed_out_requests_discard_late_results_without_clobbering_sibl
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.race",
-        "src",
-        "v2",
-        Some("Video Two".into()),
-        None,
+        ResolveEntryParams {
+            plugin_id: "demo.race",
+            source_id: "src",
+            entry_id: "v2",
+            title: Some("Video Two".into()),
+            variant: None,
+        },
         t0 + Duration::from_millis(50),
     );
     let resolve_id = resolve_out
@@ -795,11 +801,13 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.lazy_src",
-        "feed",
-        "",
-        None,
-        None,
+        ResolveEntryParams {
+            plugin_id: "demo.lazy_src",
+            source_id: "feed",
+            entry_id: "",
+            title: None,
+            variant: None,
+        },
         Instant::now(),
     );
     assert!(
@@ -816,11 +824,13 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.missing",
-        "feed",
-        "ep1",
-        None,
-        None,
+        ResolveEntryParams {
+            plugin_id: "demo.missing",
+            source_id: "feed",
+            entry_id: "ep1",
+            title: None,
+            variant: None,
+        },
         Instant::now(),
     );
     assert!(
@@ -839,11 +849,13 @@ fn resolve_entry_lazy_wakes_dormant_source_and_emits_cancel_on_reject() {
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.lazy_src",
-        "feed",
-        "ep1",
-        Some("Dormant Ep 1".into()),
-        None,
+        ResolveEntryParams {
+            plugin_id: "demo.lazy_src",
+            source_id: "feed",
+            entry_id: "ep1",
+            title: Some("Dormant Ep 1".into()),
+            variant: None,
+        },
         Instant::now(),
     );
     assert!(
@@ -1109,11 +1121,13 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
     //    (`supports_search = false`, `auth_command_id = None`).
     let _ = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.dynmeta",
-        "feed",
-        Some("folder_a".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.dynmeta",
+            source_id: "feed",
+            folder_id: Some("folder_a".into()),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     match &rig.active_source {
@@ -1151,11 +1165,13 @@ fn browse_and_reconcile_refresh_dynamic_source_metadata_and_preserve_view_on_err
     let oversized_folder = "x".repeat(5000);
     let (_, err_out) = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.dynmeta",
-        "feed",
-        Some(oversized_folder),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.dynmeta",
+            source_id: "feed",
+            folder_id: Some(oversized_folder),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(

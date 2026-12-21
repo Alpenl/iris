@@ -20,8 +20,10 @@ use iris_core::vault::CredentialVault;
 use iris_plugin_host::{PluginHost, PluginStatus};
 
 use self::support::{FakePlayer, TempDir, build_routed_wat, package_zip, wait_until};
-use super::{CatalogController, CatalogCounts, DirRow};
-use crate::plugins::{ActiveSource, PluginBatchOutcome, PluginContext, PluginController};
+use super::{CatalogController, CatalogCounts, DirRow, StepOptions};
+use crate::plugins::{
+    ActiveSource, PluginBatchOutcome, PluginContext, PluginController, SourceBrowseParams,
+};
 
 pub(super) struct CatalogRig {
     dir: TempDir,
@@ -883,11 +885,13 @@ fn open_cloud_root(label: &str) -> CatalogRig {
     rig.catalog.set_sidebar_mode(SidebarMode::Browse);
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -957,11 +961,13 @@ fn photo_queue_filter_does_not_hide_plugin_entries_or_navigation() {
 
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        Some("sub1".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: Some("sub1".into()),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -992,11 +998,13 @@ fn plugin_page_timeout_is_a_pagination_update_only_for_the_matching_request() {
     let mut rig = open_cloud_root("catalog-page-timeout");
     let (started, out) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        Some("token_p2".into()),
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: Some("token_p2".into()),
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -1032,11 +1040,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     ] {
         let (started_next, request) = rig.catalog.browse_plugin_source(
             &mut rig.plugins,
-            "demo.cloud",
-            "drive",
-            None,
-            Some(token.into()),
-            None,
+            SourceBrowseParams {
+                plugin_id: "demo.cloud",
+                source_id: "drive",
+                folder_id: None,
+                page: Some(token.into()),
+                query: None,
+            },
             Instant::now(),
         );
         assert!(started_next, "pagination token {token} should start");
@@ -1133,11 +1143,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     // Navigate into plugin subfolder: row 0 becomes `DirRow::Up` with `parent_plugin`.
     let (_, request) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        Some("sub1".into()),
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: Some("sub1".into()),
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(request.domain.catalog_changed && !request.domain.catalog_pagination);
@@ -1162,11 +1174,13 @@ fn plugin_source_switching_pagination_filters_remote_search_and_return_to_local(
     // Source filter selection triggers remote browse with `"genre":"movie"`.
     let _ = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.cloud",
-        "drive",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.cloud",
+            source_id: "drive",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     wait_until("back at root", || {
@@ -1331,9 +1345,11 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         &mut player,
         &settings,
         Some(&alpha_uri),
-        1,
-        true,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: false,
+        },
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_ne!(it.uri, alpha_uri),
@@ -1375,9 +1391,11 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         &mut player,
         &settings,
         Some(&alpha_uri),
-        1,
-        true,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: false,
+        },
         now,
     ) {
         StepAction::OpenCatalogItem(it) => assert_eq!(it.name, "中文影片_Mix.mp4"),

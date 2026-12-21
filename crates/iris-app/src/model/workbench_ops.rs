@@ -402,6 +402,7 @@ impl<S> AppModel<S> {
             pages,
             auxiliary_open: BTreeSet::new(),
             dial: WorkbenchDialState::default(),
+            bar_drag: crate::plugins::WorkbenchBarDragState::default(),
             button: WorkbenchButtonState::default(),
             region_nodes,
             fault_notice: None,
@@ -424,8 +425,7 @@ impl<S> AppModel<S> {
         reason: WorkbenchExitReason,
     ) -> Option<WorkbenchExitOutcome> {
         let mut wb = self.custom_workbench.take()?;
-        wb.dial.cancel(DialCancelReason::TargetReplaced);
-        wb.button.cancel();
+        wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
         wb.auxiliary_open.clear();
         self.plugins

@@ -307,7 +307,7 @@ impl<T> ThumbnailCache<T> {
             .insert(key, CachedThumbnail { binding, retained });
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     fn register_spawned_fetch(
         &mut self,
         plugin_id: String,

@@ -22,9 +22,10 @@ use iris_core::settings::{
 
 use super::{
     EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
-    PlaybackDomainChanges, PlaybackOrchestrator, STATS_REFRESH_INTERVAL, SessionPort,
-    SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator, is_actively_playing,
-    should_prevent_display_sleep, should_recover_after_gpu_reset, split_open_paths,
+    PlaybackClaimState, PlaybackDomainChanges, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
+    SessionPort, SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator,
+    is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
+    split_open_paths,
 };
 
 struct FakeSession {
@@ -2792,4 +2793,105 @@ fn exclusive_playback_rapid_unpause_yield_and_explicit_resume_reclaim() {
             claimed_playback: false
         }
     ));
+}
+
+#[test]
+fn on_media_open_failed_symmetrically_clears_playback_claim_state() {
+    let now = Instant::now();
+
+    // Case 1: Yielded with `awaiting_pause_ack: true` (e.g. sibling yielded while prior video
+    // was active, then a new media open fails before `Paused(true)` arrives).
+    let mut ctrl = PlaybackOrchestrator::new(
+        FakeSession {
+            kind: Some(Kind::Video),
+            async_pause: true,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(ctrl.yield_playback(false));
+    assert!(matches!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Yielded {
+            awaiting_pause_ack: true,
+            ..
+        }
+    ));
+    let _ = ctrl.on_media_open_failed(now);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::Active,
+        "on_media_open_failed must clear Yielded awaiting_pause_ack symmetrically"
+    );
+    // Subsequent Loaded on a fresh timed session must NOT be suppressed by stale yield state.
+    ctrl.session_mut().state.loaded = false;
+    ctrl.session_mut().state.paused = false;
+    let loaded = ctrl.process_session_updates(
+        vec![SessionEvent::Loaded],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        now,
+    );
+    assert!(loaded.became_actively_playing);
+
+    // Case 2: `UnpausePending` must also be cleared symmetrically on `on_media_open_failed`.
+    let mut session2 = FakeSession {
+        kind: Some(Kind::Video),
+        async_pause: true,
+        ..Default::default()
+    };
+    session2.state.paused = true;
+    let mut ctrl2 = PlaybackOrchestrator::new(session2, now);
+    assert!(ctrl2.toggle_pause().claimed_playback);
+    assert_eq!(
+        ctrl2.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+    let _ = ctrl2.on_media_open_failed(now);
+    assert_eq!(
+        ctrl2.playback_claim_state(),
+        PlaybackClaimState::Active,
+        "on_media_open_failed must clear UnpausePending symmetrically"
+    );
+    assert!(!ctrl2.holds_active_playback_claim());
+}
+
+#[test]
+fn canonical_effectively_paused_matches_across_toggle_media_key_and_plugin_toggle() {
+    let now = Instant::now();
+    let mut session = FakeSession {
+        kind: Some(Kind::Video),
+        async_pause: true,
+        ..Default::default()
+    };
+    session.state.paused = true;
+    let mut ctrl = PlaybackOrchestrator::new(session, now);
+
+    // Arm `UnpausePending`, then mark `ended = true`.
+    assert!(ctrl.toggle_pause().claimed_playback);
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+    ctrl.session_mut().state.ended = true;
+
+    // Under `UnpausePending` with `ended = true`, canonical `is_effectively_paused(true, true)`
+    // is `true` across `reconcile_plugin_toggle`, `toggle_pause`, and `handle_media_key`.
+    assert!(ctrl.reconcile_plugin_toggle(true, true));
+    assert_eq!(
+        ctrl.playback_claim_state(),
+        PlaybackClaimState::UnpausePending
+    );
+
+    ctrl.session_mut().commands.clear();
+    let key_out = ctrl.handle_media_key(MediaKeyInput::Play);
+    assert!(matches!(
+        key_out,
+        MediaKeyOutcome::Executed {
+            claimed_playback: true
+        }
+    ));
+    assert_eq!(ctrl.session().commands, ["SetPaused(false)"]);
 }

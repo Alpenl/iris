@@ -3,14 +3,16 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use iris_api::v2::{
-    AutoRuleStateKey, ErrorCode, HostEvent, Id, QueueOrder as ApiQueueOrder,
-    SidebarTab as ApiSidebarTab,
+    AutoRuleStateKey, Capability, ErrorCode, Generation, HostEvent, Id,
+    QueueOrder as ApiQueueOrder, SidebarTab as ApiSidebarTab,
+    enhance::{HeatRange, SkipRange},
     source::{PlaybackSnapshot, PlaylistEntry, SourceDescriptor},
 };
-use iris_api::{MediaKind, SourceEntryKind};
+use iris_api::{MediaKind, SourceEntryKind, StreamVariant};
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -20,7 +22,8 @@ use iris_core::ownership::{
 use iris_core::player::TrackKind;
 use iris_core::store::Store;
 use iris_plugin_host::{
-    ActionKind, Event as PluginEvent, Notice, PollReport, RequestTarget, SourceError, WindowAction,
+    AcceptedPage, ActionKind, Binding, Event as PluginEvent, Installed, Notice, Playback,
+    PollReport, RequestTarget, RequestTicket, ResolvedTimelineMeta, SourceError, WindowAction,
 };
 
 use super::enhance::{EnhancementStep, apply_ready_effect_step, execute_enhancement_step};
@@ -422,7 +425,8 @@ impl PluginController {
                     iris_core::player::Command::TogglePlayback => {
                         let st = ctx.player.state();
                         Some(PluginPlaybackMutation::Toggled {
-                            was_paused_or_ended: st.paused || st.ended,
+                            was_paused: st.paused,
+                            was_ended: st.ended,
                         })
                     }
                     _ => None,
@@ -442,7 +446,12 @@ impl PluginController {
                             mutation,
                             PluginPlaybackMutation::Resumed
                                 | PluginPlaybackMutation::Toggled {
-                                    was_paused_or_ended: true
+                                    was_paused: true,
+                                    ..
+                                }
+                                | PluginPlaybackMutation::Toggled {
+                                    was_ended: true,
+                                    ..
                                 }
                         );
                 }
@@ -635,508 +644,86 @@ impl PluginController {
         notice: Notice,
         now: Instant,
     ) -> PluginBatchOutcome {
-        let mut out = PluginBatchOutcome::default();
         match notice {
             Notice::Page {
                 binding,
                 generation,
                 request,
                 page,
-            } => {
-                if !binding.is_live() || generation.context != self.window.generation().context {
-                    return out;
-                }
-                let pid = &binding.installed.plugin_id;
-                let Some(append) = self.browse.take_page(
-                    ctx.active_source,
-                    pid,
-                    request,
-                    &page.page.source_id,
-                    now,
-                ) else {
-                    return out;
-                };
-                if self
-                    .browse
-                    .view
-                    .as_ref()
-                    .is_none_or(|(p, v)| p != pid || *v != page.view)
-                {
-                    return out;
-                }
-                if let ActiveSource::Plugin(view) = ctx.active_source {
-                    if view.plugin_id != *pid || view.source_id != page.page.source_id {
-                        return out;
-                    }
-                    let p = &page.page;
-                    view.error = None;
-                    view.has_loaded = true;
-                    view.stale_listing = false;
-                    view.folder_id = p.folder_id.clone();
-                    view.parent_id = p.parent_id.clone();
-                    view.title = p.title.clone();
-                    view.authenticated = p.authenticated;
-                    view.auth_hint = p.auth_hint.clone();
-                    view.next_page = p.next_page.clone();
-                    if !append {
-                        view.breadcrumbs = p.breadcrumbs.clone();
-                        self.browse.clear_pages();
-                        self.browse.source_filters = p.filters.clone();
-                        self.browse.filter_values = p
-                            .filters
-                            .iter()
-                            .filter_map(|f| {
-                                f.selected
-                                    .as_ref()
-                                    .map(|value| (f.id.clone(), value.clone()))
-                            })
-                            .collect();
-                    } else if !p.breadcrumbs.is_empty() {
-                        view.breadcrumbs = p.breadcrumbs.clone();
-                    }
-                    let pid_saved = pid.clone();
-                    let source_id_saved = p.source_id.clone();
-                    let folder_id_saved = p.folder_id.clone();
-                    if !ctx.settings.privacy_mode {
-                        ctx.store.backfill_plugin_recent_titles(
-                            pid,
-                            &p.source_id,
-                            p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
-                        );
-                    }
-                    self.browse.page_binding = Some(binding);
-                    self.browse.push_page(page);
-                    self.browse.save_last_seen(
-                        &pid_saved,
-                        &source_id_saved,
-                        folder_id_saved.as_deref(),
-                    );
-                    out.domain.catalog_changed = true;
-                    out.domain.catalog_pagination = append;
-                }
-            }
+            } => self.handle_page_notice(ctx, binding, generation, request, page, now),
             Notice::Playback {
                 binding,
                 generation,
                 ticket,
-                mut playback,
+                playback,
                 playlist,
                 timeline,
-            } => {
-                let (start_position_secs, chapters, heat, skip) = match timeline {
-                    Some(meta) => (
-                        meta.start_position_secs,
-                        meta.chapters,
-                        meta.heat,
-                        meta.skip,
-                    ),
-                    None => (None, Vec::new(), Vec::new(), Vec::new()),
-                };
-                if !binding.is_live()
-                    || generation != self.window.generation()
-                    || ticket.cancel.is_cancelled()
-                {
-                    return out;
-                }
-                let pid = &binding.installed.plugin_id;
-                let Some(StreamReply::Requested {
-                    source_id,
-                    entry_id,
-                    title: fallback_title,
-                }) = self.browse.accept_stream(pid, Some(ticket.id), now)
-                else {
-                    return out;
-                };
-                if playback.title.trim().is_empty() {
-                    playback.title = fallback_title.unwrap_or_default();
-                }
-                let requested_target = match &ticket.target {
-                    RequestTarget::Resolve { source, entry, .. } => {
-                        Some((source.as_str(), entry.as_str()))
-                    }
-                    _ => None,
-                };
-                let playlist_current = resolve_playlist_current(
-                    &playlist,
-                    playback.source_id.as_deref(),
-                    playback.entry_id.as_deref(),
-                    requested_target,
-                );
-                let (uri, private, variant) = match &ticket.target {
-                    RequestTarget::Resolve {
-                        source,
-                        entry,
-                        variant,
-                    } if *source == source_id && *entry == entry_id => (
-                        MediaUri::Plugin {
-                            plugin_id: pid.clone(),
-                            source_id,
-                            entry_id,
-                        },
-                        false,
-                        variant.clone(),
-                    ),
-                    RequestTarget::Url { .. } => (
-                        MediaUri::HttpUrl("https://plugin.invalid/private".into()),
-                        true,
-                        None,
-                    ),
-                    _ => return out,
-                };
-                save_player_progress_sync(
-                    ctx.player,
-                    ctx.store,
-                    ctx.settings.resume_playback,
-                    self.stream.scoped_released,
-                    ctx.settings.privacy_mode,
-                );
-                let stored_resume = if !private && ctx.settings.resume_playback && !playback.is_live
-                {
-                    ctx.store.resume(&uri)
-                } else {
-                    0.
-                };
-                let resume = if stored_resume > 0. {
-                    stored_resume
-                } else if !playback.is_live {
-                    start_position_secs
-                        .filter(|s| s.is_finite() && *s > 0.)
-                        .unwrap_or(0.)
-                } else {
-                    0.
-                };
-                if playback.chapters.is_empty() && !chapters.is_empty() {
-                    playback.chapters = chapters
-                        .into_iter()
-                        .map(|c| iris_core::player::Chapter {
-                            time: c.start_ms.0 as f64 / 1000.,
-                            title: c.title,
-                        })
-                        .collect();
-                }
-                let has_resolved_chapters = !playback.chapters.is_empty();
-                let stream_variants = playback.variants.clone();
-                let resolved_variant = playback.active_variant.clone();
-                let playback_source_id = playback.source_id.clone();
-                let playback_entry_id = playback.entry_id.clone();
-                let settings = ctx.settings;
-                let player = &mut *ctx.player;
-                let admitted = self
-                    .window
-                    .admit_playback(pid, generation, playback, |scoped| {
-                        player.open_scoped(scoped, uri.clone(), settings, resume)
-                    });
-                out.domain.playback_changed = true;
-                match admitted {
-                    Ok(Ok(())) => {
-                        ctx.player.set_private_identity(private);
-                        self.stream.scoped_released = false;
-                        self.stream.stream_plugin = Some(pid.clone());
-                        let same_playlist =
-                            self.stream
-                                .playlist_binding
-                                .as_ref()
-                                .is_some_and(|b| b.installed.plugin_id == *pid)
-                                && self.stream.playlist.len() == playlist.len()
-                                && self.stream.playlist.iter().zip(playlist.iter()).all(
-                                    |(a, b)| a.source_id == b.source_id && a.entry_id == b.entry_id,
-                                );
-                        self.stream.playlist_current = playlist_current;
-                        self.stream.playlist = playlist;
-                        self.stream.playlist_binding = Some(binding.clone());
-                        if !same_playlist {
-                            self.stream.playlist_shuffle_plan.clear();
-                        }
-                        self.stream.clear_resolved_timeline();
-                        if has_resolved_chapters {
-                            out.domain.timeline_changed = true;
-                        }
-                        if !heat.is_empty() || !skip.is_empty() {
-                            self.stream.resolved_timeline = Some((binding.clone(), heat, skip));
-                            out.domain.timeline_changed = true;
-                        }
-                        self.stream.active_stream_meta = match uri {
-                            MediaUri::Plugin {
-                                plugin_id,
-                                source_id,
-                                entry_id,
-                            } => {
-                                let entry_variants = match &*ctx.active_source {
-                                    ActiveSource::Plugin(view)
-                                        if view.plugin_id == plugin_id
-                                            && view.source_id == source_id =>
-                                    {
-                                        self.browse
-                                            .find_entry(&source_id, &entry_id)
-                                            .map(|e| e.variants.clone())
-                                            .unwrap_or_default()
-                                    }
-                                    _ => Vec::new(),
-                                };
-                                Some(ActiveStreamMeta {
-                                    variants: prefer_fresh_stream_variants(
-                                        stream_variants,
-                                        entry_variants,
-                                    ),
-                                    plugin_id: Some(plugin_id),
-                                    source_id: Some(source_id),
-                                    entry_id: Some(entry_id),
-                                    active_variant: variant.or(resolved_variant),
-                                })
-                            }
-                            _ if !stream_variants.is_empty()
-                                || playback_source_id.is_some()
-                                || playback_entry_id.is_some() =>
-                            {
-                                Some(ActiveStreamMeta {
-                                    variants: stream_variants,
-                                    plugin_id: Some(pid.clone()),
-                                    source_id: playback_source_id,
-                                    entry_id: playback_entry_id,
-                                    active_variant: resolved_variant,
-                                })
-                            }
-                            _ => None,
-                        };
-                        out.effects.push(PluginSideEffect::MediaOpenSucceeded);
-                        let status_report = self.window.notify_stream_status(pid, Some(ticket.id));
-                        out.merge(self.apply_poll_report_ref(ctx, status_report, now));
-                    }
-                    Ok(Err(error)) => {
-                        log::warn!("open_scoped failed for {pid}: {error:#}");
-                        out.effects
-                            .push(PluginSideEffect::MediaOpenFailed { show_toast: true });
-                        out.push_toast(
-                            self.locale.pick(
-                                "无法打开插件媒体，请检查网络或鉴权状态",
-                                "Failed to open plugin media; check network or login status",
-                            ),
-                            true,
-                        );
-                    }
-                    Err(code) => {
-                        log::warn!("admit_playback rejected for {pid}: {code:?}");
-                        let show_toast =
-                            code != ErrorCode::Cancelled && code != ErrorCode::StaleHandle;
-                        out.effects
-                            .push(PluginSideEffect::MediaOpenFailed { show_toast });
-                        if show_toast {
-                            out.push_toast(
-                                self.locale.pick(
-                                    "无法打开插件媒体，请检查网络或鉴权状态",
-                                    "Failed to open plugin media; check network or login status",
-                                ),
-                                true,
-                            );
-                        }
-                    }
-                }
-            }
+            } => self.handle_playback_notice(
+                ctx,
+                PlaybackNoticePayload {
+                    binding,
+                    generation,
+                    ticket,
+                    playback,
+                    playlist,
+                    timeline,
+                },
+                now,
+            ),
             Notice::SourceError {
                 plugin,
                 request,
                 error,
-            } => {
-                log::warn!(
-                    "plugin source error ({plugin}, req={request:?}, kind={:?}, focus={:?}): {}",
-                    error.kind,
-                    error.focus_field,
-                    error.message
-                );
-                let detail = error.message.clone();
-                let (matched_source, err_out) =
-                    self.handle_source_error(ctx.active_source, &plugin, request, error);
-                out.merge(err_out);
-                if !matched_source {
-                    out.push_toast(format!("{plugin} · {detail}"), false);
-                }
-            }
+            } => self.handle_source_error_notice(ctx.active_source, &plugin, request, error),
             Notice::Error {
                 plugin,
                 request,
                 code,
                 message,
-            } => {
-                if code == ErrorCode::Cancelled {
-                    log::debug!(
-                        "plugin error ({}, req={request:?}): {code:?} {message:?}",
-                        plugin.as_deref().unwrap_or("unknown")
-                    );
-                } else {
-                    log::warn!(
-                        "plugin error ({}, req={request:?}): {code:?} {message:?}",
-                        plugin.as_deref().unwrap_or("unknown")
-                    );
-                }
-                let has_modal = self.window.active_modal().is_some();
-                if self
-                    .consent
-                    .on_request_error(request, code, has_modal, &mut self.modal)
-                {
-                    out.domain.consent_changed = true;
-                } else if request.is_none()
-                    && let Some(pid) = plugin.as_deref()
-                    && self.modal.fail_submission_for(pid, None)
-                {
-                    out.domain.modal_changed = true;
-                }
-                let detail = message
-                    .unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
-                let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
-                    let (matched, err_out) = self.handle_source_error(
-                        ctx.active_source,
-                        pid,
-                        id,
-                        SourceError {
-                            message: detail.clone(),
-                            kind: iris_api::SourceErrorKind::Network,
-                            focus_field: None,
-                        },
-                    );
-                    out.merge(err_out);
-                    matched
-                } else {
-                    false
-                };
-                if should_fallback_error_toast(matched_source, code) {
-                    let fallback = self.locale.pick("插件", "Plugin");
-                    out.push_toast(
-                        format!("{} · {detail}", plugin.as_deref().unwrap_or(fallback)),
-                        false,
-                    );
-                }
-            }
+            } => self.handle_error_notice(ctx.active_source, plugin, request, code, message),
             Notice::Browser {
                 binding,
                 generation,
                 url,
                 ..
             } => {
+                let mut out = PluginBatchOutcome::default();
                 if binding.is_live() && generation.context == self.window.generation().context {
                     out.effects.push(PluginSideEffect::OpenExternalUrl(url));
                 }
+                out
             }
-            Notice::Review(review) => {
-                out.merge(self.consent.accept_review(&self.window, review, now));
-            }
-            Notice::Origin(origin) => {
-                out.merge(self.consent.accept_origin(&self.window, origin));
-            }
+            Notice::Review(review) => self.consent.accept_review(&self.window, review, now),
+            Notice::Origin(origin) => self.consent.accept_origin(&self.window, origin),
             Notice::OriginClosed(id) => {
                 let has_modal = self.window.active_modal().is_some();
-                out.merge(self.consent.close_origin(id, has_modal, &mut self.modal));
+                self.consent.close_origin(id, has_modal, &mut self.modal)
             }
-            Notice::Installed(record) => {
-                self.clear_plugin_github_state(&record.plugin_id);
-                let has_modal = self.window.active_modal().is_some();
-                let name = self.display_name(&record.plugin_id);
-                out.merge(self.consent.on_installed(
-                    &record.plugin_id,
-                    record.digest,
-                    &name,
-                    has_modal,
-                    &mut self.modal,
-                    self.locale,
-                ));
-            }
+            Notice::Installed(record) => self.handle_installed_notice(record),
             Notice::UninstallFailed {
                 plugin,
                 keep_data,
                 code,
-            } => {
-                let name = self.display_name(&plugin);
-                let reason = crate::i18n::error_code_label(self.locale, code);
-                let msg = match (self.locale, keep_data) {
-                    (iris_core::locale::UiLocale::ZhHans, true) => {
-                        format!("未能保留数据并删除插件 {name}（{reason}），请重试")
-                    }
-                    (iris_core::locale::UiLocale::ZhHans, false) => {
-                        format!("插件 {name} 删除未完成（{reason}），部分数据可能已清除，请重试")
-                    }
-                    (iris_core::locale::UiLocale::En, true) => {
-                        format!(
-                            "Could not remove {name} and retain its data ({reason}). Please retry."
-                        )
-                    }
-                    (iris_core::locale::UiLocale::En, false) => {
-                        format!(
-                            "Removal of {name} was incomplete ({reason}). Some data may already be gone. Please retry."
-                        )
-                    }
-                };
-                out.push_toast(msg, true);
-            }
-            Notice::Uninstalled(plugin_id) => {
-                let name = self.display_name(&plugin_id);
-                out.merge(self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now));
-                self.cancel_pending_intents(Some(&plugin_id));
-                self.clear_plugin_github_state(&plugin_id);
-                out.merge(self.reconcile_active_source(ctx.active_source));
-                out.domain.theme_changed = true;
-                out.domain.presets_changed = true;
-                out.domain.uninstalled_changed = true;
-                out.effects.push(PluginSideEffect::ResetThumbnails);
-                out.effects
-                    .push(PluginSideEffect::PluginUninstalled(plugin_id));
-                let msg = match self.locale {
-                    iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {name}"),
-                    iris_core::locale::UiLocale::En => format!("Removed plugin {name}"),
-                };
-                out.push_toast(msg, false);
-            }
+            } => self.handle_uninstall_failed_notice(&plugin, keep_data, code),
+            Notice::Uninstalled(plugin_id) => self.handle_uninstalled_notice(ctx, plugin_id, now),
             Notice::GithubUpdated {
                 installed,
                 version,
                 manual,
-            } => {
-                self.clear_plugin_github_state(&installed.plugin_id);
-                out.status_changed = true;
-                out.domain.theme_changed = true;
-                out.domain.presets_changed = true;
-                if manual {
-                    let name = self.display_name(&installed.plugin_id);
-                    let msg = match self.locale {
-                        iris_core::locale::UiLocale::ZhHans => {
-                            format!("已将 {name} 更新至 v{version}")
-                        }
-                        iris_core::locale::UiLocale::En => {
-                            format!("Updated {name} to v{version}")
-                        }
-                    };
-                    out.push_toast(msg, false);
-                }
-            }
+            } => self.handle_github_updated_notice(installed, &version, manual),
             Notice::GithubEscalated {
                 plugin_id,
                 version,
                 new_permissions,
                 network_changed,
                 prior_manifest_unavailable,
-            } => {
-                self.record_github_escalated(
-                    plugin_id.clone(),
-                    version.clone(),
-                    new_permissions,
-                    network_changed,
-                );
-                out.status_changed = true;
-                let plugin_id = self.display_name(&plugin_id);
-                let message = match (self.locale, prior_manifest_unavailable) {
-                    (iris_core::locale::UiLocale::ZhHans, true) => {
-                        format!("插件 {plugin_id} v{version}：无法确认已安装版本，需要人工确认")
-                    }
-                    (iris_core::locale::UiLocale::ZhHans, false) => {
-                        format!("插件 {plugin_id} 发现新版本 v{version}，需确认新增权限后升级")
-                    }
-                    (iris_core::locale::UiLocale::En, true) => format!(
-                        "Plugin {plugin_id} v{version}: could not verify prior version; manual confirmation required"
-                    ),
-                    (iris_core::locale::UiLocale::En, false) => format!(
-                        "Plugin {plugin_id} v{version} available; review new permissions to upgrade"
-                    ),
-                };
-                out.push_toast(message, false);
-            }
+            } => self.handle_github_escalated_notice(
+                plugin_id,
+                version,
+                new_permissions,
+                network_changed,
+                prior_manifest_unavailable,
+            ),
             Notice::GithubPolicyUpdated(installed) => {
                 self.on_github_policy_updated(
                     &installed.plugin_id,
@@ -1145,11 +732,652 @@ impl PluginController {
                         .as_ref()
                         .is_some_and(|gh| gh.auto_update && !gh.is_pinned()),
                 );
-                out.status_changed = true;
+                PluginBatchOutcome {
+                    status_changed: true,
+                    ..Default::default()
+                }
             }
-            Notice::Commands(_) => {}
+            Notice::Commands(_) => PluginBatchOutcome::default(),
+        }
+    }
+
+    fn handle_page_notice<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        binding: Arc<Binding>,
+        generation: Generation,
+        request: Id,
+        page: Arc<AcceptedPage>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        if !binding.is_live() || generation.context != self.window.generation().context {
+            return out;
+        }
+        let pid = &binding.installed.plugin_id;
+        let Some(append) =
+            self.browse
+                .take_page(ctx.active_source, pid, request, &page.page.source_id, now)
+        else {
+            return out;
+        };
+        if self
+            .browse
+            .view
+            .as_ref()
+            .is_none_or(|(p, v)| p != pid || *v != page.view)
+        {
+            return out;
+        }
+        let ActiveSource::Plugin(view) = ctx.active_source else {
+            return out;
+        };
+        if view.plugin_id != *pid || view.source_id != page.page.source_id {
+            return out;
+        }
+        let p = &page.page;
+        view.error = None;
+        view.has_loaded = true;
+        view.stale_listing = false;
+        view.folder_id = p.folder_id.clone();
+        view.parent_id = p.parent_id.clone();
+        view.title = p.title.clone();
+        view.authenticated = p.authenticated;
+        view.auth_hint = p.auth_hint.clone();
+        view.next_page = p.next_page.clone();
+        if !append {
+            view.breadcrumbs = p.breadcrumbs.clone();
+            self.browse.clear_pages();
+            self.browse.source_filters = p.filters.clone();
+            self.browse.filter_values = p
+                .filters
+                .iter()
+                .filter_map(|f| {
+                    f.selected
+                        .as_ref()
+                        .map(|value| (f.id.clone(), value.clone()))
+                })
+                .collect();
+        } else if !p.breadcrumbs.is_empty() {
+            view.breadcrumbs = p.breadcrumbs.clone();
+        }
+        let pid_saved = pid.clone();
+        let source_id_saved = p.source_id.clone();
+        let folder_id_saved = p.folder_id.clone();
+        if !ctx.settings.privacy_mode {
+            ctx.store.backfill_plugin_recent_titles(
+                pid,
+                &p.source_id,
+                p.entries.iter().map(|e| (e.id.as_str(), e.name.as_str())),
+            );
+        }
+        self.browse.page_binding = Some(binding);
+        self.browse.push_page(page);
+        self.browse
+            .save_last_seen(&pid_saved, &source_id_saved, folder_id_saved.as_deref());
+        out.domain.catalog_changed = true;
+        out.domain.catalog_pagination = append;
+        out
+    }
+
+    fn handle_playback_notice<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        payload: PlaybackNoticePayload,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        let PlaybackNoticePayload {
+            binding,
+            generation,
+            ticket,
+            mut playback,
+            playlist,
+            timeline,
+        } = payload;
+        if !binding.is_live()
+            || generation != self.window.generation()
+            || ticket.cancel.is_cancelled()
+        {
+            return out;
+        }
+        let pid = &binding.installed.plugin_id;
+        let Some(StreamReply::Requested {
+            source_id,
+            entry_id,
+            title: fallback_title,
+        }) = self.browse.accept_stream(pid, Some(ticket.id), now)
+        else {
+            return out;
+        };
+        if playback.title.trim().is_empty() {
+            playback.title = fallback_title.unwrap_or_default();
+        }
+        let Some(ResolvedTicketTarget {
+            uri,
+            private,
+            variant,
+            requested_target,
+        }) = resolve_playback_ticket_target(&ticket.target, pid, source_id, entry_id)
+        else {
+            return out;
+        };
+        let playlist_current = resolve_playlist_current(
+            &playlist,
+            playback.source_id.as_deref(),
+            playback.entry_id.as_deref(),
+            requested_target,
+        );
+        let (start_position_secs, chapters, heat, skip) = match timeline {
+            Some(meta) => (
+                meta.start_position_secs,
+                meta.chapters,
+                meta.heat,
+                meta.skip,
+            ),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
+        };
+        save_player_progress_sync(
+            ctx.player,
+            ctx.store,
+            ctx.settings.resume_playback,
+            self.stream.scoped_released,
+            ctx.settings.privacy_mode,
+        );
+        let resume = compute_plugin_resume_position(
+            ctx.store,
+            &uri,
+            private,
+            ctx.settings.resume_playback,
+            playback.is_live,
+            start_position_secs,
+        );
+        if playback.chapters.is_empty() && !chapters.is_empty() {
+            playback.chapters = chapters
+                .into_iter()
+                .map(|c| iris_core::player::Chapter {
+                    time: c.start_ms.0 as f64 / 1000.,
+                    title: c.title,
+                })
+                .collect();
+        }
+        let admitted_meta = AdmittedStreamMeta {
+            ticket_id: ticket.id,
+            uri: uri.clone(),
+            has_resolved_chapters: !playback.chapters.is_empty(),
+            stream_variants: playback.variants.clone(),
+            resolved_variant: playback.active_variant.clone(),
+            playback_source_id: playback.source_id.clone(),
+            playback_entry_id: playback.entry_id.clone(),
+            variant,
+            private,
+            playlist_current,
+            playlist,
+            heat,
+            skip,
+        };
+        let settings = ctx.settings;
+        let player = &mut *ctx.player;
+        let admitted = self
+            .window
+            .admit_playback(pid, generation, playback, |scoped| {
+                player.open_scoped(scoped, uri, settings, resume)
+            });
+        out.domain.playback_changed = true;
+        match admitted {
+            Ok(Ok(())) => {
+                self.apply_admitted_playback(ctx, &binding, admitted_meta, now, &mut out);
+            }
+            Ok(Err(error)) => {
+                log::warn!("open_scoped failed for {pid}: {error:#}");
+                self.push_plugin_media_open_failed(&mut out, true);
+            }
+            Err(code) => {
+                log::warn!("admit_playback rejected for {pid}: {code:?}");
+                let show_toast = code != ErrorCode::Cancelled && code != ErrorCode::StaleHandle;
+                self.push_plugin_media_open_failed(&mut out, show_toast);
+            }
         }
         out
+    }
+
+    fn push_plugin_media_open_failed(&self, out: &mut PluginBatchOutcome, show_toast: bool) {
+        out.effects
+            .push(PluginSideEffect::MediaOpenFailed { show_toast });
+        if show_toast {
+            out.push_toast(
+                self.locale.pick(
+                    "无法打开插件媒体，请检查网络或鉴权状态",
+                    "Failed to open plugin media; check network or login status",
+                ),
+                true,
+            );
+        }
+    }
+
+    fn apply_admitted_playback<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        binding: &Arc<Binding>,
+        meta: AdmittedStreamMeta,
+        now: Instant,
+        out: &mut PluginBatchOutcome,
+    ) {
+        let pid = &binding.installed.plugin_id;
+        let AdmittedStreamMeta {
+            ticket_id,
+            uri,
+            has_resolved_chapters,
+            stream_variants,
+            resolved_variant,
+            playback_source_id,
+            playback_entry_id,
+            variant,
+            private,
+            playlist_current,
+            playlist,
+            heat,
+            skip,
+        } = meta;
+        ctx.player.set_private_identity(private);
+        self.stream.scoped_released = false;
+        self.stream.stream_plugin = Some(pid.clone());
+        let same_playlist = self
+            .stream
+            .playlist_binding
+            .as_ref()
+            .is_some_and(|b| b.installed.plugin_id == *pid)
+            && self.stream.playlist.len() == playlist.len()
+            && self
+                .stream
+                .playlist
+                .iter()
+                .zip(playlist.iter())
+                .all(|(a, b)| a.source_id == b.source_id && a.entry_id == b.entry_id);
+        self.stream.playlist_current = playlist_current;
+        self.stream.playlist = playlist;
+        self.stream.playlist_binding = Some(binding.clone());
+        if !same_playlist {
+            self.stream.playlist_shuffle_plan.clear();
+        }
+        self.stream.clear_resolved_timeline();
+        if has_resolved_chapters {
+            out.domain.timeline_changed = true;
+        }
+        if !heat.is_empty() || !skip.is_empty() {
+            self.stream.resolved_timeline = Some((binding.clone(), heat, skip));
+            out.domain.timeline_changed = true;
+        }
+        self.stream.active_stream_meta = self.build_active_stream_meta(
+            ctx.active_source,
+            pid,
+            uri,
+            StreamMetaVariants {
+                stream_variants,
+                variant,
+                resolved_variant,
+                playback_source_id,
+                playback_entry_id,
+            },
+        );
+        out.effects.push(PluginSideEffect::MediaOpenSucceeded);
+        let status_report = self.window.notify_stream_status(pid, Some(ticket_id));
+        out.merge(self.apply_poll_report_ref(ctx, status_report, now));
+    }
+
+    fn build_active_stream_meta(
+        &self,
+        active_source: &ActiveSource,
+        pid: &str,
+        uri: MediaUri,
+        meta: StreamMetaVariants,
+    ) -> Option<ActiveStreamMeta> {
+        let StreamMetaVariants {
+            stream_variants,
+            variant,
+            resolved_variant,
+            playback_source_id,
+            playback_entry_id,
+        } = meta;
+        match uri {
+            MediaUri::Plugin {
+                plugin_id,
+                source_id,
+                entry_id,
+            } => {
+                let entry_variants = match active_source {
+                    ActiveSource::Plugin(view)
+                        if view.plugin_id == plugin_id && view.source_id == source_id =>
+                    {
+                        self.browse
+                            .find_entry(&source_id, &entry_id)
+                            .map(|e| e.variants.clone())
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                Some(ActiveStreamMeta {
+                    variants: prefer_fresh_stream_variants(stream_variants, entry_variants),
+                    plugin_id: Some(plugin_id),
+                    source_id: Some(source_id),
+                    entry_id: Some(entry_id),
+                    active_variant: variant.or(resolved_variant),
+                })
+            }
+            _ if !stream_variants.is_empty()
+                || playback_source_id.is_some()
+                || playback_entry_id.is_some() =>
+            {
+                Some(ActiveStreamMeta {
+                    variants: stream_variants,
+                    plugin_id: Some(pid.to_owned()),
+                    source_id: playback_source_id,
+                    entry_id: playback_entry_id,
+                    active_variant: resolved_variant,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_source_error_notice(
+        &mut self,
+        active_source: &mut ActiveSource,
+        plugin: &str,
+        request: Id,
+        error: SourceError,
+    ) -> PluginBatchOutcome {
+        log::warn!(
+            "plugin source error ({plugin}, req={request:?}, kind={:?}, focus={:?}): {}",
+            error.kind,
+            error.focus_field,
+            error.message
+        );
+        let detail = error.message.clone();
+        let (matched_source, mut out) =
+            self.handle_source_error(active_source, plugin, request, error);
+        if !matched_source {
+            out.push_toast(format!("{plugin} · {detail}"), false);
+        }
+        out
+    }
+
+    fn handle_error_notice(
+        &mut self,
+        active_source: &mut ActiveSource,
+        plugin: Option<String>,
+        request: Option<Id>,
+        code: ErrorCode,
+        message: Option<String>,
+    ) -> PluginBatchOutcome {
+        if code == ErrorCode::Cancelled {
+            log::debug!(
+                "plugin error ({}, req={request:?}): {code:?} {message:?}",
+                plugin.as_deref().unwrap_or("unknown")
+            );
+        } else {
+            log::warn!(
+                "plugin error ({}, req={request:?}): {code:?} {message:?}",
+                plugin.as_deref().unwrap_or("unknown")
+            );
+        }
+        let mut out = PluginBatchOutcome::default();
+        let has_modal = self.window.active_modal().is_some();
+        if self
+            .consent
+            .on_request_error(request, code, has_modal, &mut self.modal)
+        {
+            out.domain.consent_changed = true;
+        } else if request.is_none()
+            && let Some(pid) = plugin.as_deref()
+            && self.modal.fail_submission_for(pid, None)
+        {
+            out.domain.modal_changed = true;
+        }
+        let detail =
+            message.unwrap_or_else(|| crate::i18n::error_code_label(self.locale, code).to_owned());
+        let matched_source = if let (Some(pid), Some(id)) = (plugin.as_deref(), request) {
+            let (matched, err_out) = self.handle_source_error(
+                active_source,
+                pid,
+                id,
+                SourceError {
+                    message: detail.clone(),
+                    kind: iris_api::SourceErrorKind::Network,
+                    focus_field: None,
+                },
+            );
+            out.merge(err_out);
+            matched
+        } else {
+            false
+        };
+        if should_fallback_error_toast(matched_source, code) {
+            let fallback = self.locale.pick("插件", "Plugin");
+            out.push_toast(
+                format!("{} · {detail}", plugin.as_deref().unwrap_or(fallback)),
+                false,
+            );
+        }
+        out
+    }
+
+    fn handle_installed_notice(&mut self, record: Installed) -> PluginBatchOutcome {
+        self.clear_plugin_github_state(&record.plugin_id);
+        let has_modal = self.window.active_modal().is_some();
+        let name = self.display_name(&record.plugin_id);
+        self.consent.on_installed(
+            &record.plugin_id,
+            record.digest,
+            &name,
+            has_modal,
+            &mut self.modal,
+            self.locale,
+        )
+    }
+
+    fn handle_uninstall_failed_notice(
+        &self,
+        plugin: &str,
+        keep_data: bool,
+        code: ErrorCode,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        let name = self.display_name(plugin);
+        let reason = crate::i18n::error_code_label(self.locale, code);
+        let msg = match (self.locale, keep_data) {
+            (iris_core::locale::UiLocale::ZhHans, true) => {
+                format!("未能保留数据并删除插件 {name}（{reason}），请重试")
+            }
+            (iris_core::locale::UiLocale::ZhHans, false) => {
+                format!("插件 {name} 删除未完成（{reason}），部分数据可能已清除，请重试")
+            }
+            (iris_core::locale::UiLocale::En, true) => {
+                format!("Could not remove {name} and retain its data ({reason}). Please retry.")
+            }
+            (iris_core::locale::UiLocale::En, false) => format!(
+                "Removal of {name} was incomplete ({reason}). Some data may already be gone. Please retry."
+            ),
+        };
+        out.push_toast(msg, true);
+        out
+    }
+
+    fn handle_uninstalled_notice<P: SessionPort>(
+        &mut self,
+        ctx: &mut PluginContext<'_, P>,
+        plugin_id: String,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let name = self.display_name(&plugin_id);
+        let mut out = self.cleanup_playback_ref(ctx, Some(&plugin_id), None, now);
+        self.cancel_pending_intents(Some(&plugin_id));
+        self.clear_plugin_github_state(&plugin_id);
+        out.merge(self.reconcile_active_source(ctx.active_source));
+        out.domain.theme_changed = true;
+        out.domain.presets_changed = true;
+        out.domain.uninstalled_changed = true;
+        out.effects.push(PluginSideEffect::ResetThumbnails);
+        out.effects
+            .push(PluginSideEffect::PluginUninstalled(plugin_id));
+        let msg = match self.locale {
+            iris_core::locale::UiLocale::ZhHans => format!("已删除插件 {name}"),
+            iris_core::locale::UiLocale::En => format!("Removed plugin {name}"),
+        };
+        out.push_toast(msg, false);
+        out
+    }
+
+    fn handle_github_updated_notice(
+        &mut self,
+        installed: Installed,
+        version: &str,
+        manual: bool,
+    ) -> PluginBatchOutcome {
+        self.clear_plugin_github_state(&installed.plugin_id);
+        let mut out = PluginBatchOutcome {
+            status_changed: true,
+            ..Default::default()
+        };
+        out.domain.theme_changed = true;
+        out.domain.presets_changed = true;
+        if manual {
+            let name = self.display_name(&installed.plugin_id);
+            let msg = match self.locale {
+                iris_core::locale::UiLocale::ZhHans => format!("已将 {name} 更新至 v{version}"),
+                iris_core::locale::UiLocale::En => format!("Updated {name} to v{version}"),
+            };
+            out.push_toast(msg, false);
+        }
+        out
+    }
+
+    fn handle_github_escalated_notice(
+        &mut self,
+        plugin_id: String,
+        version: String,
+        new_permissions: Vec<Capability>,
+        network_changed: bool,
+        prior_manifest_unavailable: bool,
+    ) -> PluginBatchOutcome {
+        let name = self.display_name(&plugin_id);
+        self.record_github_escalated(plugin_id, version.clone(), new_permissions, network_changed);
+        let mut out = PluginBatchOutcome {
+            status_changed: true,
+            ..Default::default()
+        };
+        let message = match (self.locale, prior_manifest_unavailable) {
+            (iris_core::locale::UiLocale::ZhHans, true) => {
+                format!("插件 {name} v{version}：无法确认已安装版本，需要人工确认")
+            }
+            (iris_core::locale::UiLocale::ZhHans, false) => {
+                format!("插件 {name} 发现新版本 v{version}，需确认新增权限后升级")
+            }
+            (iris_core::locale::UiLocale::En, true) => format!(
+                "Plugin {name} v{version}: could not verify prior version; manual confirmation required"
+            ),
+            (iris_core::locale::UiLocale::En, false) => {
+                format!("Plugin {name} v{version} available; review new permissions to upgrade")
+            }
+        };
+        out.push_toast(message, false);
+        out
+    }
+}
+
+struct PlaybackNoticePayload {
+    binding: Arc<Binding>,
+    generation: Generation,
+    ticket: Arc<RequestTicket>,
+    playback: Playback,
+    playlist: Vec<PlaylistEntry>,
+    timeline: Option<Box<ResolvedTimelineMeta>>,
+}
+
+struct StreamMetaVariants {
+    stream_variants: Vec<StreamVariant>,
+    variant: Option<String>,
+    resolved_variant: Option<String>,
+    playback_source_id: Option<String>,
+    playback_entry_id: Option<String>,
+}
+
+struct AdmittedStreamMeta {
+    ticket_id: Id,
+    uri: MediaUri,
+    has_resolved_chapters: bool,
+    stream_variants: Vec<StreamVariant>,
+    resolved_variant: Option<String>,
+    playback_source_id: Option<String>,
+    playback_entry_id: Option<String>,
+    variant: Option<String>,
+    private: bool,
+    playlist_current: Option<(String, String)>,
+    playlist: Vec<PlaylistEntry>,
+    heat: Vec<HeatRange>,
+    skip: Vec<SkipRange>,
+}
+
+struct ResolvedTicketTarget<'a> {
+    uri: MediaUri,
+    private: bool,
+    variant: Option<String>,
+    requested_target: Option<(&'a str, &'a str)>,
+}
+
+fn resolve_playback_ticket_target<'a>(
+    target: &'a RequestTarget,
+    pid: &str,
+    source_id: String,
+    entry_id: String,
+) -> Option<ResolvedTicketTarget<'a>> {
+    match target {
+        RequestTarget::Resolve {
+            source,
+            entry,
+            variant,
+        } if *source == source_id && *entry == entry_id => Some(ResolvedTicketTarget {
+            uri: MediaUri::Plugin {
+                plugin_id: pid.to_owned(),
+                source_id,
+                entry_id,
+            },
+            private: false,
+            variant: variant.clone(),
+            requested_target: Some((source.as_str(), entry.as_str())),
+        }),
+        RequestTarget::Url { .. } => Some(ResolvedTicketTarget {
+            uri: MediaUri::HttpUrl("https://plugin.invalid/private".into()),
+            private: true,
+            variant: None,
+            requested_target: None,
+        }),
+        _ => None,
+    }
+}
+
+fn compute_plugin_resume_position(
+    store: &Store,
+    uri: &MediaUri,
+    private: bool,
+    resume_playback: bool,
+    is_live: bool,
+    start_position_secs: Option<f64>,
+) -> f64 {
+    if is_live {
+        return 0.;
+    }
+    let stored = if !private && resume_playback {
+        store.resume(uri)
+    } else {
+        0.
+    };
+    if stored > 0. {
+        stored
+    } else {
+        start_position_secs
+            .filter(|s| s.is_finite() && *s > 0.)
+            .unwrap_or(0.)
     }
 }
 

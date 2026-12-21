@@ -382,10 +382,11 @@ impl<S: SessionPort> AppModel<S> {
 
     pub(super) fn sync_subtitle_track_revisions_to_plugins(&mut self) {
         let tracks = self.playback.readable_subtitle_tracks();
-        for item in tracks {
-            self.plugins
-                .set_subtitle_track_revision(item.track.id, item.content_revision);
-        }
+        self.plugins.replace_subtitle_track_revisions(
+            tracks
+                .into_iter()
+                .map(|item| (item.track.id, item.content_revision)),
+        );
     }
 
     pub fn recover_after_gpu_reset(

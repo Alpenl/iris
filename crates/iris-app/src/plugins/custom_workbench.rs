@@ -703,6 +703,123 @@ impl WorkbenchDialState {
     }
 }
 
+/// Active pointer drag state on a declarative `ViewNode::Range` (`RangeShape::Bar`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarDragState {
+    pub target_id: String,
+    pub media_generation: Id,
+    pub duration_secs: f64,
+    pub preview_ratio: f64,
+}
+
+/// Headless linear range (`RangeShape::Bar`) pointer drag state machine mirroring
+/// [`WorkbenchDialState`] invariants:
+/// - Press validates seekable + finite duration/ratio -> starts preview (0 seeks).
+/// - Move updates clamped preview ratio (0 seeks).
+/// - Release re-verifies `(media_generation, target_id, seekable, duration)` -> emits AT MOST ONE
+///   [`DialReleaseOutcome::SeekAbsolute`].
+/// - Cancel (`Esc`, media change, stop, focus loss, modal open, target replaced) -> 0 seeks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkbenchBarDragState {
+    dragging: Option<BarDragState>,
+}
+
+impl WorkbenchBarDragState {
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    pub fn is_dragging_target(&self, target_id: &str) -> bool {
+        self.dragging
+            .as_ref()
+            .is_some_and(|drag| drag.target_id == target_id)
+    }
+
+    pub fn dragging(&self) -> Option<&BarDragState> {
+        self.dragging.as_ref()
+    }
+
+    /// Starts a linear bar preview drag if the media is seekable and inputs are finite.
+    /// Emits ZERO seeks.
+    pub fn press(
+        &mut self,
+        target_id: &str,
+        ratio: f64,
+        duration_secs: f64,
+        seekable: bool,
+        media_generation: Id,
+    ) -> bool {
+        if !seekable || !duration_secs.is_finite() || duration_secs <= 0.0 || !ratio.is_finite() {
+            return false;
+        }
+        self.dragging = Some(BarDragState {
+            target_id: target_id.to_owned(),
+            media_generation,
+            duration_secs,
+            preview_ratio: ratio.clamp(0.0, 1.0),
+        });
+        true
+    }
+
+    /// Updates preview ratio while dragging `target_id`. Emits ZERO seeks.
+    pub fn update_ratio(&mut self, target_id: &str, ratio: f64) -> Option<f64> {
+        if !ratio.is_finite() {
+            return None;
+        }
+        let drag = self.dragging.as_mut()?;
+        if drag.target_id != target_id {
+            return None;
+        }
+        drag.preview_ratio = ratio.clamp(0.0, 1.0);
+        Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
+    }
+
+    /// Releases an active drag, re-verifying `(media_generation, target_id, seekable, duration)`
+    /// before emitting AT MOST ONE [`DialReleaseOutcome::SeekAbsolute`].
+    pub fn release(
+        &mut self,
+        current_media_generation: Id,
+        current_target_id: &str,
+        release_ratio: Option<f64>,
+        seekable: bool,
+        current_duration_secs: f64,
+    ) -> DialReleaseOutcome {
+        let Some(drag) = self.dragging.take() else {
+            return DialReleaseOutcome::Idle;
+        };
+        if drag.media_generation != current_media_generation
+            || drag.target_id != current_target_id
+            || !seekable
+            || !current_duration_secs.is_finite()
+            || current_duration_secs <= 0.0
+        {
+            return DialReleaseOutcome::Cancelled;
+        }
+        let ratio = release_ratio
+            .filter(|r| r.is_finite())
+            .unwrap_or(drag.preview_ratio)
+            .clamp(0.0, 1.0);
+        let target_secs = (ratio * current_duration_secs).clamp(0.0, current_duration_secs);
+        DialReleaseOutcome::SeekAbsolute(target_secs)
+    }
+
+    /// Cancels an active linear bar drag with ZERO seeks.
+    pub fn cancel(&mut self) -> bool {
+        self.dragging.take().is_some()
+    }
+
+    /// Returns `(preview_secs, preview_ratio)` when an active drag matches `media_generation`.
+    pub fn preview_override(&self, media_generation: Id) -> Option<(f64, f64)> {
+        let drag = self
+            .dragging
+            .as_ref()
+            .filter(|d| d.media_generation == media_generation)?;
+        let ratio = drag.preview_ratio.clamp(0.0, 1.0);
+        let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
+        Some((secs, ratio))
+    }
+}
+
 /// Intended action meaning captured when a declarative workbench button is pressed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ButtonMeaning {
@@ -828,12 +945,73 @@ pub struct ActiveCustomWorkbench {
     pub pages: WorkbenchPageState,
     pub auxiliary_open: BTreeSet<String>,
     pub dial: WorkbenchDialState,
+    pub bar_drag: WorkbenchBarDragState,
     pub button: WorkbenchButtonState,
     pub region_nodes: BTreeMap<String, Vec<DecorNode>>,
     pub fault_notice: Option<String>,
 }
 
 impl ActiveCustomWorkbench {
+    /// Returns `true` while either a linear bar drag or an arc dial drag is in progress.
+    pub fn has_active_drag(&self) -> bool {
+        self.bar_drag.is_dragging() || self.dial.is_dragging()
+    }
+
+    /// Cancels any active linear bar drag, arc dial drag (plus invalidation-scoped
+    /// pending confirmation), and pressed button with ZERO seeks.
+    pub fn cancel_interactions(&mut self, reason: DialCancelReason) -> bool {
+        let mut changed = self.bar_drag.cancel();
+        changed |= self.dial.cancel(reason);
+        changed |= self.button.cancel();
+        changed
+    }
+
+    /// Returns `(override_secs, override_ratio)` when a linear bar drag, arc dial drag,
+    /// or unexpired dial `PendingConfirm` overrides the live playback position for
+    /// `media_generation`.
+    pub fn effective_seek_override(
+        &self,
+        media_generation: Id,
+        now: Instant,
+    ) -> Option<(f64, f64)> {
+        if let Some(bar_preview) = self.bar_drag.preview_override(media_generation) {
+            return Some(bar_preview);
+        }
+        if let Some(drag) = self.dial.dragging()
+            && drag.media_generation == media_generation
+        {
+            let ratio = drag.preview_ratio.clamp(0.0, 1.0);
+            let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
+            return Some((secs, ratio));
+        }
+        if let Some(pending) = self.dial.pending_confirm()
+            && pending.media_generation == media_generation
+            && now.saturating_duration_since(pending.submitted_at) < DIAL_CONFIRM_TIMEOUT
+        {
+            return Some((pending.target_secs, pending.target_ratio));
+        }
+        None
+    }
+
+    /// Returns `(displayed_secs, displayed_ratio)` unifying linear bar drag preview,
+    /// arc dial drag / `PendingConfirm`, and live playback fallback.
+    pub fn displayed_position(
+        &self,
+        playback_secs: f64,
+        duration_secs: f64,
+        media_generation: Id,
+        now: Instant,
+    ) -> (f64, f64) {
+        if let Some(override_pos) = self.effective_seek_override(media_generation, now) {
+            return override_pos;
+        }
+        if duration_secs.is_finite() && duration_secs > 0.0 && playback_secs.is_finite() {
+            let clamped = playback_secs.clamp(0.0, duration_secs);
+            (clamped, (clamped / duration_secs).clamp(0.0, 1.0))
+        } else {
+            (0.0, 0.0)
+        }
+    }
     /// Validates `target_id` against `self.spec.auxiliary`, enforcing at most 1 open
     /// instance per `(window, target_id)` and the per-window auxiliary window cap.
     pub fn open_auxiliary_window(&mut self, target_id: &str) -> AuxiliaryAction {
@@ -1436,6 +1614,7 @@ mod tests {
             pages: WorkbenchPageState::default(),
             auxiliary_open: BTreeSet::new(),
             dial: WorkbenchDialState::default(),
+            bar_drag: WorkbenchBarDragState::default(),
             button: WorkbenchButtonState::default(),
             region_nodes: BTreeMap::new(),
             fault_notice: None,
@@ -1509,5 +1688,169 @@ mod tests {
             resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &broken_zh, &values),
             "Safe English Iris"
         );
+    }
+
+    #[test]
+    fn bar_drag_press_move_release_reverification_and_cancel_invariants() {
+        let mut bar = WorkbenchBarDragState::default();
+        let media_gen = Id(42);
+
+        // Rejects non-seekable, non-positive duration, or NaN ratio (0 seeks).
+        assert!(!bar.press("seek-bar", 0.5, 100.0, false, media_gen));
+        assert!(!bar.press("seek-bar", 0.5, 0.0, true, media_gen));
+        assert!(!bar.press("seek-bar", f64::NAN, 100.0, true, media_gen));
+        assert!(!bar.is_dragging());
+
+        // Press clamps ratio and reports preview override only for matching generation.
+        assert!(bar.press("seek-bar", 1.25, 200.0, true, media_gen));
+        assert!(bar.is_dragging_target("seek-bar"));
+        assert!(!bar.is_dragging_target("other-bar"));
+        assert_eq!(bar.preview_override(media_gen), Some((200.0, 1.0)));
+        assert_eq!(bar.preview_override(Id(43)), None);
+
+        // Move ignores mismatched target or NaN, clamps valid ratio.
+        assert_eq!(bar.update_ratio("other-bar", 0.25), None);
+        assert_eq!(bar.update_ratio("seek-bar", f64::NAN), None);
+        assert_eq!(bar.update_ratio("seek-bar", 0.3), Some(60.0));
+        assert_eq!(bar.preview_override(media_gen), Some((60.0, 0.3)));
+
+        // Verified release emits AT MOST ONE SeekAbsolute; second release is Idle.
+        assert_eq!(
+            bar.release(media_gen, "seek-bar", Some(0.5), true, 200.0),
+            DialReleaseOutcome::SeekAbsolute(100.0)
+        );
+        assert_eq!(
+            bar.release(media_gen, "seek-bar", Some(0.5), true, 200.0),
+            DialReleaseOutcome::Idle
+        );
+
+        // Release rejects stale media generation, mismatched target_id, or non-seekable state.
+        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert_eq!(
+            bar.release(Id(43), "seek-bar", None, true, 200.0),
+            DialReleaseOutcome::Cancelled
+        );
+        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert_eq!(
+            bar.release(media_gen, "wrong-bar", None, true, 200.0),
+            DialReleaseOutcome::Cancelled
+        );
+        assert!(bar.press("seek-bar", 0.4, 200.0, true, media_gen));
+        assert_eq!(
+            bar.release(media_gen, "seek-bar", None, false, 200.0),
+            DialReleaseOutcome::Cancelled
+        );
+
+        // Explicit cancel emits 0 seeks and returns Idle on subsequent release.
+        assert!(bar.press("seek-bar", 0.25, 200.0, true, media_gen));
+        assert!(bar.cancel());
+        assert!(!bar.cancel());
+        assert_eq!(
+            bar.release(media_gen, "seek-bar", None, true, 200.0),
+            DialReleaseOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn active_custom_workbench_unified_cancel_and_effective_seek_override() {
+        let arc = amber_arc();
+        let now = Instant::now();
+        let media_gen = Id(7);
+        let mut wb = ActiveCustomWorkbench {
+            plugin_id: "example.cinema".into(),
+            installation_id: "inst-1".into(),
+            content_digest: [2u8; 32],
+            workbench_instance_id: Id(1),
+            spec: WorkbenchSpec {
+                view: "assets/main.json".into(),
+                window: None,
+                icons: BTreeMap::new(),
+                auxiliary: Vec::new(),
+            },
+            bundle: Arc::new(dummy_bundle_with_locales()),
+            pre_enter_normal_size: None,
+            initial_size_applied: false,
+            frame_override: None,
+            active_locale: "en".into(),
+            pages: WorkbenchPageState::default(),
+            auxiliary_open: BTreeSet::new(),
+            dial: WorkbenchDialState::default(),
+            bar_drag: WorkbenchBarDragState::default(),
+            button: WorkbenchButtonState::default(),
+            region_nodes: BTreeMap::new(),
+            fault_notice: None,
+        };
+
+        // Live playback fallback when neither bar nor dial overrides.
+        assert_eq!(wb.effective_seek_override(media_gen, now), None);
+        assert_eq!(
+            wb.displayed_position(25.0, 100.0, media_gen, now),
+            (25.0, 0.25)
+        );
+
+        // Dial drag overrides live playback; bar drag takes precedence if active.
+        assert!(wb.dial.press(
+            "seek-dial",
+            arc,
+            24.0,
+            point_on_circle(arc, 270.0, 1.0),
+            25.0,
+            100.0,
+            true,
+            media_gen,
+        ));
+        let dial_override = wb
+            .effective_seek_override(media_gen, now)
+            .expect("dial override");
+        assert!((dial_override.0 - 50.0).abs() < 1.0);
+
+        assert!(wb.bar_drag.press("seek-bar", 0.8, 100.0, true, media_gen));
+        assert!(wb.has_active_drag());
+        assert_eq!(
+            wb.effective_seek_override(media_gen, now),
+            Some((80.0, 0.8))
+        );
+        assert_eq!(
+            wb.displayed_position(25.0, 100.0, media_gen, now),
+            (80.0, 0.8)
+        );
+
+        wb.button.press(ButtonMeaning {
+            node_id: "play".into(),
+            action: ViewAction::TogglePlayback,
+            target: None,
+            semantic_token: "play".into(),
+        });
+
+        // `cancel_interactions` clears bar_drag, dial, and button in one call across reasons.
+        for reason in [
+            DialCancelReason::EscapeKey,
+            DialCancelReason::MediaChanged,
+            DialCancelReason::ModalOpened,
+        ] {
+            let _ = wb.bar_drag.press("seek-bar", 0.3, 100.0, true, media_gen);
+            let _ = wb.dial.press(
+                "seek-dial",
+                arc,
+                24.0,
+                point_on_circle(arc, 270.0, 1.0),
+                25.0,
+                100.0,
+                true,
+                media_gen,
+            );
+            wb.button.press(ButtonMeaning {
+                node_id: "play".into(),
+                action: ViewAction::TogglePlayback,
+                target: None,
+                semantic_token: "play".into(),
+            });
+            assert!(wb.cancel_interactions(reason));
+            assert!(!wb.has_active_drag());
+            assert!(!wb.bar_drag.is_dragging());
+            assert!(!wb.dial.is_dragging());
+            assert!(wb.button.pressed().is_none());
+            assert_eq!(wb.effective_seek_override(media_gen, now), None);
+        }
     }
 }

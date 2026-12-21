@@ -21,6 +21,26 @@ use super::sources::{
     select_url_resolver, validate_resolve_args,
 };
 
+/// Parameters for [`PluginController::browse_source`].
+#[derive(Clone, Debug)]
+pub struct SourceBrowseParams<'a> {
+    pub plugin_id: &'a str,
+    pub source_id: &'a str,
+    pub folder_id: Option<String>,
+    pub page: Option<String>,
+    pub query: Option<String>,
+}
+
+/// Parameters for [`PluginController::resolve_entry`].
+#[derive(Clone, Debug)]
+pub struct ResolveEntryParams<'a> {
+    pub plugin_id: &'a str,
+    pub source_id: &'a str,
+    pub entry_id: &'a str,
+    pub title: Option<String>,
+    pub variant: Option<String>,
+}
+
 /// Outcome of stepping an active plugin-supplied `ResolvedMedia.playlist`.
 #[derive(Debug)]
 pub enum PluginPlaylistStep {
@@ -118,29 +138,18 @@ impl PluginController {
         advanced
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_pending_resolve(
         &mut self,
         out: &mut PluginBatchOutcome,
-        plugin_id: &str,
-        source_id: String,
-        entry_id: String,
-        title: Option<String>,
-        req_id: Id,
-        now: Instant,
+        pending: PendingResolveRequest,
     ) {
-        self.browse.pending_resolve = Some(PendingResolveRequest {
-            req_id,
-            deadline: now + SOURCE_TIMEOUT,
-            plugin_id: plugin_id.to_owned(),
-            source_id,
-            entry_id,
-            title,
-        });
+        let plugin_id = pending.plugin_id.clone();
+        let request_id = pending.req_id;
+        self.browse.pending_resolve = Some(pending);
         out.effects.push(PluginSideEffect::MediaResolveStarted);
         out.effects.push(PluginSideEffect::ScheduleResolveTimeout {
-            plugin_id: plugin_id.to_owned(),
-            request_id: req_id,
+            plugin_id,
+            request_id,
             timeout: SOURCE_TIMEOUT,
         });
         out.domain.playback_changed = true;
@@ -253,17 +262,19 @@ impl PluginController {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn browse_source(
         &mut self,
         active_source: &mut ActiveSource,
-        plugin_id: &str,
-        source_id: &str,
-        folder_id: Option<String>,
-        page: Option<String>,
-        query: Option<String>,
+        params: SourceBrowseParams<'_>,
         now: Instant,
     ) -> (bool, PluginBatchOutcome) {
+        let SourceBrowseParams {
+            plugin_id,
+            source_id,
+            folder_id,
+            page,
+            query,
+        } = params;
         let mut out = PluginBatchOutcome::default();
         if self.safe_mode {
             out.push_toast(
@@ -466,17 +477,19 @@ impl PluginController {
         (true, out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_entry<P: SessionPort>(
         &mut self,
         mut ctx: PluginContext<'_, P>,
-        plugin_id: &str,
-        source_id: &str,
-        entry_id: &str,
-        title: Option<String>,
-        variant: Option<String>,
+        params: ResolveEntryParams<'_>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let ResolveEntryParams {
+            plugin_id,
+            source_id,
+            entry_id,
+            title,
+            variant,
+        } = params;
         let mut out = PluginBatchOutcome::default();
         if let Some(message) = self.source_api_error(plugin_id) {
             out.push_toast(message, true);
@@ -555,22 +568,32 @@ impl PluginController {
             return out;
         }
         out.merge(self.dispatch_ready_resolve_entry(
-            plugin_id, source_id, folder_id, entry_id, title, variant, now,
+            ResolveEntryParams {
+                plugin_id,
+                source_id,
+                entry_id,
+                title,
+                variant,
+            },
+            folder_id,
+            now,
         ));
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_ready_resolve_entry(
         &mut self,
-        plugin_id: &str,
-        source_id: &str,
+        params: ResolveEntryParams<'_>,
         folder_id: Option<String>,
-        entry_id: &str,
-        title: Option<String>,
-        variant: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
+        let ResolveEntryParams {
+            plugin_id,
+            source_id,
+            entry_id,
+            title,
+            variant,
+        } = params;
         let mut out = PluginBatchOutcome::default();
         match self
             .window
@@ -579,12 +602,14 @@ impl PluginController {
             Ok(req_id) => {
                 self.record_pending_resolve(
                     &mut out,
-                    plugin_id,
-                    source_id.to_owned(),
-                    entry_id.to_owned(),
-                    title,
-                    req_id,
-                    now,
+                    PendingResolveRequest {
+                        req_id,
+                        deadline: now + SOURCE_TIMEOUT,
+                        plugin_id: plugin_id.to_owned(),
+                        source_id: source_id.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                        title,
+                    },
                 );
             }
             Err(error) => {
@@ -613,11 +638,13 @@ impl PluginController {
         let title = ctx.player.current_title().map(str::to_owned);
         Some(self.resolve_entry(
             ctx,
-            &pid,
-            &sid,
-            &eid,
-            title,
-            Some(variant_id.to_owned()),
+            ResolveEntryParams {
+                plugin_id: &pid,
+                source_id: &sid,
+                entry_id: &eid,
+                title,
+                variant: Some(variant_id.to_owned()),
+            },
             now,
         ))
     }
@@ -757,11 +784,13 @@ impl PluginController {
         let item = self.stream.playlist[target_idx].clone();
         Some(PluginPlaylistStep::Outcome(self.resolve_entry(
             ctx,
-            &plugin,
-            &item.source_id,
-            &item.entry_id,
-            Some(item.title),
-            None,
+            ResolveEntryParams {
+                plugin_id: &plugin,
+                source_id: &item.source_id,
+                entry_id: &item.entry_id,
+                title: Some(item.title),
+                variant: None,
+            },
             now,
         )))
     }
@@ -865,12 +894,14 @@ impl PluginController {
             Ok(req_id) => {
                 self.record_pending_resolve(
                     &mut out,
-                    plugin,
-                    String::new(),
-                    String::new(),
-                    None,
-                    req_id,
-                    now,
+                    PendingResolveRequest {
+                        req_id,
+                        deadline: now + SOURCE_TIMEOUT,
+                        plugin_id: plugin.to_owned(),
+                        source_id: String::new(),
+                        entry_id: String::new(),
+                        title: None,
+                    },
                 );
                 Ok(out)
             }

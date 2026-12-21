@@ -122,8 +122,7 @@ impl<S: SessionPort> AppModel<S> {
             .on_media_open_succeeded(self.workbench.settings.photo_default);
         self.sync_subtitle_track_revisions_to_plugins();
         if let Some(wb) = self.custom_workbench.as_mut() {
-            wb.dial.cancel(DialCancelReason::MediaChanged);
-            wb.button.cancel();
+            wb.cancel_interactions(DialCancelReason::MediaChanged);
         }
         self.catalog_visits.cancel_in_flight_play();
     }
@@ -182,9 +181,11 @@ impl<S: SessionPort> AppModel<S> {
             self.playback.session_mut(),
             &self.workbench.settings,
             cur.as_ref(),
-            delta,
-            wrap,
-            shuffle,
+            crate::catalog::StepOptions {
+                delta,
+                wrap,
+                shuffle,
+            },
             now,
         );
         if self.catalog.queue().len() != queue_len {
@@ -359,11 +360,13 @@ impl<S: SessionPort> AppModel<S> {
     ) -> (bool, PluginBatchOutcome) {
         let (started, mut out) = self.catalog.browse_plugin_source(
             &mut self.plugins,
-            plugin_id,
-            source_id,
-            folder_id,
-            page,
-            query,
+            crate::plugins::SourceBrowseParams {
+                plugin_id,
+                source_id,
+                folder_id,
+                page,
+                query,
+            },
             now,
         );
         self.reconcile_plugin_outcome(&mut out);

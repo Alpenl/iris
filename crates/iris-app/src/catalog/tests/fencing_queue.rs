@@ -22,10 +22,10 @@ use super::CatalogRig;
 use super::support::{LoopbackMediaServer, build_routed_wat, wait_until};
 use crate::catalog::{
     CatalogController, DirectStreamTarget, OpenMediaBatchAction, PlaylistExportOutcome, StepAction,
-    can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path, parse_direct_stream_input,
-    plan_open_paths, resolve_queue_paths,
+    StepOptions, can_step_queue, export_queue_to_m3u8_file, load_playlist_from_path,
+    parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
-use crate::plugins::PluginContext;
+use crate::plugins::{PluginContext, ResolveEntryParams, SourceBrowseParams};
 
 #[test]
 fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorite_scan() {
@@ -238,11 +238,13 @@ fn async_generation_fencing_discards_stale_local_refresh_plugin_page_and_favorit
 
     let (started, _) = rig.catalog.browse_plugin_source(
         &mut rig.plugins,
-        "demo.slow",
-        "slow",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.slow",
+            source_id: "slow",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started);
@@ -493,9 +495,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &mut rig.player,
         &rig.settings,
         Some(&plugin_uri),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri, title } => {
@@ -509,9 +513,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &mut rig.player,
         &rig.settings,
         Some(&http_uri),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::EndOfQueue => {}
@@ -538,9 +544,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &mut rig.player,
         &rig.settings,
         Some(&u1),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::OpenCatalogItem(CatalogItem { uri, .. }) => assert_eq!(uri, u2),
@@ -551,9 +559,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &mut rig.player,
         &rig.settings,
         Some(&u2),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::EndOfList => {}
@@ -599,9 +609,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             &mut rig.player,
             &rig.settings,
             Some(cur),
-            1,
-            false,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: false,
+                shuffle: false,
+            },
             Instant::now(),
         )
     };
@@ -836,11 +848,13 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 active_source,
                 ownership: None,
             },
-            "demo.playlist",
-            "feed",
-            "ep2",
-            Some("EP2".into()),
-            None,
+            ResolveEntryParams {
+                plugin_id: "demo.playlist",
+                source_id: "feed",
+                entry_id: "ep2",
+                title: Some("EP2".into()),
+                variant: None,
+            },
             Instant::now(),
         )
     });
@@ -860,9 +874,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
             &mut rig.player,
             &rig.settings,
             Some(&ep2_uri),
-            -1,
-            false,
-            false,
+            StepOptions {
+                delta: -1,
+                wrap: false,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::PluginPlaylist(_)
@@ -882,11 +898,13 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 active_source,
                 ownership: None,
             },
-            "demo.playlist",
-            "feed",
-            "ep9",
-            Some("Solo".into()),
-            None,
+            ResolveEntryParams {
+                plugin_id: "demo.playlist",
+                source_id: "feed",
+                entry_id: "ep9",
+                title: Some("Solo".into()),
+                variant: None,
+            },
             Instant::now(),
         )
     });
@@ -907,9 +925,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
                 &mut rig.player,
                 &rig.settings,
                 Some(&solo_uri),
-                1,
-                true,
-                shuffle,
+                StepOptions {
+                    delta: 1,
+                    wrap: true,
+                    shuffle,
+                },
                 Instant::now(),
             ),
             StepAction::ReplayCurrent
@@ -921,9 +941,11 @@ fn cross_source_play_queue_ipc_batch_planning_and_step_priority() {
         &mut rig.player,
         &rig.settings,
         Some(&solo_uri),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::PluginPlaylist(out) => {
@@ -959,9 +981,11 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &mut rig.player,
         &rig.settings,
         Some(&uri(3)),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(4)),
@@ -975,9 +999,11 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &mut rig.player,
         &rig.settings,
         Some(&uri(1)),
-        1,
-        false,
-        false,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: false,
+        },
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => assert_eq!(got, uri(9)),
@@ -998,9 +1024,11 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &mut rig.player,
         &rig.settings,
         None,
-        1,
-        false,
-        true,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: true,
+        },
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => got,
@@ -1013,9 +1041,11 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &mut rig.player,
         &rig.settings,
         Some(&cur),
-        1,
-        false,
-        true,
+        StepOptions {
+            delta: 1,
+            wrap: false,
+            shuffle: true,
+        },
         Instant::now(),
     ) {
         visited.push(nxt.clone());
@@ -1028,9 +1058,11 @@ fn catalog_queue_step_honors_repeat_all_shuffle_reorder_and_insert_next() {
         &mut rig.player,
         &rig.settings,
         Some(&cur),
-        -1,
-        false,
-        true,
+        StepOptions {
+            delta: -1,
+            wrap: false,
+            shuffle: true,
+        },
         Instant::now(),
     ) {
         StepAction::OpenMediaUri { uri: got, .. } => {
@@ -1260,9 +1292,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&solo_uri),
-            1,
-            false,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: false,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::EndOfList
@@ -1273,9 +1307,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&solo_uri),
-            1,
-            true,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::ReplayCurrent
@@ -1286,9 +1322,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&solo_uri),
-            1,
-            true,
-            true,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: true
+            },
             Instant::now(),
         ),
         StepAction::ReplayCurrent
@@ -1306,9 +1344,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&solo_uri),
-            1,
-            true,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::ReplayCurrent
@@ -1320,9 +1360,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&solo_uri),
-            1,
-            true,
-            true,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: true
+            },
             Instant::now(),
         ),
         StepAction::ReplayCurrent
@@ -1356,9 +1398,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
         &mut rig.player,
         &rig.settings,
         None,
-        1,
-        true,
-        true,
+        StepOptions {
+            delta: 1,
+            wrap: true,
+            shuffle: true,
+        },
         Instant::now(),
     ) {
         StepAction::OpenCatalogItem(it) => it.uri,
@@ -1372,9 +1416,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&cur),
-            1,
-            true,
-            true,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: true,
+            },
             Instant::now(),
         ) {
             StepAction::OpenCatalogItem(it) => {
@@ -1396,9 +1442,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&cur),
-            1,
-            true,
-            true,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: true,
+            },
             Instant::now(),
         ) {
             StepAction::OpenCatalogItem(it) => {
@@ -1432,9 +1480,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&outside),
-            1,
-            true,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::Noop
@@ -1446,9 +1496,11 @@ fn catalog_step_supports_repeat_all_shuffle_repeat_and_single_item_replay_curren
             &mut rig.player,
             &rig.settings,
             Some(&outside),
-            1,
-            true,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap: true,
+                shuffle: false
+            },
             Instant::now(),
         ),
         StepAction::ReplayCurrent
@@ -1487,9 +1539,11 @@ fn catalog_step_follows_play_source_after_browsing_elsewhere() {
             &mut rig.player,
             &rig.settings,
             Some(cur),
-            1,
-            wrap,
-            false,
+            StepOptions {
+                delta: 1,
+                wrap,
+                shuffle: false,
+            },
             Instant::now(),
         )
     };
@@ -1604,9 +1658,11 @@ fn inserted_queue_previous_steps_through_played_items_and_returns_to_anchor() {
             &mut rig.player,
             &rig.settings,
             Some(cur),
-            delta,
-            false,
-            false,
+            StepOptions {
+                delta,
+                wrap: false,
+                shuffle: false,
+            },
             Instant::now(),
         )
     };
@@ -1756,9 +1812,11 @@ fn replace_clear_and_non_queued_open_clear_stale_queue_return_and_played() {
             &mut rig.player,
             &rig.settings,
             Some(cur),
-            delta,
-            false,
-            false,
+            StepOptions {
+                delta,
+                wrap: false,
+                shuffle: false,
+            },
             Instant::now(),
         )
     };

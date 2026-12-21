@@ -215,18 +215,18 @@ pub struct DebugUiJson<'a> {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 impl DebugUiJson<'_> {
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(self).expect("DebugUiJson serialization is infallible")
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
     }
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub fn debug_json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("string JSON serialization is infallible")
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
 pub fn debug_json_rect(rect: Option<DebugRect>) -> String {
-    serde_json::to_string(&rect).expect("DebugRect JSON serialization is infallible")
+    serde_json::to_string(&rect).unwrap_or_else(|_| "null".to_owned())
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]

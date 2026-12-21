@@ -9,8 +9,8 @@ use iris_plugin_host::{BeginSubtitleTranslationParams, PluginHost, PluginUpdater
 
 use crate::model::GuardedPresetSwitchOutcome;
 use crate::plugins::{
-    AuxiliaryAction, PENDING_INTENT_TTL, PendingIntentKind, PluginController, ScopedPendingIntent,
-    WorkbenchEnterOutcome, WorkbenchExitReason,
+    AuxiliaryAction, PENDING_INTENT_TTL, PendingIntentKind, PluginController, PluginSideEffect,
+    ScopedPendingIntent, WorkbenchEnterOutcome, WorkbenchExitReason,
 };
 use crate::workbench::{StartupWorkbench, WindowStateSnapshot, WorkbenchController};
 
@@ -1243,6 +1243,134 @@ fn reconcile_plugin_outcome_releases_automation_ownership_on_disable_and_backup_
     };
     app.reconcile_plugin_outcome(&mut synthetic);
     assert!(!app.playback_ownership().is_speed_owned_by_automation());
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn subtitle_track_revisions_clear_removed_tracks_and_playback_stopped_in_plugin_controller() {
+    use iris_core::player::{SessionEvent, Track, TrackKind};
+
+    let dir = TempAppDir::new("wave3-sub-rev-clear");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    let make_sub = |id: i64, title: &str| Track {
+        id,
+        kind: TrackKind::Sub,
+        title: title.into(),
+        lang: "eng".into(),
+        codec: "subrip".into(),
+        selected: id == 2,
+        external: id == 4,
+        external_path: None,
+        is_text_codec: true,
+    };
+
+    app.playback.session_mut().state.tracks = vec![make_sub(2, "Embedded"), make_sub(4, "Sidecar")];
+    app.finish_media_open();
+    let rev2_initial = app.subtitle_track_revision(2);
+    let rev4_initial = app.subtitle_track_revision(4);
+    assert_eq!(app.plugins().subtitle_track_revision(2), Some(rev2_initial));
+    assert_eq!(app.plugins().subtitle_track_revision(4), Some(rev4_initial));
+
+    // Removing external subtitle track 4 via `TracksChanged` must evict track 4 from
+    // `PluginController::subtitle_track_revisions` instead of leaving a stale entry.
+    app.playback.session_mut().state.tracks = vec![make_sub(2, "Embedded")];
+    let _ = app.process_session_updates(vec![SessionEvent::TracksChanged], false, now);
+    let rev2_bumped = app.subtitle_track_revision(2);
+    assert!(rev2_bumped > rev2_initial);
+    assert_eq!(app.plugins().subtitle_track_revision(2), Some(rev2_bumped));
+    assert_eq!(
+        app.plugins().subtitle_track_revision(4),
+        None,
+        "removed subtitle track ID must be cleared from PluginController"
+    );
+
+    // `PluginSideEffect::PlaybackStopped` must clear ALL remaining subtitle track revisions
+    // in `PluginController` even when `advance_media` did not clear them separately.
+    let _ = app.playback.session_mut().stop();
+    app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
+    assert_eq!(
+        app.plugins().subtitle_track_revision(2),
+        None,
+        "PlaybackStopped must clear all subtitle track revisions in PluginController"
+    );
+
+    app.shutdown_plugins();
+}
+
+#[test]
+fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
+    let dir = TempAppDir::new("wave3-wb-bar-drag-cancel");
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _, _, _) = build_test_app_model(&dir, trace);
+    let now = Instant::now();
+
+    let zip = make_workbench_zip(
+        "vendor.bar-cancel",
+        "Bar Cancel",
+        "frameless",
+        [360, 220],
+        false,
+        None,
+    );
+    let pkg = dir.join("vendor.bar-cancel.irisplugin");
+    std::fs::write(&pkg, zip).unwrap();
+    let _ = app.review_plugin_package(pkg);
+    wait_until_app("bar-cancel review ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().review_summary().is_some()
+    });
+    let _ = app.approve_host_consent();
+    wait_until_app("bar-cancel ready", || {
+        let _ = app.poll_plugins(Instant::now());
+        app.plugins().is_ready("vendor.bar-cancel")
+    });
+
+    let prompt = match app
+        .select_custom_workbench("vendor.bar-cancel", Some((1280, 720)), None)
+        .expect("enter requires consent")
+    {
+        WorkbenchEnterOutcome::ConsentRequired(p) => *p,
+        other => panic!("expected consent prompt, got {other:?}"),
+    };
+    let entered = app
+        .select_custom_workbench("vendor.bar-cancel", Some((1280, 720)), Some(&prompt))
+        .expect("enter workbench");
+    assert!(matches!(entered, WorkbenchEnterOutcome::Entered { .. }));
+
+    let media_gen = app.plugins().generation().media;
+    {
+        let wb = app.active_custom_workbench_mut().expect("active workbench");
+        assert!(wb.bar_drag.press("seek-bar", 0.4, 120.0, true, media_gen));
+        assert!(wb.has_active_drag());
+    }
+
+    // `PlaybackStopped` cancels `bar_drag` automatically inside `iris-app`.
+    app.apply_plugin_media_side_effect(&PluginSideEffect::PlaybackStopped, now);
+    assert!(
+        !app.active_custom_workbench()
+            .expect("workbench remains open")
+            .has_active_drag(),
+        "PlaybackStopped must cancel active bar_drag"
+    );
+
+    // `finish_media_open` also cancels `bar_drag` automatically.
+    {
+        let wb = app.active_custom_workbench_mut().expect("active workbench");
+        assert!(wb.bar_drag.press("seek-bar", 0.6, 120.0, true, media_gen));
+        assert!(wb.bar_drag.is_dragging());
+    }
+    app.finish_media_open();
+    assert!(
+        !app.active_custom_workbench()
+            .expect("workbench remains open")
+            .bar_drag
+            .is_dragging(),
+        "finish_media_open must cancel active bar_drag"
+    );
 
     app.shutdown_plugins();
 }

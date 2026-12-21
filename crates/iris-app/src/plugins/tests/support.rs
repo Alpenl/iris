@@ -578,7 +578,6 @@ pub(super) fn build_routed_wat(rules: &[(&[u8; 8], &str)], fallback_json: &str) 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn package_zip(
     id: &str,
     perms: &[Capability],
@@ -590,7 +589,6 @@ pub(super) fn package_zip(
     package_zip_with_sources(id, perms, commands, url_patterns, &[], theme, wat_src)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn package_zip_with_sources(
     id: &str,
     perms: &[Capability],

@@ -19,7 +19,10 @@ use iris_api::{
 };
 use iris_core::media_uri::MediaUri;
 
-use super::{ActiveSource, PluginContext, PluginSideEffect, SOURCE_TIMEOUT};
+use super::{
+    ActiveSource, PluginContext, PluginSideEffect, ResolveEntryParams, SOURCE_TIMEOUT,
+    SourceBrowseParams,
+};
 use support::{AppRig, LoopbackMediaServer, RecordedOp, build_routed_wat, package_zip, wait_until};
 
 #[test]
@@ -540,11 +543,13 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
     // Browse source (`request_id = Id(1)`).
     let (started, browse_out) = rig.ctrl.browse_source(
         &mut rig.active_source,
-        "demo.nas",
-        "nas",
-        None,
-        None,
-        None,
+        SourceBrowseParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
         Instant::now(),
     );
     assert!(started && browse_out.domain.catalog_changed);
@@ -589,11 +594,13 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.nas",
-        "nas",
-        "ep1",
-        Some("Fallback Ep1".into()),
-        Some("1080p".into()),
+        ResolveEntryParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            entry_id: "ep1",
+            title: Some("Fallback Ep1".into()),
+            variant: Some("1080p".into()),
+        },
         Instant::now(),
     );
     let mut saw_fail_effect = false;
@@ -618,11 +625,13 @@ fn stream_admission_rolls_back_on_open_failure_and_commits_playlist_on_success()
             active_source: &mut rig.active_source,
             ownership: None,
         },
-        "demo.nas",
-        "nas",
-        "ep1",
-        Some("Fallback Ep1".into()),
-        Some("1080p".into()),
+        ResolveEntryParams {
+            plugin_id: "demo.nas",
+            source_id: "nas",
+            entry_id: "ep1",
+            title: Some("Fallback Ep1".into()),
+            variant: Some("1080p".into()),
+        },
         Instant::now(),
     );
     let mut saw_ok_effect = false;

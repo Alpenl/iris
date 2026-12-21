@@ -185,7 +185,7 @@ pub enum PluginSideEffect {
 pub(crate) enum PluginPlaybackMutation {
     Resumed,
     Paused { superseded_unpause: bool },
-    Toggled { was_paused_or_ended: bool },
+    Toggled { was_paused: bool, was_ended: bool },
     Stopped,
 }
 

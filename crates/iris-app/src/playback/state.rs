@@ -138,6 +138,106 @@ pub fn compute_now_playing<S: SessionPort>(
     }
 }
 
+/// Explicit state machine governing cross-window exclusive playback claims and
+/// asynchronous mpv `SetPaused` acknowledgement fencing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackClaimState {
+    /// No pending explicit unpause or sibling yield suppression.
+    #[default]
+    Active,
+    /// An explicit unpause was sent while `paused || ended || awaiting_pause_ack`
+    /// remained true asynchronously, so a sibling yield before mpv's `Paused(false)`
+    /// ack must still send `SetPaused(true)`.
+    UnpausePending,
+    /// Timed playback or an in-flight timed media load was yielded to a sibling
+    /// window (or an in-flight unpause was superseded by an explicit pause).
+    Yielded {
+        /// Load generation of an in-flight timed prepare/open that must stay paused
+        /// once opened/loaded.
+        load_generation: Option<u64>,
+        /// `true` while a `SetPaused(true)` command is awaiting mpv's
+        /// `SessionEvent::Paused(true)` ack (suppresses stale `Paused(false)` /
+        /// `Loaded` bounce-backs).
+        awaiting_pause_ack: bool,
+    },
+}
+
+/// Tracks user scrub-seek and forward frame-step interactions that must suppress
+/// automatic EOF advance and folder-skip jumps until playback cleanly resumes or
+/// absorbs the resulting EOF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EofAdvanceGuard {
+    /// Armed by timeline scrub/click (`seek_percent`) until playback settles before EOF
+    /// or absorbs a single resulting `Ended(true)` without triggering auto-advance.
+    scrub_seek_pending: bool,
+    /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
+    frame_step_pending: bool,
+}
+
+impl EofAdvanceGuard {
+    pub(super) fn reset(&mut self) {
+        self.scrub_seek_pending = false;
+        self.frame_step_pending = false;
+    }
+
+    pub(super) fn arm_scrub_seek(&mut self) {
+        self.scrub_seek_pending = true;
+    }
+
+    pub(super) fn arm_frame_step(&mut self) {
+        self.frame_step_pending = true;
+    }
+
+    pub(super) const fn is_active(&self) -> bool {
+        self.scrub_seek_pending || self.frame_step_pending
+    }
+
+    pub(super) fn on_unpaused(&mut self) {
+        self.frame_step_pending = false;
+    }
+
+    pub(super) fn on_playback_progress(
+        &mut self,
+        scrub_seeking: bool,
+        paused: bool,
+        ended: bool,
+        saw_ended_now: bool,
+        duration: f64,
+        saw_position: Option<f64>,
+    ) {
+        if !scrub_seeking
+            && !paused
+            && !ended
+            && !saw_ended_now
+            && duration.is_finite()
+            && duration > 0.0
+            && saw_position.is_some_and(|p| p < (duration - 0.5).max(duration * 0.9))
+        {
+            self.scrub_seek_pending = false;
+        }
+    }
+
+    pub(super) const fn suppresses_eof_auto_advance(
+        &self,
+        scrub_seeking: bool,
+        was_paused: bool,
+        paused: bool,
+        seeked: bool,
+    ) -> bool {
+        scrub_seeking
+            || self.scrub_seek_pending
+            || self.frame_step_pending
+            || (was_paused && (paused || seeked))
+    }
+
+    pub(super) fn on_eof_absorbed(&mut self, scrub_seeking: bool) {
+        if !scrub_seeking {
+            self.scrub_seek_pending = false;
+        }
+        self.frame_step_pending = false;
+    }
+}
+
 /// Single authoritative owner of playback session state, `load_generation` fencing,
 /// deferred external subtitles, stats and audio-device caches, track/volume OSD
 /// announcement flags, and Now Playing throttle state.
@@ -163,26 +263,13 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) speed_ramp: Option<SpeedShortcutRamp>,
     pub(super) last_now_playing: Instant,
     pub(super) locale: UiLocale,
-    /// Armed by timeline scrub/click (`seek_percent`) until playback settles before EOF
-    /// or absorbs a single resulting `Ended(true)` without triggering auto-advance.
-    pub(super) scrub_seek_pending: bool,
-    /// Armed by forward `frame_step` so stepping onto the final frame never auto-advances.
-    pub(super) frame_step_pending: bool,
+    pub(super) eof_advance_guard: EofAdvanceGuard,
     pub(super) folder_playback: Option<super::folder_skip::FolderPlayback>,
     pub(super) privacy_mode: bool,
     pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
     pub(super) subtitle_revision_seq: u64,
     pub(super) ownership: SessionOwnership,
-    /// Set when this window yielded timed playback to a sibling (or cancelled an in-flight
-    /// unpause) until mpv acknowledges `SessionEvent::Paused(true)` or this window explicitly
-    /// resumes/starts timed playback. Suppresses stale `Paused(false)` / `Loaded` bounce-backs.
-    pub(super) yielded: bool,
-    /// Load generation of an in-flight timed media prepare/open that was yielded to a sibling
-    /// before playback settled, so completion stays paused without claiming playback.
-    pub(super) yielded_load_generation: Option<u64>,
-    /// Set when an explicit unpause was sent while `state.paused || state.ended || yielded`
-    /// remained true asynchronously, so a sibling yield before mpv's ack still sends `SetPaused(true)`.
-    pub(super) unpause_pending: bool,
+    pub(super) playback_claim: PlaybackClaimState,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -239,16 +326,13 @@ impl<S> PlaybackOrchestrator<S> {
             speed_ramp: None,
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             locale: UiLocale::default(),
-            scrub_seek_pending: false,
-            frame_step_pending: false,
+            eof_advance_guard: EofAdvanceGuard::default(),
             folder_playback: None,
             privacy_mode: false,
             subtitle_track_revisions: BTreeMap::new(),
             subtitle_revision_seq: 1,
             ownership: SessionOwnership::new(),
-            yielded: false,
-            yielded_load_generation: None,
-            unpause_pending: false,
+            playback_claim: PlaybackClaimState::Active,
         }
     }
 
@@ -370,18 +454,77 @@ impl<S> PlaybackOrchestrator<S> {
         self.cached_stats.as_ref()
     }
 
+    pub const fn playback_claim_state(&self) -> PlaybackClaimState {
+        self.playback_claim
+    }
+
     pub(crate) fn clear_playback_claim(&mut self) {
-        self.yielded = false;
-        self.yielded_load_generation = None;
-        self.unpause_pending = false;
+        self.playback_claim = PlaybackClaimState::Active;
+    }
+
+    pub(super) fn clear_yielded_load_generation(&mut self) {
+        if let PlaybackClaimState::Yielded {
+            load_generation: Some(_),
+            awaiting_pause_ack,
+        } = self.playback_claim
+        {
+            self.playback_claim = if awaiting_pause_ack {
+                PlaybackClaimState::Yielded {
+                    load_generation: None,
+                    awaiting_pause_ack: true,
+                }
+            } else {
+                PlaybackClaimState::Active
+            };
+        }
+    }
+
+    pub(super) const fn yielded_load_generation(&self) -> Option<u64> {
+        match self.playback_claim {
+            PlaybackClaimState::Yielded {
+                load_generation, ..
+            } => load_generation,
+            PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => None,
+        }
+    }
+
+    pub(super) const fn is_awaiting_pause_ack(&self) -> bool {
+        matches!(
+            self.playback_claim,
+            PlaybackClaimState::Yielded {
+                awaiting_pause_ack: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn is_unpause_pending(&self) -> bool {
+        matches!(self.playback_claim, PlaybackClaimState::UnpausePending)
     }
 
     pub(super) const fn is_yielded(&self) -> bool {
-        self.yielded
-            || match self.yielded_load_generation {
-                Some(generation) => generation == self.load_generation,
-                None => false,
+        match self.playback_claim {
+            PlaybackClaimState::Yielded {
+                load_generation,
+                awaiting_pause_ack,
+            } => {
+                awaiting_pause_ack
+                    || matches!(load_generation, Some(generation) if generation == self.load_generation)
             }
+            PlaybackClaimState::Active | PlaybackClaimState::UnpausePending => false,
+        }
+    }
+
+    /// Canonical effective pause predicate combining observed `(paused, ended)`
+    /// with in-flight [`PlaybackClaimState`].
+    pub(super) const fn is_effectively_paused(&self, paused: bool, ended: bool) -> bool {
+        match self.playback_claim {
+            PlaybackClaimState::Active => paused || ended,
+            PlaybackClaimState::UnpausePending => ended,
+            PlaybackClaimState::Yielded {
+                awaiting_pause_ack, ..
+            } => paused || ended || awaiting_pause_ack,
+        }
     }
 }
 
@@ -407,17 +550,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     /// Bumps `content_revision` for every subtitle track currently present in the session
-    /// (called on media open and subtitle track updates) and returns `(track_id, revision)` pairs.
+    /// (called on media open and subtitle track updates), pruning removed track IDs, and
+    /// returns `(track_id, revision)` pairs.
     pub fn bump_all_subtitle_track_revisions(&mut self, clear_prior: bool) -> Vec<(i64, u64)> {
-        if clear_prior {
-            self.subtitle_track_revisions.clear();
-        }
         let ids: Vec<i64> = self
             .session
             .tracks_of(TrackKind::Sub)
             .into_iter()
             .map(|tr| tr.id)
             .collect();
+        if clear_prior {
+            self.subtitle_track_revisions.clear();
+        } else {
+            self.subtitle_track_revisions
+                .retain(|id, _| ids.contains(id));
+        }
         let mut updated = Vec::with_capacity(ids.len());
         for id in ids {
             let rev = self.bump_subtitle_track_revision(id);
@@ -463,6 +610,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         !st.paused && !st.ended
     }
 
+    /// Canonical effective pause state for the live session snapshot.
+    pub(super) fn session_effectively_paused(&self) -> bool {
+        let st = self.session.state();
+        self.is_effectively_paused(st.paused, st.ended)
+    }
+
     /// Returns `true` when this window currently holds a non-yielded active, opening-unpaused,
     /// or unpausing timed playback claim (guards deferred cross-window claim tasks against races).
     pub fn holds_active_playback_claim(&self) -> bool {
@@ -470,7 +623,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             return false;
         }
         let st = self.session.state();
-        (!st.paused && !st.ended) || self.unpause_pending
+        (!st.paused && !st.ended) || self.is_unpause_pending()
     }
 
     /// Concise media badge string (`LIVE · 1920×1080 · 硬解 videotoolbox`, colour profile, or `音频`).

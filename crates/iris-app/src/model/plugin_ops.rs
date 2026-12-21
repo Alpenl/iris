@@ -79,9 +79,10 @@ impl<S: SessionPort> AppModel<S> {
                 out.claimed_playback = false;
             }
             Some(PluginPlaybackMutation::Toggled {
-                was_paused_or_ended,
+                was_paused,
+                was_ended,
             }) => {
-                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused_or_ended);
+                out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused, was_ended);
             }
             Some(PluginPlaybackMutation::Stopped) => {
                 self.playback.clear_playback_claim();
@@ -113,6 +114,12 @@ impl<S: SessionPort> AppModel<S> {
             || out.domain.uninstalled_changed
         {
             let _ = self.reconcile_custom_workbench();
+        }
+        if ((out.domain.modal_changed && self.plugins.active_modal().is_some())
+            || (out.domain.consent_changed && self.plugins.has_host_consent()))
+            && let Some(wb) = self.custom_workbench.as_mut()
+        {
+            wb.cancel_interactions(DialCancelReason::ModalOpened);
         }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();
@@ -380,11 +387,11 @@ impl<S: SessionPort> AppModel<S> {
             PluginSideEffect::PlaybackStopped => {
                 self.queue_stop_after_current = false;
                 self.playback.on_media_stopped();
-                self.sync_subtitle_track_revisions_to_plugins();
+                self.plugins
+                    .replace_subtitle_track_revisions(std::iter::empty());
                 self.rebuild_directory_rows();
                 if let Some(wb) = self.custom_workbench.as_mut() {
-                    wb.dial.cancel(DialCancelReason::MediaChanged);
-                    wb.button.cancel();
+                    wb.cancel_interactions(DialCancelReason::MediaChanged);
                 }
                 self.catalog_visits.cancel_in_flight_play();
                 (None, None)
@@ -393,7 +400,6 @@ impl<S: SessionPort> AppModel<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_plugin_entry(
         &mut self,
         plugin_id: &str,
@@ -404,7 +410,17 @@ impl<S: SessionPort> AppModel<S> {
         now: Instant,
     ) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| {
-            ctrl.resolve_entry(ctx, plugin_id, source_id, entry_id, title, variant, now)
+            ctrl.resolve_entry(
+                ctx,
+                crate::plugins::ResolveEntryParams {
+                    plugin_id,
+                    source_id,
+                    entry_id,
+                    title,
+                    variant,
+                },
+                now,
+            )
         })
     }
 
@@ -465,7 +481,6 @@ impl<S: SessionPort> AppModel<S> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn invoke_plugin_source_entry_action(
         &mut self,
         plugin_id: &str,
@@ -477,7 +492,15 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PluginBatchOutcome {
         self.run_plugin_outcome(|ctrl, ctx| {
             ctrl.invoke_source_entry_action(
-                ctx, plugin_id, source_id, folder_id, entry_id, action_id, now,
+                ctx,
+                crate::plugins::SourceEntryActionParams {
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                    entry_id,
+                    action_id,
+                },
+                now,
             )
         })
     }

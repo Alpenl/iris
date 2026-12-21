@@ -445,84 +445,10 @@ impl CatalogController {
                 == Some(&next_source_key.base)
                 && next_source_key.sort.is_some();
             if can_resort_in_place {
-                let is_name_flip = matches!(
-                    (
-                        self.built_source_key.as_ref().and_then(|k| k.sort),
-                        next_source_key.sort,
-                    ),
-                    (Some((SortBy::Name, old_ord)), Some((SortBy::Name, new_ord)))
-                        if old_ord != new_ord
-                );
-                if is_name_flip {
-                    let source = Arc::make_mut(&mut self.sorted_source_items);
-                    let split = source.partition_point(CatalogItem::is_folder);
-                    reverse_name_partition_stable(&mut source[..split], |item| &item.name);
-                    reverse_name_partition_stable(&mut source[split..], |item| &item.name);
-                    self.catalog_shuffle_plan.clear();
-
-                    let next_rows_key = self.current_rows_key(next_source_key.clone());
-                    if self.filter != MediaFilter::FavoritesOnly
-                        && self
-                            .built_rows_key
-                            .as_ref()
-                            .is_some_and(|prev| rows_key_matches_except_sort(prev, &next_rows_key))
-                    {
-                        let row_start =
-                            usize::from(matches!(self.rows.first(), Some(DirRow::Up { .. })));
-                        let row_end = self.rows.len()
-                            - usize::from(matches!(
-                                self.rows.last(),
-                                Some(DirRow::LoadMore { .. })
-                            ));
-                        let item_rows = &mut self.rows[row_start..row_end];
-                        let row_split = item_rows
-                            .partition_point(|r| matches!(r, DirRow::Item(it) if it.is_folder()));
-                        fn row_item_name(row: &DirRow) -> &str {
-                            match row {
-                                DirRow::Item(it) => it.name.as_str(),
-                                _ => "",
-                            }
-                        }
-                        reverse_name_partition_stable(&mut item_rows[..row_split], row_item_name);
-                        let had_media_ties = reverse_name_partition_stable(
-                            &mut item_rows[row_split..],
-                            row_item_name,
-                        );
-
-                        if !self.items_use_source {
-                            let item_split = self.items.partition_point(CatalogItem::is_folder);
-                            reverse_name_partition_stable(&mut self.items[..item_split], |it| {
-                                it.name.as_str()
-                            });
-                            reverse_name_partition_stable(&mut self.items[item_split..], |it| {
-                                it.name.as_str()
-                            });
-                        }
-                        if !had_media_ties {
-                            self.photo_paths.reverse();
-                        } else {
-                            self.photo_paths.clear();
-                            let media_items: &[CatalogItem] = if self.items_use_source {
-                                &self.sorted_source_items[row_split..]
-                            } else {
-                                &self.items[row_split..]
-                            };
-                            for item in media_items {
-                                if item.media_kind() == Some(Kind::Photo)
-                                    && let Some(path) = item.uri.as_local_path()
-                                {
-                                    self.photo_paths.push(path.to_path_buf());
-                                }
-                            }
-                        }
-                        self.uri_slots = OnceLock::new();
-                        self.built_source_base = Some(next_source_key.base.clone());
-                        self.built_source_key = Some(next_source_key);
-                        self.built_rows_key = Some(next_rows_key);
-                        self.sync_current_selection(effective_uri);
-                        return;
-                    }
-                } else if let Some((by, order)) = next_source_key.sort {
+                if self.try_flip_name_sort_in_place(&next_source_key, effective_uri) {
+                    return;
+                }
+                if let Some((by, order)) = next_source_key.sort {
                     sort_catalog_items_with_order(
                         Arc::make_mut(&mut self.sorted_source_items).as_mut_slice(),
                         by,
@@ -531,58 +457,7 @@ impl CatalogController {
                     self.catalog_shuffle_plan.clear();
                 }
             } else {
-                let (mut videos, mut audio, mut photos) = (0, 0, 0);
-                let mut source_items: Vec<CatalogItem> = match &self.active_source {
-                    ActiveSource::Local => {
-                        let mut out = Vec::with_capacity(
-                            self.local_dir.subfolders.len() + self.local_dir.entries.len(),
-                        );
-                        for folder in &self.local_dir.subfolders {
-                            out.push(CatalogItem::from_local_folder(folder));
-                        }
-                        for entry in &self.local_dir.entries {
-                            match entry.kind {
-                                Kind::Video => videos += 1,
-                                Kind::Audio => audio += 1,
-                                Kind::Photo => photos += 1,
-                            }
-                            out.push(CatalogItem::from_local_entry(entry));
-                        }
-                        out
-                    }
-                    ActiveSource::Plugin(view) => plugins
-                        .source_entries(&view.source_id)
-                        .map(|entry| {
-                            let item = catalog_item_from_source_entry(
-                                &view.plugin_id,
-                                &view.source_id,
-                                entry,
-                            );
-                            match item.media_kind() {
-                                Some(Kind::Video) => videos += 1,
-                                Some(Kind::Audio) => audio += 1,
-                                Some(Kind::Photo) => photos += 1,
-                                None => {}
-                            }
-                            item
-                        })
-                        .collect(),
-                };
-                if let Some((by, order)) = next_source_key.sort {
-                    let already_sorted = matches!(
-                        (by, order),
-                        (SortBy::Name, SortOrder::Asc) | (SortBy::DateTaken, _)
-                    ) && is_catalog_name_asc_sorted(&source_items);
-                    if !already_sorted {
-                        sort_catalog_items_with_order(&mut source_items, by, order);
-                    }
-                }
-
-                self.counts.video = videos;
-                self.counts.audio = audio;
-                self.counts.photo = photos;
-                self.sorted_source_items = Arc::new(source_items);
-                self.catalog_shuffle_plan.clear();
+                self.rebuild_sorted_source_items(plugins, next_source_key.sort);
             }
             self.built_source_base = Some(next_source_key.base.clone());
             self.built_source_key = Some(next_source_key.clone());
@@ -595,6 +470,144 @@ impl CatalogController {
             return;
         }
         self.filter_rows_with_key(effective_uri, Some(next_rows_key));
+    }
+
+    /// Fast O(n) in-place reversal when flipping `SortBy::Name` direction on unchanged source items.
+    /// Returns `true` when rows and photo paths were updated in place without full re-filtering.
+    fn try_flip_name_sort_in_place(
+        &mut self,
+        next_source_key: &BuiltSourceKey,
+        effective_uri: Option<&MediaUri>,
+    ) -> bool {
+        let is_name_flip = matches!(
+            (
+                self.built_source_key.as_ref().and_then(|k| k.sort),
+                next_source_key.sort,
+            ),
+            (Some((SortBy::Name, old_ord)), Some((SortBy::Name, new_ord))) if old_ord != new_ord
+        );
+        if !is_name_flip {
+            return false;
+        }
+        let source = Arc::make_mut(&mut self.sorted_source_items);
+        let split = source.partition_point(CatalogItem::is_folder);
+        reverse_name_partition_stable(&mut source[..split], |item| &item.name);
+        reverse_name_partition_stable(&mut source[split..], |item| &item.name);
+        self.catalog_shuffle_plan.clear();
+
+        let next_rows_key = self.current_rows_key(next_source_key.clone());
+        if self.filter == MediaFilter::FavoritesOnly
+            || !self
+                .built_rows_key
+                .as_ref()
+                .is_some_and(|prev| rows_key_matches_except_sort(prev, &next_rows_key))
+        {
+            return false;
+        }
+        let row_start = usize::from(matches!(self.rows.first(), Some(DirRow::Up { .. })));
+        let row_end = self.rows.len()
+            - usize::from(matches!(self.rows.last(), Some(DirRow::LoadMore { .. })));
+        let item_rows = &mut self.rows[row_start..row_end];
+        let row_split =
+            item_rows.partition_point(|r| matches!(r, DirRow::Item(it) if it.is_folder()));
+        fn row_item_name(row: &DirRow) -> &str {
+            match row {
+                DirRow::Item(it) => it.name.as_str(),
+                _ => "",
+            }
+        }
+        reverse_name_partition_stable(&mut item_rows[..row_split], row_item_name);
+        let had_media_ties =
+            reverse_name_partition_stable(&mut item_rows[row_split..], row_item_name);
+
+        if !self.items_use_source {
+            let item_split = self.items.partition_point(CatalogItem::is_folder);
+            reverse_name_partition_stable(&mut self.items[..item_split], |it| it.name.as_str());
+            reverse_name_partition_stable(&mut self.items[item_split..], |it| it.name.as_str());
+        }
+        if !had_media_ties {
+            self.photo_paths.reverse();
+        } else {
+            self.rebuild_photo_paths_from_slice(row_split);
+        }
+        self.uri_slots = OnceLock::new();
+        self.built_source_base = Some(next_source_key.base.clone());
+        self.built_source_key = Some(next_source_key.clone());
+        self.built_rows_key = Some(next_rows_key);
+        self.sync_current_selection(effective_uri);
+        true
+    }
+
+    fn rebuild_photo_paths_from_slice(&mut self, row_split: usize) {
+        self.photo_paths.clear();
+        let media_items: &[CatalogItem] = if self.items_use_source {
+            &self.sorted_source_items[row_split..]
+        } else {
+            &self.items[row_split..]
+        };
+        for item in media_items {
+            if item.media_kind() == Some(Kind::Photo)
+                && let Some(path) = item.uri.as_local_path()
+            {
+                self.photo_paths.push(path.to_path_buf());
+            }
+        }
+    }
+
+    fn rebuild_sorted_source_items(
+        &mut self,
+        plugins: &PluginController,
+        sort: Option<(SortBy, SortOrder)>,
+    ) {
+        let (mut videos, mut audio, mut photos) = (0, 0, 0);
+        let mut source_items: Vec<CatalogItem> = match &self.active_source {
+            ActiveSource::Local => {
+                let mut out = Vec::with_capacity(
+                    self.local_dir.subfolders.len() + self.local_dir.entries.len(),
+                );
+                for folder in &self.local_dir.subfolders {
+                    out.push(CatalogItem::from_local_folder(folder));
+                }
+                for entry in &self.local_dir.entries {
+                    match entry.kind {
+                        Kind::Video => videos += 1,
+                        Kind::Audio => audio += 1,
+                        Kind::Photo => photos += 1,
+                    }
+                    out.push(CatalogItem::from_local_entry(entry));
+                }
+                out
+            }
+            ActiveSource::Plugin(view) => plugins
+                .source_entries(&view.source_id)
+                .map(|entry| {
+                    let item =
+                        catalog_item_from_source_entry(&view.plugin_id, &view.source_id, entry);
+                    match item.media_kind() {
+                        Some(Kind::Video) => videos += 1,
+                        Some(Kind::Audio) => audio += 1,
+                        Some(Kind::Photo) => photos += 1,
+                        None => {}
+                    }
+                    item
+                })
+                .collect(),
+        };
+        if let Some((by, order)) = sort {
+            let already_sorted = matches!(
+                (by, order),
+                (SortBy::Name, SortOrder::Asc) | (SortBy::DateTaken, _)
+            ) && is_catalog_name_asc_sorted(&source_items);
+            if !already_sorted {
+                sort_catalog_items_with_order(&mut source_items, by, order);
+            }
+        }
+
+        self.counts.video = videos;
+        self.counts.audio = audio;
+        self.counts.photo = photos;
+        self.sorted_source_items = Arc::new(source_items);
+        self.catalog_shuffle_plan.clear();
     }
 
     /// Re-filters `rows`, `items`, `playable_count`, and `current_playable_number` using the
@@ -987,7 +1000,6 @@ impl CatalogController {
     /// Commits a completed background folder scan if and only if its `ticket` still matches
     /// the current `dir_generation`, active local folder, and non-pending media state.
     /// Late/stale scans are silently discarded (`false`).
-    #[allow(clippy::too_many_arguments)]
     pub fn finish_local_directory_refresh(
         &mut self,
         ticket: &LocalRefreshTicket,
