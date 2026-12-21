@@ -165,10 +165,11 @@ impl WorkbenchController {
         &mut self,
         source: &WorkspacePreset,
         new_name: &str,
+        locale: iris_core::locale::UiLocale,
     ) -> Result<PresetSaveStep, String> {
         let clean_name = new_name.trim();
         let final_name = if clean_name.is_empty() {
-            format!("{} (Copy)", source.name)
+            format!("{} (Copy)", source.localized_name(locale))
         } else {
             clean_name.to_owned()
         };

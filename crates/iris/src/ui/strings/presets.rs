@@ -9,46 +9,14 @@ use iris_core::settings::{DockStyle, WindowFrame};
 
 use crate::theme::builtin_theme_id;
 
-l10n!(pub(in crate::ui) default_preset_name => ("默认工作区", "Default"););
+l10n!(pub(in crate::ui) default_preset_name => ("默认工作区", "Default Workspace"););
 
 pub(in crate::ui) fn preset_display_name(loc: UiLocale, preset: &WorkspacePreset) -> String {
-    match preset.id.as_str() {
-        "default" => default_preset_name(loc).to_owned(),
-        "cinema" => loc.pick("沉浸观影", "Cinema").to_owned(),
-        "study" => loc.pick("精听学习", "Study").to_owned(),
-        "compact" => loc.pick("小窗置顶", "Compact").to_owned(),
-        _ => preset.name.clone(),
-    }
+    preset.localized_name(loc).to_owned()
 }
 
 pub(in crate::ui) fn preset_display_description(loc: UiLocale, preset: &WorkspacePreset) -> String {
-    match preset.id.as_str() {
-        "default" => loc
-            .pick(
-                "恢复你的个人基线设置与默认工作区布局",
-                "Restore your personal baseline settings and default workspace",
-            )
-            .to_owned(),
-        "cinema" => loc
-            .pick(
-                "OLED 纯黑配色、无边框、悬浮胶囊控制栏、收起侧栏",
-                "Pure black OLED theme, frameless window, floating controls, sidebar hidden",
-            )
-            .to_owned(),
-        "study" => loc
-            .pick(
-                "控制栏逐帧与 A-B 按钮、3 秒精细快退快进、1.15× 字幕缩放、变速音调校正",
-                "Frame-step & A-B dock buttons, 3s seek step, 1.15× subtitle scale, pitch correction",
-            )
-            .to_owned(),
-        "compact" => loc
-            .pick(
-                "640×360 小窗、窗口置顶、无边框与窗口贴合视频",
-                "640×360 compact window, always on top, frameless, fit to video",
-            )
-            .to_owned(),
-        _ => preset.description.clone(),
-    }
+    preset.localized_description(loc).to_owned()
 }
 
 pub(in crate::ui) fn pill_tooltip(loc: UiLocale, active_name: &str, modified: bool) -> String {

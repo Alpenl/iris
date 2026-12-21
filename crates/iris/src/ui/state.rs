@@ -1033,7 +1033,6 @@ impl<K, V> BoundedImageCache<K, V> {
         self.entries.len()
     }
 
-    #[allow(dead_code)] // Part of BoundedImageCache surface for InlineSvgCache migration
     pub(in crate::ui) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1105,7 +1104,6 @@ impl<K: Eq + Hash, V> BoundedImageCache<K, V> {
         Some(value)
     }
 
-    #[allow(dead_code)] // Part of BoundedImageCache surface for InlineSvgCache migration
     pub(in crate::ui) fn remove<Q>(&mut self, key: &Q, bump_rev: bool) -> Option<V>
     where
         K: Borrow<Q>,
@@ -1154,7 +1152,6 @@ impl<K: Eq + Hash + Clone, V> BoundedImageCache<K, V> {
     }
 
     /// Evicts the least-recently-used entry matching `pred`, bumping `images_rev` when `bump_rev` holds.
-    #[allow(dead_code)]
     pub(in crate::ui) fn evict_oldest_matching(
         &mut self,
         mut pred: impl FnMut(&K, &V) -> bool,

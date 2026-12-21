@@ -2,22 +2,20 @@
 //!
 //! Replaces `gpui::img(Arc<Image>)` (which leaks decoded SVGs permanently in GPUI's
 //! `App::loading_assets` map and rasterizes unclamped intrinsic SVG sizes) with a
-//! bounded `Arc<RenderImage>` cache. The owning window retires its textures after
-//! painting a replacement frame, using the same rules as local previews.
-//!
-//! Integration note for `BoundedImageCache<K>`: `entries` (slot storage + LRU `last_used`),
-//! `clock: Cell<u64>`, and `image_revision: u64` are kept isolated behind `InlineSvgCache`'s
-//! methods (`lookup`, `finish_raster`, `evict_owner`, `retain_owners`, `clear_all`, `images`,
-//! `image_revision`) so the internal entry map/LRU clock/revision can be swapped onto
-//! `crate::ui::state::BoundedImageCache<InlineSvgKey>` without changing any caller.
+//! bounded `Arc<RenderImage>` cache backed by [`crate::ui::state::BoundedImageCache`].
+//! The owning window retires its textures after painting a replacement frame, using
+//! the same rules as local previews.
 
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use gpui::{Context, DevicePixels, RenderImage, SvgRenderer, SvgSize};
 
 use super::super::WindowShell;
+use super::super::state::BoundedImageCache;
 
 pub(in crate::ui) const MAX_INLINE_SVG_RASTER_DIM: u32 = 1024;
 const MAX_INLINE_SVG_PER_PLUGIN: usize = 16;
@@ -71,6 +69,62 @@ pub(in crate::ui) struct InlineSvgKey {
     pub(super) height: u32,
 }
 
+/// Borrowable lookup view enabling zero-allocation `HashMap` / `BoundedImageCache` probes
+/// from `(&str, &str, u64, u32, u32)` during GPUI render frames.
+trait InlineSvgKeyLike {
+    fn as_parts(&self) -> (&str, &str, u64, u32, u32);
+}
+
+impl InlineSvgKeyLike for InlineSvgKey {
+    fn as_parts(&self) -> (&str, &str, u64, u32, u32) {
+        (
+            &self.owner,
+            &self.svg,
+            self.svg_hash,
+            self.width,
+            self.height,
+        )
+    }
+}
+
+impl InlineSvgKeyLike for (&str, &str, u64, u32, u32) {
+    fn as_parts(&self) -> (&str, &str, u64, u32, u32) {
+        *self
+    }
+}
+
+impl PartialEq for dyn InlineSvgKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        let (o1, s1, h1, w1, ht1) = self.as_parts();
+        let (o2, s2, h2, w2, ht2) = other.as_parts();
+        h1 == h2 && w1 == w2 && ht1 == ht2 && s1.len() == s2.len() && o1 == o2 && s1 == s2
+    }
+}
+
+impl Eq for dyn InlineSvgKeyLike + '_ {}
+
+impl Hash for dyn InlineSvgKeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (owner, _svg, svg_hash, width, height) = self.as_parts();
+        svg_hash.hash(state);
+        width.hash(state);
+        height.hash(state);
+        owner.hash(state);
+    }
+}
+
+impl Hash for InlineSvgKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn InlineSvgKeyLike).hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn InlineSvgKeyLike + 'a> for InlineSvgKey {
+    fn borrow(&self) -> &(dyn InlineSvgKeyLike + 'a) {
+        self
+    }
+}
+
 pub(super) struct InlineSvgRequest {
     pub(super) owner: String,
     pub(super) svg: String,
@@ -95,50 +149,18 @@ enum InlineSvgEntry {
     Failed,
 }
 
-struct InlineSvgSlot {
-    key: InlineSvgKey,
-    entry: InlineSvgEntry,
-    last_used: Cell<u64>,
-}
-
 /// Bounded, owner-evicted raster cache for inline `Widget::Image { svg }` payloads.
 #[derive(Default)]
 pub(in crate::ui) struct InlineSvgCache {
-    entries: Vec<InlineSvgSlot>,
+    entries: BoundedImageCache<InlineSvgKey, InlineSvgEntry>,
     in_flight: Vec<InlineSvgKey>,
     generations: HashMap<String, u64>,
     global_generation: u64,
     total_bytes: usize,
-    image_revision: u64,
-    clock: Cell<u64>,
     frame_scheduled: Cell<usize>,
 }
 
 impl InlineSvgCache {
-    fn next_tick(&self) -> u64 {
-        let next = self.clock.get().wrapping_add(1);
-        self.clock.set(next);
-        next
-    }
-
-    fn find_entry_index(
-        &self,
-        owner: &str,
-        svg: &str,
-        svg_hash: u64,
-        width: u32,
-        height: u32,
-    ) -> Option<usize> {
-        self.entries.iter().position(|slot| {
-            slot.key.svg_hash == svg_hash
-                && slot.key.width == width
-                && slot.key.height == height
-                && slot.key.svg.len() == svg.len()
-                && slot.key.owner == owner
-                && slot.key.svg == svg
-        })
-    }
-
     fn find_in_flight_index(
         &self,
         owner: &str,
@@ -157,20 +179,18 @@ impl InlineSvgCache {
         })
     }
 
-    fn remove_entry_at(&mut self, index: usize) {
-        let old = self.entries.swap_remove(index);
-        if let InlineSvgEntry::Ready { bytes, .. } = old.entry {
+    fn on_entry_removed(&mut self, old: InlineSvgEntry) {
+        if let InlineSvgEntry::Ready { bytes, .. } = old {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            self.image_revision = self.image_revision.wrapping_add(1);
         }
     }
 
     pub(in crate::ui) fn image_revision(&self) -> u64 {
-        self.image_revision
+        self.entries.image_revision()
     }
 
     pub(in crate::ui) fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
-        self.entries.iter().filter_map(|slot| match &slot.entry {
+        self.entries.values().filter_map(|entry| match entry {
             InlineSvgEntry::Ready { image, .. } => Some(image),
             InlineSvgEntry::Failed => None,
         })
@@ -207,10 +227,9 @@ impl InlineSvgCache {
             return None;
         }
         let svg_hash = hash_svg_bytes(svg);
-        if let Some(idx) = self.find_entry_index(owner, svg, svg_hash, width, height) {
-            let slot = &self.entries[idx];
-            slot.last_used.set(self.next_tick());
-            return Some(match &slot.entry {
+        let probe: &dyn InlineSvgKeyLike = &(owner, svg, svg_hash, width, height);
+        if let Some(entry) = self.entries.touch(probe) {
+            return Some(match entry {
                 InlineSvgEntry::Ready { image, .. } => InlineSvgLookup::Ready(image.clone()),
                 InlineSvgEntry::Failed => InlineSvgLookup::Failed,
             });
@@ -232,9 +251,8 @@ impl InlineSvgCache {
         height: u32,
     ) -> Option<(InlineSvgKey, (u64, u64))> {
         let svg_hash = hash_svg_bytes(svg);
-        if self
-            .find_entry_index(owner, svg, svg_hash, width, height)
-            .is_some()
+        let probe: &dyn InlineSvgKeyLike = &(owner, svg, svg_hash, width, height);
+        if self.entries.contains_key(probe)
             || self
                 .find_in_flight_index(owner, svg, svg_hash, width, height)
                 .is_some()
@@ -281,45 +299,31 @@ impl InlineSvgCache {
         }
         let entry = match decoded {
             Some((image, bytes)) => {
-                self.image_revision = self.image_revision.wrapping_add(1);
                 self.total_bytes = self.total_bytes.saturating_add(bytes);
                 InlineSvgEntry::Ready { image, bytes }
             }
             None => InlineSvgEntry::Failed,
         };
         let owner = key.owner.clone();
-        let tick = self.next_tick();
-        self.entries.push(InlineSvgSlot {
-            key,
-            entry,
-            last_used: Cell::new(tick),
-        });
-        while self.entries.iter().filter(|s| s.key.owner == owner).count()
-            > MAX_INLINE_SVG_PER_PLUGIN
-        {
-            let Some((idx, _)) = self
+        if let Some(prev) = self.entries.insert_bounded(key, entry, 0) {
+            self.on_entry_removed(prev);
+        }
+        while self.entries.keys().filter(|k| k.owner == owner).count() > MAX_INLINE_SVG_PER_PLUGIN {
+            let Some((_, old)) = self
                 .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.key.owner == owner)
-                .min_by_key(|(_, s)| s.last_used.get())
+                .evict_oldest_matching(|k, _| k.owner == owner, true)
             else {
                 break;
             };
-            self.remove_entry_at(idx);
+            self.on_entry_removed(old);
         }
         while self.entries.len() > MAX_INLINE_SVG_GLOBAL
             || (self.total_bytes > MAX_INLINE_SVG_TOTAL_BYTES && self.entries.len() > 1)
         {
-            let Some((idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used.get())
-            else {
+            let Some((_, old)) = self.entries.evict_oldest_matching(|_, _| true, true) else {
                 break;
             };
-            self.remove_entry_at(idx);
+            self.on_entry_removed(old);
         }
         true
     }
@@ -338,21 +342,24 @@ impl InlineSvgCache {
         }
         self.generations.insert(owner.to_owned(), next_gen);
         self.in_flight.retain(|k| k.owner != owner);
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].key.owner == owner {
-                self.remove_entry_at(i);
-            } else {
-                i += 1;
+        let keys: Vec<InlineSvgKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.owner == owner)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(old) = self.entries.remove(&key, true) {
+                self.on_entry_removed(old);
             }
         }
     }
 
     pub(in crate::ui) fn retain_owners<F: FnMut(&str) -> bool>(&mut self, mut keep: F) {
         let mut stale_owners: Vec<String> = Vec::new();
-        for slot in &self.entries {
-            if !keep(&slot.key.owner) && !stale_owners.contains(&slot.key.owner) {
-                stale_owners.push(slot.key.owner.clone());
+        for key in self.entries.keys() {
+            if !keep(&key.owner) && !stale_owners.contains(&key.owner) {
+                stale_owners.push(key.owner.clone());
             }
         }
         for key in &self.in_flight {
@@ -371,7 +378,6 @@ impl InlineSvgCache {
         self.in_flight.clear();
         self.total_bytes = 0;
         self.entries.clear();
-        self.image_revision = self.image_revision.wrapping_add(1);
     }
 }
 
@@ -601,7 +607,7 @@ mod tests {
         cache.retain_owners(|owner| owner == "g.0");
         let retained_drop = retire(&cache);
         assert!(!retained_drop.is_empty());
-        assert!(cache.entries.iter().all(|s| s.key.owner == "g.0"));
+        assert!(cache.entries.keys().all(|k| k.owner == "g.0"));
     }
 
     #[test]

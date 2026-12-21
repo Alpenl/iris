@@ -647,11 +647,10 @@ impl WindowShell {
             self.cancel_host_consent(window, cx);
             return;
         }
-        if self.workbench_ui.bar_drag.is_some()
-            || self
-                .app
-                .active_custom_workbench()
-                .is_some_and(|wb| wb.dial.is_dragging())
+        if self
+            .app
+            .active_custom_workbench()
+            .is_some_and(|wb| wb.has_active_drag())
         {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
             return;

@@ -1071,7 +1071,13 @@ impl<S: SessionPort> AppModel<S> {
                 let step = self
                     .workbench
                     .apply_resolved_startup_preset(&preset, initial_layout);
-                let sw = self.finish_preset_switch_step(&wanted, preset.name, step, false, now);
+                let sw = self.finish_preset_switch_step(
+                    &wanted,
+                    preset.localized_name(self.active_locale).to_owned(),
+                    step,
+                    false,
+                    now,
+                );
                 plugin_outcome.merge(sw.plugin_outcome);
                 outcome.workbench.merge(sw.workbench);
             } else if !self.workbench.is_presets_write_blocked() {

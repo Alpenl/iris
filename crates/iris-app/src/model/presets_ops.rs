@@ -134,7 +134,10 @@ impl<S> AppModel<S> {
         if is_plugin_preset_id(id) {
             self.plugins.find_plugin_preset_name(id)
         } else {
-            self.workbench.presets().get(id).map(|p| p.name.clone())
+            self.workbench
+                .presets()
+                .get(id)
+                .map(|p| p.localized_name(self.active_locale).to_owned())
         }
     }
 
@@ -352,7 +355,7 @@ impl<S: SessionPort> AppModel<S> {
                     .pick("默认工作区", "Default Workspace")
                     .to_owned()
             },
-            |p| p.name.clone(),
+            |p| p.localized_name(self.active_locale).to_owned(),
         );
         let current_layout = self.capture_current_layout_snap(window_size);
         let step = self
@@ -507,9 +510,9 @@ impl<S: SessionPort> AppModel<S> {
         let source = self
             .find_preset(source_id)
             .ok_or_else(|| format!("preset `{source_id}` not found"))?;
-        let saved = self
-            .workbench
-            .duplicate_preset_as_custom(&source, new_name)?;
+        let saved =
+            self.workbench
+                .duplicate_preset_as_custom(&source, new_name, self.active_locale)?;
         let switched = self
             .switch_preset(&saved.saved_id, window_size, now)
             .ok_or_else(|| "duplicated preset could not be activated".to_owned())?;
@@ -644,7 +647,7 @@ impl<S: SessionPort> AppModel<S> {
                 let active_id = self.workbench.settings.active_preset.clone();
                 let active_name = self
                     .find_preset(&active_id)
-                    .map(|p| p.name)
+                    .map(|p| p.localized_name(self.active_locale).to_owned())
                     .unwrap_or_else(|| active_id.clone());
                 return Some(PresetSwitchOutcome {
                     active_preset_id: active_id,
@@ -674,7 +677,7 @@ impl<S: SessionPort> AppModel<S> {
                         .apply_resolved_startup_preset(&preset, initial_layout);
                     return Some(self.finish_preset_switch_step(
                         &wanted,
-                        preset.name,
+                        preset.localized_name(self.active_locale).to_owned(),
                         step,
                         false,
                         now,

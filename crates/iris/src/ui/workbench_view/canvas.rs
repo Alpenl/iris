@@ -26,9 +26,9 @@ use super::super::plugin_ui::overlay::{
 };
 use super::super::views::model_listener;
 use super::{
-    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, LinearRangeDragState, WorkbenchRenderCtx,
-    compute_button_meaning, resolve_button_icon_uri, resolve_decor_color, resolve_decor_svg_uri,
-    resolve_localized_text, resolve_view_color,
+    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, WorkbenchRenderCtx, compute_button_meaning,
+    resolve_button_icon_uri, resolve_decor_color, resolve_decor_svg_uri, resolve_localized_text,
+    resolve_view_color,
 };
 use crate::theme::ThemeTokens;
 
@@ -1050,19 +1050,18 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_move.update(cx, |shell, cx| {
                             let matches_this = shell
-                                .workbench_ui
-                                .bar_drag
-                                .as_ref()
-                                .is_some_and(|d| d.target_id == id_cap_move);
+                                .app
+                                .active_custom_workbench()
+                                .is_some_and(|wb| wb.bar_drag.is_dragging_target(&id_cap_move));
                             if !matches_this {
                                 return;
                             }
                             if ev.pressed_button == Some(MouseButton::Left) {
-                                if let Some(drag) = shell.workbench_ui.bar_drag.as_mut() {
-                                    drag.preview_ratio =
-                                        (f64::from(f32::from(ev.position.x - bounds.origin.x))
-                                            / f64::from(bw))
-                                        .clamp(0.0, 1.0);
+                                let ratio = f64::from(f32::from(ev.position.x - bounds.origin.x))
+                                    / f64::from(bw);
+                                if let Some(wb) = shell.app.active_custom_workbench_mut()
+                                    && wb.bar_drag.update_ratio(&id_cap_move, ratio).is_some()
+                                {
                                     shell.notify_ui(cx);
                                 }
                             } else {
@@ -1082,15 +1081,14 @@ fn render_canvas_bar_range_overlay(
                         }
                         let _ = weak_up.update(cx, |shell, cx| {
                             let matches_this = shell
-                                .workbench_ui
-                                .bar_drag
-                                .as_ref()
-                                .is_some_and(|d| d.target_id == id_cap_up);
-                            if matches_this && let Some(drag) = shell.workbench_ui.bar_drag.take() {
+                                .app
+                                .active_custom_workbench()
+                                .is_some_and(|wb| wb.bar_drag.is_dragging_target(&id_cap_up));
+                            if matches_this {
                                 commit_bar_drag_release(
                                     shell,
                                     wb_id,
-                                    drag,
+                                    &id_cap_up,
                                     bounds,
                                     ev.position.x,
                                     cx,
@@ -1116,19 +1114,25 @@ fn render_canvas_bar_range_overlay(
                 if bw <= 0.0 {
                     return;
                 }
-                let st = shell.playback_view().state();
-                if !st.loaded || st.is_live || !st.duration.is_finite() || st.duration <= 0.0 {
+                let (duration, seekable) = {
+                    let st = shell.playback_view().state();
+                    let seekable =
+                        st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+                    (st.duration, seekable)
+                };
+                if !seekable {
                     return;
                 }
                 let ratio = (f64::from(f32::from(ev.position.x - bounds.origin.x)) / f64::from(bw))
                     .clamp(0.0, 1.0);
-                shell.workbench_ui.bar_drag = Some(LinearRangeDragState {
-                    target_id: id_down.clone(),
-                    media_generation: shell.plugins().generation().media,
-                    duration_secs: st.duration,
-                    preview_ratio: ratio,
-                });
-                shell.notify_ui(cx);
+                let media_gen = shell.plugins().generation().media;
+                if let Some(wb) = shell.app.active_custom_workbench_mut()
+                    && wb
+                        .bar_drag
+                        .press(&id_down, ratio, duration, seekable, media_gen)
+                {
+                    shell.notify_ui(cx);
+                }
             }),
         )
         .into_any_element()
@@ -1162,25 +1166,39 @@ pub(super) fn flow_range_size(
 fn commit_bar_drag_release(
     shell: &mut WindowShell,
     wb_id: Id,
-    drag: LinearRangeDragState,
+    target_id: &str,
     bounds: Bounds<Pixels>,
     release_x: Pixels,
     cx: &mut gpui::Context<WindowShell>,
 ) {
-    let st = shell.playback_view().state();
-    if shell.accepts_range_input(wb_id, drag.media_generation, &drag.target_id)
-        && bounds.size.width > px(0.)
-        && st.loaded
-        && !st.is_live
-        && st.duration.is_finite()
-        && st.duration > 0.0
-    {
-        let ratio = f64::from(f32::from(release_x - bounds.origin.x))
-            / f64::from(f32::from(bounds.size.width));
-        let target_secs = (ratio * st.duration).clamp(0.0, st.duration);
-        shell.commit_workbench_seek(target_secs, cx);
-    } else {
-        shell.notify_ui(cx);
+    let (duration, seekable, media_gen) = {
+        let st = shell.playback_view().state();
+        let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+        (st.duration, seekable, shell.plugins().generation().media)
+    };
+    let release_ratio = (bounds.size.width > px(0.)).then(|| {
+        f64::from(f32::from(release_x - bounds.origin.x)) / f64::from(f32::from(bounds.size.width))
+    });
+    let can_accept = release_ratio.is_some()
+        && seekable
+        && shell.accepts_range_input(wb_id, media_gen, target_id);
+    let outcome = {
+        let Some(wb) = shell.app.active_custom_workbench_mut() else {
+            return;
+        };
+        if wb.workbench_instance_id != wb_id {
+            return;
+        }
+        wb.bar_drag
+            .release(media_gen, target_id, release_ratio, can_accept, duration)
+    };
+    match outcome {
+        iris_app::DialReleaseOutcome::SeekAbsolute(target_secs) => {
+            shell.commit_workbench_seek(target_secs, cx);
+        }
+        iris_app::DialReleaseOutcome::Cancelled | iris_app::DialReleaseOutcome::Idle => {
+            shell.notify_ui(cx);
+        }
     }
 }
 

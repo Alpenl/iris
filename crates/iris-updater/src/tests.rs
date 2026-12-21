@@ -1220,7 +1220,14 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     .unwrap();
     std::fs::write(empty.app.join("keep.dll"), "keep").unwrap();
     std::fs::write(empty.staged.payload_path.join("iris.exe"), "new").unwrap();
-    assert!(empty.run("dir_delta", 999_999_999).status.success());
+    let empty_out = empty.run("dir_delta", 999_999_999);
+    assert!(
+        empty_out.status.success(),
+        "empty dir_delta swap failed (code={:?})\nstdout={}\nstderr={}",
+        empty_out.status.code(),
+        String::from_utf8_lossy(&empty_out.stdout),
+        String::from_utf8_lossy(&empty_out.stderr),
+    );
     assert!(empty.app.join("keep.dll").is_file());
 
     // A different list after handoff must abort before any file is swapped.

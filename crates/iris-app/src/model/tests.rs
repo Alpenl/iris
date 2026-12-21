@@ -2382,11 +2382,13 @@ fn preset_fixes_locale_fallback_pending_open_source_and_baseline_theme_spec() {
     let (mut app, _, _, _) = build_test_app_model(&dir, trace);
     let now = Instant::now();
 
-    // 1. Default workspace fallback name respects English locale.
+    // 1. Built-in & default workspace names respect English locale.
     app.set_system_locale_tag(Some("en-US".into()));
-    let _ = app
+    let to_cinema = app
         .switch_preset("cinema", Some((1280., 800.)), now)
         .expect("switch to cinema");
+    assert_eq!(to_cinema.active_preset_name, "Cinema");
+    assert_eq!(app.active_preset_display_name().as_deref(), Some("Cinema"));
     let back_default = app
         .switch_preset("default", Some((1280., 800.)), now)
         .expect("switch back to default");

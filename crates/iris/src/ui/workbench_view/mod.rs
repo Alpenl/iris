@@ -142,16 +142,6 @@ impl SubtitleTransferPromptState {
     }
 }
 
-/// Active linear (`RangeShape::Bar`) pointer drag state mirroring `WorkbenchDialState` invariants:
-/// 0 seeks on press/move, at most 1 `seek_absolute` on verified release, 0 seeks on cancel.
-#[derive(Clone, Debug)]
-pub(super) struct LinearRangeDragState {
-    pub(super) target_id: String,
-    pub(super) media_generation: Id,
-    pub(super) duration_secs: f64,
-    pub(super) preview_ratio: f64,
-}
-
 /// Lightweight window-local UI state supporting custom declarative workbenches without
 /// polluting `iris_app::AppModel` with GPUI handles or per-frame paint caches.
 #[derive(Default)]
@@ -168,7 +158,6 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(super) last_region_sync: Option<(Id, Id, u64, u64)>,
     pub(super) decor_effective_secs: Cell<f64>,
     pub(super) decor_last_instant: Cell<Option<Instant>>,
-    pub(super) bar_drag: Option<LinearRangeDragState>,
     pub(super) last_grid_columns: Cell<Option<usize>>,
 }
 
@@ -207,7 +196,6 @@ impl WorkbenchUiState {
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
         self.last_region_sync = None;
-        self.bar_drag = None;
         self.decor_last_instant.set(None);
         self.last_grid_columns.set(None);
     }
@@ -306,17 +294,8 @@ pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -
 pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (f64, f64) {
     let st = shell.playback_view().state();
     let media_gen = shell.plugins().generation().media;
-    if let Some(bar) = shell
-        .workbench_ui
-        .bar_drag
-        .as_ref()
-        .filter(|b| b.media_generation == media_gen)
-    {
-        let secs = (bar.preview_ratio * bar.duration_secs).clamp(0.0, bar.duration_secs);
-        (secs, bar.preview_ratio.clamp(0.0, 1.0))
-    } else if let Some(wb) = shell.app.active_custom_workbench() {
-        wb.dial
-            .displayed_position(st.time_pos, st.duration, media_gen, now)
+    if let Some(wb) = shell.app.active_custom_workbench() {
+        wb.displayed_position(st.time_pos, st.duration, media_gen, now)
     } else if st.loaded
         && !st.is_live
         && st.duration.is_finite()
@@ -811,11 +790,10 @@ impl WindowShell {
         reason: DialCancelReason,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut changed = self.workbench_ui.bar_drag.take().is_some();
-        if let Some(wb) = self.app.active_custom_workbench_mut() {
-            changed |= wb.dial.cancel(reason);
-            changed |= wb.button.cancel();
-        }
+        let changed = self
+            .app
+            .active_custom_workbench_mut()
+            .is_some_and(|wb| wb.cancel_interactions(reason));
         if changed {
             self.notify_ui(cx);
         }
@@ -861,7 +839,11 @@ impl WindowShell {
         adjustment: iris_app::DialAdjustment,
         cx: &mut Context<Self>,
     ) {
-        if !self.accepts_range_input(wb_id, media, node_id) || self.workbench_ui.bar_drag.is_some()
+        if !self.accepts_range_input(wb_id, media, node_id)
+            || self
+                .app
+                .active_custom_workbench()
+                .is_some_and(|wb| wb.bar_drag.is_dragging())
         {
             return;
         }
