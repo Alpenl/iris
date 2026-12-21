@@ -633,7 +633,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         let store = AnnotationStore::load(dir.path());
-        assert!(store.write_blocked);
+        assert!(store.is_write_blocked());
         assert_eq!(std::fs::read(&target).unwrap(), b"{}");
     }
 
@@ -647,7 +647,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         let store = AnnotationStore::load(dir.path());
-        assert!(store.write_blocked);
+        assert!(store.is_write_blocked());
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
     }
 
