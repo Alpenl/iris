@@ -18,7 +18,16 @@ use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+
+const DIAG_LOG_MAX_H: f32 = 180.;
+const DIAG_LOG_GAP: f32 = 3.;
+const DIAG_TILE_W: f32 = 156.;
+const DIAG_TILE_PAD_Y: f32 = 6.;
+const DIAG_TELEMETRY_PAD_Y: f32 = 5.;
+const DIAG_BAR_H: f32 = 3.;
+const DIAG_GRID_GAP: f32 = 6.;
+const DIAG_LOG_ROW_PAD_Y: f32 = 3.;
 
 #[derive(IntoElement)]
 struct DiagLogScroll {
@@ -41,16 +50,16 @@ impl RenderOnce for DiagLogScroll {
             )))
             .track_scroll(&handle)
             .w_full()
-            .max_h(px(180.))
+            .max_h(px(DIAG_LOG_MAX_H))
             .overflow_y_scroll()
             .on_scroll(move |_, _, cx| {
-                if handle.max_offset().y > px(0.) {
+                if f32::from(handle.max_offset().y) > 0. {
                     cx.stop_propagation();
                 }
             })
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .gap(px(DIAG_LOG_GAP))
             .children(self.rows)
     }
 }
@@ -73,16 +82,16 @@ fn render_quota_tile(
     let ratio = item.ratio();
     let bar_col = if ratio >= 0.85 { t.danger } else { t.accent };
     let usage = item.format_usage();
-    vstack(4.)
-        .w(px(156.))
-        .px(px(8.))
-        .py(px(6.))
+    vstack(SPACE_XS)
+        .w(px(DIAG_TILE_W))
+        .px(px(SPACE_SM))
+        .py(px(DIAG_TILE_PAD_Y))
         .rounded(t.radius_sm)
         .bg(t.panel)
         .border_1()
         .border_color(t.line)
         .child(
-            hbetween(6.)
+            hbetween(DIAG_GRID_GAP)
                 .w_full()
                 .child(
                     ellipsis_text(loc.pick(item.name, item.report_name))
@@ -106,7 +115,7 @@ fn render_quota_tile(
         )
         .child(
             div()
-                .h(px(3.))
+                .h(px(DIAG_BAR_H))
                 .w_full()
                 .rounded(t.radius_sm)
                 .bg(t.line)
@@ -122,10 +131,10 @@ fn render_telemetry_tile(
     t: ThemeTokens,
     mono_font: SharedString,
 ) -> AnyElement {
-    hbetween(6.)
-        .w(px(156.))
-        .px(px(8.))
-        .py(px(5.))
+    hbetween(DIAG_GRID_GAP)
+        .w(px(DIAG_TILE_W))
+        .px(px(SPACE_SM))
+        .py(px(DIAG_TELEMETRY_PAD_Y))
         .rounded(t.radius_sm)
         .bg(t.panel)
         .border_1()
@@ -199,17 +208,17 @@ fn render_lifecycle_telemetry(
         ),
     ];
 
-    vstack(4.)
+    vstack(SPACE_XS)
         .w_full()
         .child(
-            hbetween(6.)
+            hbetween(DIAG_GRID_GAP)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(4.))
+                .gap_y(px(SPACE_XS))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(0.))
+                        .min_w_0()
                         .text_size(t.text_xs)
                         .text_color(t.text_faint)
                         .child(s_ws::diag_lifecycle_heading(loc)),
@@ -226,7 +235,7 @@ fn render_lifecycle_telemetry(
                 .w_full()
                 .flex()
                 .flex_wrap()
-                .gap(px(6.))
+                .gap(px(DIAG_GRID_GAP))
                 .children(tiles.into_iter().map(|(label, value, accent)| {
                     render_telemetry_tile(label, value, accent, t, mono_font.clone())
                 })),
@@ -251,11 +260,11 @@ fn render_log_row(
         ),
         None => format!("#{} [{}]", entry.seq, src_label),
     };
-    hstack(6.)
+    hstack(DIAG_GRID_GAP)
         .w_full()
         .items_start()
-        .px(px(6.))
-        .py(px(3.))
+        .px(px(DIAG_GRID_GAP))
+        .py(px(DIAG_LOG_ROW_PAD_Y))
         .rounded(t.radius_sm)
         .bg(t.panel)
         .child(
@@ -280,7 +289,7 @@ fn render_log_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.))
+                .min_w_0()
                 .font_family(mono_font)
                 .text_size(t.text_xs)
                 .text_color(if entry.level == LogLevel::Error {
@@ -311,14 +320,14 @@ pub(super) fn render_plugin_diagnostics_panel(
         s_ws::diag_instance_badge(loc, &short)
     });
 
-    let header = hbetween(8.)
+    let header = hbetween(SPACE_SM)
         .w_full()
         .flex_wrap()
-        .gap_y(px(6.))
+        .gap_y(px(DIAG_GRID_GAP))
         .child(
-            hstack(6.)
+            hstack(DIAG_GRID_GAP)
                 .flex_1()
-                .min_w(px(0.))
+                .min_w_0()
                 .when_some(inst_short, |d, inst| {
                     d.child(badge_pill(inst, false, t, cx))
                 }),
@@ -369,10 +378,10 @@ pub(super) fn render_plugin_diagnostics_panel(
             err.code.map(|code| error_code_label(loc, code)),
             s_ws::diagnostic_source_label(loc, err.source),
         );
-        vstack(3.)
+        vstack(DIAG_LOG_GAP)
             .w_full()
-            .px(px(8.))
-            .py(px(6.))
+            .px(px(SPACE_SM))
+            .py(px(DIAG_TILE_PAD_Y))
             .rounded(t.radius_sm)
             .bg(t.panel)
             .border_1()
@@ -408,9 +417,9 @@ pub(super) fn render_plugin_diagnostics_panel(
     let log_count = snap.entries.len();
     let dropped_logs = snap.dropped_logs;
 
-    vstack(8.)
+    vstack(SPACE_SM)
         .w_full()
-        .p(px(8.))
+        .p(px(SPACE_SM))
         .rounded(t.radius_sm)
         .bg(t.window_bg)
         .border_1()
@@ -426,7 +435,7 @@ pub(super) fn render_plugin_diagnostics_panel(
         ))
         .when(!quota_tiles.is_empty(), |d| {
             d.child(
-                vstack(4.)
+                vstack(SPACE_XS)
                     .w_full()
                     .child(
                         div()
@@ -439,23 +448,23 @@ pub(super) fn render_plugin_diagnostics_panel(
                             .w_full()
                             .flex()
                             .flex_wrap()
-                            .gap(px(6.))
+                            .gap(px(DIAG_GRID_GAP))
                             .children(quota_tiles),
                     ),
             )
         })
         .child(
-            vstack(4.)
+            vstack(SPACE_XS)
                 .w_full()
                 .child(
-                    hbetween(6.)
+                    hbetween(DIAG_GRID_GAP)
                         .w_full()
                         .flex_wrap()
-                        .gap_y(px(4.))
+                        .gap_y(px(SPACE_XS))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(0.))
+                                .min_w_0()
                                 .text_size(t.text_xs)
                                 .text_color(t.text_faint)
                                 .child(s_ws::diag_recent_logs_heading(
@@ -476,8 +485,8 @@ pub(super) fn render_plugin_diagnostics_panel(
                 .child(if log_rows.is_empty() {
                     div()
                         .w_full()
-                        .px(px(8.))
-                        .py(px(8.))
+                        .px(px(SPACE_SM))
+                        .py(px(SPACE_SM))
                         .rounded(t.radius_sm)
                         .bg(t.panel)
                         .text_size(t.text_xs)

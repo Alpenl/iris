@@ -3,9 +3,10 @@
 
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::{
-    UiLocale, ensure_m3u8_extension, export_queue_to_m3u8_file, load_playlist_from_path,
-    resolve_queue_paths,
+    PlaylistExportOutcome, UiLocale, ensure_m3u8_extension, export_queue_to_m3u8_file,
+    load_playlist_from_path, resolve_queue_paths,
 };
+use iris_core::catalog::QueueItem;
 use iris_core::playlist::{PlaylistError, count_exportable_m3u8, is_playlist_path};
 
 use iris_core::store::QueueStoreError;
@@ -115,6 +116,109 @@ impl WindowShell {
         .detach();
     }
 
+    fn apply_imported_playlist(
+        &mut self,
+        epoch: u64,
+        parsed: Result<(Vec<QueueItem>, usize), PlaylistError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.privacy_epoch() != epoch {
+            return;
+        }
+        let loc = self.ui_locale();
+        let (items, skipped) = match parsed {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.show_error_toast(playlist_error_label(loc, &err), cx);
+                return;
+            }
+        };
+        if items.is_empty() {
+            let msg = if skipped > 0 {
+                match loc {
+                    UiLocale::ZhHans => {
+                        format!("播放列表中无有效媒体（已跳过 {skipped} 项）")
+                    }
+                    UiLocale::En => format!("No valid media in playlist ({skipped} skipped)"),
+                }
+            } else {
+                loc.pick("播放列表为空", "Playlist is empty").to_owned()
+            };
+            self.show_toast(msg, cx);
+            return;
+        }
+        let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        let out = self.app.import_playlist_items(items, skipped, idle);
+        self.broadcast_queue_changed_now(None, cx);
+        if let Some(q) = out.auto_open {
+            self.open_media_uri(&q.uri, Some(q.title), cx);
+        }
+        self.notify_ui(cx);
+        let msg = if out.skipped > 0 {
+            match loc {
+                UiLocale::ZhHans => {
+                    format!("已导入 {} 个项目（跳过 {} 项）", out.added, out.skipped)
+                }
+                UiLocale::En => {
+                    format!("Imported {} item(s) ({} skipped)", out.added, out.skipped)
+                }
+            }
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("已导入 {} 个项目到播放队列", out.added),
+                UiLocale::En => format!("Imported {} item(s) to queue", out.added),
+            }
+        };
+        self.show_queue_update(msg, cx);
+    }
+
+    fn report_exported_playlist(
+        &mut self,
+        result: std::io::Result<PlaylistExportOutcome>,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        let out = match result {
+            Ok(out) => out,
+            Err(err) => {
+                log::warn!("exporting playlist failed: {err}");
+                self.show_error_toast(
+                    loc.pick("导出播放列表失败", "Failed to export playlist"),
+                    cx,
+                );
+                return;
+            }
+        };
+        if out.exported == 0 {
+            self.show_toast(
+                loc.pick(
+                    "当前队列无可导出的本地或直链项目",
+                    "No exportable local or direct URL items in queue",
+                ),
+                cx,
+            );
+            return;
+        }
+        let msg = if out.skipped > 0 {
+            match loc {
+                UiLocale::ZhHans => format!(
+                    "已导出 {} 个项目为 .m3u8（跳过 {} 个插件项）",
+                    out.exported, out.skipped
+                ),
+                UiLocale::En => format!(
+                    "Exported {} item(s) to .m3u8 ({} plugin item(s) skipped)",
+                    out.exported, out.skipped
+                ),
+            }
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("已导出 {} 个项目为 .m3u8", out.exported),
+                UiLocale::En => format!("Exported {} item(s) to .m3u8", out.exported),
+            }
+        };
+        self.show_toast(msg, cx);
+    }
+
     pub(in crate::ui) fn prompt_import_playlist(
         &mut self,
         _window: &mut Window,
@@ -159,64 +263,7 @@ impl WindowShell {
                 .spawn(async move { load_playlist_from_path(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.app.privacy_epoch() != epoch {
-                    return;
-                }
-                let loc = this.ui_locale();
-                match parsed {
-                    Ok((items, skipped)) if items.is_empty() => {
-                        let msg = if skipped > 0 {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!("播放列表中无有效媒体（已跳过 {skipped} 项）")
-                                }
-                                UiLocale::En => {
-                                    format!("No valid media in playlist ({skipped} skipped)")
-                                }
-                            }
-                        } else {
-                            loc.pick("播放列表为空", "Playlist is empty").to_owned()
-                        };
-                        this.show_toast(msg, cx);
-                    }
-                    Ok((items, skipped)) => {
-                        let idle = this.playback_view().current_media_uri().is_none()
-                            && !this.media_load_pending();
-                        let out = this.app.import_playlist_items(items, skipped, idle);
-                        this.broadcast_queue_changed_now(None, cx);
-                        if let Some(q) = out.auto_open {
-                            this.open_media_uri(&q.uri, Some(q.title), cx);
-                        }
-                        this.notify_ui(cx);
-                        let msg = if out.skipped > 0 {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!(
-                                        "已导入 {} 个项目（跳过 {} 项）",
-                                        out.added, out.skipped
-                                    )
-                                }
-                                UiLocale::En => format!(
-                                    "Imported {} item(s) ({} skipped)",
-                                    out.added, out.skipped
-                                ),
-                            }
-                        } else {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!("已导入 {} 个项目到播放队列", out.added)
-                                }
-                                UiLocale::En => {
-                                    format!("Imported {} item(s) to queue", out.added)
-                                }
-                            }
-                        };
-                        this.show_queue_update(msg, cx);
-                    }
-                    Err(err) => {
-                        this.show_error_toast(playlist_error_label(loc, &err), cx);
-                    }
-                }
+                this.apply_imported_playlist(epoch, parsed, cx);
             });
         })
         .detach();
@@ -261,49 +308,7 @@ impl WindowShell {
                 .spawn(async move { export_queue_to_m3u8_file(&items, &dest) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let loc = this.ui_locale();
-                match result {
-                    Ok(out) if out.exported == 0 => {
-                        this.show_toast(
-                            loc.pick(
-                                "当前队列无可导出的本地或直链项目",
-                                "No exportable local or direct URL items in queue",
-                            ),
-                            cx,
-                        );
-                    }
-                    Ok(out) => {
-                        let msg = if out.skipped > 0 {
-                            match loc {
-                                UiLocale::ZhHans => format!(
-                                    "已导出 {} 个项目为 .m3u8（跳过 {} 个插件项）",
-                                    out.exported, out.skipped
-                                ),
-                                UiLocale::En => format!(
-                                    "Exported {} item(s) to .m3u8 ({} plugin item(s) skipped)",
-                                    out.exported, out.skipped
-                                ),
-                            }
-                        } else {
-                            match loc {
-                                UiLocale::ZhHans => {
-                                    format!("已导出 {} 个项目为 .m3u8", out.exported)
-                                }
-                                UiLocale::En => {
-                                    format!("Exported {} item(s) to .m3u8", out.exported)
-                                }
-                            }
-                        };
-                        this.show_toast(msg, cx);
-                    }
-                    Err(err) => {
-                        log::warn!("exporting playlist failed: {err}");
-                        this.show_error_toast(
-                            loc.pick("导出播放列表失败", "Failed to export playlist"),
-                            cx,
-                        );
-                    }
-                }
+                this.report_exported_playlist(result, cx);
             });
         })
         .detach();

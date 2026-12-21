@@ -20,20 +20,27 @@ use super::super::kit::tip;
 use super::super::strings::settings::media as settings_media;
 use super::super::views::model_listener;
 use super::{
-    FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, popover_header,
+    FixedAction, POPOVER_ROW_PAD_X, PopoverAction, PopoverModel, RenderAction, RenderScrollNode,
+    ScrollNode, popover_header,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
+
+const TRACK_ADJ_PAD_Y: f32 = 6.;
+const TRACK_ADJ_GAP: f32 = 6.;
+const SUB_SEC_BTN_H: f32 = 20.;
+const SUB_LIST_MAX_H: f32 = 180.;
+const AUDIO_GROUP_GAP: f32 = 5.;
 
 fn track_adjustment_row(label: &'static str, t: ThemeTokens) -> gpui::Div {
     div()
-        .py(px(6.))
+        .py(px(TRACK_ADJ_PAD_Y))
         .flex_none()
-        .px(px(10.))
+        .px(px(POPOVER_ROW_PAD_X))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(TRACK_ADJ_GAP))
         .border_b_1()
         .border_color(t.line)
         .child(
@@ -192,6 +199,181 @@ pub(super) fn build_audio_model(m: &WindowShell) -> PopoverModel<AudioStatic, Au
     PopoverModel::scroll_only(scroll_nodes)
 }
 
+fn render_sub_track_row(
+    model: &Entity<WindowShell>,
+    item: RenderAction<SubAction>,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let SubAction::Track {
+        id,
+        active,
+        is_secondary,
+    } = item.row
+    else {
+        return None;
+    };
+    let action = item.action;
+    Some(
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .pr(px(TRACK_ADJ_GAP))
+            .gap(px(SPACE_XS))
+            .child(
+                div().flex_1().min_w_0().child(
+                    select_row(
+                        ("sub-track", id as usize),
+                        item.label,
+                        None,
+                        active,
+                        item.kb_focused,
+                        false,
+                        t,
+                        cx,
+                    )
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.execute_popover_action(action.clone(), w, cx);
+                    })),
+                ),
+            )
+            .child(
+                div()
+                    .id(("sub-sec", id as usize))
+                    .flex_none()
+                    .h(px(SUB_SEC_BTN_H))
+                    .px(px(TRACK_ADJ_GAP))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.radius_sm)
+                    .border_1()
+                    .border_color(if is_secondary { t.accent } else { t.line })
+                    .bg(if is_secondary {
+                        t.selected
+                    } else {
+                        t.window_bg
+                    })
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_size(t.text_xs)
+                    .text_color(if is_secondary { t.accent } else { t.text_dim })
+                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                    .tooltip(tip(
+                        if is_secondary {
+                            loc.pick("取消双语副字幕显示", "Hide secondary subtitle track")
+                        } else {
+                            loc.pick(
+                                "设为双语副字幕（顶部同时显示）",
+                                "Show as secondary subtitle (dual subtitles)",
+                            )
+                        },
+                        None,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        let target = if is_secondary { None } else { Some(id) };
+                        let out = this.app.playback_mut().select_secondary_subtitle(target);
+                        this.apply_playback_action(out, cx);
+                        this.notify_ui(cx);
+                    }))
+                    .child(loc.pick("副", "2nd")),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_sub_adjustments(
+    model: &Entity<WindowShell>,
+    delay: f64,
+    sub_pos: i64,
+    sub_scale: f64,
+    loc: UiLocale,
+    t: ThemeTokens,
+    cx: &App,
+) -> [gpui::Div; 3] {
+    [
+        track_adjustment_row(loc.pick("时间偏移", "Delay"), t).child(stepper_for(
+            "sub-delay",
+            format!("{delay:+.1}s"),
+            StepAvailability::between(delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
+            delay.abs() > 0.001,
+            loc,
+            t,
+            cx,
+            model_listener(model, |this, _, _, cx| {
+                let out = this.app.playback_mut().adjust_sub_delay(-0.1);
+                this.apply_playback_action(out, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let out = this.app.playback_mut().adjust_sub_delay(0.1);
+                this.apply_playback_action(out, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let out = this.app.playback_mut().reset_sub_delay();
+                this.apply_playback_action(out, cx);
+                this.notify_ui(cx);
+            }),
+        )),
+        track_adjustment_row(loc.pick("垂直位置", "Position"), t).child(stepper_for(
+            "sub-pos",
+            format!("{sub_pos}%"),
+            StepAvailability::between(sub_pos, MIN_SUB_POS, MAX_SUB_POS),
+            sub_pos != DEFAULT_SUB_POS,
+            loc,
+            t,
+            cx,
+            model_listener(model, |this, _, _, cx| {
+                let (out, wb) = this.app.step_sub_pos(-5);
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let (out, wb) = this.app.step_sub_pos(5);
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let (out, wb) = this.app.reset_sub_pos();
+                this.apply_playback_action(out, cx);
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+        )),
+        track_adjustment_row(loc.pick("字幕缩放", "Scale"), t).child(stepper_for(
+            "sub-scale",
+            format!("{sub_scale:.2}×"),
+            StepAvailability::between(sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
+            (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
+            loc,
+            t,
+            cx,
+            model_listener(model, |this, _, _, cx| {
+                let wb = this.app.step_sub_scale(-0.1);
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let wb = this.app.step_sub_scale(0.1);
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+            model_listener(model, |this, _, _, cx| {
+                let wb = this.app.reset_sub_scale();
+                this.apply_workbench_changes(wb, None, cx);
+                this.notify_ui(cx);
+            }),
+        )),
+    ]
+}
+
 pub(super) fn render_sub_popover(
     model: &Entity<WindowShell>,
     sub_model: PopoverModel<SubStatic, SubAction>,
@@ -243,8 +425,8 @@ pub(super) fn render_sub_popover(
                 div()
                     .w_full()
                     .flex_none()
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(px(POPOVER_ROW_PAD_X))
+                    .py(px(SPACE_SM))
                     .text_size(t.text_sm)
                     .text_color(t.text_faint)
                     .child(loc.pick(
@@ -253,93 +435,7 @@ pub(super) fn render_sub_popover(
                     ))
                     .into_any_element(),
             ),
-            RenderScrollNode::Action(item) => {
-                let SubAction::Track {
-                    id,
-                    active,
-                    is_secondary,
-                } = item.row
-                else {
-                    return None;
-                };
-                let action = item.action;
-                Some(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .pr(px(6.))
-                        .gap(px(4.))
-                        .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                select_row(
-                                    ("sub-track", id as usize),
-                                    item.label,
-                                    None,
-                                    active,
-                                    item.kb_focused,
-                                    false,
-                                    t,
-                                    cx,
-                                )
-                                .on_click(model_listener(
-                                    model,
-                                    move |this, _, w, cx| {
-                                        this.execute_popover_action(action.clone(), w, cx);
-                                    },
-                                )),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .id(("sub-sec", id as usize))
-                                .flex_none()
-                                .h(px(20.))
-                                .px(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(t.radius_sm)
-                                .border_1()
-                                .border_color(if is_secondary { t.accent } else { t.line })
-                                .bg(if is_secondary {
-                                    t.selected
-                                } else {
-                                    t.window_bg
-                                })
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_size(t.text_xs)
-                                .text_color(if is_secondary { t.accent } else { t.text_dim })
-                                .hover(|s| s.bg(t.hover).text_color(t.text))
-                                .tooltip(tip(
-                                    if is_secondary {
-                                        loc.pick(
-                                            "取消双语副字幕显示",
-                                            "Hide secondary subtitle track",
-                                        )
-                                    } else {
-                                        loc.pick(
-                                            "设为双语副字幕（顶部同时显示）",
-                                            "Show as secondary subtitle (dual subtitles)",
-                                        )
-                                    },
-                                    None,
-                                ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(model_listener(model, move |this, _, _, cx| {
-                                    let target = if is_secondary { None } else { Some(id) };
-                                    let out =
-                                        this.app.playback_mut().select_secondary_subtitle(target);
-                                    this.apply_playback_action(out, cx);
-                                    this.notify_ui(cx);
-                                }))
-                                .child(loc.pick("副", "2nd")),
-                        )
-                        .into_any_element(),
-                )
-            }
+            RenderScrollNode::Action(item) => render_sub_track_row(model, item, loc, t, cx),
         })
         .collect();
 
@@ -350,7 +446,7 @@ pub(super) fn render_sub_popover(
                 .id("sub-load-external")
                 .flex_none()
                 .h(t.row_h)
-                .px(px(10.))
+                .px(px(POPOVER_ROW_PAD_X))
                 .flex()
                 .items_center()
                 .border_t_1()
@@ -371,7 +467,7 @@ pub(super) fn render_sub_popover(
     div()
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
         .child(popover_header(
@@ -381,94 +477,16 @@ pub(super) fn render_sub_popover(
             cx,
         ))
         .children(toggle_row)
-        .child(
-            track_adjustment_row(loc.pick("时间偏移", "Delay"), t).child(stepper_for(
-                "sub-delay",
-                format!("{delay:+.1}s"),
-                StepAvailability::between(delay, -MAX_SUB_DELAY, MAX_SUB_DELAY),
-                delay.abs() > 0.001,
-                loc,
-                t,
-                cx,
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().adjust_sub_delay(-0.1);
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().adjust_sub_delay(0.1);
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let out = this.app.playback_mut().reset_sub_delay();
-                    this.apply_playback_action(out, cx);
-                    this.notify_ui(cx);
-                }),
-            )),
-        )
-        .child(
-            track_adjustment_row(loc.pick("垂直位置", "Position"), t).child(stepper_for(
-                "sub-pos",
-                format!("{sub_pos}%"),
-                StepAvailability::between(sub_pos, MIN_SUB_POS, MAX_SUB_POS),
-                sub_pos != DEFAULT_SUB_POS,
-                loc,
-                t,
-                cx,
-                model_listener(model, |this, _, _, cx| {
-                    let (out, wb) = this.app.step_sub_pos(-5);
-                    this.apply_playback_action(out, cx);
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let (out, wb) = this.app.step_sub_pos(5);
-                    this.apply_playback_action(out, cx);
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let (out, wb) = this.app.reset_sub_pos();
-                    this.apply_playback_action(out, cx);
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-            )),
-        )
-        .child(
-            track_adjustment_row(loc.pick("字幕缩放", "Scale"), t).child(stepper_for(
-                "sub-scale",
-                format!("{sub_scale:.2}×"),
-                StepAvailability::between(sub_scale, MIN_SUB_SCALE, MAX_SUB_SCALE),
-                (sub_scale - DEFAULT_SUB_SCALE).abs() > 0.01,
-                loc,
-                t,
-                cx,
-                model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.step_sub_scale(-0.1);
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.step_sub_scale(0.1);
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-                model_listener(model, |this, _, _, cx| {
-                    let wb = this.app.reset_sub_scale();
-                    this.apply_workbench_changes(wb, None, cx);
-                    this.notify_ui(cx);
-                }),
-            )),
-        )
+        .children(render_sub_adjustments(
+            model, delay, sub_pos, sub_scale, loc, t, cx,
+        ))
         .child(
             div()
                 .id("sub-geometry-hint")
                 .w_full()
                 .flex_none()
-                .px(px(10.))
-                .py(px(4.))
+                .px(px(POPOVER_ROW_PAD_X))
+                .py(px(SPACE_XS))
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
                 .child(subtitle_geometry_hint),
@@ -477,15 +495,15 @@ pub(super) fn render_sub_popover(
             div()
                 .id("sub-list")
                 .flex_1()
-                .min_h(px(0.))
-                .max_h(px(180.))
+                .min_h_0()
+                .max_h(px(SUB_LIST_MAX_H))
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .pt(px(4.))
+                .pt(px(SPACE_XS))
                 .flex()
                 .flex_col()
                 .children(scroll_children)
-                .child(div().w_full().h(px(4.)).flex_none()),
+                .child(div().w_full().h(px(SPACE_XS)).flex_none()),
         )
         .children(load_external_row)
 }
@@ -548,8 +566,8 @@ pub(super) fn render_audio_popover(
             RenderScrollNode::Static(AudioStatic::EmptyTracks) => div()
                 .w_full()
                 .flex_none()
-                .px(px(10.))
-                .py(px(8.))
+                .px(px(POPOVER_ROW_PAD_X))
+                .py(px(SPACE_SM))
                 .text_size(t.text_sm)
                 .text_color(t.text_faint)
                 .child(loc.pick("当前媒体没有音轨", "No audio tracks in current media"))
@@ -567,7 +585,7 @@ pub(super) fn render_audio_popover(
                                 active,
                                 t,
                             )
-                            .px(px(6.))
+                            .px(px(TRACK_ADJ_GAP))
                             .text_size(t.text_xs)
                             .on_click(model_listener(
                                 model,
@@ -581,20 +599,20 @@ pub(super) fn render_audio_popover(
                 div()
                     .w_full()
                     .flex_none()
-                    .mt(px(4.))
+                    .mt(px(SPACE_XS))
                     .border_t_1()
                     .border_color(t.line)
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(px(POPOVER_ROW_PAD_X))
+                    .py(px(SPACE_SM))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(SPACE_SM))
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(AUDIO_GROUP_GAP))
                             .child(
                                 div()
                                     .text_size(t.text_xs)
@@ -618,7 +636,7 @@ pub(super) fn render_audio_popover(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(AUDIO_GROUP_GAP))
                             .child(
                                 div()
                                     .text_size(t.text_xs)
@@ -629,7 +647,7 @@ pub(super) fn render_audio_popover(
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.))
+                                    .gap(px(SPACE_XS))
                                     .children(audio_eq_chips),
                             ),
                     )
@@ -641,7 +659,7 @@ pub(super) fn render_audio_popover(
                 .border_t_1()
                 .border_color(t.line)
                 .min_h(t.control_h_sm)
-                .px(px(10.))
+                .px(px(POPOVER_ROW_PAD_X))
                 .flex()
                 .items_center()
                 .text_size(t.text_xs)
@@ -654,7 +672,7 @@ pub(super) fn render_audio_popover(
     div()
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
         .child(popover_header(
@@ -693,13 +711,13 @@ pub(super) fn render_audio_popover(
             div()
                 .id("audio-popover-scroll")
                 .flex_1()
-                .min_h(px(0.))
+                .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&scroll_handle)
-                .pt(px(4.))
+                .pt(px(SPACE_XS))
                 .flex()
                 .flex_col()
                 .children(scroll_children)
-                .child(div().w_full().h(px(4.)).flex_none()),
+                .child(div().w_full().h(px(SPACE_XS)).flex_none()),
         )
 }

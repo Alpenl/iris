@@ -608,13 +608,15 @@ pub(super) fn settings_playback(
         .w_full()
         .child(super::render_sub_view_tabs(
             model,
-            "playback-view",
-            &VIEWS,
-            view,
-            |v| v as usize,
+            super::SubViewTabStrip {
+                id_prefix: "playback-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_playback_view,
+            },
             |v| s_media::playback_view_label(loc, v),
             |_| None,
-            WindowShell::show_playback_view,
             t,
             cx,
         ))

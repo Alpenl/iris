@@ -577,6 +577,226 @@ pub(super) fn render_pinned_banners(
     )
 }
 
+const SC_GAP_ROW: f32 = 10.;
+const SC_GAP_COMPACT: f32 = 6.;
+const SC_PAD_TIGHT: f32 = 2.;
+const SC_LABEL_MIN_W: f32 = 140.;
+const SC_KEY_BTN_MIN_W: f32 = 68.;
+
+struct ShortcutFilterCounts {
+    modified: usize,
+    has_presets: bool,
+    has_plugins: bool,
+}
+
+fn filter_custom_shortcut_rows(
+    rows: Vec<(String, String)>,
+    m: &WindowShell,
+    cur_filter: ShortcutFilter,
+    skip_filter: ShortcutFilter,
+    filter_tokens: &[String],
+    keywords: &str,
+) -> Vec<(String, String)> {
+    if matches!(cur_filter, ShortcutFilter::Category(_)) || cur_filter == skip_filter {
+        return Vec::new();
+    }
+    rows.into_iter()
+        .filter(|(id, title)| {
+            (cur_filter != ShortcutFilter::Modified || m.keymap().is_overridden(id))
+                && matches_shortcut_filter(
+                    filter_tokens,
+                    id,
+                    title,
+                    keywords,
+                    &m.keymap().effective_key(id),
+                )
+        })
+        .collect()
+}
+
+fn render_shortcut_filter_chips(
+    model: &Entity<WindowShell>,
+    all_groups: &[(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)],
+    cur_filter: ShortcutFilter,
+    counts: ShortcutFilterCounts,
+    loc: UiLocale,
+    t: ThemeTokens,
+) -> impl IntoElement {
+    hstack(4.)
+        .w_full()
+        .flex_wrap()
+        .gap_y(px(crate::theme::SPACE_XS))
+        .child(
+            chip_button(
+                "sc-filter-all",
+                s_ws::shortcut_filter_all(loc),
+                cur_filter == ShortcutFilter::All,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.select_shortcut_filter(ShortcutFilter::All, w, cx);
+            })),
+        )
+        .child(
+            chip_button(
+                "sc-filter-modified",
+                s_ws::shortcut_filter_modified(loc, counts.modified),
+                cur_filter == ShortcutFilter::Modified,
+                t,
+            )
+            .on_click(model_listener(model, |this, _, w, cx| {
+                this.select_shortcut_filter(ShortcutFilter::Modified, w, cx);
+            })),
+        )
+        .children(all_groups.iter().enumerate().map(|(ci, (cat, _))| {
+            let cat = *cat;
+            chip_button(
+                ("sc-filter-cat", ci),
+                super::super::strings::actions::action_category_label(loc, cat),
+                cur_filter == ShortcutFilter::Category(cat),
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, w, cx| {
+                this.select_shortcut_filter(ShortcutFilter::Category(cat), w, cx);
+            }))
+        }))
+        .when(counts.has_presets, |d| {
+            d.child(
+                chip_button(
+                    "sc-filter-presets",
+                    p_str::preset_shortcut_filter_chip(loc),
+                    cur_filter == ShortcutFilter::Presets,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.select_shortcut_filter(ShortcutFilter::Presets, w, cx);
+                })),
+            )
+        })
+        .when(counts.has_plugins, |d| {
+            d.child(
+                chip_button(
+                    "sc-filter-plugins",
+                    s_ws::plugin_badge(loc),
+                    cur_filter == ShortcutFilter::Plugins,
+                    t,
+                )
+                .on_click(model_listener(model, |this, _, w, cx| {
+                    this.select_shortcut_filter(ShortcutFilter::Plugins, w, cx);
+                })),
+            )
+        })
+}
+
+fn render_shortcut_filter_bar(
+    model: &Entity<WindowShell>,
+    filter_raw: &str,
+    loc: UiLocale,
+    window: &Window,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    hstack(SC_GAP_COMPACT)
+        .w_full()
+        .child(div().flex_1().min_w_0().child(render_text_field(
+            model,
+            TextFieldSpec {
+                id: "shortcut-filter-input".into(),
+                kind: TextFieldKind::Form {
+                    key: settings_keys::SHORTCUT_FILTER.into(),
+                    seed: None,
+                    secret: false,
+                    on_enter: None,
+                },
+                placeholder: s_ws::shortcut_filter_placeholder(loc, IS_MACOS).into(),
+                height: t.control_h_sm,
+                leading_icon: Some(Icon::Search),
+                borderless: false,
+            },
+            Some(window),
+            cx,
+        )))
+        .when(!filter_raw.is_empty(), |d| {
+            d.child(
+                chip_button("clear-shortcut-filter", s_str::clear_label(loc), false, t).on_click(
+                    model_listener(model, |this, _, _, cx| {
+                        this.set_form_value(settings_keys::SHORTCUT_FILTER, "");
+                        this.notify_ui(cx);
+                    }),
+                ),
+            )
+        })
+}
+
+struct CategoryFilterCtx<'a> {
+    cur_filter: ShortcutFilter,
+    filter_tokens: &'a [String],
+    recording_id: Option<&'a str>,
+    loc: UiLocale,
+}
+
+fn build_category_sections(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    all_groups: &[(keymap::ActionCategory, Vec<&'static keymap::ActionEntry>)],
+    fctx: &CategoryFilterCtx<'_>,
+    t: ThemeTokens,
+    cx: &App,
+) -> Vec<gpui::Div> {
+    all_groups
+        .iter()
+        .filter_map(|(cat, entries)| {
+            if matches!(
+                fctx.cur_filter,
+                ShortcutFilter::Plugins | ShortcutFilter::Presets
+            ) || matches!(fctx.cur_filter, ShortcutFilter::Category(c) if c != *cat)
+            {
+                return None;
+            }
+            let filtered: Vec<_> = entries
+                .iter()
+                .copied()
+                .filter(|entry| {
+                    if fctx.cur_filter == ShortcutFilter::Modified
+                        && !m.keymap().is_overridden(entry.id)
+                    {
+                        return false;
+                    }
+                    let title = super::super::strings::actions::action_title(fctx.loc, entry.id);
+                    let kw = super::super::strings::actions::action_search_keywords(entry.id);
+                    let eff = m.keymap().effective_key(entry.id);
+                    matches_shortcut_filter(fctx.filter_tokens, entry.id, title, kw, &eff)
+                })
+                .collect();
+            if filtered.is_empty() {
+                return None;
+            }
+            Some(
+                rows_section(
+                    super::super::strings::actions::action_category_label(fctx.loc, *cat),
+                    t,
+                )
+                .children(filtered.into_iter().map(|entry| {
+                    render_shortcut_recorder_row(
+                        model,
+                        m,
+                        ShortcutRowSpec {
+                            target_id: entry.id.to_string(),
+                            title: super::super::strings::actions::action_title(fctx.loc, entry.id)
+                                .to_string(),
+                            scope_tag: Some(scope_short_label(entry, fctx.loc)),
+                            context_pred: entry.context.to_string(),
+                            active_recording: fctx.recording_id,
+                        },
+                        t,
+                        cx,
+                    )
+                })),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn settings_shortcuts(
     model: &Entity<WindowShell>,
     window: &Window,
@@ -641,47 +861,22 @@ pub(super) fn settings_shortcuts(
             .filter(|(id, _)| m.keymap().is_overridden(id))
             .count();
 
-    let preset_rows: Vec<(String, String)> = if matches!(
+    let preset_rows = filter_custom_shortcut_rows(
+        all_preset_rows,
+        m,
         cur_filter,
-        ShortcutFilter::Category(_) | ShortcutFilter::Plugins
-    ) {
-        Vec::new()
-    } else {
-        all_preset_rows
-            .into_iter()
-            .filter(|(id, title)| {
-                (cur_filter != ShortcutFilter::Modified || m.keymap().is_overridden(id))
-                    && matches_shortcut_filter(
-                        &filter_tokens,
-                        id,
-                        title,
-                        p_str::PRESET_SHORTCUT_KEYWORDS,
-                        &m.keymap().effective_key(id),
-                    )
-            })
-            .collect()
-    };
-
-    let plugin_rows: Vec<(String, String)> = if matches!(
+        ShortcutFilter::Plugins,
+        &filter_tokens,
+        p_str::PRESET_SHORTCUT_KEYWORDS,
+    );
+    let plugin_rows = filter_custom_shortcut_rows(
+        all_plugin_rows,
+        m,
         cur_filter,
-        ShortcutFilter::Category(_) | ShortcutFilter::Presets
-    ) {
-        Vec::new()
-    } else {
-        all_plugin_rows
-            .into_iter()
-            .filter(|(id, title)| {
-                (cur_filter != ShortcutFilter::Modified || m.keymap().is_overridden(id))
-                    && matches_shortcut_filter(
-                        &filter_tokens,
-                        id,
-                        title,
-                        s_ws::PLUGIN_SHORTCUT_KEYWORDS,
-                        &m.keymap().effective_key(id),
-                    )
-            })
-            .collect()
-    };
+        ShortcutFilter::Presets,
+        &filter_tokens,
+        s_ws::PLUGIN_SHORTCUT_KEYWORDS,
+    );
 
     let rec_str = recording_id.as_deref();
     let custom_row = |badge: &'static str| {
@@ -689,168 +884,53 @@ pub(super) fn settings_shortcuts(
             render_shortcut_recorder_row(
                 model,
                 m,
-                target_id,
-                title,
-                Some(badge),
-                "Workspace".into(),
-                rec_str,
+                ShortcutRowSpec {
+                    target_id,
+                    title,
+                    scope_tag: Some(badge),
+                    context_pred: "Workspace".into(),
+                    active_recording: rec_str,
+                },
                 t,
                 cx,
             )
         }
     };
-    let filter_chips = hstack(4.)
-        .w_full()
-        .flex_wrap()
-        .gap_y(px(4.))
-        .child(
-            chip_button(
-                "sc-filter-all",
-                s_ws::shortcut_filter_all(loc),
-                cur_filter == ShortcutFilter::All,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::All, w, cx);
-            })),
-        )
-        .child(
-            chip_button(
-                "sc-filter-modified",
-                s_ws::shortcut_filter_modified(loc, modified_count),
-                cur_filter == ShortcutFilter::Modified,
-                t,
-            )
-            .on_click(model_listener(model, |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::Modified, w, cx);
-            })),
-        )
-        .children(all_groups.iter().enumerate().map(|(ci, (cat, _))| {
-            let cat = *cat;
-            chip_button(
-                ("sc-filter-cat", ci),
-                super::super::strings::actions::action_category_label(loc, cat),
-                cur_filter == ShortcutFilter::Category(cat),
-                t,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.select_shortcut_filter(ShortcutFilter::Category(cat), w, cx);
-            }))
-        }))
-        .when(has_presets, |d| {
-            d.child(
-                chip_button(
-                    "sc-filter-presets",
-                    p_str::preset_shortcut_filter_chip(loc),
-                    cur_filter == ShortcutFilter::Presets,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.select_shortcut_filter(ShortcutFilter::Presets, w, cx);
-                })),
-            )
-        })
-        .when(has_plugins, |d| {
-            d.child(
-                chip_button(
-                    "sc-filter-plugins",
-                    s_ws::plugin_badge(loc),
-                    cur_filter == ShortcutFilter::Plugins,
-                    t,
-                )
-                .on_click(model_listener(model, |this, _, w, cx| {
-                    this.select_shortcut_filter(ShortcutFilter::Plugins, w, cx);
-                })),
-            )
-        });
 
-    let category_sections: Vec<_> = all_groups
-        .iter()
-        .filter_map(|(cat, entries)| {
-            if matches!(
-                cur_filter,
-                ShortcutFilter::Plugins | ShortcutFilter::Presets
-            ) || matches!(cur_filter, ShortcutFilter::Category(c) if c != *cat)
-            {
-                return None;
-            }
-            let filtered: Vec<_> = entries
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    if cur_filter == ShortcutFilter::Modified && !m.keymap().is_overridden(entry.id)
-                    {
-                        return false;
-                    }
-                    let title = super::super::strings::actions::action_title(loc, entry.id);
-                    let kw = super::super::strings::actions::action_search_keywords(entry.id);
-                    let eff = m.keymap().effective_key(entry.id);
-                    matches_shortcut_filter(&filter_tokens, entry.id, title, kw, &eff)
-                })
-                .collect();
-            if filtered.is_empty() {
-                return None;
-            }
-            Some(
-                rows_section(
-                    super::super::strings::actions::action_category_label(loc, *cat),
-                    t,
-                )
-                .children(filtered.into_iter().map(|entry| {
-                    render_shortcut_recorder_row(
-                        model,
-                        m,
-                        entry.id.to_string(),
-                        super::super::strings::actions::action_title(loc, entry.id).to_string(),
-                        Some(scope_short_label(entry, loc)),
-                        entry.context.to_string(),
-                        rec_str,
-                        t,
-                        cx,
-                    )
-                })),
-            )
-        })
-        .collect();
+    let filter_chips = render_shortcut_filter_chips(
+        model,
+        all_groups,
+        cur_filter,
+        ShortcutFilterCounts {
+            modified: modified_count,
+            has_presets,
+            has_plugins,
+        },
+        loc,
+        t,
+    );
+    let category_sections = build_category_sections(
+        model,
+        m,
+        all_groups,
+        &CategoryFilterCtx {
+            cur_filter,
+            filter_tokens: &filter_tokens,
+            recording_id: rec_str,
+            loc,
+        },
+        t,
+        cx,
+    );
     let no_matches =
         category_sections.is_empty() && preset_rows.is_empty() && plugin_rows.is_empty();
-
-    let filter_bar = hstack(6.)
-        .w_full()
-        .child(div().flex_1().min_w(px(0.)).child(render_text_field(
-            model,
-            TextFieldSpec {
-                id: "shortcut-filter-input".into(),
-                kind: TextFieldKind::Form {
-                    key: settings_keys::SHORTCUT_FILTER.into(),
-                    seed: None,
-                    secret: false,
-                    on_enter: None,
-                },
-                placeholder: s_ws::shortcut_filter_placeholder(loc, IS_MACOS).into(),
-                height: t.control_h_sm,
-                leading_icon: Some(Icon::Search),
-                borderless: false,
-            },
-            Some(window),
-            cx,
-        )))
-        .when(!filter_raw.is_empty(), |d| {
-            d.child(
-                chip_button("clear-shortcut-filter", s_str::clear_label(loc), false, t).on_click(
-                    model_listener(model, |this, _, _, cx| {
-                        this.set_form_value(settings_keys::SHORTCUT_FILTER, "");
-                        this.notify_ui(cx);
-                    }),
-                ),
-            )
-        });
+    let filter_bar = render_shortcut_filter_bar(model, &filter_raw, loc, window, t, cx);
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(SC_GAP_ROW))
         .child(scheme_header(
             model,
             cur_scheme,
@@ -859,11 +939,16 @@ pub(super) fn settings_shortcuts(
             loc,
             t,
         ))
-        .child(vstack(6.).w_full().child(filter_bar).child(filter_chips))
+        .child(
+            vstack(SC_GAP_COMPACT)
+                .w_full()
+                .child(filter_bar)
+                .child(filter_chips),
+        )
         .when(no_matches, |d| {
             d.child(
                 div()
-                    .py(px(16.))
+                    .py(px(crate::theme::SPACE_LG))
                     .text_size(t.text_sm)
                     .text_color(t.text_faint)
                     .child(s_ws::shortcut_no_matches(loc)),
@@ -873,7 +958,7 @@ pub(super) fn settings_shortcuts(
         .when(!preset_rows.is_empty(), |d| {
             d.child(
                 rows_section(p_str::preset_shortcuts_section(loc), t)
-                    .pt(px(4.))
+                    .pt(px(crate::theme::SPACE_XS))
                     .children(
                         preset_rows
                             .into_iter()
@@ -884,7 +969,7 @@ pub(super) fn settings_shortcuts(
         .when(!plugin_rows.is_empty(), |d| {
             d.child(
                 rows_section(s_ws::plugin_shortcuts_section(loc), t)
-                    .pt(px(4.))
+                    .pt(px(crate::theme::SPACE_XS))
                     .children(
                         plugin_rows
                             .into_iter()
@@ -894,18 +979,28 @@ pub(super) fn settings_shortcuts(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_shortcut_recorder_row(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
+struct ShortcutRowSpec<'a> {
     target_id: String,
     title: String,
     scope_tag: Option<&'static str>,
     context_pred: String,
-    active_recording: Option<&str>,
+    active_recording: Option<&'a str>,
+}
+
+fn render_shortcut_recorder_row(
+    model: &Entity<WindowShell>,
+    m: &WindowShell,
+    spec: ShortcutRowSpec<'_>,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
+    let ShortcutRowSpec {
+        target_id,
+        title,
+        scope_tag,
+        context_pred,
+        active_recording,
+    } = spec;
     let loc = m.ui_locale();
     let fonts = ThemeFonts::of(cx);
     let is_recording = active_recording == Some(target_id.as_str());
@@ -935,20 +1030,20 @@ fn render_shortcut_recorder_row(
     div()
         .w_full()
         .min_h(t.row_h)
-        .py(px(2.))
+        .py(px(SC_PAD_TIGHT))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.))
-        .gap_y(px(4.))
+        .gap(px(SC_GAP_ROW))
+        .gap_y(px(crate::theme::SPACE_XS))
         .child(
             div()
                 .flex_1()
-                .min_w(px(140.))
+                .min_w(px(SC_LABEL_MIN_W))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(SC_GAP_COMPACT))
                 .child(
                     ellipsis_text(title)
                         .text_size(t.text_md)
@@ -963,13 +1058,13 @@ fn render_shortcut_recorder_row(
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(SC_GAP_COMPACT))
                 .when(has_binding, |d| {
                     d.child(
                         div()
                             .id(unbind_btn_id)
                             .h(t.control_h_sm)
-                            .px(px(6.))
+                            .px(px(SC_GAP_COMPACT))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -1022,8 +1117,8 @@ fn render_shortcut_recorder_row(
                     div()
                         .id(row_btn_id)
                         .h(t.control_h_sm)
-                        .min_w(px(68.))
-                        .px(px(8.))
+                        .min_w(px(SC_KEY_BTN_MIN_W))
+                        .px(px(crate::theme::SPACE_SM))
                         .flex()
                         .items_center()
                         .justify_center()

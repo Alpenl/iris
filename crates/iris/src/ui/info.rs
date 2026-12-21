@@ -162,16 +162,18 @@ pub(super) fn feedback_insets(m: &WindowShell, fullscreen: bool) -> Option<(f32,
     })
 }
 
-pub(super) fn render_info_overlay(
-    model: &Entity<WindowShell>,
-    fullscreen: bool,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
+const INFO_PANEL_PAD: f32 = 10.;
+const INFO_STACKED_GAP: f32 = 1.;
+
+struct InfoPanelData {
+    rows: Vec<(&'static str, String)>,
+    exif_rows: Vec<(&'static str, String)>,
+    is_photo: bool,
+    video_hdr: bool,
+    has_cached: bool,
+}
+
+fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
     let cached = m.playback().cached_stats();
     let stats = cached.cloned().unwrap_or_default();
     let kind = m.playback_view().kind();
@@ -185,7 +187,7 @@ pub(super) fn render_info_overlay(
         && (!is_photo
             || show_photo_filename(&stats.file_name, m.playback_view().current().is_some()))
     {
-        rows.push((loc.pick("文件", "File"), stats.file_name));
+        rows.push((loc.pick("文件", "File"), stats.file_name.clone()));
     }
     if stats.file_size > 0 {
         rows.push((loc.pick("大小", "Size"), format_size(stats.file_size)));
@@ -195,7 +197,7 @@ pub(super) fn render_info_overlay(
             rows.push((label, format.into()));
         }
     } else if !stats.file_format.is_empty() {
-        rows.push((loc.pick("容器", "Container"), stats.file_format));
+        rows.push((loc.pick("容器", "Container"), stats.file_format.clone()));
     }
     let photo_size = is_photo
         .then(|| m.playback_view().display_size())
@@ -211,81 +213,13 @@ pub(super) fn render_info_overlay(
         };
         rows.push((loc.pick("分辨率", "Resolution"), resolution));
     }
+
     match kind {
         Some(Kind::Video) => {
-            if !stats.video_codec.is_empty() {
-                rows.push((loc.pick("视频编码", "Video Codec"), stats.video_codec));
-            }
-            if !stats.pixel_format.is_empty() {
-                rows.push((loc.pick("像素格式", "Pixel Format"), stats.pixel_format));
-            }
-            if let Some(color) = video_color {
-                rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
-            }
-            if let Some(fps) = stats.video_fps.filter(|v| *v > 0.) {
-                rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
-            }
-            if let Some(br) = stats.video_bitrate.filter(|v| *v > 0.) {
-                rows.push((
-                    loc.pick("视频码率", "Video Bitrate"),
-                    format!("{:.2} Mbps", br / 1_000_000.),
-                ));
-            }
-            rows.push((
-                loc.pick("解码器", "Decoder"),
-                if stats.hwdec.is_empty() || stats.hwdec == "no" {
-                    loc.pick("软件解码", "Software").into()
-                } else {
-                    match loc {
-                        UiLocale::ZhHans => format!("硬件解码 ({})", stats.hwdec),
-                        UiLocale::En => format!("Hardware ({})", stats.hwdec),
-                    }
-                },
-            ));
-            if let Some(drops) = stats.dropped_frames {
-                rows.push((loc.pick("丢帧", "Dropped Frames"), drops.to_string()));
-            }
-            if !stats.audio_codec.is_empty() {
-                let mut audio = stats.audio_codec.to_ascii_uppercase();
-                if !stats.audio_channels.is_empty() {
-                    audio.push_str(&format!(" · {}", stats.audio_channels));
-                }
-                if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
-                    audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
-                }
-                rows.push((loc.pick("音频", "Audio"), audio));
-            }
-            let chapters = m.playback_view().state().chapters.len();
-            if chapters > 0 {
-                let ch_val = match loc {
-                    UiLocale::ZhHans => format!("{chapters} 个"),
-                    UiLocale::En => chapters.to_string(),
-                };
-                rows.push((loc.pick("章节", "Chapters"), ch_val));
-            }
+            append_video_info_rows(&mut rows, m, &stats, video_color, loc);
         }
         Some(Kind::Audio) => {
-            if !stats.audio_codec.is_empty() {
-                rows.push((
-                    loc.pick("音频编码", "Audio Codec"),
-                    stats.audio_codec.to_ascii_uppercase(),
-                ));
-            }
-            if !stats.audio_channels.is_empty() {
-                rows.push((loc.pick("声道", "Channels"), stats.audio_channels));
-            }
-            if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
-                rows.push((
-                    loc.pick("采样率", "Sample Rate"),
-                    format!("{:.1} kHz", sr as f64 / 1000.),
-                ));
-            }
-            if let Some(br) = stats.audio_bitrate.filter(|v| *v > 0.) {
-                rows.push((
-                    loc.pick("码率", "Bitrate"),
-                    format!("{:.0} kbps", br / 1000.),
-                ));
-            }
+            append_audio_info_rows(&mut rows, &stats, loc);
         }
         Some(Kind::Photo) => {
             if reduced_photo_preview(
@@ -319,9 +253,128 @@ pub(super) fn render_info_overlay(
         None => {}
     }
 
+    InfoPanelData {
+        rows,
+        exif_rows,
+        is_photo,
+        video_hdr,
+        has_cached: cached.is_some(),
+    }
+}
+
+fn append_video_info_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    m: &WindowShell,
+    stats: &iris_core::player::MediaStats,
+    video_color: Option<String>,
+    loc: UiLocale,
+) {
+    if !stats.video_codec.is_empty() {
+        rows.push((
+            loc.pick("视频编码", "Video Codec"),
+            stats.video_codec.clone(),
+        ));
+    }
+    if !stats.pixel_format.is_empty() {
+        rows.push((
+            loc.pick("像素格式", "Pixel Format"),
+            stats.pixel_format.clone(),
+        ));
+    }
+    if let Some(color) = video_color {
+        rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
+    }
+    if let Some(fps) = stats.video_fps.filter(|v| *v > 0.) {
+        rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
+    }
+    if let Some(br) = stats.video_bitrate.filter(|v| *v > 0.) {
+        rows.push((
+            loc.pick("视频码率", "Video Bitrate"),
+            format!("{:.2} Mbps", br / 1_000_000.),
+        ));
+    }
+    rows.push((
+        loc.pick("解码器", "Decoder"),
+        if stats.hwdec.is_empty() || stats.hwdec == "no" {
+            loc.pick("软件解码", "Software").into()
+        } else {
+            match loc {
+                UiLocale::ZhHans => format!("硬件解码 ({})", stats.hwdec),
+                UiLocale::En => format!("Hardware ({})", stats.hwdec),
+            }
+        },
+    ));
+    if let Some(drops) = stats.dropped_frames {
+        rows.push((loc.pick("丢帧", "Dropped Frames"), drops.to_string()));
+    }
+    if !stats.audio_codec.is_empty() {
+        let mut audio = stats.audio_codec.to_ascii_uppercase();
+        if !stats.audio_channels.is_empty() {
+            audio.push_str(&format!(" · {}", stats.audio_channels));
+        }
+        if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
+            audio.push_str(&format!(" · {:.1} kHz", sr as f64 / 1000.));
+        }
+        rows.push((loc.pick("音频", "Audio"), audio));
+    }
+    let chapters = m.playback_view().state().chapters.len();
+    if chapters > 0 {
+        let ch_val = match loc {
+            UiLocale::ZhHans => format!("{chapters} 个"),
+            UiLocale::En => chapters.to_string(),
+        };
+        rows.push((loc.pick("章节", "Chapters"), ch_val));
+    }
+}
+
+fn append_audio_info_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    stats: &iris_core::player::MediaStats,
+    loc: UiLocale,
+) {
+    if !stats.audio_codec.is_empty() {
+        rows.push((
+            loc.pick("音频编码", "Audio Codec"),
+            stats.audio_codec.to_ascii_uppercase(),
+        ));
+    }
+    if !stats.audio_channels.is_empty() {
+        rows.push((loc.pick("声道", "Channels"), stats.audio_channels.clone()));
+    }
+    if let Some(sr) = stats.audio_sample_rate.filter(|v| *v > 0) {
+        rows.push((
+            loc.pick("采样率", "Sample Rate"),
+            format!("{:.1} kHz", sr as f64 / 1000.),
+        ));
+    }
+    if let Some(br) = stats.audio_bitrate.filter(|v| *v > 0.) {
+        rows.push((
+            loc.pick("码率", "Bitrate"),
+            format!("{:.0} kbps", br / 1000.),
+        ));
+    }
+}
+
+struct InfoPanelGeometry {
+    side_margin: f32,
+    top: f32,
+    panel_w: f32,
+    max_h: f32,
+}
+
+fn compute_info_panel_geometry(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    t: ThemeTokens,
+) -> InfoPanelGeometry {
     let vp = window.viewport_size();
     let pres = m.shell_presentation();
-    let side_margin = if fullscreen { FLOAT_GAP } else { 12. };
+    let side_margin = if fullscreen {
+        FLOAT_GAP
+    } else {
+        crate::theme::SPACE_MD
+    };
     let sidebar_w = m.docked_sidebar_width(f32::from(vp.width));
     let video_w = (f32::from(vp.width) - sidebar_w).max(0.);
     let docked_tb_h = if pres.titlebar == super::chrome::TitlebarState::Docked {
@@ -345,44 +398,71 @@ pub(super) fn render_info_overlay(
         .min(video_w);
     let upper_h = (video_h - top - 4.).max(80.);
     let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
-    let stacked = is_photo && stack_photo_details(panel_w, f32::from(t.text_sm));
-    let row_gap = if is_photo { 4. } else { 6. };
-    let detail_row = |(key, value): (&'static str, String)| {
-        let value = if is_photo {
-            // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(value.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
-        } else {
-            ellipsis_text(value)
-        };
+    InfoPanelGeometry {
+        side_margin,
+        top,
+        panel_w,
+        max_h,
+    }
+}
+
+fn render_info_detail_row(
+    (key, value): (&'static str, String),
+    is_photo: bool,
+    stacked: bool,
+    mono_font: SharedString,
+    t: ThemeTokens,
+) -> gpui::Div {
+    let value = if is_photo {
+        // Let GPUI wrap long filenames and metadata, including unbroken lens IDs.
         div()
-            .w_full()
-            .flex()
-            .when(stacked, |d| d.flex_col().gap(px(1.)))
-            .when(!stacked, |d| {
-                d.when(is_photo, |d| d.items_start())
-                    .when(!is_photo, |d| d.items_baseline())
-                    .justify_between()
-                    .gap(px(12.))
-            })
-            .text_size(t.text_sm)
-            .child(
-                div()
-                    .flex_none()
-                    .when(!stacked, |d| d.whitespace_nowrap())
-                    .text_color(t.text_dim)
-                    .child(key),
-            )
-            .child(
-                value
-                    .when(stacked, |d| d.w_full())
-                    .when(!stacked, |d| d.flex_1().text_right())
-                    .font_family(mono_font.clone())
-                    .text_color(t.text),
-            )
+            .min_w_0()
+            .overflow_hidden()
+            .child(value.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
+    } else {
+        ellipsis_text(value)
     };
+    div()
+        .w_full()
+        .flex()
+        .when(stacked, |d| d.flex_col().gap(px(INFO_STACKED_GAP)))
+        .when(!stacked, |d| {
+            d.when(is_photo, |d| d.items_start())
+                .when(!is_photo, |d| d.items_baseline())
+                .justify_between()
+                .gap(px(crate::theme::SPACE_MD))
+        })
+        .text_size(t.text_sm)
+        .child(
+            div()
+                .flex_none()
+                .when(!stacked, |d| d.whitespace_nowrap())
+                .text_color(t.text_dim)
+                .child(key),
+        )
+        .child(
+            value
+                .when(stacked, |d| d.w_full())
+                .when(!stacked, |d| d.flex_1().text_right())
+                .font_family(mono_font)
+                .text_color(t.text),
+        )
+}
+
+pub(super) fn render_info_overlay(
+    model: &Entity<WindowShell>,
+    fullscreen: bool,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
+    let data = collect_info_panel_data(m, loc);
+    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+    let stacked = data.is_photo && stack_photo_details(geom.panel_w, f32::from(t.text_sm));
+    let row_gap = if data.is_photo { 4. } else { 6. };
     let info_slot = m.chrome.probes.info_bounds.clone();
     let close_btn = Button::icon("info-close", Icon::Close, t)
         .tooltip(tip(
@@ -395,13 +475,17 @@ pub(super) fn render_info_overlay(
             this.notify_ui(cx);
         }));
     let place_left = panel_on_left(m.settings().directory_side, fullscreen);
+    let is_photo = data.is_photo;
+    let exif_rows = data.exif_rows;
+    let has_cached = data.has_cached;
+
     let panel_box = div()
         .id("media-info")
         .absolute()
-        .top(px(top))
-        .w(px(panel_w))
-        .max_w(px(panel_w))
-        .max_h(px(max_h))
+        .top(px(geom.top))
+        .w(px(geom.panel_w))
+        .max_w(px(geom.panel_w))
+        .max_h(px(geom.max_h))
         .flex()
         .flex_col()
         .rounded(t.radius_lg)
@@ -417,7 +501,7 @@ pub(super) fn render_info_overlay(
             if is_photo && !stacked && m.image_geometry_ready() {
                 Some(m.photo_zoom_label(window.scale_factor() as f64).into())
             } else {
-                video_hdr.then(|| SharedString::from("HDR"))
+                data.video_hdr.then(|| SharedString::from("HDR"))
             },
             Some(close_btn),
             t,
@@ -428,7 +512,7 @@ pub(super) fn render_info_overlay(
                 .id("media-info-scroll")
                 .track_scroll(&m.overlays.info_scroll)
                 .flex_1()
-                .min_h(px(0.))
+                .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -436,13 +520,15 @@ pub(super) fn render_info_overlay(
                     vstack(row_gap)
                         .w_full()
                         .flex_none()
-                        .p(px(10.))
-                        .children(rows.into_iter().map(detail_row)),
+                        .p(px(INFO_PANEL_PAD))
+                        .children(data.rows.into_iter().map(|r| {
+                            render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
+                        })),
                 )
                 .when(is_photo, |d| {
                     let heading = if !exif_rows.is_empty() {
                         "EXIF"
-                    } else if cached.is_none() && !m.playback_view().is_failed() {
+                    } else if !has_cached && !m.playback_view().is_failed() {
                         loc.pick("正在读取照片信息…", "Reading photo info…")
                     } else {
                         loc.pick("没有可用的 EXIF 信息", "No EXIF details available")
@@ -451,7 +537,7 @@ pub(super) fn render_info_overlay(
                         vstack(row_gap)
                             .w_full()
                             .flex_none()
-                            .p(px(10.))
+                            .p(px(INFO_PANEL_PAD))
                             .border_t_1()
                             .border_color(t.line)
                             .child(
@@ -460,7 +546,9 @@ pub(super) fn render_info_overlay(
                                     .text_size(t.text_sm)
                                     .child(heading),
                             )
-                            .children(exif_rows.into_iter().map(detail_row)),
+                            .children(exif_rows.into_iter().map(|r| {
+                                render_info_detail_row(r, is_photo, stacked, mono_font.clone(), t)
+                            })),
                     )
                 })
                 .when_some(
@@ -480,9 +568,9 @@ pub(super) fn render_info_overlay(
         );
 
     if place_left {
-        panel_box.left(px(side_margin))
+        panel_box.left(px(geom.side_margin))
     } else {
-        panel_box.right(px(side_margin))
+        panel_box.right(px(geom.side_margin))
     }
 }
 

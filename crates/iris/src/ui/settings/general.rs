@@ -412,13 +412,15 @@ pub(super) fn settings_general(
         .w_full()
         .child(super::render_sub_view_tabs(
             model,
-            "general-view",
-            &VIEWS,
-            view,
-            |v| v as usize,
+            super::SubViewTabStrip {
+                id_prefix: "general-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_general_view,
+            },
             |v| s_str::general_view_label(loc, v),
             |_| None,
-            WindowShell::show_general_view,
             t,
             cx,
         ))

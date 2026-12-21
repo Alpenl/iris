@@ -28,7 +28,13 @@ use super::super::state::{TracksView, settings_keys};
 use super::super::strings::settings::{self as s_str, media as s_media};
 use super::super::views::model_listener;
 use crate::assets::Icon;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_MD, SPACE_SM, ThemeFonts, ThemeTokens};
+
+const SUB_STYLE_GAP_Y: f32 = 6.;
+const SUB_FONT_HEADING_MIN_W: f32 = 160.;
+const SUB_FONT_FIELD_H: f32 = 28.;
+const AUDIO_DEV_PAD_X: f32 = 10.;
+const AUDIO_DEV_PAD_Y: f32 = 7.;
 
 const VIEWS: [TracksView; 2] = [TracksView::Subtitles, TracksView::Audio];
 
@@ -107,18 +113,18 @@ fn sub_style_section(
 
     vstack(10.)
         .w_full()
-        .pt(px(8.))
+        .pt(px(SPACE_SM))
         .border_t_1()
         .border_color(t.line)
         .child(
-            hbetween(8.)
+            hbetween(SPACE_SM)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(6.))
+                .gap_y(px(SUB_STYLE_GAP_Y))
                 .child(
                     section_label(s_media::sub_style_section_label(loc), t)
                         .flex_1()
-                        .min_w(px(0.)),
+                        .min_w_0(),
                 )
                 .when(has_custom_style, |d| {
                     d.child(
@@ -143,20 +149,20 @@ fn sub_style_section(
                 }),
         )
         .child(
-            vstack(6.)
+            vstack(SUB_STYLE_GAP_Y)
                 .w_full()
-                .pb(px(12.))
+                .pb(px(SPACE_MD))
                 .border_b_1()
                 .border_color(t.line)
                 .child(
-                    hbetween(8.)
+                    hbetween(SPACE_SM)
                         .w_full()
                         .flex_wrap()
-                        .gap_y(px(6.))
+                        .gap_y(px(SUB_STYLE_GAP_Y))
                         .child(
                             vstack(2.)
                                 .flex_1()
-                                .min_w(px(160.))
+                                .min_w(px(SUB_FONT_HEADING_MIN_W))
                                 .child(div().text_size(t.text_md).text_color(t.text).child(font_t))
                                 .child(
                                     div()
@@ -224,7 +230,7 @@ fn sub_style_section(
                             })),
                         },
                         placeholder: s_media::sub_font_placeholder(loc).into(),
-                        height: px(28.),
+                        height: px(SUB_FONT_FIELD_H),
                         leading_icon: None,
                         borderless: false,
                     },
@@ -509,11 +515,11 @@ fn render_audio_page(
                                 super::super::strings::chrome::audio_device_label(loc, &dev, false);
                             let label_txt =
                                 super::super::strings::chrome::audio_device_label(loc, &dev, true);
-                            hbetween(10.)
+                            hbetween(AUDIO_DEV_PAD_X)
                                 .id(("audio-dev-row", di))
                                 .w_full()
-                                .px(px(10.))
-                                .py(px(7.))
+                                .px(px(AUDIO_DEV_PAD_X))
+                                .py(px(AUDIO_DEV_PAD_Y))
                                 .rounded(t.radius_md)
                                 .cursor_pointer()
                                 .bg(if active { t.selected } else { t.window_bg })
@@ -534,7 +540,7 @@ fn render_audio_page(
                                 .child(
                                     vstack(1.)
                                         .flex_1()
-                                        .min_w(px(0.))
+                                        .min_w_0()
                                         .child(
                                             hstack(0.).w_full().child(
                                                 ellipsis_text(label_txt)
@@ -587,13 +593,15 @@ pub(super) fn settings_tracks(
         .w_full()
         .child(super::render_sub_view_tabs(
             model,
-            "tracks-view",
-            &VIEWS,
-            view,
-            |v| v as usize,
+            super::SubViewTabStrip {
+                id_prefix: "tracks-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_tracks_view,
+            },
             |v| s_media::tracks_view_label(loc, v),
             |_| None,
-            WindowShell::show_tracks_view,
             t,
             cx,
         ))

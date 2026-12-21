@@ -81,21 +81,32 @@ fn sub_view_strip_container(t: ThemeTokens) -> gpui::Div {
         .bg(t.window_bg)
 }
 
+/// Configuration for [`render_sub_view_tabs`].
+pub(super) struct SubViewTabStrip<'a, V: Copy + Eq + 'static> {
+    pub(super) id_prefix: &'static str,
+    pub(super) views: &'a [V],
+    pub(super) current: V,
+    pub(super) view_ix: fn(V) -> usize,
+    pub(super) on_select: fn(&mut WindowShell, V, &mut Window, &mut Context<WindowShell>),
+}
+
 /// Shared top-level sub-page tab strip for Settings tabs (`General`, `Appearance`,
 /// `Playback`, `Tracks`, `Plugins`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_sub_view_tabs<V: Copy + Eq + 'static>(
     model: &Entity<WindowShell>,
-    id_prefix: &'static str,
-    views: &[V],
-    current: V,
-    mut view_ix: impl FnMut(V) -> usize,
+    strip: SubViewTabStrip<'_, V>,
     mut label: impl FnMut(V) -> &'static str,
     mut badge: impl FnMut(V) -> Option<SharedString>,
-    on_select: fn(&mut WindowShell, V, &mut Window, &mut Context<WindowShell>),
     t: ThemeTokens,
     cx: &App,
 ) -> gpui::Div {
+    let SubViewTabStrip {
+        id_prefix,
+        views,
+        current,
+        view_ix,
+        on_select,
+    } = strip;
     sub_view_strip_container(t).children(views.iter().copied().map(|view| {
         let text = label(view);
         tab_strip_item(

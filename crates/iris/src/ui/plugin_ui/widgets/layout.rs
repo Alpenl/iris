@@ -15,9 +15,13 @@ use super::super::{
     InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM, custom_plugin_icon,
 };
 use super::{
-    RowMode, WidgetCx, WidgetSurface, hstack, render_widget_node, trunc_txt, txt, vstack,
-    widget_element_id,
+    RowMode, WidgetCx, WidgetRenderCtx, WidgetSurface, hstack, render_widget_node, trunc_txt, txt,
+    vstack, widget_element_id,
 };
+
+const BADGE_PAD_X: f32 = 6.;
+const BADGE_PAD_Y: f32 = 2.;
+const ACCENT_DOT_SIZE: f32 = 5.;
 
 struct PreparedInlineSvg {
     trimmed_svg: String,
@@ -152,47 +156,51 @@ fn widget_is_card_or_poster(widget: &Widget) -> bool {
     }
 }
 
+pub(super) struct CardSpec {
+    pub(super) title: Option<String>,
+    pub(super) children: Vec<Widget>,
+    pub(super) bg: Option<Color>,
+    pub(super) border: Option<Color>,
+    pub(super) accent: bool,
+}
+
+pub(super) struct BadgeSpec {
+    pub(super) text: String,
+    pub(super) color: Option<Color>,
+    pub(super) bg: Option<Color>,
+    pub(super) icon_name: Option<String>,
+    pub(super) action_id: Option<String>,
+}
+
 fn render_children(
-    ctx: &WidgetCx<'_>,
-    surface: &WidgetSurface<'_>,
+    parent_scope: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     depth: usize,
     children: Vec<Widget>,
     mode: RowMode,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> Vec<AnyElement> {
     children
         .into_iter()
         .enumerate()
         .map(|(index, child)| {
-            render_widget_node(
-                ctx.model,
-                ctx.pid,
-                format!("{}.{}", ctx.scope, super::widget_scope_id(&child, index)),
-                depth + 1,
-                mode,
-                child,
-                surface,
-                missing_thumbs,
-                ctx.t,
-                ctx.cx,
-            )
+            let child_scope = format!("{parent_scope}.{}", super::widget_scope_id(&child, index));
+            render_widget_node(rctx, child_scope, depth + 1, mode, child)
         })
         .collect()
 }
 
 pub(super) fn render_row(
-    ctx: &WidgetCx<'_>,
-    surface: &WidgetSurface<'_>,
+    parent_scope: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     depth: usize,
     children: Vec<Widget>,
     gap: Option<f32>,
     wrap: bool,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
-    let sidebar_w = match surface {
+    let sidebar_w = match rctx.surface {
         WidgetSurface::Sidebar { window, .. } => {
-            let m = ctx.model.read(ctx.cx);
+            let m = rctx.model.read(rctx.cx);
             Some(m.effective_sidebar_content_width(f32::from(window.viewport_size().width)))
         }
         WidgetSurface::Modal { .. } => None,
@@ -201,14 +209,7 @@ pub(super) fn render_row(
     if let Some(cols) =
         sidebar_w.and_then(|w| narrow_poster_row_columns(children.len(), has_poster_or_card, w))
     {
-        let rendered = render_children(
-            ctx,
-            surface,
-            depth,
-            children,
-            RowMode::Stacked,
-            missing_thumbs,
-        );
+        let rendered = render_children(parent_scope, rctx, depth, children, RowMode::Stacked);
         let mut grid_rows = Vec::new();
         let mut iter = rendered.into_iter();
         loop {
@@ -225,21 +226,21 @@ pub(super) fn render_row(
             grid_rows.push(
                 div()
                     .w_full()
-                    .min_w(px(0.))
+                    .min_w_0()
                     .flex()
                     .items_start()
                     .gap(px(gap_px))
                     .children(
                         row_items
                             .into_iter()
-                            .map(|el| div().flex_1().min_w(px(0.)).flex().flex_col().child(el)),
+                            .map(|el| div().flex_1().min_w_0().flex().flex_col().child(el)),
                     )
-                    .children((0..pad).map(|_| div().flex_1().min_w(px(0.)))),
+                    .children((0..pad).map(|_| div().flex_1().min_w_0())),
             );
         }
         return vstack(gap_px)
             .w_full()
-            .min_w(px(0.))
+            .min_w_0()
             .children(grid_rows)
             .into_any_element();
     }
@@ -257,10 +258,10 @@ pub(super) fn render_row(
     } else {
         RowMode::Inline
     };
-    let rendered = render_children(ctx, surface, depth, children, child_mode, missing_thumbs);
+    let rendered = render_children(parent_scope, rctx, depth, children, child_mode);
     div()
         .w_full()
-        .min_w(px(0.))
+        .min_w_0()
         .flex()
         .when(has_block && !wrap, |d| d.items_start())
         .when(!has_block || wrap, |d| d.items_center())
@@ -271,42 +272,35 @@ pub(super) fn render_row(
 }
 
 pub(super) fn render_column(
-    ctx: &WidgetCx<'_>,
-    surface: &WidgetSurface<'_>,
+    parent_scope: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     depth: usize,
     children: Vec<Widget>,
     gap: Option<f32>,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
     let gap_px = gap.map_or(6., |g| finite_clamp(g, 0., 64.));
-    let rendered = render_children(
-        ctx,
-        surface,
-        depth,
-        children,
-        RowMode::Stacked,
-        missing_thumbs,
-    );
+    let rendered = render_children(parent_scope, rctx, depth, children, RowMode::Stacked);
     vstack(gap_px)
         .w_full()
-        .min_w(px(0.))
+        .min_w_0()
         .children(rendered)
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_card(
-    ctx: &WidgetCx<'_>,
-    surface: &WidgetSurface<'_>,
+    parent_scope: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     depth: usize,
-    title: Option<String>,
-    children: Vec<Widget>,
-    bg: Option<Color>,
-    border: Option<Color>,
-    accent: bool,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
+    spec: CardSpec,
 ) -> AnyElement {
-    let t = ctx.t;
+    let CardSpec {
+        title,
+        children,
+        bg,
+        border,
+        accent,
+    } = spec;
+    let t = rctx.t;
     let bg_col = bg
         .as_ref()
         .map(|c| resolve_overlay_color(c, 1.0, t))
@@ -315,17 +309,10 @@ pub(super) fn render_card(
         .as_ref()
         .map(|c| resolve_overlay_color(c, 1.0, t))
         .unwrap_or(if accent { t.accent } else { t.line });
-    let rendered = render_children(
-        ctx,
-        surface,
-        depth,
-        children,
-        RowMode::Stacked,
-        missing_thumbs,
-    );
-    let narrow_sidebar = match surface {
+    let rendered = render_children(parent_scope, rctx, depth, children, RowMode::Stacked);
+    let narrow_sidebar = match rctx.surface {
         WidgetSurface::Sidebar { window, .. } => {
-            let m = ctx.model.read(ctx.cx);
+            let m = rctx.model.read(rctx.cx);
             m.sidebar_is_narrow_for(f32::from(window.viewport_size().width))
         }
         WidgetSurface::Modal { .. } => false,
@@ -334,7 +321,7 @@ pub(super) fn render_card(
     let card_pad = if narrow_sidebar { 7. } else { 10. };
     vstack(card_gap)
         .w_full()
-        .min_w(px(0.))
+        .min_w_0()
         .p(px(card_pad))
         .rounded(t.radius_md)
         .bg(bg_col)
@@ -345,7 +332,7 @@ pub(super) fn render_card(
                 hstack(6.)
                     .w_full()
                     .when(accent, |r| {
-                        r.child(div().flex_none().size(px(5.)).bg(t.accent))
+                        r.child(div().flex_none().size(px(ACCENT_DOT_SIZE)).bg(t.accent))
                     })
                     .child(
                         trunc_txt(heading, t.text_sm, t.text)
@@ -358,16 +345,14 @@ pub(super) fn render_card(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_badge(
-    ctx: &WidgetCx<'_>,
-    row_mode: RowMode,
-    text: String,
-    color: Option<Color>,
-    bg: Option<Color>,
-    icon_name: Option<String>,
-    action_id: Option<String>,
-) -> AnyElement {
+pub(super) fn render_badge(ctx: &WidgetCx<'_>, row_mode: RowMode, spec: BadgeSpec) -> AnyElement {
+    let BadgeSpec {
+        text,
+        color,
+        bg,
+        icon_name,
+        action_id,
+    } = spec;
     let t = ctx.t;
     let fg_col = color
         .as_ref()
@@ -391,8 +376,8 @@ pub(super) fn render_badge(
     let pill = hstack(4.)
         .id(widget_element_id("pl-badge", &ctx.scope, None))
         .flex_none()
-        .px(px(6.))
-        .py(px(2.))
+        .px(px(BADGE_PAD_X))
+        .py(px(BADGE_PAD_Y))
         .rounded(t.radius_sm)
         .bg(bg_col)
         .border_1()
@@ -419,17 +404,106 @@ pub(super) fn render_badge(
     }
 }
 
+fn resolve_remote_image_content(
+    rctx: &mut WidgetRenderCtx<'_>,
+    resource: RemoteResource,
+) -> Option<AnyElement> {
+    let shell = rctx.model.read(rctx.cx);
+    let cached = shell.cached_widget_thumbnail(rctx.pid, &resource);
+    if cached.is_none()
+        && rctx.missing_thumbs.len() < 8
+        && shell.needs_widget_thumbnail(rctx.pid, &resource)
+        && !rctx
+            .missing_thumbs
+            .iter()
+            .any(|(p, r)| p == rctx.pid && r == &resource)
+    {
+        rctx.missing_thumbs.push((rctx.pid.to_string(), resource));
+    }
+    cached.map(|render_img| {
+        img(render_img)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    })
+}
+
+fn resolve_inline_svg_content(
+    rctx: &WidgetRenderCtx<'_>,
+    svg_doc: &str,
+    target_w: u32,
+    target_h: u32,
+) -> Option<AnyElement> {
+    let trimmed = svg_doc.trim();
+    let lookup = rctx
+        .model
+        .read(rctx.cx)
+        .plugin_ui
+        .inline_svgs
+        .lookup(rctx.pid, trimmed, target_w, target_h);
+    match lookup {
+        Some(InlineSvgLookup::Ready(render_img)) => Some(
+            img(render_img)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+        ),
+        Some(InlineSvgLookup::Failed | InlineSvgLookup::InFlight) => None,
+        None => {
+            schedule_missing_inline_svg(rctx, trimmed, target_w, target_h);
+            None
+        }
+    }
+}
+
+fn schedule_missing_inline_svg(
+    rctx: &WidgetRenderCtx<'_>,
+    trimmed: &str,
+    target_w: u32,
+    target_h: u32,
+) {
+    let Some(prep) = prepare_normalized_svg(trimmed, target_w, target_h) else {
+        return;
+    };
+    let can_schedule = rctx
+        .model
+        .read(rctx.cx)
+        .plugin_ui
+        .inline_svgs
+        .try_reserve_frame_slot(rctx.pid);
+    if !can_schedule {
+        return;
+    }
+    let window = match rctx.surface {
+        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => *window,
+    };
+    let weak = rctx.model.downgrade();
+    let req = InlineSvgRequest {
+        owner: rctx.pid.to_string(),
+        svg: prep.trimmed_svg,
+        normalized_svg: prep.normalized_svg,
+        width: target_w,
+        height: target_h,
+        raster_w: prep.raster_w,
+        raster_h: prep.raster_h,
+    };
+    window.on_next_frame(move |_window, cx| {
+        let _ = weak.update(cx, |this, cx| {
+            this.schedule_inline_svg_raster(req, cx);
+        });
+    });
+}
+
 pub(super) fn render_image(
-    ctx: &WidgetCx<'_>,
-    surface: &WidgetSurface<'_>,
+    scope: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     spec: ImageSpec,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
 ) -> AnyElement {
-    let t = ctx.t;
-    let (default_w, narrow_sidebar) = match surface {
+    let t = rctx.t;
+    let (default_w, narrow_sidebar) = match rctx.surface {
         WidgetSurface::Modal { modal_w, .. } => ((*modal_w - 28.).max(120.), false),
         WidgetSurface::Sidebar { window, .. } => {
-            let m = ctx.model.read(ctx.cx);
+            let m = rctx.model.read(rctx.cx);
             let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
             let narrow = iris_app::sidebar_is_narrow_at(sb_w);
             let max_w = if narrow {
@@ -453,28 +527,9 @@ pub(super) fn render_image(
         .map_or(t.radius_md, |r| px(r.clamp(0., 64.)));
 
     let content: Option<AnyElement> = if let Some(resource) = spec.remote {
-        let cached = {
-            let shell = ctx.model.read(ctx.cx);
-            let hit = shell.cached_widget_thumbnail(ctx.pid, &resource);
-            if hit.is_none()
-                && missing_thumbs.len() < 8
-                && shell.needs_widget_thumbnail(ctx.pid, &resource)
-                && !missing_thumbs
-                    .iter()
-                    .any(|(p, r)| p == ctx.pid && r == &resource)
-            {
-                missing_thumbs.push((ctx.pid.to_string(), resource.clone()));
-            }
-            hit
-        };
-        cached.map(|render_img| {
-            img(render_img)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        })
+        resolve_remote_image_content(rctx, resource)
     } else if let Some(svg_doc) = spec.svg {
-        let window = match surface {
+        let window = match rctx.surface {
             WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => *window,
         };
         let scale = window.scale_factor();
@@ -489,59 +544,16 @@ pub(super) fn render_image(
         let target_h = (resolved_h * scale)
             .ceil()
             .clamp(1.0, MAX_INLINE_SVG_RASTER_DIM as f32) as u32;
-        let trimmed = svg_doc.trim();
-        let lookup = ctx
-            .model
-            .read(ctx.cx)
-            .plugin_ui
-            .inline_svgs
-            .lookup(ctx.pid, trimmed, target_w, target_h);
-        match lookup {
-            Some(InlineSvgLookup::Ready(render_img)) => Some(
-                img(render_img)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
-            ),
-            Some(InlineSvgLookup::Failed | InlineSvgLookup::InFlight) => None,
-            None => {
-                if let Some(prep) = prepare_normalized_svg(trimmed, target_w, target_h) {
-                    let can_schedule = ctx
-                        .model
-                        .read(ctx.cx)
-                        .plugin_ui
-                        .inline_svgs
-                        .try_reserve_frame_slot(ctx.pid);
-                    if can_schedule {
-                        let weak = ctx.model.downgrade();
-                        let req = InlineSvgRequest {
-                            owner: ctx.pid.to_string(),
-                            svg: prep.trimmed_svg,
-                            normalized_svg: prep.normalized_svg,
-                            width: target_w,
-                            height: target_h,
-                            raster_w: prep.raster_w,
-                            raster_h: prep.raster_h,
-                        };
-                        window.on_next_frame(move |_window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.schedule_inline_svg_raster(req, cx);
-                            });
-                        });
-                    }
-                }
-                None
-            }
-        }
+        resolve_inline_svg_content(rctx, &svg_doc, target_w, target_h)
     } else {
         None
     };
 
     let action = spec.action_id.filter(|a| !a.is_empty());
     let clickable = action.is_some();
-    let pid_owned = ctx.pid.to_string();
+    let pid_owned = rctx.pid.to_string();
     let frame = div()
-        .id(widget_element_id("pl-img", &ctx.scope, None))
+        .id(widget_element_id("pl-img", scope, None))
         .when_some(resolved_w, |d, w| d.w(px(w)).max_w_full())
         .when(resolved_w.is_none(), |d| d.w_full())
         .h(px(resolved_h))
@@ -560,7 +572,7 @@ pub(super) fn render_image(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         })
         .when_some(action, |d, act| {
-            d.on_click(model_listener(ctx.model, move |this, _, w, cx| {
+            d.on_click(model_listener(rctx.model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid_owned, &act, w, cx);
             }))
         })

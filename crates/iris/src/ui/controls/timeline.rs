@@ -16,11 +16,23 @@ use super::super::WindowShell;
 use super::super::actions::{AddTimeMarker, NextTimeMarker, PrevTimeMarker};
 use super::super::kit::ellipsis_text;
 use super::super::views::model_listener;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
 /// Maximum logical dimensions of the timeline hover video preview thumbnail card.
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
+const TIMELINE_HIT_H: f32 = 18.;
+const TIMELINE_MIN_W: f32 = 64.;
+const TRACK_REST_H: f32 = 4.;
+const TRACK_ACTIVE_H: f32 = 6.;
+const SHARP_RADIUS_PX: f32 = 1.;
+const PILL_RADIUS_PX: f32 = 99.;
+const CHAPTER_TICK_W: f32 = 1.;
+const MARKER_TICK_W: f32 = 2.;
+const AB_TICK_W: f32 = 3.;
+const HOVER_CURSOR_W: f32 = 2.;
+const MARKER_DOT_SIZE: f32 = 5.;
+const BUBBLE_PAD_X: f32 = 6.;
 
 /// Computes aspect-fitted `(width, height)` for a hover preview thumbnail inside `(max_w, max_h)`.
 fn preview_card_size(frame_w: i32, frame_h: i32, max_w: f32, max_h: f32) -> Option<(f32, f32)> {
@@ -48,9 +60,9 @@ fn preview_card_size(frame_w: i32, frame_h: i32, max_w: f32, max_h: f32) -> Opti
 /// themes keep crisp `1px` ends while rounded themes use full pill caps.
 fn pill_track_radius(t: ThemeTokens) -> Pixels {
     if f32::from(t.radius_sm) > 0. {
-        px(99.)
+        px(PILL_RADIUS_PX)
     } else {
-        px(1.)
+        px(SHARP_RADIUS_PX)
     }
 }
 
@@ -59,11 +71,11 @@ fn pill_track_radius(t: ThemeTokens) -> Pixels {
 fn pill_thumb_geometry(t: ThemeTokens, active: bool) -> (f32, f32, Pixels) {
     if f32::from(t.radius_sm) > 0. {
         let sz = if active { 12. } else { 10. };
-        (sz, sz, px(99.))
+        (sz, sz, px(PILL_RADIUS_PX))
     } else if active {
-        (6., 12., px(1.))
+        (6., 12., px(SHARP_RADIUS_PX))
     } else {
-        (4., 10., px(1.))
+        (4., 10., px(SHARP_RADIUS_PX))
     }
 }
 
@@ -340,58 +352,372 @@ impl WindowShell {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TimelineGeometry {
+    hit_h: f32,
+    track: f32,
+    track_top: f32,
+    track_radius: Pixels,
+    track_w: Option<f32>,
+    duration: f64,
+    valid_dur: bool,
+    active: bool,
+}
+
+fn timeline_shell(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_1()
+        .min_w(px(TIMELINE_MIN_W))
+        .h(px(TIMELINE_HIT_H))
+}
+
+fn render_live_timeline(
+    slot: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    track_radius: Pixels,
+    t: ThemeTokens,
+) -> AnyElement {
+    let live_track_top = (TIMELINE_HIT_H - TRACK_REST_H) * 0.5;
+    let mut live_tint = t.accent;
+    live_tint.a = 0.45;
+    timeline_shell("timeline-live")
+        .child(
+            canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(live_track_top))
+                .left_0()
+                .right_0()
+                .h(px(TRACK_REST_H))
+                .rounded(track_radius)
+                .bg(t.timeline_track),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(live_track_top))
+                .left_0()
+                .right_0()
+                .h(px(TRACK_REST_H))
+                .rounded(track_radius)
+                .bg(live_tint),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(live_track_top))
+                .right_0()
+                .w(px(SPACE_SM))
+                .h(px(TRACK_REST_H))
+                .rounded(track_radius)
+                .bg(t.accent),
+        )
+        .into_any_element()
+}
+
+fn render_ab_overlay(
+    ab_start: Option<f64>,
+    ab_end: Option<f64>,
+    geom: TimelineGeometry,
+    t: ThemeTokens,
+) -> (Option<AnyElement>, Vec<AnyElement>) {
+    let range_fill = match (ab_start, ab_end) {
+        (Some(a), Some(b))
+            if geom.valid_dur && a.is_finite() && b.is_finite() && a >= 0. && b >= 0. =>
+        {
+            let lo = (a.min(b) / geom.duration).clamp(0., 1.) as f32;
+            let hi = (a.max(b) / geom.duration).clamp(0., 1.) as f32;
+            (hi > lo).then(|| {
+                let mut fill = t.timeline_ab;
+                fill.a = 0.28;
+                div()
+                    .absolute()
+                    .top(px(geom.track_top))
+                    .left(relative(lo))
+                    .w(relative(hi - lo))
+                    .h(px(geom.track))
+                    .rounded(geom.track_radius)
+                    .bg(fill)
+                    .into_any_element()
+            })
+        }
+        _ => None,
+    };
+
+    let marks = [ab_start, ab_end]
+        .into_iter()
+        .flatten()
+        .filter(|time| geom.valid_dur && time.is_finite() && *time >= 0. && *time <= geom.duration)
+        .map(|time| {
+            let ratio = (time / geom.duration).clamp(0., 1.) as f32;
+            let tick = div()
+                .absolute()
+                .top(px(geom.track_top - 3.))
+                .w(px(AB_TICK_W))
+                .h(px(geom.track + 6.))
+                .bg(t.timeline_ab);
+            match geom.track_w {
+                Some(w) => tick.left(px(ab_tick_left_px(ratio, w))).into_any_element(),
+                None => {
+                    let shift = if ratio <= 0.001 {
+                        0.
+                    } else if ratio >= 0.999 {
+                        -AB_TICK_W
+                    } else {
+                        -AB_TICK_W * 0.5
+                    };
+                    tick.left(relative(ratio)).ml(px(shift)).into_any_element()
+                }
+            }
+        })
+        .collect();
+
+    (range_fill, marks)
+}
+
+fn render_chapter_marks(
+    chapters: &[iris_core::player::Chapter],
+    geom: TimelineGeometry,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    if !geom.valid_dur {
+        return Vec::new();
+    }
+    chapters
+        .iter()
+        .filter(|c| c.time.is_finite() && c.time > 0.5 && c.time < geom.duration - 0.5)
+        .map(|c| {
+            let ratio = (c.time / geom.duration).clamp(0., 1.) as f32;
+            div()
+                .absolute()
+                .top(px(geom.track_top - 1.))
+                .left(relative(ratio))
+                .w(px(CHAPTER_TICK_W))
+                .h(px(geom.track + 2.))
+                .bg(t.window_bg)
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn render_annotation_marks(
+    annotations: Option<&iris_core::store::Annotations>,
+    geom: TimelineGeometry,
+    t: ThemeTokens,
+) -> Vec<AnyElement> {
+    annotations
+        .into_iter()
+        .flat_map(|a| a.markers.values())
+        .filter(|marker| marker.position_ms as f64 / 1000. <= geom.duration)
+        .map(|marker| {
+            div()
+                .absolute()
+                .top(px(geom.track_top - 2.))
+                .left(relative(
+                    (marker.position_ms as f64 / 1000. / geom.duration) as f32,
+                ))
+                .w(px(MARKER_TICK_W))
+                .h(px(geom.track + 4.))
+                .bg(t.timeline_marker)
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn render_hover_preview_bubble(
+    m: &WindowShell,
+    annotations: Option<&iris_core::store::Annotations>,
+    geom: TimelineGeometry,
+    t: ThemeTokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !geom.active || !geom.valid_dur {
+        return None;
+    }
+    let b = m.chrome.probes.progress_bounds.get()?;
+    let p = m.chrome.mouse_pos?;
+    let width = f32::from(b.size.width);
+    if !width.is_finite() || width <= 0. {
+        return None;
+    }
+    let session = m.playback_view();
+    let state = session.state();
+    let x = f32::from(p.x - b.origin.x).clamp(0., width);
+    let hover_t = x as f64 / width as f64 * geom.duration;
+    let loc = m.ui_locale();
+    let chapter_title = session
+        .chapter_index_at(hover_t)
+        .map(|(ix, c)| super::super::strings::chrome::chapter_title(loc, ix, &c.title));
+    let marker_label = annotations.and_then(|a| {
+        nearest_time_marker_label(a.markers.values(), hover_t, geom.duration, width, loc)
+    });
+    let preview_image = (session.kind() == Some(Kind::Video) && !state.is_live)
+        .then(|| session.current())
+        .flatten()
+        .and_then(|path| {
+            let bucket = iris_core::player::quantize_preview_secs(hover_t, geom.duration);
+            m.cached_timeline_preview(path, bucket)
+        });
+    let preview_card = preview_image.and_then(|image| {
+        let sz = image.size(0);
+        let avail_w = PREVIEW_MAX_W.min((width - 12.).max(0.));
+        let (card_w, card_h) = preview_card_size(
+            i32::from(sz.width),
+            i32::from(sz.height),
+            avail_w,
+            PREVIEW_MAX_H,
+        )?;
+        Some((image, card_w, card_h))
+    });
+    let base_max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
+        (true, true) => 280.,
+        (true, false) | (false, true) => 220.,
+        (false, false) => (72. * t.ui_scale).ceil().max(64.),
+    };
+    let max_box = base_max_box.max(preview_card.as_ref().map_or(0., |(_, w, _)| w + 4.));
+    let (left, box_w, align) = timeline_bubble_layout(x, width, max_box)?;
+    let fonts = ThemeFonts::of(cx);
+    let bubble_wrap = div().absolute().left(px(left)).w(px(box_w)).flex();
+    let bubble_wrap = match align {
+        BubbleAlign::Start => bubble_wrap.justify_start(),
+        BubbleAlign::Center => bubble_wrap.justify_center(),
+        BubbleAlign::End => bubble_wrap.justify_end(),
+    };
+    let has_both_labels = marker_label.is_some() && chapter_title.is_some();
+    let marker_max_w = if has_both_labels {
+        (box_w * 0.42).max(48.)
+    } else {
+        (box_w - 64.).max(48.)
+    };
+    let pill = div()
+        .min_h(t.control_h_sm)
+        .max_w(px(box_w))
+        .px(px(BUBBLE_PAD_X))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(BUBBLE_PAD_X))
+        .rounded(t.radius_md)
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line_strong)
+        .font_family(fonts.mono)
+        .text_size(t.text_sm)
+        .text_color(t.text)
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .child(format_time(hover_t)),
+        )
+        .when_some(marker_label, |d, lbl| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .min_w_0()
+                    .max_w(px(marker_max_w))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .size(px(MARKER_DOT_SIZE))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(t.timeline_marker),
+                    )
+                    .child(
+                        ellipsis_text(lbl)
+                            .font_family(fonts.ui.clone())
+                            .text_size(t.text_xs)
+                            .text_color(t.timeline_marker),
+                    ),
+            )
+        })
+        .when_some(chapter_title, |d, ch| {
+            d.child(
+                ellipsis_text(ch)
+                    .font_family(fonts.ui)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim),
+            )
+        });
+    let content = if let Some((image, card_w, card_h)) = preview_card {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let sample = m
+            .video_preview
+            .debug_hover_bucket(image.id)
+            .map(|sec| (image.id, sec));
+        let thumb_box = div()
+            .w(px(card_w.min(box_w)))
+            .h(px(card_h))
+            .rounded(t.radius_md)
+            .overflow_hidden()
+            .bg(t.window_bg)
+            .border_1()
+            .border_color(t.line_strong)
+            .child(
+                gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain),
+            );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let thumb_box = {
+            let painted = m.chrome.probes.preview_painted.clone();
+            thumb_box.relative().child(
+                canvas(|_, _, _| (), move |_, _, _, _| painted.set(sample))
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            )
+        };
+        let col = div().max_w(px(box_w)).flex().flex_col().gap(px(SPACE_XS));
+        let col = match align {
+            BubbleAlign::Start => col.items_start(),
+            BubbleAlign::Center => col.items_center(),
+            BubbleAlign::End => col.items_end(),
+        };
+        col.child(thumb_box).child(pill).into_any_element()
+    } else {
+        pill.into_any_element()
+    };
+    Some(
+        bubble_wrap
+            .child(content)
+            .bottom(px(geom.hit_h + SPACE_XS))
+            .into_any_element(),
+    )
+}
+
+fn render_playhead(pct: f32, geom: TimelineGeometry, t: ThemeTokens) -> AnyElement {
+    let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, geom.active);
+    div()
+        .absolute()
+        .top(px(geom.track_top + geom.track * 0.5 - thumb_h * 0.5))
+        .left(relative(pct))
+        .ml(px(-thumb_w * 0.5))
+        .w(px(thumb_w))
+        .h(px(thumb_h))
+        .rounded(thumb_r)
+        .bg(t.timeline_fill)
+        .into_any_element()
+}
+
 pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let session = m.playback_view();
     let state = session.state();
     let slot = m.chrome.probes.progress_bounds.clone();
-    let hit_h: f32 = 18.;
-    let live_track_h = 4.;
-    let live_track_top = (hit_h - live_track_h) * 0.5;
-    let timeline = |id: &'static str| div().id(id).relative().flex_1().min_w(px(64.)).h(px(hit_h));
     let track_radius = pill_track_radius(t);
 
     if state.is_live {
-        let mut live_tint = t.accent;
-        live_tint.a = 0.45;
-        return timeline("timeline-live")
-            .child(
-                canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(live_track_top))
-                    .left_0()
-                    .right_0()
-                    .h(px(live_track_h))
-                    .rounded(track_radius)
-                    .bg(t.timeline_track),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(live_track_top))
-                    .left_0()
-                    .right_0()
-                    .h(px(live_track_h))
-                    .rounded(track_radius)
-                    .bg(live_tint),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(live_track_top))
-                    .right_0()
-                    .w(px(8.))
-                    .h(px(live_track_h))
-                    .rounded(track_radius)
-                    .bg(t.accent),
-            )
-            .into_any_element();
+        return render_live_timeline(slot, track_radius, t);
     }
 
     let duration = state.duration;
@@ -403,106 +729,31 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         duration,
     );
     let active = valid_dur && (m.chrome.scrub.timeline_hover || m.chrome.scrub.seeking);
-    let track = if active { 6. } else { 4. };
-    let track_top = (hit_h - track) * 0.5;
-    let track_w = m
-        .chrome
-        .probes
-        .progress_bounds
-        .get()
-        .map(|b| f32::from(b.size.width))
-        .filter(|w| w.is_finite() && *w > 3.);
-
-    let ab_range_fill: Option<AnyElement> = match (state.ab_start, state.ab_end) {
-        (Some(a), Some(b)) if valid_dur && a.is_finite() && b.is_finite() && a >= 0. && b >= 0. => {
-            let lo = (a.min(b) / duration).clamp(0., 1.) as f32;
-            let hi = (a.max(b) / duration).clamp(0., 1.) as f32;
-            (hi > lo).then(|| {
-                let mut fill = t.timeline_ab;
-                fill.a = 0.28;
-                div()
-                    .absolute()
-                    .top(px(track_top))
-                    .left(relative(lo))
-                    .w(relative(hi - lo))
-                    .h(px(track))
-                    .rounded(track_radius)
-                    .bg(fill)
-                    .into_any_element()
-            })
-        }
-        _ => None,
+    let track = if active { TRACK_ACTIVE_H } else { TRACK_REST_H };
+    let geom = TimelineGeometry {
+        hit_h: TIMELINE_HIT_H,
+        track,
+        track_top: (TIMELINE_HIT_H - track) * 0.5,
+        track_radius,
+        track_w: m
+            .chrome
+            .probes
+            .progress_bounds
+            .get()
+            .map(|b| f32::from(b.size.width))
+            .filter(|w| w.is_finite() && *w > AB_TICK_W),
+        duration,
+        valid_dur,
+        active,
     };
 
-    let ab_marks: Vec<AnyElement> = [state.ab_start, state.ab_end]
-        .into_iter()
-        .flatten()
-        .filter(|time| valid_dur && time.is_finite() && *time >= 0. && *time <= duration)
-        .map(|time| {
-            let ratio = (time / duration).clamp(0., 1.) as f32;
-            let tick = div()
-                .absolute()
-                .top(px(track_top - 3.))
-                .w(px(3.))
-                .h(px(track + 6.))
-                .bg(t.timeline_ab);
-            match track_w {
-                Some(w) => tick.left(px(ab_tick_left_px(ratio, w))).into_any_element(),
-                None => {
-                    let shift = if ratio <= 0.001 {
-                        0.
-                    } else if ratio >= 0.999 {
-                        -3.
-                    } else {
-                        -1.5
-                    };
-                    tick.left(relative(ratio)).ml(px(shift)).into_any_element()
-                }
-            }
-        })
-        .collect();
-    let chapter_marks: Vec<AnyElement> = if valid_dur {
-        state
-            .chapters
-            .iter()
-            .filter(|c| c.time.is_finite() && c.time > 0.5 && c.time < duration - 0.5)
-            .map(|c| {
-                let ratio = (c.time / duration).clamp(0., 1.) as f32;
-                div()
-                    .absolute()
-                    .top(px(track_top - 1.))
-                    .left(relative(ratio))
-                    .w(px(1.))
-                    .h(px(track + 2.))
-                    .bg(t.window_bg)
-                    .into_any_element()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let (ab_range_fill, ab_marks) = render_ab_overlay(state.ab_start, state.ab_end, geom, t);
+    let chapter_marks = render_chapter_marks(&state.chapters, geom, t);
     let annotations = session
         .current_media_uri()
         .filter(|_| session.may_share_current_identity() && valid_dur)
         .and_then(|uri| m.catalog().store().annotations(&uri));
-    let annotation_marks: Vec<AnyElement> = annotations
-        .into_iter()
-        .flat_map(|a| a.markers.values())
-        .filter(|marker| marker.position_ms as f64 / 1000. <= duration)
-        .map(|marker| {
-            div()
-                .absolute()
-                .top(px(track_top - 2.))
-                .left(relative(
-                    (marker.position_ms as f64 / 1000. / duration) as f32,
-                ))
-                .w(px(2.))
-                .h(px(track + 4.))
-                .bg(t.timeline_marker)
-                .into_any_element()
-        })
-        .collect();
+    let annotation_marks = render_annotation_marks(annotations, geom, t);
     let hover_cursor_x = active
         .then(|| {
             let b = m.chrome.probes.progress_bounds.get()?;
@@ -514,169 +765,18 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
             Some(f32::from(p.x - b.origin.x).clamp(0., width))
         })
         .flatten();
-    let label = active
-        .then(|| {
-            let b = m.chrome.probes.progress_bounds.get()?;
-            let p = m.chrome.mouse_pos?;
-            let width = f32::from(b.size.width);
-            if !width.is_finite() || width <= 0. || !valid_dur {
-                return None;
-            }
-            let x = f32::from(p.x - b.origin.x).clamp(0., width);
-            let hover_t = x as f64 / width as f64 * duration;
-            let loc = m.ui_locale();
-            let chapter_title = session
-                .chapter_index_at(hover_t)
-                .map(|(ix, c)| super::super::strings::chrome::chapter_title(loc, ix, &c.title));
-            let marker_label = annotations.and_then(|a| {
-                nearest_time_marker_label(a.markers.values(), hover_t, duration, width, loc)
-            });
-            let preview_image = (session.kind() == Some(Kind::Video) && !state.is_live)
-                .then(|| session.current())
-                .flatten()
-                .and_then(|path| {
-                    let bucket = iris_core::player::quantize_preview_secs(hover_t, duration);
-                    m.cached_timeline_preview(path, bucket)
-                });
-            let preview_card = preview_image.and_then(|image| {
-                let sz = image.size(0);
-                let avail_w = PREVIEW_MAX_W.min((width - 12.).max(0.));
-                let (card_w, card_h) = preview_card_size(
-                    i32::from(sz.width),
-                    i32::from(sz.height),
-                    avail_w,
-                    PREVIEW_MAX_H,
-                )?;
-                Some((image, card_w, card_h))
-            });
-            let base_max_box: f32 = match (marker_label.is_some(), chapter_title.is_some()) {
-                (true, true) => 280.,
-                (true, false) | (false, true) => 220.,
-                (false, false) => (72. * t.ui_scale).ceil().max(64.),
-            };
-            let max_box = base_max_box.max(preview_card.as_ref().map_or(0., |(_, w, _)| w + 4.));
-            let (left, box_w, align) = timeline_bubble_layout(x, width, max_box)?;
-            let fonts = ThemeFonts::of(cx);
-            let bubble_wrap = div().absolute().left(px(left)).w(px(box_w)).flex();
-            let bubble_wrap = match align {
-                BubbleAlign::Start => bubble_wrap.justify_start(),
-                BubbleAlign::Center => bubble_wrap.justify_center(),
-                BubbleAlign::End => bubble_wrap.justify_end(),
-            };
-            let has_both_labels = marker_label.is_some() && chapter_title.is_some();
-            let marker_max_w = if has_both_labels {
-                (box_w * 0.42).max(48.)
-            } else {
-                (box_w - 64.).max(48.)
-            };
-            let pill = div()
-                .min_h(t.control_h_sm)
-                .max_w(px(box_w))
-                .px(px(6.))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(t.radius_md)
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line_strong)
-                .font_family(fonts.mono)
-                .text_size(t.text_sm)
-                .text_color(t.text)
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .child(format_time(hover_t)),
-                )
-                .when_some(marker_label, |d, lbl| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .min_w(px(0.))
-                            .max_w(px(marker_max_w))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .size(px(5.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(t.timeline_marker),
-                            )
-                            .child(
-                                ellipsis_text(lbl)
-                                    .font_family(fonts.ui.clone())
-                                    .text_size(t.text_xs)
-                                    .text_color(t.timeline_marker),
-                            ),
-                    )
-                })
-                .when_some(chapter_title, |d, ch| {
-                    d.child(
-                        ellipsis_text(ch)
-                            .font_family(fonts.ui)
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim),
-                    )
-                });
-            let content = if let Some((image, card_w, card_h)) = preview_card {
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                let sample = m
-                    .video_preview
-                    .debug_hover_bucket(image.id)
-                    .map(|sec| (image.id, sec));
-                let thumb_box = div()
-                    .w(px(card_w.min(box_w)))
-                    .h(px(card_h))
-                    .rounded(t.radius_md)
-                    .overflow_hidden()
-                    .bg(t.window_bg)
-                    .border_1()
-                    .border_color(t.line_strong)
-                    .child(
-                        gpui::img(image)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    );
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                let thumb_box = {
-                    let painted = m.chrome.probes.preview_painted.clone();
-                    thumb_box.relative().child(
-                        canvas(|_, _, _| (), move |_, _, _, _| painted.set(sample))
-                            .absolute()
-                            .inset_0()
-                            .size_full(),
-                    )
-                };
-                let col = div().max_w(px(box_w)).flex().flex_col().gap(px(4.));
-                let col = match align {
-                    BubbleAlign::Start => col.items_start(),
-                    BubbleAlign::Center => col.items_center(),
-                    BubbleAlign::End => col.items_end(),
-                };
-                col.child(thumb_box).child(pill).into_any_element()
-            } else {
-                pill.into_any_element()
-            };
-            let bubble = bubble_wrap.child(content);
-            Some(bubble.bottom(px(hit_h + 4.)))
-        })
-        .flatten();
-
+    let label = render_hover_preview_bubble(m, annotations, geom, t, cx);
     let plugin_ranges = super::super::plugin_runtime::timeline::plugin_timeline_ranges(
         model,
         duration,
-        track_top,
-        track_top + track,
-        hit_h,
+        geom.track_top,
+        geom.track_top + geom.track,
+        geom.hit_h,
         t,
         cx,
     );
 
-    timeline("timeline")
+    timeline_shell("timeline")
         .when(valid_dur, |d| d.cursor_pointer())
         .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
         .on_hover(model_listener(model, |this, hovered: &bool, _, cx| {
@@ -724,33 +824,33 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
         .child(
             div()
                 .absolute()
-                .top(px(track_top))
+                .top(px(geom.track_top))
                 .left_0()
                 .right_0()
-                .h(px(track))
-                .rounded(track_radius)
+                .h(px(geom.track))
+                .rounded(geom.track_radius)
                 .bg(t.timeline_track),
         )
         .when(buf_pct > 0., |d| {
             d.child(
                 div()
                     .absolute()
-                    .top(px(track_top))
+                    .top(px(geom.track_top))
                     .left_0()
                     .w(relative(buf_pct))
-                    .h(px(track))
-                    .rounded(track_radius)
+                    .h(px(geom.track))
+                    .rounded(geom.track_radius)
                     .bg(t.timeline_buffer),
             )
         })
         .child(
             div()
                 .absolute()
-                .top(px(track_top))
+                .top(px(geom.track_top))
                 .left_0()
                 .w(relative(pct))
-                .h(px(track))
-                .rounded(track_radius)
+                .h(px(geom.track))
+                .rounded(geom.track_radius)
                 .bg(t.timeline_fill),
         )
         .children(chapter_marks)
@@ -762,27 +862,14 @@ pub(super) fn render_timeline(model: &Entity<WindowShell>, t: ThemeTokens, cx: &
             d.child(
                 div()
                     .absolute()
-                    .top(px(track_top - 2.))
+                    .top(px(geom.track_top - 2.))
                     .left(px((hx - 1.).max(0.)))
-                    .w(px(2.))
-                    .h(px(track + 4.))
+                    .w(px(HOVER_CURSOR_W))
+                    .h(px(geom.track + 4.))
                     .bg(t.text_muted),
             )
         })
-        .when(valid_dur, |d| {
-            d.child({
-                let (thumb_w, thumb_h, thumb_r) = pill_thumb_geometry(t, active);
-                div()
-                    .absolute()
-                    .top(px(track_top + track * 0.5 - thumb_h * 0.5))
-                    .left(relative(pct))
-                    .ml(px(-thumb_w * 0.5))
-                    .w(px(thumb_w))
-                    .h(px(thumb_h))
-                    .rounded(thumb_r)
-                    .bg(t.timeline_fill)
-            })
-        })
+        .when(valid_dur, |d| d.child(render_playhead(pct, geom, t)))
         .children(label)
         .into_any_element()
 }

@@ -14,19 +14,33 @@ use super::super::kit::form::chip_button;
 use super::super::kit::{badge_pill, ellipsis_text, hbetween, hstack, vstack};
 use super::super::strings::settings::workspace as s_ws;
 use super::super::views::model_listener;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_SM, ThemeFonts, ThemeTokens};
 
-#[allow(clippy::too_many_arguments)]
+const REPO_MIN_W: f32 = 140.;
+const ROW_GAP_Y: f32 = 6.;
+const ROW_PAD_Y: f32 = 5.;
+
+pub(super) struct PluginGithubRow<'a> {
+    pub(super) plugin_id: &'a str,
+    pub(super) gh: &'a GithubSourceRecord,
+    pub(super) card_state: Option<PluginGithubCardState>,
+    pub(super) checking: bool,
+    pub(super) loc: UiLocale,
+}
+
 pub(super) fn render_plugin_github_row(
     model: &Entity<WindowShell>,
-    plugin_id: &str,
-    gh: &GithubSourceRecord,
-    card_state: Option<PluginGithubCardState>,
-    checking: bool,
-    loc: UiLocale,
+    row: PluginGithubRow<'_>,
     t: ThemeTokens,
     cx: &App,
 ) -> AnyElement {
+    let PluginGithubRow {
+        plugin_id,
+        gh,
+        card_state,
+        checking,
+        loc,
+    } = row;
     let repo_url = gh.repo_html_url();
     let spec_label = gh.spec_label();
     let release_tag = gh.release_tag.clone();
@@ -107,7 +121,7 @@ pub(super) fn render_plugin_github_row(
         .id("pl-gh-repo")
         .h(t.control_h_sm)
         .w_full()
-        .px(px(8.))
+        .px(px(SPACE_SM))
         .flex()
         .items_center()
         .rounded(t.radius_sm)
@@ -127,7 +141,7 @@ pub(super) fn render_plugin_github_row(
                 .font_family(mono_font.clone()),
         );
 
-    let mut left = vstack(3.).flex_1().min_w(px(140.)).child(repo_link);
+    let mut left = vstack(3.).flex_1().min_w(px(REPO_MIN_W)).child(repo_link);
     if !is_pinned && let Some(tag) = release_tag {
         left = left.child(
             hstack(0.).w_full().child(
@@ -143,9 +157,9 @@ pub(super) fn render_plugin_github_row(
     hbetween(8.)
         .w_full()
         .flex_wrap()
-        .gap_y(px(6.))
-        .px(px(8.))
-        .py(px(5.))
+        .gap_y(px(ROW_GAP_Y))
+        .px(px(SPACE_SM))
+        .py(px(ROW_PAD_Y))
         .rounded(t.radius_sm)
         .bg(t.panel)
         .border_1()

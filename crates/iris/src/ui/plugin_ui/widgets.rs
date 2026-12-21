@@ -2,12 +2,13 @@
 //! `SidebarPanel` and `PluginModal`, backed by `kit::text_field` and `kit::form`.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Rgba, SharedString,
-    Stateful, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder, px, relative, rgb,
-    size,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, RenderImage, Rgba,
+    SharedString, Stateful, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder, px,
+    relative, rgb, size,
 };
 use iris_api::{RemoteResource, Widget};
 use iris_core::locale::UiLocale;
@@ -19,7 +20,12 @@ use super::super::kit::{Button, ellipsis_text, hbetween, hstack, surface_card, t
 use super::super::views::model_listener;
 use super::overlay::resolve_overlay_color;
 use super::plugin_icon_svg;
-use crate::theme::{ThemeFonts, ThemeTokens};
+use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+
+const PILL_BTN_GAP: f32 = 6.;
+const PILL_BTN_PAD_X: f32 = 9.;
+const HAIRLINE_PX: f32 = 1.;
+const DIVIDER_MARGIN: f32 = 2.;
 
 mod controls;
 mod layout;
@@ -283,11 +289,11 @@ fn icon_pill_button(
     .disabled(disabled)
     .flex()
     .items_center()
-    .gap(px(6.))
+    .gap(px(PILL_BTN_GAP))
     .h(height)
     .max_w_full()
-    .min_w(px(0.))
-    .px(px(9.))
+    .min_w_0()
+    .px(px(PILL_BTN_PAD_X))
     .rounded(t.radius_md)
     .border_1()
     .border_color(border_col)
@@ -382,15 +388,32 @@ fn qr_canvas_metrics(dim: usize, max_logical: f32, scale_factor: f32) -> (f32, f
     (mod_dev, total_logical)
 }
 
+struct PixelGridSpec {
+    max_logical_side: f32,
+    scale_factor: f32,
+    label: String,
+    rows: Vec<String>,
+    copy_text: Option<String>,
+    caption: Option<String>,
+}
+
 fn render_pixel_grid_widget(
-    model: &Entity<WindowShell>,
-    scope: &str,
-    (max_logical_side, scale_factor): (f32, f32),
-    (label, rows, copy_text, caption): (String, Vec<String>, Option<String>, Option<String>),
-    loc: UiLocale,
-    t: ThemeTokens,
+    ctx: &WidgetCx<'_>,
+    spec: PixelGridSpec,
     mono_font: SharedString,
 ) -> AnyElement {
+    let PixelGridSpec {
+        max_logical_side,
+        scale_factor,
+        label,
+        rows,
+        copy_text,
+        caption,
+    } = spec;
+    let model = ctx.model;
+    let scope = &ctx.scope;
+    let loc = ctx.loc;
+    let t = ctx.t;
     let parsed = QrMatrix::from_lines(&rows);
     let copy_row = copy_text.filter(|s| !s.trim().is_empty()).map(|data| {
         let copy_payload = data.clone();
@@ -467,7 +490,11 @@ fn render_pixel_grid_widget(
             .border_1()
             .border_color(t.line_strong)
             .child(qr_canvas);
-        hstack(0.).w_full().justify_center().py(px(4.)).child(sheet)
+        hstack(0.)
+            .w_full()
+            .justify_center()
+            .py(px(SPACE_XS))
+            .child(sheet)
     });
 
     surface_card(8., t)
@@ -481,6 +508,16 @@ fn render_pixel_grid_widget(
             d.child(txt(h, t.text_sm, t.text_dim))
         })
         .into_any_element()
+}
+
+/// Shared render environment threaded across recursive plugin widget trees.
+pub(super) struct WidgetRenderCtx<'a> {
+    pub(super) model: &'a Entity<WindowShell>,
+    pub(super) pid: &'a str,
+    pub(super) surface: &'a WidgetSurface<'a>,
+    pub(super) missing_thumbs: &'a mut Vec<(String, RemoteResource)>,
+    pub(super) t: ThemeTokens,
+    pub(super) cx: &'a App,
 }
 
 /// Everything a single widget renderer needs besides the widget itself.
@@ -518,44 +555,348 @@ impl WidgetCx<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_plugin_widget(
-    model: &Entity<WindowShell>,
-    pid: &str,
+    rctx: &mut WidgetRenderCtx<'_>,
     base_id: usize,
     widget: Widget,
-    surface: WidgetSurface<'_>,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
-    t: ThemeTokens,
-    cx: &App,
 ) -> AnyElement {
-    let scope = widget_id_scope(pid, &surface, widget_scope_id(&widget, base_id));
-    render_widget_node(
-        model,
-        pid,
-        scope,
-        0,
-        RowMode::Stacked,
-        widget,
-        &surface,
-        missing_thumbs,
-        t,
-        cx,
-    )
+    let scope = widget_id_scope(rctx.pid, rctx.surface, widget_scope_id(&widget, base_id));
+    render_widget_node(rctx, scope, 0, RowMode::Stacked, widget)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_widget_node(
+struct LabelSpec {
+    text: String,
+    muted: bool,
+    mono: bool,
+    color: Option<iris_api::Color>,
+    size: Option<f32>,
+    bold: bool,
+    boxed_modal_root: bool,
+    inline_sidebar_modal: bool,
+}
+
+fn render_label_widget(spec: LabelSpec, fonts: &ThemeFonts, t: ThemeTokens) -> AnyElement {
+    let col = spec
+        .color
+        .as_ref()
+        .map(|c| resolve_overlay_color(c, 1.0, t))
+        .unwrap_or(if spec.muted { t.text_dim } else { t.text });
+    let sz = spec.size.filter(|s| s.is_finite()).map_or(
+        if spec.inline_sidebar_modal && spec.muted {
+            t.text_xs
+        } else {
+            t.text_sm
+        },
+        |s| px(s.clamp(8., 64.)),
+    );
+    txt(spec.text, sz, col)
+        .font_family(if spec.mono {
+            fonts.mono.clone()
+        } else {
+            fonts.ui.clone()
+        })
+        .when(spec.bold, |d| d.font_weight(FontWeight::BOLD))
+        .when(spec.boxed_modal_root, |d| {
+            d.p(px(SPACE_SM))
+                .rounded(t.radius_md)
+                .bg(t.window_bg)
+                .border_1()
+                .border_color(t.line)
+        })
+        .into_any_element()
+}
+
+fn render_stat_widget(
+    label: String,
+    value: String,
+    accent: bool,
+    color: Option<iris_api::Color>,
+    fonts: &ThemeFonts,
+    t: ThemeTokens,
+) -> AnyElement {
+    let val_col = color
+        .as_ref()
+        .map(|c| resolve_overlay_color(c, 1.0, t))
+        .unwrap_or(if accent { t.accent } else { t.text });
+    hbetween(8.)
+        .w_full()
+        .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
+        .child(
+            txt(value, t.text_sm, val_col)
+                .flex_none()
+                .whitespace_nowrap()
+                .font_family(fonts.mono.clone()),
+        )
+        .into_any_element()
+}
+
+fn render_progress_widget(
+    label: String,
+    ratio: f32,
+    color: Option<iris_api::Color>,
+    value_text: Option<String>,
+    height: Option<f32>,
+    fonts: &ThemeFonts,
+    t: ThemeTokens,
+) -> AnyElement {
+    let pct = if ratio.is_finite() {
+        ratio.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let bar_col = color
+        .as_ref()
+        .map(|c| resolve_overlay_color(c, 1.0, t))
+        .unwrap_or(t.accent);
+    let bar_h = height
+        .filter(|h| h.is_finite())
+        .map_or(4., |h| h.clamp(2., 32.));
+    let val_txt = value_text.filter(|s| !s.is_empty());
+    let has_header = !label.is_empty() || val_txt.is_some();
+    vstack(4.)
+        .w_full()
+        .when(has_header, |d| {
+            d.child(
+                hbetween(8.)
+                    .w_full()
+                    .child(trunc_txt(label, t.text_xs, t.text_dim).flex_1())
+                    .when_some(val_txt, |r, vt| {
+                        r.child(
+                            txt(vt, t.text_xs, t.text_muted)
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .font_family(fonts.mono.clone()),
+                        )
+                    }),
+            )
+        })
+        .child(progress_bar(pct, bar_col, bar_h, t))
+        .into_any_element()
+}
+
+fn render_button_group_widget(
+    ctx: &WidgetCx<'_>,
+    buttons: Vec<iris_api::ButtonSpec>,
+) -> AnyElement {
+    let t = ctx.t;
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(px(SPACE_XS))
+        .children(buttons.into_iter().enumerate().map(|(bi, btn)| {
+            let (pid_b, act, disabled) = (ctx.pid.to_string(), btn.action_id, btn.disabled);
+            let icon_path = btn
+                .icon
+                .as_deref()
+                .and_then(crate::assets::custom_icon_path);
+            let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+            let bid = widget_element_id("pl-gbtn", &ctx.scope, Some(&bi.to_string()));
+            icon_pill_button(
+                bid,
+                btn.label,
+                PillButtonStyle {
+                    icon_path,
+                    accent: btn.accent,
+                    color: custom_col,
+                    disabled,
+                    tooltip: btn.tooltip,
+                },
+                t.control_h_sm,
+                ctx.rest_bg,
+                t,
+                ctx.loc,
+            )
+            .on_click(model_listener(ctx.model, move |this, _, w, cx| {
+                this.invoke_plugin_action(&pid_b, &act, w, cx);
+            }))
+        }))
+        .into_any_element()
+}
+
+fn resolve_pixel_grid_bounds(
+    surface: &WidgetSurface<'_>,
     model: &Entity<WindowShell>,
-    pid: &str,
+    cx: &App,
+) -> (f32, f32) {
+    match surface {
+        WidgetSurface::Modal {
+            window, modal_w, ..
+        } => ((*modal_w - 64.0).clamp(160.0, 320.0), window.scale_factor()),
+        WidgetSurface::Sidebar { window, .. } => {
+            let m = model.read(cx);
+            let sb_w = m.effective_sidebar_width_for(
+                f32::from(window.viewport_size().width),
+                m.sidebar_floats(),
+            );
+            ((sb_w - 64.0).clamp(140.0, 256.0), window.scale_factor())
+        }
+    }
+}
+
+fn render_divider_widget(row_mode: RowMode, t: ThemeTokens) -> AnyElement {
+    if row_mode == RowMode::Stacked {
+        div()
+            .h(px(HAIRLINE_PX))
+            .w_full()
+            .my(px(DIVIDER_MARGIN))
+            .bg(t.line)
+            .into_any_element()
+    } else {
+        div()
+            .w(px(HAIRLINE_PX))
+            .h(px(SPACE_LG))
+            .flex_none()
+            .mx(px(DIVIDER_MARGIN))
+            .bg(t.line)
+            .into_any_element()
+    }
+}
+
+fn render_single_button_widget(
+    ctx: &WidgetCx<'_>,
+    label: String,
+    action_id: String,
+    icon_name: Option<String>,
+    style_flags: (bool, Option<iris_api::Color>, bool, Option<String>),
+) -> AnyElement {
+    let (accent, color, disabled, tooltip) = style_flags;
+    let t = ctx.t;
+    let pid_owned = ctx.pid.to_string();
+    let custom_col = color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
+    let icon_path = icon_name
+        .as_deref()
+        .and_then(crate::assets::custom_icon_path);
+    icon_pill_button(
+        widget_element_id("pl-btn", &ctx.scope, None),
+        label,
+        PillButtonStyle {
+            icon_path,
+            accent,
+            color: custom_col,
+            disabled,
+            tooltip,
+        },
+        t.control_h_md,
+        ctx.rest_bg,
+        t,
+        ctx.loc,
+    )
+    .on_click(model_listener(ctx.model, move |this, _, w, cx| {
+        this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+    }))
+    .into_any_element()
+}
+
+fn resolve_widget_thumbnail(
+    rctx: &mut WidgetRenderCtx<'_>,
+    thumbnail: Option<&RemoteResource>,
+) -> Option<Arc<RenderImage>> {
+    thumbnail.and_then(|res| {
+        let shell = rctx.model.read(rctx.cx);
+        let cached = shell.cached_widget_thumbnail(rctx.pid, res);
+        if cached.is_none()
+            && rctx.missing_thumbs.len() < 8
+            && shell.needs_widget_thumbnail(rctx.pid, res)
+            && !rctx
+                .missing_thumbs
+                .iter()
+                .any(|(p, r)| p == rctx.pid && r == res)
+        {
+            rctx.missing_thumbs
+                .push((rctx.pid.to_string(), res.clone()));
+        }
+        cached
+    })
+}
+
+fn render_container_or_media_widget(
+    ctx: &WidgetCx<'_>,
+    rctx: &mut WidgetRenderCtx<'_>,
+    depth: usize,
+    row_mode: RowMode,
+    widget: Widget,
+) -> AnyElement {
+    match widget {
+        Widget::Row {
+            children,
+            gap,
+            wrap,
+            ..
+        } => layout::render_row(&ctx.scope, rctx, depth, children, gap, wrap),
+        Widget::Column { children, gap, .. } => {
+            layout::render_column(&ctx.scope, rctx, depth, children, gap)
+        }
+        Widget::Card {
+            title,
+            children,
+            bg,
+            border,
+            accent,
+            ..
+        } => layout::render_card(
+            &ctx.scope,
+            rctx,
+            depth,
+            layout::CardSpec {
+                title,
+                children,
+                bg,
+                border,
+                accent,
+            },
+        ),
+        Widget::Badge {
+            text,
+            color,
+            bg,
+            icon: icon_name,
+            action_id,
+        } => layout::render_badge(
+            ctx,
+            row_mode,
+            layout::BadgeSpec {
+                text,
+                color,
+                bg,
+                icon_name,
+                action_id,
+            },
+        ),
+        Widget::Image {
+            remote,
+            svg,
+            width,
+            height,
+            aspect_ratio,
+            radius,
+            caption,
+            action_id,
+        } => layout::render_image(
+            &ctx.scope,
+            rctx,
+            layout::ImageSpec {
+                remote,
+                svg,
+                width,
+                height,
+                aspect_ratio,
+                radius,
+                caption,
+                action_id,
+            },
+        ),
+        Widget::Divider => render_divider_widget(row_mode, ctx.t),
+        _ => div().into_any_element(),
+    }
+}
+
+pub(super) fn render_widget_node(
+    rctx: &mut WidgetRenderCtx<'_>,
     scope: String,
     depth: usize,
     row_mode: RowMode,
     widget: Widget,
-    surface: &WidgetSurface<'_>,
-    missing_thumbs: &mut Vec<(String, RemoteResource)>,
-    t: ThemeTokens,
-    cx: &App,
 ) -> AnyElement {
     if depth > MAX_WIDGET_DEPTH {
         return div().into_any_element();
@@ -567,21 +908,22 @@ pub(super) fn render_widget_node(
             | Widget::Divider
             | Widget::Image { width: Some(_), .. }
     );
-    let is_modal = matches!(surface, WidgetSurface::Modal { .. });
+    let is_modal = matches!(rctx.surface, WidgetSurface::Modal { .. });
     let inline_sidebar_modal = matches!(
-        surface,
+        rctx.surface,
         WidgetSurface::Modal {
             inline_sidebar: true,
             ..
         }
     );
-    let loc = model.read(cx).ui_locale();
-    let fonts = ThemeFonts::of(cx);
+    let t = rctx.t;
+    let loc = rctx.model.read(rctx.cx).ui_locale();
+    let fonts = ThemeFonts::of(rctx.cx);
     let ctx = WidgetCx {
-        model,
-        pid,
+        model: rctx.model,
+        pid: rctx.pid,
         scope,
-        modal_id: match surface {
+        modal_id: match rctx.surface {
             WidgetSurface::Modal { modal_id, .. } => Some(*modal_id),
             WidgetSurface::Sidebar { .. } => None,
         },
@@ -589,7 +931,7 @@ pub(super) fn render_widget_node(
         rest_bg: if is_modal { t.window_bg } else { t.panel },
         loc,
         t,
-        cx,
+        cx: rctx.cx,
     };
 
     let content = match widget {
@@ -601,99 +943,36 @@ pub(super) fn render_widget_node(
             size,
             bold,
             ..
-        } => {
-            let col = color
-                .as_ref()
-                .map(|c| resolve_overlay_color(c, 1.0, t))
-                .unwrap_or(if muted { t.text_dim } else { t.text });
-            let sz = size.filter(|s| s.is_finite()).map_or(
-                if inline_sidebar_modal && muted {
-                    t.text_xs
-                } else {
-                    t.text_sm
-                },
-                |s| px(s.clamp(8., 64.)),
-            );
-            txt(text, sz, col)
-                .font_family(if mono { fonts.mono } else { fonts.ui })
-                .when(bold, |d| d.font_weight(FontWeight::BOLD))
-                .when(
-                    is_modal && !inline_sidebar_modal && depth == 0 && row_mode == RowMode::Stacked,
-                    |d| {
-                        d.p(px(8.))
-                            .rounded(t.radius_md)
-                            .bg(t.window_bg)
-                            .border_1()
-                            .border_color(t.line)
-                    },
-                )
-                .into_any_element()
-        }
-
+        } => render_label_widget(
+            LabelSpec {
+                text,
+                muted,
+                mono,
+                color,
+                size,
+                bold,
+                boxed_modal_root: is_modal
+                    && !inline_sidebar_modal
+                    && depth == 0
+                    && row_mode == RowMode::Stacked,
+                inline_sidebar_modal,
+            },
+            &fonts,
+            t,
+        ),
         Widget::Stat {
             label,
             value,
             accent,
             color,
-        } => {
-            let val_col = color
-                .as_ref()
-                .map(|c| resolve_overlay_color(c, 1.0, t))
-                .unwrap_or(if accent { t.accent } else { t.text });
-            hbetween(8.)
-                .w_full()
-                .child(trunc_txt(label, t.text_sm, t.text_dim).flex_1())
-                .child(
-                    txt(value, t.text_sm, val_col)
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .font_family(fonts.mono),
-                )
-                .into_any_element()
-        }
-
+        } => render_stat_widget(label, value, accent, color, &fonts, t),
         Widget::Progress {
             label,
             ratio,
             color,
             value_text,
             height,
-        } => {
-            let pct = if ratio.is_finite() {
-                ratio.clamp(0., 1.)
-            } else {
-                0.
-            };
-            let bar_col = color
-                .as_ref()
-                .map(|c| resolve_overlay_color(c, 1.0, t))
-                .unwrap_or(t.accent);
-            let bar_h = height
-                .filter(|h| h.is_finite())
-                .map_or(4., |h| h.clamp(2., 32.));
-            let val_txt = value_text.filter(|s| !s.is_empty());
-            let has_header = !label.is_empty() || val_txt.is_some();
-            vstack(4.)
-                .w_full()
-                .when(has_header, |d| {
-                    d.child(
-                        hbetween(8.)
-                            .w_full()
-                            .child(trunc_txt(label, t.text_xs, t.text_dim).flex_1())
-                            .when_some(val_txt, |r, vt| {
-                                r.child(
-                                    txt(vt, t.text_xs, t.text_muted)
-                                        .flex_none()
-                                        .whitespace_nowrap()
-                                        .font_family(fonts.mono),
-                                )
-                            }),
-                    )
-                })
-                .child(progress_bar(pct, bar_col, bar_h, t))
-                .into_any_element()
-        }
-
+        } => render_progress_widget(label, ratio, color, value_text, height, &fonts, t),
         Widget::Slider {
             id,
             label,
@@ -713,7 +992,6 @@ pub(super) fn render_widget_node(
             unit,
             action_id,
         }),
-
         Widget::Button {
             label,
             action_id,
@@ -722,66 +1000,14 @@ pub(super) fn render_widget_node(
             color,
             disabled,
             tooltip,
-        } => {
-            let pid_owned = pid.to_string();
-            let custom_col = color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-            let icon_path = icon_name
-                .as_deref()
-                .and_then(crate::assets::custom_icon_path);
-            icon_pill_button(
-                widget_element_id("pl-btn", &ctx.scope, None),
-                label,
-                PillButtonStyle {
-                    icon_path,
-                    accent,
-                    color: custom_col,
-                    disabled,
-                    tooltip,
-                },
-                t.control_h_md,
-                ctx.rest_bg,
-                t,
-                loc,
-            )
-            .on_click(model_listener(model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-            }))
-        }
-
-        Widget::ButtonGroup { buttons } => div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .children(buttons.into_iter().enumerate().map(|(bi, btn)| {
-                let (pid_b, act, disabled) = (pid.to_string(), btn.action_id, btn.disabled);
-                let icon_path = btn
-                    .icon
-                    .as_deref()
-                    .and_then(crate::assets::custom_icon_path);
-                let custom_col = btn.color.as_ref().map(|c| resolve_overlay_color(c, 1.0, t));
-                let bid = widget_element_id("pl-gbtn", &ctx.scope, Some(&bi.to_string()));
-                icon_pill_button(
-                    bid,
-                    btn.label,
-                    PillButtonStyle {
-                        icon_path,
-                        accent: btn.accent,
-                        color: custom_col,
-                        disabled,
-                        tooltip: btn.tooltip,
-                    },
-                    t.control_h_sm,
-                    ctx.rest_bg,
-                    t,
-                    loc,
-                )
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.invoke_plugin_action(&pid_b, &act, w, cx);
-                }))
-            }))
-            .into_any_element(),
-
+        } => render_single_button_widget(
+            &ctx,
+            label,
+            action_id,
+            icon_name,
+            (accent, color, disabled, tooltip),
+        ),
+        Widget::ButtonGroup { buttons } => render_button_group_widget(&ctx, buttons),
         Widget::Input {
             id,
             label,
@@ -799,7 +1025,7 @@ pub(super) fn render_widget_node(
                 secret,
                 action_id,
             };
-            match surface {
+            match rctx.surface {
                 WidgetSurface::Modal {
                     modal_id,
                     on_submit,
@@ -809,7 +1035,6 @@ pub(super) fn render_widget_node(
                 WidgetSurface::Sidebar { window, .. } => ctx.sidebar_input(spec, window),
             }
         }
-
         Widget::Toggle {
             id,
             label,
@@ -817,7 +1042,6 @@ pub(super) fn render_widget_node(
             action_id,
             ..
         } => ctx.toggle(id, label, checked, action_id),
-
         Widget::Select {
             id,
             label,
@@ -826,7 +1050,6 @@ pub(super) fn render_widget_node(
             action_id,
             ..
         } => ctx.select(id, label, selected, options, action_id),
-
         Widget::ListItem {
             id,
             title,
@@ -839,18 +1062,7 @@ pub(super) fn render_widget_node(
             secondary_action,
         } => {
             let has_thumbnail = thumbnail.is_some();
-            let cached_image = thumbnail.as_ref().and_then(|res| {
-                let shell = model.read(cx);
-                let cached = shell.cached_widget_thumbnail(pid, res);
-                if cached.is_none()
-                    && missing_thumbs.len() < 8
-                    && shell.needs_widget_thumbnail(pid, res)
-                    && !missing_thumbs.iter().any(|(p, r)| p == pid && r == res)
-                {
-                    missing_thumbs.push((pid.to_string(), res.clone()));
-                }
-                cached
-            });
+            let cached_image = resolve_widget_thumbnail(rctx, thumbnail.as_ref());
             ctx.list_item(controls::ListItemSpec {
                 id,
                 title,
@@ -864,139 +1076,44 @@ pub(super) fn render_widget_node(
                 secondary_action,
             })
         }
-
         Widget::PixelGrid {
             label,
             rows,
             copy_text,
             caption,
         } => {
-            let (window, max_logical_side) = match surface {
-                WidgetSurface::Modal {
-                    window, modal_w, ..
-                } => (*window, (*modal_w - 64.0).clamp(160.0, 320.0)),
-                WidgetSurface::Sidebar { window, .. } => {
-                    let m = model.read(cx);
-                    let sb_w = m.effective_sidebar_width_for(
-                        f32::from(window.viewport_size().width),
-                        m.sidebar_floats(),
-                    );
-                    (*window, (sb_w - 64.0).clamp(140.0, 256.0))
-                }
-            };
+            let (max_logical_side, scale_factor) =
+                resolve_pixel_grid_bounds(rctx.surface, rctx.model, rctx.cx);
             render_pixel_grid_widget(
-                model,
-                &ctx.scope,
-                (max_logical_side, window.scale_factor()),
-                (label, rows, copy_text, caption),
-                loc,
-                t,
+                &ctx,
+                PixelGridSpec {
+                    max_logical_side,
+                    scale_factor,
+                    label,
+                    rows,
+                    copy_text,
+                    caption,
+                },
                 fonts.mono,
             )
         }
-
         Widget::Link {
             label,
             url,
             button_text,
         } => ctx.link(label, url, button_text),
-
-        Widget::Row {
-            children,
-            gap,
-            wrap,
-            ..
-        } => layout::render_row(&ctx, surface, depth, children, gap, wrap, missing_thumbs),
-
-        Widget::Column { children, gap, .. } => {
-            layout::render_column(&ctx, surface, depth, children, gap, missing_thumbs)
-        }
-
-        Widget::Card {
-            title,
-            children,
-            bg,
-            border,
-            accent,
-            ..
-        } => layout::render_card(
-            &ctx,
-            surface,
-            depth,
-            title,
-            children,
-            bg,
-            border,
-            accent,
-            missing_thumbs,
-        ),
-
-        Widget::Badge {
-            text,
-            color,
-            bg,
-            icon: icon_name,
-            action_id,
-        } => layout::render_badge(&ctx, row_mode, text, color, bg, icon_name, action_id),
-
-        Widget::Image {
-            remote,
-            svg,
-            width,
-            height,
-            aspect_ratio,
-            radius,
-            caption,
-            action_id,
-        } => layout::render_image(
-            &ctx,
-            surface,
-            layout::ImageSpec {
-                remote,
-                svg,
-                width,
-                height,
-                aspect_ratio,
-                radius,
-                caption,
-                action_id,
-            },
-            missing_thumbs,
-        ),
-
-        Widget::Divider => {
-            if row_mode == RowMode::Stacked {
-                div()
-                    .h(px(1.))
-                    .w_full()
-                    .my(px(2.))
-                    .bg(t.line)
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(1.))
-                    .h(px(16.))
-                    .flex_none()
-                    .mx(px(2.))
-                    .bg(t.line)
-                    .into_any_element()
-            }
-        }
+        other => render_container_or_media_widget(&ctx, rctx, depth, row_mode, other),
     };
     let wrapper = div().id(widget_element_id("plugin-widget", &ctx.scope, None));
     match row_mode {
         RowMode::Stacked => wrapper.w_full().child(content).into_any_element(),
-        RowMode::Wrapped => wrapper.min_w(px(0.)).child(content).into_any_element(),
+        RowMode::Wrapped => wrapper.min_w_0().child(content).into_any_element(),
         RowMode::Inline if is_intrinsic => wrapper
             .flex_none()
-            .min_w(px(0.))
+            .min_w_0()
             .child(content)
             .into_any_element(),
-        RowMode::Inline => wrapper
-            .flex_1()
-            .min_w(px(0.))
-            .child(content)
-            .into_any_element(),
+        RowMode::Inline => wrapper.flex_1().min_w_0().child(content).into_any_element(),
     }
 }
 

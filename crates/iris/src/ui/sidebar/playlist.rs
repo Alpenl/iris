@@ -30,7 +30,14 @@ use super::super::state::ScrollbarTarget;
 use super::super::views::model_listener;
 use super::super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeTokens};
+
+const ROW_PAD_X: f32 = 10.;
+const SECTION_PT_COMPACT: f32 = 3.;
+const SECTION_PT_REGULAR: f32 = 6.;
+const GRID_PROGRESS_H: f32 = 2.;
+const TOOLS_GAP: f32 = 2.;
+const WARNING_GAP: f32 = 6.;
 
 /// Standard playlist-page row height (design 03).
 pub(in crate::ui) const PLAYLIST_ROW_H: f32 = 32.;
@@ -111,6 +118,49 @@ pub(in crate::ui) fn initial_playlist_focus(
     }
     let range = view.navigable_source_range();
     (!range.is_empty()).then_some(PlaylistFocusTarget::Source(range.start))
+}
+
+fn step_grid_focus(
+    view: &PlaylistView<'_>,
+    six: usize,
+    total: usize,
+    key: PlaylistNavKey,
+    first_target: impl FnOnce() -> Option<PlaylistFocusTarget>,
+) -> Option<PlaylistFocusTarget> {
+    let cols = NUMBER_GRID_COLUMNS;
+    match key {
+        PlaylistNavKey::Right if six + 1 < total => Some(PlaylistFocusTarget::Source(six + 1)),
+        PlaylistNavKey::Right => first_target(),
+        PlaylistNavKey::Left if six > 0 => Some(PlaylistFocusTarget::Source(six - 1)),
+        PlaylistNavKey::Left => view
+            .last_queue_index()
+            .map(PlaylistFocusTarget::Queue)
+            .or(Some(PlaylistFocusTarget::Source(total - 1))),
+        PlaylistNavKey::Down if six + cols < total => Some(PlaylistFocusTarget::Source(six + cols)),
+        PlaylistNavKey::Down => {
+            let cur_row = six / cols;
+            let last_row = (total - 1) / cols;
+            if cur_row < last_row {
+                Some(PlaylistFocusTarget::Source(total - 1))
+            } else if let Some(first_q) = view.first_queue_index() {
+                Some(PlaylistFocusTarget::Queue(first_q))
+            } else {
+                Some(PlaylistFocusTarget::Source((six % cols).min(total - 1)))
+            }
+        }
+        PlaylistNavKey::Up if six >= cols => Some(PlaylistFocusTarget::Source(six - cols)),
+        PlaylistNavKey::Up => view
+            .last_queue_index()
+            .map(PlaylistFocusTarget::Queue)
+            .or_else(|| {
+                let col = six % cols;
+                let last_row_start = ((total - 1) / cols) * cols;
+                Some(PlaylistFocusTarget::Source(
+                    (last_row_start + col).min(total - 1),
+                ))
+            }),
+        PlaylistNavKey::Home | PlaylistNavKey::End => unreachable!(),
+    }
 }
 
 /// Steps keyboard focus across Queue rows, Upcoming source rows, and 6-column Episode Number Grid cells.
@@ -195,58 +245,7 @@ pub(in crate::ui) fn step_playlist_focus(
             PlaylistNavKey::Left | PlaylistNavKey::Right => Some(cur),
             PlaylistNavKey::Home | PlaylistNavKey::End => unreachable!(),
         },
-        PlaylistFocusTarget::Source(six) => {
-            let total = src.end;
-            let cols = NUMBER_GRID_COLUMNS;
-            match key {
-                PlaylistNavKey::Right => {
-                    if six + 1 < total {
-                        Some(PlaylistFocusTarget::Source(six + 1))
-                    } else {
-                        first_target()
-                    }
-                }
-                PlaylistNavKey::Left => {
-                    if six > 0 {
-                        Some(PlaylistFocusTarget::Source(six - 1))
-                    } else if let Some(last_q) = view.last_queue_index() {
-                        Some(PlaylistFocusTarget::Queue(last_q))
-                    } else {
-                        Some(PlaylistFocusTarget::Source(total - 1))
-                    }
-                }
-                PlaylistNavKey::Down => {
-                    if six + cols < total {
-                        Some(PlaylistFocusTarget::Source(six + cols))
-                    } else {
-                        let cur_row = six / cols;
-                        let last_row = (total - 1) / cols;
-                        if cur_row < last_row {
-                            Some(PlaylistFocusTarget::Source(total - 1))
-                        } else if let Some(first_q) = view.first_queue_index() {
-                            Some(PlaylistFocusTarget::Queue(first_q))
-                        } else {
-                            let col = six % cols;
-                            Some(PlaylistFocusTarget::Source(col.min(total - 1)))
-                        }
-                    }
-                }
-                PlaylistNavKey::Up => {
-                    if six >= cols {
-                        Some(PlaylistFocusTarget::Source(six - cols))
-                    } else if let Some(last_q) = view.last_queue_index() {
-                        Some(PlaylistFocusTarget::Queue(last_q))
-                    } else {
-                        let col = six % cols;
-                        let last_row_start = ((total - 1) / cols) * cols;
-                        Some(PlaylistFocusTarget::Source(
-                            (last_row_start + col).min(total - 1),
-                        ))
-                    }
-                }
-                PlaylistNavKey::Home | PlaylistNavKey::End => unreachable!(),
-            }
-        }
+        PlaylistFocusTarget::Source(six) => step_grid_focus(view, six, src.end, key, first_target),
     }
 }
 
@@ -447,19 +446,18 @@ pub(super) fn render_playlist_page(
                 let view = m.app.playlist_view();
                 let played_expanded = m.catalog_ui.played_expanded;
                 let t = ThemeTokens::of(cx);
+                let ctx = PlaylistRowCtx {
+                    model: &model,
+                    m,
+                    view: &view,
+                    now_title: now_title.as_ref(),
+                    row_h,
+                    t,
+                };
                 range
                     .filter_map(|ix| {
                         let vrow = view.virtual_row_at(ix, has_now_playing, played_expanded)?;
-                        Some(render_row(
-                            &model,
-                            m,
-                            &view,
-                            ix,
-                            vrow,
-                            now_title.as_ref(),
-                            row_h,
-                            t,
-                        ))
+                        Some(render_row(&ctx, ix, vrow))
                     })
                     .collect::<Vec<_>>()
             },
@@ -471,7 +469,7 @@ pub(super) fn render_playlist_page(
     div()
         .w_full()
         .flex_1()
-        .min_h(px(0.))
+        .min_h_0()
         .flex()
         .flex_col()
         .child(header)
@@ -480,7 +478,7 @@ pub(super) fn render_playlist_page(
                 .relative()
                 .w_full()
                 .flex_1()
-                .min_h(px(0.))
+                .min_h_0()
                 .child(list)
                 .children(scrollbar),
         )
@@ -491,12 +489,12 @@ pub(super) fn render_playlist_page(
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(WARNING_GAP))
                     .px(px(header_px))
-                    .py(px(6.))
+                    .py(px(WARNING_GAP))
                     .text_size(t.text_xs)
                     .text_color(t.danger)
-                    .child(div().flex_1().min_w(px(0.)).child(warning))
+                    .child(div().flex_1().min_w_0().child(warning))
                     .when(
                         m.catalog().queue_save_error() == Some(QueueStoreError::Io),
                         |d| {
@@ -505,8 +503,8 @@ pub(super) fn render_playlist_page(
                                     .id("retry-save-queue")
                                     .flex_none()
                                     .cursor_pointer()
-                                    .px(px(6.))
-                                    .py(px(4.))
+                                    .px(px(WARNING_GAP))
+                                    .py(px(SPACE_XS))
                                     .rounded(t.radius_sm)
                                     .text_color(t.accent)
                                     .hover(|s| s.bg(t.hover))
@@ -535,10 +533,10 @@ fn base_row(id: impl Into<gpui::ElementId>, row_h: f32) -> gpui::Stateful<Div> {
         .id(id)
         .w_full()
         .h(px(row_h))
-        .px(px(10.))
+        .px(px(ROW_PAD_X))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(SPACE_SM))
 }
 
 fn playlist_target_uri(target: &PlaylistTarget) -> MediaUri {
@@ -570,310 +568,361 @@ fn queue_row_matches(queue: &PlayQueue, index: usize, expected: &MediaUri) -> bo
     queue.get(index).is_some_and(|item| &item.uri == expected)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_row(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    view: &PlaylistView<'_>,
-    ix: usize,
-    row: PlaylistVirtualRow,
-    now_title: Option<&SharedString>,
+struct PlaylistRowCtx<'a> {
+    model: &'a Entity<WindowShell>,
+    m: &'a WindowShell,
+    view: &'a PlaylistView<'a>,
+    now_title: Option<&'a SharedString>,
     row_h: f32,
     t: ThemeTokens,
+}
+
+fn render_section_row(
+    ctx: &PlaylistRowCtx<'_>,
+    ix: usize,
+    section: PlaylistSection,
+    count: usize,
 ) -> AnyElement {
-    let loc = m.ui_locale();
-    let kb_focus = m
-        .catalog_ui
-        .sidebar_kb_active
-        .then_some(m.catalog_ui.playlist_focus)
-        .flatten();
-    let cell_h = (row_h - 6.).max(20.);
-    match row {
-        PlaylistVirtualRow::Section(section, count) => {
-            let label = match section {
-                PlaylistSection::NowPlaying => loc.pick("正在播放", "Now Playing"),
-                PlaylistSection::Queue => loc.pick("你排的队列", "Your Queue"),
-                PlaylistSection::Upcoming => loc.pick("接下来 · 来自来源", "Up Next · From Source"),
-                PlaylistSection::Played => loc.pick("已播放", "Played"),
-            };
-            let expanded = m.catalog_ui.played_expanded;
-            let mut d = base_row(playlist_section_id(section), row_h)
-                .pt(px(if row_h <= COMPACT_PLAYLIST_ROW_H {
-                    3.
-                } else {
-                    6.
-                }))
+    let t = ctx.t;
+    let loc = ctx.m.ui_locale();
+    let label = match section {
+        PlaylistSection::NowPlaying => loc.pick("正在播放", "Now Playing"),
+        PlaylistSection::Queue => loc.pick("你排的队列", "Your Queue"),
+        PlaylistSection::Upcoming => loc.pick("接下来 · 来自来源", "Up Next · From Source"),
+        PlaylistSection::Played => loc.pick("已播放", "Played"),
+    };
+    let expanded = ctx.m.catalog_ui.played_expanded;
+    let mut d = base_row(playlist_section_id(section), ctx.row_h)
+        .pt(px(if ctx.row_h <= COMPACT_PLAYLIST_ROW_H {
+            SECTION_PT_COMPACT
+        } else {
+            SECTION_PT_REGULAR
+        }))
+        .text_size(t.text_xs)
+        .text_color(t.text_faint)
+        .when(section == PlaylistSection::Played, |d| {
+            d.child(if expanded { "▾" } else { "▸" })
+        })
+        .child(ellipsis_text(label).flex_1())
+        .when(count > 0 && section != PlaylistSection::NowPlaying, |d| {
+            d.child(count.to_string())
+        });
+    if section == PlaylistSection::Queue {
+        d = d.child(queue_tools(ctx.model, ctx.m, ix, t));
+    }
+    if section == PlaylistSection::Played {
+        d = d
+            .cursor_pointer()
+            .hover(|s| s.text_color(t.text))
+            .on_click(model_listener(ctx.model, |this, _, _, cx| {
+                this.catalog_ui.played_expanded = !this.catalog_ui.played_expanded;
+                this.notify_ui(cx);
+            }));
+    }
+    d.into_any_element()
+}
+
+fn render_queue_row(
+    ctx: &PlaylistRowCtx<'_>,
+    qix: usize,
+    kb_focus: Option<PlaylistFocusTarget>,
+) -> AnyElement {
+    let Some(item) = ctx.view.queue_item_by_index(qix) else {
+        return div().into_any_element();
+    };
+    let t = ctx.t;
+    let loc = ctx.m.ui_locale();
+    let kb_focused = kb_focus == Some(PlaylistFocusTarget::Queue(qix));
+    let uri = Rc::new(item.uri.clone());
+    let menu_uri = uri.clone();
+    let remove_uri = uri.clone();
+    let title = SharedString::from(item.title.clone());
+    let kind = item.kind;
+    let row = base_row(media_row_id("pl-q", &uri), ctx.row_h)
+        .mx(px(SPACE_XS))
+        .rounded(t.radius_sm)
+        .when(kb_focused, |d| {
+            d.bg(t.hover).border_1().border_color(t.accent)
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .child(
+            div()
+                .flex_none()
+                .w(px(SPACE_LG))
                 .text_size(t.text_xs)
                 .text_color(t.text_faint)
-                .when(section == PlaylistSection::Played, |d| {
-                    d.child(if expanded { "▾" } else { "▸" })
-                })
-                .child(ellipsis_text(label).flex_1())
-                .when(count > 0 && section != PlaylistSection::NowPlaying, |d| {
-                    d.child(count.to_string())
-                });
-            if section == PlaylistSection::Queue {
-                d = d.child(queue_tools(model, m, ix, t));
+                .child((qix + 1).to_string()),
+        );
+    let remove = row_action_icon("pl-q-rm", Icon::Close, false, true, t)
+        .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
+        .on_click(model_listener(ctx.model, move |this, _, w, cx| {
+            cx.stop_propagation();
+            if queue_row_matches(this.catalog().queue(), qix, &remove_uri)
+                && this.app.remove_queue_uri(&remove_uri)
+            {
+                this.broadcast_queue_changed_now(Some(w), cx);
+                this.notify_ui(cx);
             }
-            if section == PlaylistSection::Played {
-                d = d
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(t.text))
-                    .on_click(model_listener(model, |this, _, _, cx| {
-                        this.catalog_ui.played_expanded = !this.catalog_ui.played_expanded;
-                        this.notify_ui(cx);
-                    }));
-            }
-            d.into_any_element()
+        }));
+    with_hover_actions(
+        row,
+        SPACE_SM,
+        || {
+            ellipsis_text(title.clone())
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(t.text_muted)
+        },
+        None,
+        remove,
+    )
+    .on_mouse_down(
+        MouseButton::Right,
+        model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
+            this.overlays.open_context_menu(ContextMenu {
+                pos: ev.position,
+                target: ContextTarget::Media {
+                    uri: menu_uri.as_ref().clone(),
+                    title: title.to_string(),
+                    kind: Some(kind),
+                    folder_id: None,
+                },
+            });
+            this.reconcile_input_focus(w, cx);
+            cx.stop_propagation();
+            this.notify_ui(cx);
+        }),
+    )
+    .on_click(model_listener(ctx.model, move |this, _, _, cx| {
+        if queue_row_matches(this.catalog().queue(), qix, &uri) {
+            this.play_queue_row(qix, cx);
         }
-        PlaylistVirtualRow::NowPlaying => base_row(("pl-now", ix), row_h)
-            .mx(px(4.))
+    }))
+    .into_any_element()
+}
+
+fn render_source_row(
+    ctx: &PlaylistRowCtx<'_>,
+    six: usize,
+    kb_focus: Option<PlaylistFocusTarget>,
+) -> AnyElement {
+    let Some(r) = ctx.view.source_row(six) else {
+        return div().into_any_element();
+    };
+    let t = ctx.t;
+    let played = r.watched;
+    let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
+    let title = r.title.clone();
+    let target = r.target;
+    let row_id = playlist_target_row_id(&target);
+    base_row(row_id, ctx.row_h)
+        .mx(px(SPACE_XS))
+        .rounded(t.radius_sm)
+        .when(kb_focused, |d| {
+            d.bg(t.hover).border_1().border_color(t.accent)
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .child(
+            ellipsis_text(r.title)
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(if kb_focused {
+                    t.text
+                } else if played {
+                    t.text_faint
+                } else {
+                    t.text_muted
+                }),
+        )
+        .on_click(model_listener(ctx.model, move |this, _, _, cx| {
+            if this
+                .app
+                .playlist_view()
+                .source_row(six)
+                .is_none_or(|row| row.target != target)
+            {
+                return;
+            }
+            this.open_playlist_target(target.clone(), title.clone(), cx);
+        }))
+        .into_any_element()
+}
+
+fn render_grid_cell(
+    ctx: &PlaylistRowCtx<'_>,
+    six: usize,
+    cell_h: f32,
+    kb_focus: Option<PlaylistFocusTarget>,
+) -> Option<gpui::Stateful<Div>> {
+    let r = ctx.view.source_row(six)?;
+    let t = ctx.t;
+    let current = ctx.view.anchor() == Some(six);
+    let watched = r.watched;
+    let partial_ratio = (!current)
+        .then_some(r.watched_ratio)
+        .flatten()
+        .filter(|ratio| *ratio > 0.01 && *ratio < 0.99);
+    let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
+    let label: SharedString = episode_number(&r.title)
+        .map_or_else(|| (six + 1).to_string(), |n| n.to_string())
+        .into();
+    let title = r.title;
+    let target = r.target;
+    let cell_id = playlist_target_row_id(&target);
+    Some(
+        div()
+            .id(cell_id)
+            .relative()
+            .overflow_hidden()
+            .flex_1()
+            .h(px(cell_h))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(t.radius_sm)
+            .cursor_pointer()
+            .text_size(t.text_sm)
+            .when(current, |d| {
+                d.bg(t.accent)
+                    .text_color(t.window_bg)
+                    .when(kb_focused, |d| d.border_2().border_color(t.text))
+            })
+            .when(!current, |d| {
+                d.bg(if kb_focused { t.hover } else { t.card_bg })
+                    .text_color(if kb_focused {
+                        t.text
+                    } else if watched {
+                        t.text_faint
+                    } else {
+                        t.text_muted
+                    })
+                    .when(kb_focused, |d| d.border_1().border_color(t.accent))
+                    .when(watched && !kb_focused, |d| d.opacity(0.55))
+                    .hover(|s| s.bg(t.hover).text_color(t.text))
+            })
+            .child(label)
+            .when_some(partial_ratio, |d, ratio| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(GRID_PROGRESS_H))
+                        .bg(t.line)
+                        .child(div().h_full().w(relative(ratio)).bg(t.text_faint)),
+                )
+            })
+            .on_click(model_listener(ctx.model, move |this, _, _, cx| {
+                if this
+                    .app
+                    .playlist_view()
+                    .source_row(six)
+                    .is_none_or(|row| row.target != target)
+                {
+                    return;
+                }
+                this.open_playlist_target(target.clone(), title.clone(), cx);
+            })),
+    )
+}
+
+fn render_grid_row(
+    ctx: &PlaylistRowCtx<'_>,
+    start: usize,
+    end: usize,
+    cell_h: f32,
+    kb_focus: Option<PlaylistFocusTarget>,
+) -> AnyElement {
+    let cells = (start..end).filter_map(|six| render_grid_cell(ctx, six, cell_h, kb_focus));
+    let pad = NUMBER_GRID_COLUMNS.saturating_sub(end - start);
+    let row_id = (start..end)
+        .find_map(|six| {
+            ctx.view
+                .source_row(six)
+                .map(|row| playlist_target_row_id(&row.target))
+        })
+        .unwrap_or_else(|| ("pl-grid", start).into());
+    base_row(row_id, ctx.row_h)
+        .gap(px(SPACE_XS))
+        .children(cells)
+        .children((0..pad).map(|_| div().flex_1()))
+        .into_any_element()
+}
+
+fn render_played_queue_row(ctx: &PlaylistRowCtx<'_>, played_index: usize) -> AnyElement {
+    let Some(item) = ctx.view.played_queue_item(played_index) else {
+        return div().into_any_element();
+    };
+    let t = ctx.t;
+    let uri = item.uri.clone();
+    let title = item.title.clone();
+    let row_id = media_row_id("pl-played-q", &uri);
+    base_row(row_id, ctx.row_h)
+        .mx(px(SPACE_XS))
+        .rounded(t.radius_sm)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.hover))
+        .child(
+            ellipsis_text(item.title.clone())
+                .flex_1()
+                .text_size(t.text_sm)
+                .text_color(t.text_faint),
+        )
+        .on_click(model_listener(ctx.model, move |this, _, _, cx| {
+            let current = this.app.playlist_view().played_queue_item(played_index);
+            if current.is_none_or(|item| item.uri != uri) {
+                return;
+            }
+            this.catalog_ui.sidebar_kb_active = false;
+            this.open_media_uri(&uri, Some(title.clone()), cx);
+            this.dismiss_floating_sidebar_if_open(cx);
+        }))
+        .into_any_element()
+}
+
+fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> AnyElement {
+    let t = ctx.t;
+    let loc = ctx.m.ui_locale();
+    let kb_focus = ctx
+        .m
+        .catalog_ui
+        .sidebar_kb_active
+        .then_some(ctx.m.catalog_ui.playlist_focus)
+        .flatten();
+    let cell_h = (ctx.row_h - 6.).max(20.);
+    match row {
+        PlaylistVirtualRow::Section(section, count) => render_section_row(ctx, ix, section, count),
+        PlaylistVirtualRow::NowPlaying => base_row(("pl-now", ix), ctx.row_h)
+            .mx(px(SPACE_XS))
             .rounded(t.radius_sm)
             .bg(t.selected)
             .child(icon(Icon::Play, IconSize::Sm, t.accent, t))
             .child(
-                ellipsis_text(now_title.cloned().unwrap_or_default())
+                ellipsis_text(ctx.now_title.cloned().unwrap_or_default())
                     .flex_1()
                     .text_size(t.text_sm)
                     .text_color(t.text),
             )
             .into_any_element(),
-        PlaylistVirtualRow::Queue { queue_index: qix } => {
-            let Some(item) = view.queue_item_by_index(qix) else {
-                return div().into_any_element();
-            };
-            let kb_focused = kb_focus == Some(PlaylistFocusTarget::Queue(qix));
-            let uri = Rc::new(item.uri.clone());
-            let menu_uri = uri.clone();
-            let remove_uri = uri.clone();
-            let title = SharedString::from(item.title.clone());
-            let kind = item.kind;
-            let row = base_row(media_row_id("pl-q", &uri), row_h)
-                .mx(px(4.))
-                .rounded(t.radius_sm)
-                .when(kb_focused, |d| {
-                    d.bg(t.hover).border_1().border_color(t.accent)
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(16.))
-                        .text_size(t.text_xs)
-                        .text_color(t.text_faint)
-                        .child((qix + 1).to_string()),
-                );
-            let remove = row_action_icon("pl-q-rm", Icon::Close, false, true, t)
-                .tooltip(tip(loc.pick("移出队列", "Remove from Queue"), None))
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    if queue_row_matches(this.catalog().queue(), qix, &remove_uri)
-                        && this.app.remove_queue_uri(&remove_uri)
-                    {
-                        this.broadcast_queue_changed_now(Some(w), cx);
-                        this.notify_ui(cx);
-                    }
-                }));
-            with_hover_actions(
-                row,
-                8.,
-                || {
-                    ellipsis_text(title.clone())
-                        .flex_1()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_muted)
-                },
-                None,
-                remove,
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                    this.overlays.open_context_menu(ContextMenu {
-                        pos: ev.position,
-                        target: ContextTarget::Media {
-                            uri: menu_uri.as_ref().clone(),
-                            title: title.to_string(),
-                            kind: Some(kind),
-                            folder_id: None,
-                        },
-                    });
-                    this.reconcile_input_focus(w, cx);
-                    cx.stop_propagation();
-                    this.notify_ui(cx);
-                }),
-            )
-            .on_click(model_listener(model, move |this, _, _, cx| {
-                if queue_row_matches(this.catalog().queue(), qix, &uri) {
-                    this.play_queue_row(qix, cx);
-                }
-            }))
-            .into_any_element()
+        PlaylistVirtualRow::Queue { queue_index } => render_queue_row(ctx, queue_index, kb_focus),
+        PlaylistVirtualRow::Source { source_index } => {
+            render_source_row(ctx, source_index, kb_focus)
         }
-        PlaylistVirtualRow::Source { source_index: six } => {
-            let Some(r) = view.source_row(six) else {
-                return div().into_any_element();
-            };
-            let played = r.watched;
-            let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
-            let title = r.title.clone();
-            let target = r.target;
-            let row_id = playlist_target_row_id(&target);
-            base_row(row_id, row_h)
-                .mx(px(4.))
-                .rounded(t.radius_sm)
-                .when(kb_focused, |d| {
-                    d.bg(t.hover).border_1().border_color(t.accent)
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .child(
-                    ellipsis_text(r.title)
-                        .flex_1()
-                        .text_size(t.text_sm)
-                        .text_color(if kb_focused {
-                            t.text
-                        } else if played {
-                            t.text_faint
-                        } else {
-                            t.text_muted
-                        }),
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    if this
-                        .app
-                        .playlist_view()
-                        .source_row(six)
-                        .is_none_or(|row| row.target != target)
-                    {
-                        return;
-                    }
-                    this.open_playlist_target(target.clone(), title.clone(), cx);
-                }))
-                .into_any_element()
-        }
-        PlaylistVirtualRow::GridLabel { from, to } => base_row(("pl-grid-label", ix), row_h)
+        PlaylistVirtualRow::GridLabel { from, to } => base_row(("pl-grid-label", ix), ctx.row_h)
             .text_size(t.text_xs)
             .text_color(t.text_faint)
             .child(format!("{from}–{to}"))
             .into_any_element(),
         PlaylistVirtualRow::Grid { start, end } => {
-            let cells = (start..end).filter_map(|six| {
-                let r = view.source_row(six)?;
-                let current = view.anchor() == Some(six);
-                let watched = r.watched;
-                let partial_ratio = (!current)
-                    .then_some(r.watched_ratio)
-                    .flatten()
-                    .filter(|ratio| *ratio > 0.01 && *ratio < 0.99);
-                let kb_focused = kb_focus == Some(PlaylistFocusTarget::Source(six));
-                let label: SharedString = episode_number(&r.title)
-                    .map_or_else(|| (six + 1).to_string(), |n| n.to_string())
-                    .into();
-                let title = r.title;
-                let target = r.target;
-                let cell_id = playlist_target_row_id(&target);
-                Some(
-                    div()
-                        .id(cell_id)
-                        .relative()
-                        .overflow_hidden()
-                        .flex_1()
-                        .h(px(cell_h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(t.radius_sm)
-                        .cursor_pointer()
-                        .text_size(t.text_sm)
-                        .when(current, |d| {
-                            d.bg(t.accent)
-                                .text_color(t.window_bg)
-                                .when(kb_focused, |d| d.border_2().border_color(t.text))
-                        })
-                        .when(!current, |d| {
-                            d.bg(if kb_focused { t.hover } else { t.card_bg })
-                                .text_color(if kb_focused {
-                                    t.text
-                                } else if watched {
-                                    t.text_faint
-                                } else {
-                                    t.text_muted
-                                })
-                                .when(kb_focused, |d| d.border_1().border_color(t.accent))
-                                .when(watched && !kb_focused, |d| d.opacity(0.55))
-                                .hover(|s| s.bg(t.hover).text_color(t.text))
-                        })
-                        .child(label)
-                        .when_some(partial_ratio, |d, ratio| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(2.))
-                                    .bg(t.line)
-                                    .child(div().h_full().w(relative(ratio)).bg(t.text_faint)),
-                            )
-                        })
-                        .on_click(model_listener(model, move |this, _, _, cx| {
-                            if this
-                                .app
-                                .playlist_view()
-                                .source_row(six)
-                                .is_none_or(|row| row.target != target)
-                            {
-                                return;
-                            }
-                            this.open_playlist_target(target.clone(), title.clone(), cx);
-                        })),
-                )
-            });
-            let pad = NUMBER_GRID_COLUMNS.saturating_sub(end - start);
-            let row_id = (start..end)
-                .find_map(|six| {
-                    view.source_row(six)
-                        .map(|row| playlist_target_row_id(&row.target))
-                })
-                .unwrap_or_else(|| ("pl-grid", start).into());
-            base_row(row_id, row_h)
-                .gap(px(4.))
-                .children(cells)
-                .children((0..pad).map(|_| div().flex_1()))
-                .into_any_element()
+            render_grid_row(ctx, start, end, cell_h, kb_focus)
         }
         PlaylistVirtualRow::PlayedQueue { played_index } => {
-            let Some(item) = view.played_queue_item(played_index) else {
-                return div().into_any_element();
-            };
-            let uri = item.uri.clone();
-            let title = item.title.clone();
-            let row_id = media_row_id("pl-played-q", &uri);
-            base_row(row_id, row_h)
-                .mx(px(4.))
-                .rounded(t.radius_sm)
-                .cursor_pointer()
-                .hover(|s| s.bg(t.hover))
-                .child(
-                    ellipsis_text(item.title.clone())
-                        .flex_1()
-                        .text_size(t.text_sm)
-                        .text_color(t.text_faint),
-                )
-                .on_click(model_listener(model, move |this, _, _, cx| {
-                    let current = this.app.playlist_view().played_queue_item(played_index);
-                    if current.is_none_or(|item| item.uri != uri) {
-                        return;
-                    }
-                    this.catalog_ui.sidebar_kb_active = false;
-                    this.open_media_uri(&uri, Some(title.clone()), cx);
-                    this.dismiss_floating_sidebar_if_open(cx);
-                }))
-                .into_any_element()
+            render_played_queue_row(ctx, played_index)
         }
-        PlaylistVirtualRow::EmptyQueue => base_row(("pl-empty", ix), row_h)
+        PlaylistVirtualRow::EmptyQueue => base_row(("pl-empty", ix), ctx.row_h)
             .text_size(t.text_xs)
             .text_color(t.text_faint)
             .child(
@@ -896,7 +945,7 @@ fn queue_tools(model: &Entity<WindowShell>, m: &WindowShell, ix: usize, t: Theme
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(px(TOOLS_GAP))
         .child(
             Button::compact_icon(("pl-q-add", ix), Icon::Plus, t)
                 .tooltip(tip(

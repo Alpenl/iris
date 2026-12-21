@@ -26,7 +26,17 @@ use iris_api::{ButtonSpec, Color, SelectOption};
 use iris_core::locale::UiLocale;
 
 use crate::assets::Icon;
-use crate::theme::ThemeFonts;
+use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts};
+
+const SLIDER_TRACK_PAD_X: f32 = 5.;
+const SLIDER_BAR_TOP: f32 = 6.;
+const SLIDER_PILL_RADIUS: f32 = 99.;
+const TOGGLE_MODAL_PAD_X: f32 = 10.;
+const LIST_THUMB_W: f32 = 40.;
+const LIST_THUMB_H: f32 = 26.;
+const LIST_BADGE_PAD_X: f32 = 5.;
+const LIST_BADGE_PAD_Y: f32 = 1.;
+const LIST_ROW_PAD_Y: f32 = 6.;
 
 pub(super) struct SliderSpec {
     pub(super) id: String,
@@ -161,8 +171,8 @@ impl WidgetCx<'_> {
         let track = div()
             .id(widget_element_id("pl-sldr-trk", &self.scope, None))
             .w_full()
-            .px(px(5.))
-            .h(px(16.))
+            .px(px(SLIDER_TRACK_PAD_X))
+            .h(px(SPACE_LG))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -191,7 +201,7 @@ impl WidgetCx<'_> {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(16.))
+                    .h(px(SPACE_LG))
                     .child(
                         canvas(
                             move |b, _, _| probe_bounds.set(Some(b)),
@@ -262,21 +272,21 @@ impl WidgetCx<'_> {
                     .child(
                         div()
                             .absolute()
-                            .top(px(6.))
+                            .top(px(SLIDER_BAR_TOP))
                             .left_0()
                             .right_0()
-                            .h(px(4.))
-                            .rounded(px(99.))
+                            .h(px(SPACE_XS))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.line),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top(px(6.))
+                            .top(px(SLIDER_BAR_TOP))
                             .left_0()
-                            .h(px(4.))
+                            .h(px(SPACE_XS))
                             .w(relative(ratio))
-                            .rounded(px(99.))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.accent),
                     )
                     .child(
@@ -287,7 +297,7 @@ impl WidgetCx<'_> {
                             .ml(px(thumb_ml))
                             .w(px(thumb_sz))
                             .h(px(thumb_sz))
-                            .rounded(px(99.))
+                            .rounded(px(SLIDER_PILL_RADIUS))
                             .bg(t.accent)
                             .border_1()
                             .border_color(t.window_bg),
@@ -375,7 +385,7 @@ impl WidgetCx<'_> {
         .on_click(model_listener(self.model, move |this, _, w, cx| {
             btn_cb(this, w, cx);
         }));
-        let field = div().flex_1().min_w(px(0.)).child(render_text_field(
+        let field = div().flex_1().min_w_0().child(render_text_field(
             self.model,
             spec,
             Some(window),
@@ -420,7 +430,11 @@ impl WidgetCx<'_> {
         let row_id = widget_element_id("pl-tgl", &self.scope, Some(&id));
         let row = row_box(row_id, self.rest_bg, border, t)
             .h(self.control_h())
-            .px(px(if is_modal { 10. } else { 8. }))
+            .px(px(if is_modal {
+                TOGGLE_MODAL_PAD_X
+            } else {
+                SPACE_SM
+            }))
             .child(lbl);
         checkbox_row(
             row,
@@ -478,7 +492,7 @@ impl WidgetCx<'_> {
             .when_some(label.filter(|l| !l.is_empty()), |d, l| {
                 d.child(txt(l, lbl_size, lbl_col))
             })
-            .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
+            .child(div().flex().flex_wrap().gap(px(SPACE_XS)).children(chips))
             .into_any_element()
     }
 
@@ -498,8 +512,8 @@ impl WidgetCx<'_> {
         } = spec;
         let thumb_el = has_thumbnail.then(|| {
             let frame = div()
-                .w(px(40.))
-                .h(px(26.))
+                .w(px(LIST_THUMB_W))
+                .h(px(LIST_THUMB_H))
                 .flex_none()
                 .rounded(t.radius_sm)
                 .overflow_hidden()
@@ -516,7 +530,7 @@ impl WidgetCx<'_> {
         let t_col = if active { t.text } else { t.text_muted };
         let text_col = vstack(1.)
             .flex_1()
-            .min_w(px(0.))
+            .min_w_0()
             .child(
                 hstack(0.)
                     .w_full()
@@ -534,8 +548,8 @@ impl WidgetCx<'_> {
                 let col = resolve_overlay_color(bc, 1.0, t);
                 div()
                     .flex_none()
-                    .px(px(5.))
-                    .py(px(1.))
+                    .px(px(LIST_BADGE_PAD_X))
+                    .py(px(LIST_BADGE_PAD_Y))
                     .rounded(t.radius_sm)
                     .border_1()
                     .border_color(col)
@@ -588,8 +602,8 @@ impl WidgetCx<'_> {
         let pid_owned = self.pid.to_string();
         let rid = widget_element_id("pl-li", &self.scope, Some(&id));
         row_box(rid, bg, border, t)
-            .px(px(8.))
-            .py(px(6.))
+            .px(px(SPACE_SM))
+            .py(px(LIST_ROW_PAD_Y))
             .on_click(model_listener(self.model, move |this, _, w, cx| {
                 this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
             }))

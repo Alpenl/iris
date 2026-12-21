@@ -28,8 +28,17 @@ use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{
-    BUILTIN_THEMES, BuiltinThemeInfo, ThemeTokens, builtin_theme_id, theme_preview_colors,
+    BUILTIN_THEMES, BuiltinThemeInfo, SPACE_MD, SPACE_XS, ThemeTokens, builtin_theme_id,
+    theme_preview_colors,
 };
+
+const SWATCH_W: f32 = 18.;
+const SWATCH_PAD: f32 = 2.;
+const SWATCH_ACCENT_DOT: f32 = 5.;
+const THEME_CARD_PAD: f32 = 9.;
+const THEME_ROW_GAP: f32 = 6.;
+const SECTION_HEADING_MIN_W: f32 = 180.;
+const FONT_FIELD_H: f32 = 28.;
 
 const VIEWS: [AppearanceView; 3] = [
     AppearanceView::ThemeFonts,
@@ -62,8 +71,8 @@ fn render_theme_card(
     let (bg_hex, acc_hex) = theme_preview_colors(th.id);
     let th_copy = *th;
     let swatch = div()
-        .w(px(18.))
-        .h(px(12.))
+        .w(px(SWATCH_W))
+        .h(px(SPACE_MD))
         .flex_none()
         .border_1()
         .border_color(t.line_strong)
@@ -71,17 +80,17 @@ fn render_theme_card(
         .flex()
         .items_center()
         .justify_end()
-        .p(px(2.))
-        .child(div().size(px(5.)).bg(rgb(acc_hex)));
+        .p(px(SWATCH_PAD))
+        .child(div().size(px(SWATCH_ACCENT_DOT)).bg(rgb(acc_hex)));
 
     div()
         .id(("theme-card", card_ix))
         .flex_1()
-        .min_w(px(0.))
-        .p(px(9.))
+        .min_w_0()
+        .p(px(THEME_CARD_PAD))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(SPACE_XS))
         .rounded(t.radius_md)
         .cursor_pointer()
         .bg(if active { t.selected } else { t.window_bg })
@@ -98,15 +107,19 @@ fn render_theme_card(
             }
         }))
         .child(
-            hbetween(6.)
+            hbetween(THEME_ROW_GAP)
                 .w_full()
                 .child(
-                    hstack(6.).flex_1().min_w(px(0.)).child(swatch).child(
-                        ellipsis_text(th.display_name(loc))
-                            .flex_1()
-                            .text_size(t.text_md)
-                            .text_color(t.text),
-                    ),
+                    hstack(THEME_ROW_GAP)
+                        .flex_1()
+                        .min_w_0()
+                        .child(swatch)
+                        .child(
+                            ellipsis_text(th.display_name(loc))
+                                .flex_1()
+                                .text_size(t.text_md)
+                                .text_color(t.text),
+                        ),
                 )
                 .when(active, |d| {
                     d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
@@ -128,7 +141,7 @@ use super::wb_listener as workbench_listener;
 fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> Div {
     vstack(2.)
         .flex_1()
-        .min_w(px(180.))
+        .min_w(px(SECTION_HEADING_MIN_W))
         .child(div().text_size(t.text_md).text_color(t.text).child(title))
         .child(
             div()
@@ -141,7 +154,7 @@ fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> D
 fn bordered_section(t: ThemeTokens) -> Div {
     vstack(8.)
         .w_full()
-        .pb(px(12.))
+        .pb(px(SPACE_MD))
         .border_b_1()
         .border_color(t.line)
 }
@@ -177,7 +190,7 @@ fn theme_section(
                 model,
             )
         });
-        div().w_full().flex().gap(px(6.)).children(cards)
+        div().w_full().flex().gap(px(THEME_ROW_GAP)).children(cards)
     });
     let actions = hstack(6.)
         .flex_shrink_0()
@@ -208,7 +221,7 @@ fn theme_section(
             hbetween(8.)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(6.))
+                .gap_y(px(THEME_ROW_GAP))
                 .child(section_heading(
                     s_str::theme_section_title(loc),
                     s_str::theme_section_hint(loc),
@@ -237,16 +250,22 @@ fn theme_section(
                 }))
             });
             d.child(
-                vstack(4.)
+                vstack(SPACE_XS)
                     .w_full()
-                    .pt(px(4.))
+                    .pt(px(SPACE_XS))
                     .child(
                         div()
                             .text_size(t.text_xs)
                             .text_color(t.text_faint)
                             .child(s_str::enabled_plugin_themes_label(loc)),
                     )
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(chips)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(THEME_ROW_GAP))
+                            .children(chips),
+                    ),
             )
         })
         .into_any_element()
@@ -560,7 +579,7 @@ fn custom_fonts_section(
             hbetween(8.)
                 .w_full()
                 .flex_wrap()
-                .gap_y(px(6.))
+                .gap_y(px(THEME_ROW_GAP))
                 .child(section_heading(
                     s_str::custom_fonts_title(loc),
                     s_str::custom_fonts_hint(loc),
@@ -606,9 +625,9 @@ fn custom_fonts_section(
                 .w_full()
                 .flex_wrap()
                 .child(
-                    vstack(4.)
+                    vstack(SPACE_XS)
                         .flex_1()
-                        .min_w(px(180.))
+                        .min_w(px(SECTION_HEADING_MIN_W))
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -626,7 +645,7 @@ fn custom_fonts_section(
                                     on_enter: Some(enter_apply.clone()),
                                 },
                                 placeholder: s_str::ui_font_placeholder(loc).into(),
-                                height: px(28.),
+                                height: px(FONT_FIELD_H),
                                 leading_icon: None,
                                 borderless: false,
                             },
@@ -635,9 +654,9 @@ fn custom_fonts_section(
                         )),
                 )
                 .child(
-                    vstack(4.)
+                    vstack(SPACE_XS)
                         .flex_1()
-                        .min_w(px(180.))
+                        .min_w(px(SECTION_HEADING_MIN_W))
                         .child(
                             div()
                                 .text_size(t.text_xs)
@@ -655,7 +674,7 @@ fn custom_fonts_section(
                                     on_enter: Some(enter_apply),
                                 },
                                 placeholder: s_str::mono_font_placeholder(loc).into(),
-                                height: px(28.),
+                                height: px(FONT_FIELD_H),
                                 leading_icon: None,
                                 borderless: false,
                             },
@@ -705,13 +724,15 @@ pub(super) fn settings_appearance(
         .w_full()
         .child(super::render_sub_view_tabs(
             model,
-            "appearance-view",
-            &VIEWS,
-            view,
-            |v| v as usize,
+            super::SubViewTabStrip {
+                id_prefix: "appearance-view",
+                views: &VIEWS,
+                current: view,
+                view_ix: |v| v as usize,
+                on_select: WindowShell::show_appearance_view,
+            },
             |v| s_str::appearance_view_label(loc, v),
             |_| None,
-            WindowShell::show_appearance_view,
             t,
             cx,
         ))

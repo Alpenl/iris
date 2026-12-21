@@ -33,9 +33,20 @@ use super::state::BrowsePage;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
 use crate::assets::Icon;
-use crate::theme::ThemeTokens;
+use crate::theme::{SPACE_XS, ThemeTokens};
 
 const SIDEBAR_RESIZE_HANDLE_W: f32 = 4.;
+const SIDEBAR_RESIZE_LINE_W: f32 = 1.;
+const FILES_BAR_PAD_X: f32 = 6.;
+const FOLDER_SWITCHER_PAD_X: f32 = 5.;
+const FOLDER_SWITCHER_GAP: f32 = 5.;
+const BAR_TOOLS_GAP: f32 = 2.;
+const PAGE_SWITCH_PAD: f32 = 2.;
+const PAGE_SWITCH_GAP: f32 = 2.;
+const PAGE_TAB_GAP: f32 = 5.;
+const DRAWER_HANDLE_PT: f32 = 6.;
+const DRAWER_HANDLE_PB: f32 = 2.;
+const DRAWER_PILL_W: f32 = 32.;
 
 fn open_sidebar_folder_menu(
     this: &mut WindowShell,
@@ -91,13 +102,13 @@ fn files_action_bar(
                 .w_full()
                 .min_h(px(bar_h))
                 .flex_none()
-                .px(px(6.))
+                .px(px(FILES_BAR_PAD_X))
                 .py(px(metrics.files_bar_pad_y))
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(SPACE_XS))
                 .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
-                .child(div().flex_1().min_w(px(0.)).child(render_text_field(
+                .child(div().flex_1().min_w_0().child(render_text_field(
                     model,
                     TextFieldSpec {
                         id: "sidebar-search-input".into(),
@@ -191,25 +202,25 @@ fn files_action_bar(
             .w_full()
             .min_h(px(bar_h))
             .flex_none()
-            .pl(px(6.))
-            .pr(px(6.))
+            .pl(px(FILES_BAR_PAD_X))
+            .pr(px(FILES_BAR_PAD_X))
             .py(px(metrics.files_bar_pad_y))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(4.))
+            .gap(px(SPACE_XS))
             .when(!hide_dividers, |d| d.border_b_1().border_color(t.line))
             .when(show_home_crumb, |d| d.child(home_crumb(model, loc, t)))
             .child(
                 div()
                     .id("sb-folder-switcher")
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w_0()
                     .h(t.control_h_sm)
-                    .px(px(5.))
+                    .px(px(FOLDER_SWITCHER_PAD_X))
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(FOLDER_SWITCHER_GAP))
                     .rounded(t.radius_sm)
                     .cursor_pointer()
                     .when(folder_menu_open, |d| d.bg(t.selected))
@@ -251,7 +262,7 @@ fn files_action_bar(
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(BAR_TOOLS_GAP))
                     .child(
                         Button::compact_icon("sb-search", Icon::Search, t)
                             .tooltip(tip(
@@ -333,11 +344,11 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(SPACE_XS))
         .child(
             div()
                 .id("sb-crumb-home")
-                .px(px(4.))
+                .px(px(SPACE_XS))
                 .h(t.control_h_sm)
                 .flex()
                 .items_center()
@@ -417,10 +428,10 @@ fn page_switch(
         .mx(px(metrics.page_switch_margin_x))
         .my(px(metrics.page_switch_margin_y))
         .h(px(metrics.page_switch_h))
-        .p(px(2.))
+        .p(px(PAGE_SWITCH_PAD))
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(px(PAGE_SWITCH_GAP))
         .rounded(t.radius_md)
         .bg(t.window_bg)
         .border_1()
@@ -431,12 +442,12 @@ fn page_switch(
             div()
                 .id(("sb-page", i))
                 .flex_1()
-                .min_w(px(0.))
+                .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
+                .gap(px(PAGE_TAB_GAP))
                 .rounded(t.radius_sm)
                 .cursor_pointer()
                 .text_size(t.text_sm)
@@ -562,12 +573,18 @@ pub(in crate::ui) fn render_sidebar(
         div()
             .w_full()
             .flex_none()
-            .pt(px(6.))
-            .pb(px(2.))
+            .pt(px(DRAWER_HANDLE_PT))
+            .pb(px(DRAWER_HANDLE_PB))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().w(px(32.)).h(px(4.)).rounded_full().bg(t.line_strong))
+            .child(
+                div()
+                    .w(px(DRAWER_PILL_W))
+                    .h(px(SPACE_XS))
+                    .rounded_full()
+                    .bg(t.line_strong),
+            )
     });
     let mode_strip = page_switch(model, mode, queue_len, compact_header, loc, t);
 
@@ -698,7 +715,7 @@ pub(in crate::ui) fn render_sidebar(
                     };
                     h.child(
                         div()
-                            .w(px(1.))
+                            .w(px(SIDEBAR_RESIZE_LINE_W))
                             .h_full()
                             .group_hover("sidebar-resize", move |s| s.bg(resize_hover_line)),
                     )
