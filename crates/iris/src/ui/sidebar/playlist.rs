@@ -21,7 +21,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::settings::OnEof;
 use iris_core::store::QueueStoreError;
 
-use super::super::context_menu::{ContextMenu, ContextTarget};
+use super::super::context_menu::ContextTarget;
 use super::super::kit::list_row::{
     interactive_scrollbar, media_row_id, row_action_icon, with_hover_actions,
 };
@@ -661,6 +661,9 @@ fn render_queue_row(
             if queue_row_matches(this.catalog().queue(), qix, &remove_uri)
                 && this.app.remove_queue_uri(&remove_uri)
             {
+                let view = this.app.playlist_view();
+                this.catalog_ui.playlist_focus =
+                    clamp_playlist_focus(&view, this.catalog_ui.playlist_focus);
                 this.broadcast_queue_changed_now(Some(w), cx);
                 this.notify_ui(cx);
             }
@@ -680,18 +683,17 @@ fn render_queue_row(
     .on_mouse_down(
         MouseButton::Right,
         model_listener(ctx.model, move |this, ev: &MouseDownEvent, w, cx| {
-            this.overlays.open_context_menu(ContextMenu {
-                pos: ev.position,
-                target: ContextTarget::Media {
+            this.open_context_menu_at(
+                ev.position,
+                ContextTarget::Media {
                     uri: menu_uri.as_ref().clone(),
                     title: title.to_string(),
                     kind: Some(kind),
                     folder_id: None,
                 },
-            });
-            this.reconcile_input_focus(w, cx);
-            cx.stop_propagation();
-            this.notify_ui(cx);
+                w,
+                cx,
+            );
         }),
     )
     .on_click(model_listener(ctx.model, move |this, _, _, cx| {
@@ -890,7 +892,7 @@ fn render_row(ctx: &PlaylistRowCtx<'_>, ix: usize, row: PlaylistVirtualRow) -> A
         .m
         .catalog_ui
         .sidebar_kb_active
-        .then_some(ctx.m.catalog_ui.playlist_focus)
+        .then(|| clamp_playlist_focus(ctx.view, ctx.m.catalog_ui.playlist_focus))
         .flatten();
     let cell_h = (ctx.row_h - 6.).max(20.);
     match row {

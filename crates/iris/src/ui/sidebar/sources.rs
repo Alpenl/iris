@@ -2,8 +2,6 @@
 //! or from a plugin location's settings gear.
 
 use crate::ui::kit::IconSize;
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
 
 use gpui::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -18,13 +16,13 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 
 use super::super::WindowShell;
-use super::super::context_menu::{ContextMenu, ContextTarget};
+use super::super::context_menu::ContextTarget;
 use super::super::kit::list_row::{
     media_row_id, middle_ellipsis_title, row_action_icon, with_hover_actions,
 };
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hbetween, hstack, icon,
-    section_label, tip, vstack,
+    section_label, stable_element_id, tip, vstack,
 };
 use super::super::state::{BrowsePage, BuiltinDialog, SettingsTab};
 use super::super::views::model_listener;
@@ -52,10 +50,8 @@ const BOOKMARK_PAD_Y: f32 = 2.;
 // Dynamic home rows must keep their identity when a plugin/bookmark is inserted or removed.
 // GPUI keeps pending pointer state by ElementId, so an index-only id can deliver a press meant
 // for the previous row to whichever item moves into that slot after a rescan.
-static HOME_ROW_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-
 fn stable_home_row_id(prefix: &'static str, key: &str) -> gpui::ElementId {
-    gpui::ElementId::named_usize(prefix, HOME_ROW_HASHER.hash_one(key) as usize)
+    stable_element_id(prefix, key)
 }
 
 /// Formats `+ 添加 <Provider>` with proper CJK–ASCII word spacing (e.g. `+ 添加 WebDAV 远程存储`
@@ -418,19 +414,18 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
                 .on_mouse_down(
                     MouseButton::Right,
                     model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-                        this.overlays.open_context_menu(ContextMenu {
-                            pos: ev.position,
-                            target: ContextTarget::PluginSource {
+                        this.open_context_menu_at(
+                            ev.position,
+                            ContextTarget::PluginSource {
                                 plugin_id: pid_menu.clone(),
                                 source_id: sid_menu.clone(),
                                 source_name: sname_menu.clone(),
                                 configurable,
                                 removable,
                             },
-                        });
-                        this.reconcile_input_focus(w, cx);
-                        cx.stop_propagation();
-                        this.notify_ui(cx);
+                            w,
+                            cx,
+                        );
                     }),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
@@ -948,18 +943,17 @@ fn render_recent_history_row(
     .on_mouse_down(
         MouseButton::Right,
         model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-            this.overlays.open_context_menu(ContextMenu {
-                pos: ev.position,
-                target: ContextTarget::Media {
+            this.open_context_menu_at(
+                ev.position,
+                ContextTarget::Media {
                     uri: uri_menu.clone(),
                     title: label.to_string(),
                     kind,
                     folder_id: None,
                 },
-            });
-            this.reconcile_input_focus(w, cx);
-            cx.stop_propagation();
-            this.notify_ui(cx);
+                w,
+                cx,
+            );
         }),
     )
     .when(setup.is_some(), |row| {

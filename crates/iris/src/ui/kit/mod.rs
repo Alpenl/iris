@@ -22,6 +22,20 @@ use gpui::{
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 
+/// Builds a stable GPUI [`ElementId`] from a static prefix and any hashable key,
+/// backed by a single process-wide `RandomState` hasher so dynamic rows never keep
+/// raw paths/URLs in element IDs or inherit stale pointer state across reorderings.
+pub(in crate::ui) fn stable_element_id(
+    prefix: &'static str,
+    key: impl std::hash::Hash,
+) -> ElementId {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    (prefix, HASHER.hash_one(key)).into()
+}
+
 #[inline]
 fn is_line_break_char(ch: char) -> bool {
     matches!(

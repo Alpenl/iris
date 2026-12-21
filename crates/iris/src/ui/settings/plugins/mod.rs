@@ -60,6 +60,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_open_host_modal() {
+            return;
+        }
         self.open_settings_tab(Some(SettingsTab::Plugins), Some(window), cx);
         if self.app.is_safe_mode() {
             return;

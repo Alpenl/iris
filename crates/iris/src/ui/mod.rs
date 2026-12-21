@@ -91,8 +91,8 @@ pub(crate) use window_manager::{WindowLaunchAction, WindowManager};
 use chrome::WindowChromeState;
 use kit::text_field::TextInputHub;
 use state::{
-    AutoLoadMoreKey, BrowsePage, InlinePluginForm, LiveImageSet, OverlayState, ThumbCache,
-    VideoPreviewUiState,
+    ActiveOverlayLayer, AutoLoadMoreKey, BrowsePage, InlinePluginForm, LiveImageSet,
+    OverlayStackSnapshot, OverlayState, ThumbCache, VideoPreviewUiState,
 };
 use viewport::Viewport;
 use views::model_listener;
@@ -147,21 +147,13 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) directory_refresh_gen: Option<u64>,
     pub(in crate::ui) remote_load: Option<gpui::Task<()>>,
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
-    pub(in crate::ui) pending_remote_search_clear_gen: Cell<Option<u64>>,
 }
 
 impl CatalogUiState {
-    pub(in crate::ui) fn mark_pending_remote_search_clear(&self, dir_gen: u64) {
-        self.pending_remote_search_clear_gen.set(Some(dir_gen));
-    }
-
-    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {
-        self.pending_remote_search_clear_gen.set(None);
-    }
-
-    pub(in crate::ui) fn take_pending_remote_search_clear(&self, current_gen: u64) -> bool {
-        self.pending_remote_search_clear_gen.take() == Some(current_gen)
-    }
+    /// Temporary bridge for unowned `vfs_ctrl.rs::clear_search_on_navigation` until
+    /// `land-manager` removes the call at `vfs_ctrl.rs:39` and deletes this method.
+    #[inline]
+    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {}
 }
 
 /// Startup parameters for constructing an [`IrisWindow`] / [`WindowShell`].
@@ -204,6 +196,9 @@ pub(in crate::ui) struct WindowShell {
     shutdown: WindowShutdownCoordinator,
     sleep_preventer: SleepPreventer,
     native_always_on_top: bool,
+    macos_floating_grace_pending: bool,
+    cursor_hidden: bool,
+    last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
@@ -214,14 +209,117 @@ pub(in crate::ui) struct WindowShell {
 }
 
 impl WindowShell {
+    /// Captures the single declarative snapshot of all active blocking overlay surfaces
+    /// used identically by visual rendering, keyboard capture/bubble routing, `Esc`
+    /// dismissal, and modal-open guards.
+    pub(in crate::ui) fn overlay_stack_snapshot(&self) -> OverlayStackSnapshot {
+        OverlayStackSnapshot {
+            has_host_consent: self.has_host_consent(),
+            has_trusted_workbench_modal: !self.trusted_modals.is_empty(),
+            has_workbench_entry_menu: self.workbench_ui.entry_menu.is_some(),
+            has_floating_plugin_modal: self.has_floating_plugin_modal(),
+            has_builtin_dialog: self.overlays.dialog.is_some(),
+            palette_open: self.overlays.palette_open,
+            settings_open: self.overlays.settings_open,
+            has_context_menu: self.overlays.context_menu.is_some(),
+            has_app_menu: self.app_menu_visible(),
+            has_popover: self.overlays.popover.is_some(),
+        }
+    }
+
+    /// Returns the single top-most active blocking overlay layer (if any).
+    pub(in crate::ui) fn top_overlay_layer(&self) -> Option<ActiveOverlayLayer> {
+        self.overlay_stack_snapshot().top_layer()
+    }
+
+    /// Unified modal-open guard blocking Settings, Command Palette, and new BuiltinDialogs
+    /// while any higher-priority modal (`BuiltinDialog`, `FloatingPluginModal`,
+    /// `WorkbenchEntryMenu`, `TrustedWorkbenchModal`, or `HostConsent`) is active.
+    pub(in crate::ui) fn can_open_host_modal(&self) -> bool {
+        self.overlay_stack_snapshot().can_open_host_modal()
+    }
+
+    /// Unified sidebar-close teardown whenever a docked or floating sidebar hides:
+    /// cancels inline plugin forms, clears keyboard nav / source-tab dropdown / slider drag,
+    /// and updates sidebar view timers.
+    pub(in crate::ui) fn on_sidebar_hidden(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_inline_plugin_form(window, cx);
+        self.catalog_ui.sidebar_kb_active = false;
+        self.catalog_ui.source_tab_dropdown_open = false;
+        self.plugin_ui.active_slider_drag = None;
+        self.sync_view_timer(cx);
+    }
+
+    /// True when an exclusive-preset (刷剧模式) plugin sidebar needs its first location
+    /// pulled in while Browse -> Location is visible.
+    pub(in crate::ui) fn needs_exclusive_sidebar_pull(&self) -> bool {
+        if self.app.active_custom_workbench().is_some()
+            || !self.sidebar_is_visible()
+            || self.app.sidebar_mode() != SidebarMode::Browse
+            || self.effective_browse_page() != BrowsePage::Location
+        {
+            return false;
+        }
+        let Some(pid) = self.app.exclusive_sidebar_plugin() else {
+            return false;
+        };
+        if matches!(
+            self.catalog().active_source(),
+            iris_app::ActiveSource::Plugin(ps) if ps.plugin_id == pid
+        ) {
+            return false;
+        }
+        let gen_now = self.catalog().dir_generation();
+        !self
+            .catalog_ui
+            .exclusive_pull
+            .as_ref()
+            .is_some_and(|(p, g)| p == pid && *g == gen_now)
+    }
+
+    /// Synchronizes an exclusive-preset plugin's initial sidebar location outside `Render`.
+    pub(in crate::ui) fn sync_exclusive_sidebar_location(&mut self, cx: &mut Context<Self>) {
+        if self.app.exclusive_sidebar_plugin().is_none() {
+            self.catalog_ui.exclusive_pull = None;
+            return;
+        }
+        if !self.needs_exclusive_sidebar_pull() {
+            return;
+        }
+        let Some(pid) = self.app.exclusive_sidebar_plugin().map(str::to_owned) else {
+            return;
+        };
+        self.open_plugin_location(&pid, cx);
+        // A browse that never starts must not retry on subsequent frames.
+        self.catalog_ui.exclusive_pull = Some((pid, self.catalog().dir_generation()));
+    }
+
+    /// Balances thread-global Win32 `ShowCursor` / app-global macOS `[NSCursor hide]`
+    /// immediately on deactivation, minimize, exit, or drop rather than waiting for `Render`.
+    pub(in crate::ui) fn sync_cursor_hidden(&mut self, hide: bool) {
+        if hide == self.cursor_hidden {
+            return;
+        }
+        self.cursor_hidden = hide;
+        platform::set_cursor_hidden(hide);
+    }
+
     fn handle_root_capture_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reconcile_app_menu();
+        let top = self.top_overlay_layer();
         let recorder_focused = self.text_inputs.recorder_focus.is_focused(window);
-        if self.overlays.is_recording(recorder_focused) || self.has_host_consent() {
+        if !top.is_some_and(ActiveOverlayLayer::is_trusted)
+            && self.overlays.is_recording(recorder_focused)
+        {
             return;
         }
         let mods = &event.keystroke.modifiers;
@@ -230,7 +328,7 @@ impl WindowShell {
         }
         if event.keystroke.key == "tab"
             && self.app.active_custom_workbench().is_some()
-            && !self.has_blocking_overlay()
+            && top.is_none()
             && !self.text_inputs.is_any_focused(window)
         {
             if mods.shift {
@@ -245,15 +343,26 @@ impl WindowShell {
             return;
         }
         if event.keystroke.key == "enter" {
-            if self.text_inputs.is_any_focused(window) {
+            let trusted_top = top.is_some_and(ActiveOverlayLayer::is_trusted);
+            if !trusted_top && self.text_inputs.is_any_focused(window) {
                 return;
             }
-            if let Some(kind) = self.trusted_modals.top_kind() {
-                self.confirm_top_trusted_modal(kind, window, cx);
-                cx.stop_propagation();
-            } else if self.workbench_ui.entry_menu.is_some() {
-                self.confirm_entry_menu(window, cx);
-                cx.stop_propagation();
+            match top {
+                Some(ActiveOverlayLayer::HostConsent) => {
+                    // Routed to `approve_host_consent` in `handle_root_key_down` while
+                    // suppressing lower `TrustedWorkbenchModal` / `WorkbenchEntryMenu`.
+                }
+                Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
+                    if let Some(kind) = self.trusted_modals.top_kind() {
+                        self.confirm_top_trusted_modal(kind, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
+                    self.confirm_entry_menu(window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
             }
         }
     }
@@ -433,31 +542,34 @@ impl WindowShell {
         let initial_shell = app.effective_shell_config();
         platform::sync_window_icon(window);
         platform::sync_window_appearance(window, initial_tokens.is_dark(), cx);
-        if platform::IS_MACOS {
+        let initial_macos_traffic_lights = if platform::IS_MACOS {
             // The first frame is the empty window with a full titlebar.
-            platform::sync_traffic_lights(window, true, f32::from(initial_tokens.titlebar_h));
-        }
+            let tb_h = f32::from(initial_tokens.titlebar_h);
+            platform::sync_traffic_lights(window, true, tb_h);
+            Some((true, window.is_fullscreen(), tb_h))
+        } else {
+            None
+        };
         // AppKit can switch Spaces after makeKeyAndOrderFront, even after
         // the first visible frame. Raising a restored window to floating
         // level during that transition can leave it off the active Space.
         // Use the same startup grace as native fullscreen restoration.
         let restore_floating =
             platform::IS_MACOS && app.settings().always_on_top_mode.should_pin(false);
-        if !platform::IS_MACOS && app.settings().always_on_top_mode.should_pin(false) {
+        let initial_native_always_on_top =
+            !platform::IS_MACOS && app.settings().always_on_top_mode.should_pin(false);
+        if initial_native_always_on_top {
             platform::set_always_on_top(window, true);
         }
+        let macos_floating_grace_pending =
+            platform::IS_MACOS && (opening_fullscreen || opening_maximized || restore_floating);
         if opening_fullscreen || opening_maximized || restore_floating {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    let was_pending_fs = this.chrome.geometry.finish_startup_grace();
-                    if (was_pending_fs || restore_floating)
-                        && platform::IS_MACOS
-                        && !window.is_fullscreen()
-                        && this.always_on_top_target()
-                    {
-                        platform::set_always_on_top(window, true);
-                    }
+                    this.macos_floating_grace_pending = false;
+                    let _ = this.chrome.geometry.finish_startup_grace();
+                    this.sync_always_on_top_for_playback(window);
                     if opening_fullscreen || opening_maximized {
                         this.snapshot_window_state(window, cx);
                     }
@@ -484,6 +596,9 @@ impl WindowShell {
 
         let subscriptions = vec![
             cx.observe_window_bounds(window, |this, window, cx| {
+                if !window.is_fullscreen() || !window.is_window_active() {
+                    this.sync_cursor_hidden(false);
+                }
                 this.sync_window_and_viewport(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -491,23 +606,17 @@ impl WindowShell {
                     let wid = this.window_id;
                     cx.defer(move |cx| WindowManager::on_window_activated(wid, cx));
                 } else {
-                    // A deactivated window may not receive a final mouse-exit event,
-                    // especially when the pointer moves through native caption controls.
-                    // Clear the hover and fullscreen cursor state at the activation edge so
-                    // the next activation cannot resurrect stale chrome or a hidden cursor.
+                    // A deactivated/minimized window may not receive a final mouse-exit or
+                    // MouseUp event, and may skip `Render`. Release global cursor hiding and
+                    // cancel every active pointer drag immediately at the activation edge.
+                    this.sync_cursor_hidden(false);
                     this.chrome.titlebar_hover = false;
                     this.chrome.cursor_visible = true;
                     this.chrome.hide_armed = false;
-                    // Delayed click-to-toggle playback belongs to the active window only.
-                    // Invalidate any callback already waiting on the 200ms double-click
-                    // disambiguation timer before focus moves elsewhere.
-                    this.chrome.scrub.click_seq = this.chrome.scrub.click_seq.wrapping_add(1);
-                    this.active_mut().pending_click_origin = None;
+                    this.cancel_all_pointer_drags(cx);
                     this.end_photo_peek(None, cx);
-                    this.photo_transfer.cancel_current();
+                    this.photo_transfer.cancel_clipboard();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
-                    let _ = this
-                        .cancel_workbench_interactions(iris_app::DialCancelReason::FocusLost, cx);
                 }
                 this.sync_window_and_viewport(window, cx);
                 this.notify_ui(cx);
@@ -626,7 +735,6 @@ impl WindowShell {
         });
 
         let initial_scale = window.scale_factor() as f64;
-        let initial_native_always_on_top = app.settings().always_on_top_mode.should_pin(false);
 
         Self {
             window_id,
@@ -662,6 +770,9 @@ impl WindowShell {
             shutdown: WindowShutdownCoordinator::default(),
             sleep_preventer: SleepPreventer::new(),
             native_always_on_top: initial_native_always_on_top,
+            macos_floating_grace_pending,
+            cursor_hidden: false,
+            last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
             pending_launch_action: None,
             _pending_launch_timeout: None,
@@ -694,9 +805,18 @@ impl WindowShell {
             return;
         }
         let input = match key {
-            MediaKey::Play => MediaKeyInput::Play,
-            MediaKey::Pause => MediaKeyInput::Pause,
-            MediaKey::Toggle => MediaKeyInput::Toggle,
+            MediaKey::Play => {
+                self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
+                MediaKeyInput::Play
+            }
+            MediaKey::Pause => {
+                self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
+                MediaKeyInput::Pause
+            }
+            MediaKey::Toggle => {
+                self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
+                MediaKeyInput::Toggle
+            }
             MediaKey::Next => MediaKeyInput::Next,
             MediaKey::Prev => MediaKeyInput::Prev,
             MediaKey::Seek(seconds) => MediaKeyInput::Seek(seconds),
@@ -969,6 +1089,9 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_always_on_top_for_playback(&mut self, window: &mut Window) {
+        if platform::IS_MACOS && (window.is_fullscreen() || self.macos_floating_grace_pending) {
+            return;
+        }
         let target = self.always_on_top_target();
         if target == self.native_always_on_top {
             return;
@@ -1119,7 +1242,12 @@ impl WindowShell {
         }
         let t = ThemeTokens::of(cx);
         let visible = self.should_show_macos_traffic_lights();
-        platform::sync_traffic_lights(window, visible, f32::from(t.titlebar_h));
+        let tb_h = f32::from(t.titlebar_h);
+        let desired = (visible, window.is_fullscreen(), tb_h);
+        if self.last_macos_traffic_lights.get() != Some(desired) {
+            platform::sync_traffic_lights(window, visible, tb_h);
+            self.last_macos_traffic_lights.set(Some(desired));
+        }
     }
 
     /// GPUI can paint a new size before delivering its bounds notification.
@@ -1142,8 +1270,12 @@ impl WindowShell {
         self.chrome.last_viewport_h = h;
         if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
             self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
+            if !self.sidebar_is_visible() {
+                self.on_sidebar_hidden(None, cx);
+            } else {
+                self.catalog_ui.sidebar_kb_active = false;
+                self.catalog_ui.source_tab_dropdown_open = false;
+            }
         }
     }
 
@@ -1318,6 +1450,7 @@ impl WindowShell {
     /// `WindowManager::shutdown_all_for_quit`, and `Drop` fallback.
     /// Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
     pub(super) fn shutdown_with_persist(&mut self, persist_settings: bool) {
+        self.sync_cursor_hidden(false);
         if self.shutdown.is_done() {
             return;
         }
@@ -1361,9 +1494,7 @@ pub(crate) struct IrisWindow {
     presented_images: state::PresentedImages,
     last_window_title: String,
     last_window_dark: Option<bool>,
-    last_macos_traffic_lights: Option<(bool, bool, f32)>,
     light_hover: titlebar::LightHover,
-    cursor_hidden: bool,
     _appearance_subscription: Subscription,
 }
 
@@ -1399,19 +1530,9 @@ impl IrisWindow {
             presented_images: state::PresentedImages::default(),
             last_window_title: "Iris".to_string(),
             last_window_dark: None,
-            last_macos_traffic_lights: None,
             light_hover: Default::default(),
-            cursor_hidden: false,
             _appearance_subscription: appearance_subscription,
         }
-    }
-
-    fn sync_cursor_hidden(&mut self, hide: bool) {
-        if hide == self.cursor_hidden {
-            return;
-        }
-        self.cursor_hidden = hide;
-        platform::set_cursor_hidden(hide);
     }
 
     pub(in crate::ui) fn shell_entity(&self) -> Entity<WindowShell> {
@@ -1426,12 +1547,6 @@ impl IrisWindow {
     ) {
         self.model
             .update(cx, |m, cx| m.open_paths_in(paths, Some(window), cx));
-    }
-}
-
-impl Drop for IrisWindow {
-    fn drop(&mut self) {
-        self.sync_cursor_hidden(false);
     }
 }
 
@@ -1507,8 +1622,11 @@ impl Render for IrisWindow {
         // The preview owns its dispatch tree. Never mount workspace actions,
         // input handlers or media overlays behind the examples.
         #[cfg(any(debug_assertions, feature = "devtools"))]
-        if let Some(preview) = &shell.control_preview {
-            self.sync_cursor_hidden(false);
+        if shell.control_preview.is_some() {
+            if shell.cursor_hidden {
+                self.model.update(cx, |m, _| m.sync_cursor_hidden(false));
+            }
+            let preview = self.model.read(cx).control_preview.as_ref().unwrap();
             return preview.render(&self.model, window, cx);
         }
         if let Some(size) = self.model.read(cx).changed_viewport(window) {
@@ -1525,9 +1643,8 @@ impl Render for IrisWindow {
         }
 
         let t = ThemeTokens::of(cx);
-        let (updated_title, show_traffic_lights, needs_focus_reconcile, needs_viewport_unhide) = {
+        let (updated_title, needs_focus_reconcile, needs_viewport_unhide, needs_exclusive_pull) = {
             let m = self.model.read(cx);
-            let show_tl = platform::IS_MACOS && m.should_show_macos_traffic_lights();
             let has_trusted_modal = m.has_trusted_modal();
             let reconcile = m.chrome.pending_focus_reconcile
                 || (!has_trusted_modal && m.plugins().modal().focus_pending())
@@ -1535,16 +1652,22 @@ impl Render for IrisWindow {
                 || m.overlays.focus.active() != m.has_blocking_overlay();
             let unhide =
                 m.app.active_custom_workbench().is_none() && m.active().is_hidden_for_workbench();
+            let exclusive_pull = m.needs_exclusive_sidebar_pull();
             (
                 m.window_title_if_changed(&self.last_window_title),
-                show_tl,
                 reconcile,
                 unhide,
+                exclusive_pull,
             )
         };
         if needs_viewport_unhide {
             self.model.update(cx, |this, _| {
                 this.active_mut().set_hidden_for_workbench(false);
+            });
+        }
+        if needs_exclusive_pull {
+            self.model.update(cx, |this, cx| {
+                this.sync_exclusive_sidebar_location(cx);
             });
         }
         if needs_focus_reconcile {
@@ -1567,17 +1690,13 @@ impl Render for IrisWindow {
         }
         let pin_opacity = if platform::IS_MACOS {
             platform::sync_app_menus();
-            let tb_h = f32::from(t.titlebar_h);
-            let desired = (show_traffic_lights, window.is_fullscreen(), tb_h);
-            if self.last_macos_traffic_lights != Some(desired) {
-                platform::sync_traffic_lights(window, show_traffic_lights, tb_h);
-                self.last_macos_traffic_lights = Some(desired);
-            }
+            let shell = self.model.read(cx);
+            shell.sync_macos_traffic_lights(window, cx);
             // The first move onto a hidden frameless titlebar mounts the controls.
             // Sync after AppKit unhides its buttons, even without another mouse move.
-            let hoverable = show_traffic_lights
+            let hoverable = shell.should_show_macos_traffic_lights()
                 && !window.is_fullscreen()
-                && self.model.read(cx).chrome.titlebar_hover;
+                && shell.chrome.titlebar_hover;
             self.light_hover.update(window, hoverable)
         } else {
             0.
@@ -1591,7 +1710,7 @@ impl Render for IrisWindow {
         let fullscreen = m.is_fullscreen();
         let pres = m.shell_presentation();
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
-        let recording = m.overlays.is_recording(recorder_focused);
+        let recording = !m.has_trusted_modal() && m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
 
         let mut root_ctx = build_root_key_context(
@@ -1670,12 +1789,13 @@ impl Render for IrisWindow {
             .text_color(t.text);
 
         let resizing = m.chrome.resizing_dir.is_some();
+        let top_overlay = m.top_overlay_layer();
         let hide_cursor = fullscreen
             && window.is_window_active()
             && !m.cursor_shown()
-            && !m.has_host_consent()
-            && !m.has_blocking_overlay()
+            && top_overlay.is_none()
             && platform::is_cursor_inside_window(window);
+        let cursor_needs_sync = hide_cursor != m.cursor_hidden;
         let dir_open = m.docked_sidebar_open();
         let dir_side = m.settings().directory_side;
         let popover = m.overlays.popover;
@@ -1691,7 +1811,10 @@ impl Render for IrisWindow {
         let palette_open = m.overlays.palette_open;
         let custom_workbench_active = m.app.active_custom_workbench().is_some();
 
-        self.sync_cursor_hidden(hide_cursor);
+        if cursor_needs_sync {
+            self.model
+                .update(cx, |shell, _| shell.sync_cursor_hidden(hide_cursor));
+        }
         // Hover chrome and capture drags belong to the window. A workbench
         // can have no viewport at all, or hide it while browsing a catalog.
         let on_move = model_listener(&self.model, WindowShell::on_root_mouse_move);
@@ -1790,7 +1913,8 @@ impl Render for IrisWindow {
                     titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
                 ))
             })
-            // Layer 2: anchored overlays (Popover, ContextMenu & Windows App Menu) on #root
+            // Layer 2: anchored overlays mounted in strict `ActiveOverlayLayer` order
+            // (`Popover < AppMenu < ContextMenu`, matching keyboard & `Esc` priority).
             .when_some(popover, |d, pop| {
                 d.child(popover::render_popover(
                     &self.model,
@@ -1800,6 +1924,9 @@ impl Render for IrisWindow {
                     cx,
                 ))
             })
+            .when(show_app_menu, |d| {
+                d.child(titlebar::render_app_menu(&self.model, window, cx))
+            })
             .when_some(context_menu, |d, menu| {
                 d.child(context_menu::render_context_menu(
                     &self.model,
@@ -1808,10 +1935,8 @@ impl Render for IrisWindow {
                     cx,
                 ))
             })
-            .when(show_app_menu, |d| {
-                d.child(titlebar::render_app_menu(&self.model, window, cx))
-            })
-            // Layer 3: modal shells (scrims anchored below docked titlebar)
+            // Layer 3: modal shells mounted in strict `ActiveOverlayLayer` order
+            // (`Settings < Palette < BuiltinDialog < FloatingPluginModal < Trusted`).
             .when(settings_open, |d| {
                 d.child(settings::render_settings(&self.model, window, cx))
             })
@@ -1820,12 +1945,20 @@ impl Render for IrisWindow {
             })
             .children(dialogs::render_builtin_dialog(&self.model, window, cx))
             .children(plugin_ui::render_plugin_modal(&self.model, window, cx))
-            .children(plugin_runtime::render_host_consent(&self.model, window, cx))
-            .children(workbench_view::render_trusted_workbench_modals(
-                &self.model,
-                window,
-                cx,
-            ))
+            // Mount ONLY the single highest active trusted security prompt so a lower
+            // trusted modal never paints over or competes with a higher-priority consent.
+            .children(match top_overlay {
+                Some(ActiveOverlayLayer::HostConsent) => {
+                    plugin_runtime::render_host_consent(&self.model, window, cx)
+                        .into_iter()
+                        .collect()
+                }
+                Some(
+                    ActiveOverlayLayer::TrustedWorkbenchModal
+                    | ActiveOverlayLayer::WorkbenchEntryMenu,
+                ) => workbench_view::render_trusted_workbench_modals(&self.model, window, cx),
+                _ => Vec::new(),
+            })
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
             .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
             // Drop-target affordance & handler mounted above Layer 1.5 `.occlude()` overlay

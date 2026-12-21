@@ -1,9 +1,6 @@
 //! Unified virtual-list media/folder rows (`t.row_h`), keyboard focus rings,
 //! and interactive draggable virtual scrollbar (callback-only, zero host coupling).
 
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-
 use crate::ui::kit::IconSize;
 use gpui::{
     AnyElement, App, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -24,8 +21,7 @@ const SCROLLBAR_GROUP: &str = "iris-vscroll";
 /// GPUI retains a pending press by element ID. A replacement at the same
 /// position must not inherit it. Keep paths and URLs out of the ID itself.
 pub(in crate::ui) fn media_row_id(list: &'static str, uri: &MediaUri) -> ElementId {
-    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    (list, HASHER.hash_one(uri)).into()
+    super::stable_element_id(list, uri)
 }
 
 /// Non-shifting 1px accent outline overlaid on keyboard-focused list/menu rows.

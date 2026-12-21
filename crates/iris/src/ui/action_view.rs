@@ -5,7 +5,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, PathPromptOptions, Window};
 use iris_app::{ActiveSource, OpenOrigin};
-use iris_core::catalog::SidebarMode;
 use iris_core::library::Kind;
 use iris_core::settings::WindowFrame;
 
@@ -19,7 +18,7 @@ use super::actions::{
     ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
-use super::state::{BrowsePage, BuiltinDialog, EscapeStep};
+use super::state::{ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep};
 use super::window_manager::WindowManager;
 use crate::platform;
 
@@ -432,7 +431,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal() || self.app.active_custom_workbench().is_some() {
             return;
         }
         self.overlays.close_menus();
@@ -440,8 +439,7 @@ impl WindowShell {
         if opening {
             self.app.apply_default_sidebar_mode_on_open();
         } else {
-            self.cancel_inline_plugin_form(Some(window), cx);
-            self.catalog_ui.source_tab_dropdown_open = false;
+            self.on_sidebar_hidden(Some(window), cx);
         }
 
         let changes = if self.sidebar_floats() {
@@ -455,6 +453,7 @@ impl WindowShell {
             self.app.workbench_mut().set_docked_directory_open(opening)
         };
         if opening {
+            self.sync_exclusive_sidebar_location(cx);
             self.scroll_directory_to_current();
         }
         if opening && activate_kb {
@@ -479,30 +478,36 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_modal() {
+        if self.has_active_modal() || self.app.active_custom_workbench().is_some() {
             return;
         }
         self.overlays.close_menus();
+        // When search is already visible, close it directly without re-opening a hidden sidebar.
+        if self.search_visible() {
+            self.text_inputs.search_open = false;
+            self.text_inputs.search_input.clear();
+            self.clear_directory_search(cx);
+            self.focus.focus(window, cx);
+            self.notify_ui(cx);
+            return;
+        }
+        self.cancel_inline_plugin_form(Some(window), cx);
         if self.sidebar_floats() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
         } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
             self.apply_workbench_changes(wb, Some(window), cx);
         }
-        self.app.set_sidebar_mode(SidebarMode::Browse);
-        if self.effective_browse_page() == BrowsePage::Home {
-            self.catalog_ui.browse_page = BrowsePage::Location;
-        }
-        self.sync_view_timer(cx);
+        self.show_browse_page(BrowsePage::Location, cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
-        self.text_inputs.search_open = !self.text_inputs.search_open;
-        if self.text_inputs.search_open {
+        if self.effective_browse_page() == BrowsePage::Location {
+            self.text_inputs.search_open = true;
             self.text_inputs.search_focus.focus(window, cx);
         } else {
+            self.text_inputs.search_open = false;
             self.text_inputs.search_input.clear();
-            self.clear_directory_search(cx);
-            self.focus.focus(window, cx);
         }
+        self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
     }
 
@@ -532,6 +537,12 @@ impl WindowShell {
         self.catalog_ui.directory_refresh = Some(cx.spawn(async move |this, cx| {
             let scan = task.await;
             let _ = this.update(cx, |this, cx| {
+                let focused = this.catalog_ui.dir_focus_index.and_then(|i| {
+                    match this.catalog().rows().get(i)? {
+                        iris_app::DirRow::Item(item) => Some(item.uri.clone()),
+                        _ => None,
+                    }
+                });
                 let accepted =
                     this.app
                         .finish_local_directory_refresh(&ticket, scan, load_generation);
@@ -545,6 +556,9 @@ impl WindowShell {
                 if !accepted {
                     return;
                 }
+                this.catalog_ui.dir_focus_index = focused
+                    .as_ref()
+                    .and_then(|uri| this.catalog().current_row_index(Some(uri)));
                 // A directory refresh can replace a file at the same path.
                 // Path-only thumbnail caches must not keep presenting pixels
                 // decoded from the previous file contents.
@@ -565,10 +579,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent()
-            || self.has_floating_plugin_modal()
-            || self.overlays.dialog.is_some()
-        {
+        if !self.can_open_host_modal() {
             return;
         }
         self.toggle_settings_panel(Some(window), cx);
@@ -583,20 +594,18 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent()
-            || self.has_floating_plugin_modal()
-            || self.overlays.dialog.is_some()
-        {
+        if !self.can_open_host_modal() {
             return;
         }
-        if self.overlays.toggle_palette() {
+        if self
+            .overlays
+            .toggle_palette_with_inputs(&mut self.text_inputs)
+        {
             self.begin_overlay_focus(window, cx);
             self.cancel_inline_plugin_form(Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
             self.text_inputs.palette_focus.focus(window, cx);
-        } else {
-            self.text_inputs.palette_input.clear();
         }
         self.reconcile_input_focus(window, cx);
         self.wake_cursor(cx);
@@ -643,9 +652,23 @@ impl WindowShell {
     /// Single unified `Esc` dismissal pipeline across workspace, modals, menus, and text inputs.
     pub(in crate::ui) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reconcile_app_menu();
-        if self.has_host_consent() {
-            self.cancel_host_consent(window, cx);
-            return;
+        // Trusted security surfaces always match `ActiveOverlayLayer` top-down priority.
+        match self.top_overlay_layer() {
+            Some(ActiveOverlayLayer::HostConsent) => {
+                self.cancel_host_consent(window, cx);
+                return;
+            }
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal) => {
+                if let Some(kind) = self.trusted_modals.top_kind() {
+                    self.dismiss_top_trusted_modal(kind, window, cx);
+                }
+                return;
+            }
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu) => {
+                self.close_entry_menu(window, cx);
+                return;
+            }
+            _ => {}
         }
         if self
             .app
@@ -653,14 +676,6 @@ impl WindowShell {
             .is_some_and(|wb| wb.has_active_drag())
         {
             let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::EscapeKey, cx);
-            return;
-        }
-        if let Some(kind) = self.trusted_modals.top_kind() {
-            self.dismiss_top_trusted_modal(kind, window, cx);
-            return;
-        }
-        if self.workbench_ui.entry_menu.is_some() {
-            self.close_entry_menu(window, cx);
             return;
         }
         let modal_layer = if self.has_floating_plugin_modal() {
@@ -673,6 +688,7 @@ impl WindowShell {
         let step = self.overlays.dismiss_next_escape(
             &mut self.text_inputs,
             modal_layer,
+            self.catalog_ui.source_tab_dropdown_open,
             window.is_fullscreen(),
         );
         // Plugin cancellation reconciles after the host actually removes the modal.
@@ -704,10 +720,13 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
-            EscapeStep::CloseDirPopup => {
-                self.catalog_ui.sidebar_kb_active = false;
+            EscapeStep::CloseSourceTabDropdown => {
                 self.catalog_ui.source_tab_dropdown_open = false;
-                self.sync_view_timer(cx);
+                self.wake_cursor(cx);
+                self.notify_ui(cx);
+            }
+            EscapeStep::CloseDirPopup => {
+                self.on_sidebar_hidden(Some(window), cx);
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
@@ -727,10 +746,7 @@ impl WindowShell {
                 platform::toggle_fullscreen(window, self.always_on_top_target());
             }
             EscapeStep::Noop => {
-                if self.catalog_ui.source_tab_dropdown_open {
-                    self.catalog_ui.source_tab_dropdown_open = false;
-                    self.notify_ui(cx);
-                } else if self.sidebar_kb_nav_active() {
+                if self.sidebar_kb_nav_active() {
                     self.catalog_ui.sidebar_kb_active = false;
                     self.focus.focus(window, cx);
                     self.wake_cursor(cx);

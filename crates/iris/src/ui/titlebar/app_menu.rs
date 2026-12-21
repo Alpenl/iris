@@ -1,11 +1,8 @@
 //! In-window App Menu (`☰`) layout, keyboard navigation, and rendering for Windows.
 
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, px,
 };
 use iris_app::WorkbenchExitReason;
 use iris_core::locale::UiLocale;
@@ -16,8 +13,9 @@ use super::super::actions::{
     TogglePrivacyMode,
 };
 use super::super::kit::list_row::with_kb_focus_ring;
-use super::super::kit::modal::{menu_divider, menu_panel, menu_row};
-use super::super::nav::ListCursor;
+use super::super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
+use super::super::kit::stable_element_id;
+use super::super::nav::{ListCursor, MenuKeyAction};
 use super::super::state::{AppMenuState, SettingsTab};
 use super::super::strings::{actions::action_title, chrome, settings::workspace as s_ws};
 use super::super::views::model_listener;
@@ -117,8 +115,7 @@ fn app_menu_action_id(action: &AppMenuAction) -> String {
 }
 
 fn app_menu_workbench_element_id(plugin_id: &str) -> ElementId {
-    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    ElementId::named_usize("app-menu-workbench", HASHER.hash_one(plugin_id) as usize)
+    stable_element_id("app-menu-workbench", plugin_id)
 }
 
 fn app_menu_selected_index(layout: &[Option<AppMenuAction>], menu: &AppMenuState) -> Option<usize> {
@@ -146,7 +143,11 @@ fn set_app_menu_selection(menu: &mut AppMenuState, layout: &[Option<AppMenuActio
 impl WindowShell {
     pub(in crate::ui) fn toggle_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.app_menu_visible() {
-            self.overlays.open_app_menu();
+            if !self.can_open_host_modal() {
+                return;
+            }
+            self.overlays
+                .open_app_menu_with_inputs(&mut self.text_inputs);
         } else {
             self.overlays.close_menus();
             self.reconcile_dock_hover(window, cx);
@@ -238,49 +239,28 @@ impl WindowShell {
             .app_menu
             .as_ref()
             .and_then(|menu| app_menu_selected_index(&layout, menu));
-        match key {
-            "escape" => {
-                self.toggle_app_menu(window, cx);
+        if key == "escape" {
+            self.toggle_app_menu(window, cx);
+            return true;
+        }
+        match ListCursor::handle_menu_key(key, current_idx, len, true, |i| layout[i].is_some()) {
+            Some(MenuKeyAction::Move(idx)) => {
+                if let Some(menu) = self.overlays.app_menu.as_mut() {
+                    set_app_menu_selection(menu, &layout, idx);
+                }
+                self.overlays.menu_scroll.scroll_to_item(idx);
+                self.notify_ui(cx);
                 true
             }
-            "up" | "down" => {
-                let delta = if key == "down" { 1 } else { -1 };
-                if let Some(idx) = ListCursor::skip_non_selectable(current_idx, delta, len, |i| {
-                    layout[i].is_some()
-                }) {
-                    if let Some(menu) = self.overlays.app_menu.as_mut() {
-                        set_app_menu_selection(menu, &layout, idx);
-                    }
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
-            }
-            "home" | "end" => {
-                if let Some(idx) =
-                    ListCursor::edge_selectable(key == "end", len, |i| layout[i].is_some())
-                {
-                    if let Some(menu) = self.overlays.app_menu.as_mut() {
-                        set_app_menu_selection(menu, &layout, idx);
-                    }
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
-            }
-            "enter" | "space" => {
-                let Some(idx) = current_idx else {
-                    return key == "space";
-                };
+            Some(MenuKeyAction::Activate(idx)) => {
                 if let Some(Some(action)) = layout.get(idx).cloned() {
                     self.execute_app_menu_action(action, window, cx);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
-            _ => false,
+            None => key == "space",
         }
     }
 }
@@ -460,28 +440,17 @@ pub(in crate::ui) fn render_app_menu(
         })
         .collect();
 
-    let close_menu = || {
-        model_listener(model, |this, _, window, cx| {
-            if this.app_menu_visible() {
-                this.toggle_app_menu(window, cx);
-            }
-            cx.stop_propagation();
-        })
-    };
-
-    div()
-        .id("app-menu-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(MouseButton::Left, close_menu())
-        .on_mouse_down(MouseButton::Right, close_menu())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(
-            menu_panel("app-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
-                .left(px(COMPACT_GAP))
-                .top(px(top))
-                .children(rows),
-        )
+    menu_backdrop("app-menu-backdrop", model, |this, window, cx| {
+        if this.app_menu_visible() {
+            this.toggle_app_menu(window, cx);
+        }
+    })
+    .child(
+        menu_panel("app-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
+            .left(px(COMPACT_GAP))
+            .top(px(top))
+            .children(rows),
+    )
 }
 
 #[cfg(test)]

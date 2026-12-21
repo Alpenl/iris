@@ -76,6 +76,8 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        // Explicit pause/play supersedes any pending 200ms single-click viewport debounce.
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         #[cfg(any(debug_assertions, feature = "devtools"))]
         {
             self.pause_dispatches += 1;
@@ -129,6 +131,7 @@ impl WindowShell {
     }
 
     pub(super) fn frame_back(&mut self, _: &FrameBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         let out = self.app.playback_mut().frame_step(false);
         self.apply_playback_action(out, cx);
     }
@@ -139,6 +142,7 @@ impl WindowShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         let out = self.app.playback_mut().frame_step(true);
         self.apply_playback_action(out, cx);
     }

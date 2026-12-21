@@ -761,12 +761,19 @@ pub(in crate::ui) struct TextInputBuffers {
     pub(in crate::ui) form_fields: HashMap<String, TextInputState>,
     pub(in crate::ui) active_form_key: Option<String>,
     active_modal_tag: Option<(String, String)>,
+    /// Monotonic counter bumped whenever the plugin modal closes or switches identity
+    /// so closing and reopening the same `(plugin_id, modal_id)` resets modal scroll.
+    modal_session_gen: u64,
     // Last presented order lets a replacement field inherit the hidden input's
     // position even after the values controlling visibility have changed.
     modal_input_order: Vec<String>,
 }
 
 impl TextInputBuffers {
+    pub(in crate::ui) fn modal_session_gen(&self) -> u64 {
+        self.modal_session_gen
+    }
+
     pub(in crate::ui) fn is_focused_given(
         &self,
         search_focused: bool,
@@ -781,6 +788,7 @@ impl TextInputBuffers {
     pub(in crate::ui) fn clear_modal_fields(&mut self) {
         self.form_fields.retain(|k, _| !k.starts_with("modal:"));
         self.active_modal_tag = None;
+        self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         self.modal_input_order.clear();
         if self
             .active_form_key
@@ -944,6 +952,7 @@ impl TextInputBuffers {
         if !same {
             self.form_fields.retain(|k, _| !k.starts_with("modal:"));
             self.active_modal_tag = Some((pid.to_string(), modal.id.clone()));
+            self.modal_session_gen = self.modal_session_gen.wrapping_add(1);
         }
         let modal_prefix = format!("modal:{pid}:{}:", modal.id);
         let was_empty = self.active_form_key.is_none()

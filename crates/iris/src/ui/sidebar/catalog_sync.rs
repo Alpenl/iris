@@ -20,7 +20,6 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn submit_directory_search(&mut self, cx: &mut Context<Self>) {
-        self.catalog_ui.clear_pending_remote_search_clear();
         let query = if self.text_inputs.search_open {
             self.text_inputs.search_input.text().to_owned()
         } else {
@@ -38,7 +37,6 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_directory_search(&mut self, cx: &mut Context<Self>) {
-        self.catalog_ui.clear_pending_remote_search_clear();
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
         self.reset_directory_scroll();
@@ -155,32 +153,7 @@ impl WindowShell {
             }
         }
         if was_non_empty && now_empty && self.active_plugin_remote_search_active() {
-            self.catalog_ui
-                .mark_pending_remote_search_clear(self.catalog().dir_generation());
-        } else if !now_empty {
-            self.catalog_ui.clear_pending_remote_search_clear();
+            self.clear_directory_search(cx);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::super::state::CatalogUiState;
-
-    #[test]
-    fn pending_remote_search_clear_is_one_shot_and_generation_fenced_per_window() {
-        let win_a = CatalogUiState::default();
-        let win_b = CatalogUiState::default();
-        win_a.clear_pending_remote_search_clear();
-        assert!(!win_a.take_pending_remote_search_clear(7));
-
-        win_a.mark_pending_remote_search_clear(7);
-        assert!(!win_b.take_pending_remote_search_clear(7));
-        assert!(win_a.take_pending_remote_search_clear(7));
-        assert!(!win_a.take_pending_remote_search_clear(7));
-
-        win_a.mark_pending_remote_search_clear(7);
-        assert!(!win_a.take_pending_remote_search_clear(8));
-        assert!(!win_a.take_pending_remote_search_clear(7));
     }
 }

@@ -31,7 +31,7 @@ use crate::ui::kit::{
     section_label, tip, vstack,
 };
 use crate::ui::nav::ListCursor;
-use crate::ui::state::{AutoLoadMoreKey, ScrollbarTarget};
+use crate::ui::state::{AutoLoadMoreKey, PendingVideoThumbnails, ScrollbarTarget};
 use crate::ui::views::model_listener;
 use crate::ui::{IrisWindow, WindowShell};
 
@@ -482,86 +482,41 @@ fn render_files_empty_state(
     }
 }
 
-fn schedule_pending_remote_search_clear(
-    model: &Entity<WindowShell>,
-    m: &WindowShell,
-    window: &Window,
-) {
-    if m.catalog_ui
-        .take_pending_remote_search_clear(m.catalog().dir_generation())
-        && m.catalog().search_query().trim().is_empty()
-        && m.active_plugin_remote_search_active()
-    {
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                if this.catalog().search_query().trim().is_empty()
-                    && this.active_plugin_remote_search_active()
-                {
-                    this.clear_directory_search(cx);
-                }
-            });
-        });
-    }
-}
-
 fn schedule_files_list_followups(
-    win: &IrisWindow,
-    m: &WindowShell,
+    model: &Entity<WindowShell>,
     missing_thumbs: Vec<MediaUri>,
-    missing_local_video_thumbs: Vec<PathBuf>,
-    range_end: usize,
-    total_rows: usize,
-    window: &Window,
+    videos: Option<PendingVideoThumbnails>,
+    auto_load_more: Option<AutoLoadMoreKey>,
+    cx: &mut Context<IrisWindow>,
 ) {
-    if !missing_thumbs.is_empty() || !missing_local_video_thumbs.is_empty() {
-        let weak = win.model.downgrade();
-        let videos = m.video_preview.defer_thumbnails(missing_local_video_thumbs);
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                if !missing_thumbs.is_empty() {
-                    this.request_plugin_thumbnails(missing_thumbs, cx);
-                }
-                if let Some(paths) = videos.into_current_paths(&this.video_preview) {
-                    this.request_local_video_thumbnails(paths, cx);
-                }
-            });
+    if missing_thumbs.is_empty() && videos.is_none() && auto_load_more.is_none() {
+        return;
+    }
+    let weak = model.downgrade();
+    cx.defer(move |cx| {
+        let _ = weak.update(cx, |this, cx| {
+            if !missing_thumbs.is_empty() {
+                this.request_plugin_thumbnails(missing_thumbs, cx);
+            }
+            if let Some(videos) = videos
+                && let Some(paths) = videos.into_current_paths(&this.video_preview)
+            {
+                this.request_local_video_thumbnails(paths, cx);
+            }
+            if let Some(key) = auto_load_more
+                && this.catalog().dir_generation() == key.dir_generation
+                && this.catalog_ui.auto_load_more_key.as_ref() != Some(&key)
+            {
+                this.auto_load_more_plugin_source(
+                    key.plugin_id,
+                    key.source_id,
+                    key.folder_id,
+                    key.next_page,
+                    cx,
+                );
+            }
         });
-    }
-
-    if m.catalog().filter() == MediaFilter::All
-        && m.catalog().search_query().trim().is_empty()
-        && range_end >= total_rows.saturating_sub(4)
-        && !m.catalog().items().is_empty()
-        && let Some(DirRow::LoadMore {
-            plugin_id,
-            source_id,
-            folder_id,
-            next_page,
-        }) = m.catalog().rows().last().cloned()
-        && let ActiveSource::Plugin(ps) = m.catalog().active_source()
-        && !ps.loading
-        && ps.error.is_none()
-        && ps.remote_search_query.is_none()
-    {
-        let key = AutoLoadMoreKey {
-            dir_generation: m.catalog().dir_generation(),
-            plugin_id: plugin_id.clone(),
-            source_id: source_id.clone(),
-            folder_id: folder_id.clone(),
-            next_page: next_page.clone(),
-        };
-        if m.catalog_ui.auto_load_more_key.as_ref() != Some(&key) {
-            let weak = win.model.downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.auto_load_more_plugin_source(
-                        plugin_id, source_id, folder_id, next_page, cx,
-                    );
-                });
-            });
-        }
-    }
+    });
 }
 
 pub(super) fn render_sidebar_files(
@@ -573,7 +528,6 @@ pub(super) fn render_sidebar_files(
     cx: &mut Context<IrisWindow>,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
-    schedule_pending_remote_search_clear(model, m, window);
     let loc = m.ui_locale();
     let t = ThemeTokens::of(cx);
     let filter = m.catalog().filter();
@@ -710,15 +664,35 @@ pub(super) fn render_sidebar_files(
                 })
                 .collect();
 
-            schedule_files_list_followups(
-                win,
-                m,
-                missing_thumbs,
-                missing_local_video_thumbs,
-                range_end,
-                total_rows,
-                window,
-            );
+            let auto_load_more = if m.catalog().filter() == MediaFilter::All
+                && m.catalog().search_query().trim().is_empty()
+                && range_end >= total_rows.saturating_sub(4)
+                && !m.catalog().items().is_empty()
+                && let Some(DirRow::LoadMore {
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                    next_page,
+                }) = m.catalog().rows().last().cloned()
+                && let ActiveSource::Plugin(ps) = m.catalog().active_source()
+                && !ps.loading
+                && ps.error.is_none()
+                && ps.remote_search_query.is_none()
+            {
+                let key = AutoLoadMoreKey {
+                    dir_generation: m.catalog().dir_generation(),
+                    plugin_id,
+                    source_id,
+                    folder_id,
+                    next_page,
+                };
+                (m.catalog_ui.auto_load_more_key.as_ref() != Some(&key)).then_some(key)
+            } else {
+                None
+            };
+            let videos = (!missing_local_video_thumbs.is_empty())
+                .then(|| m.video_preview.defer_thumbnails(missing_local_video_thumbs));
+            schedule_files_list_followups(&model, missing_thumbs, videos, auto_load_more, cx);
             elements
         }),
     )

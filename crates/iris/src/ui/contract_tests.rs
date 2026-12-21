@@ -451,11 +451,11 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     buf.search_input = TextInputState::with_text("clip");
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Floating, false, true),
         EscapeStep::CancelPluginModal
     );
     let expected_tail = [
@@ -465,19 +465,19 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
         EscapeStep::CloseInfo,
-        EscapeStep::CloseDirPopup,
         EscapeStep::ClearSearchText,
         EscapeStep::CloseSearch,
+        EscapeStep::CloseDirPopup,
         EscapeStep::ExitFullscreen,
     ];
     for step in expected_tail {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
             step
         );
     }
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::Noop
     );
     assert!(buf.palette_input.is_empty() && buf.search_input.is_empty());
@@ -740,23 +740,23 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     let mut buf = TextInputBuffers::default();
     buf.search_open = true;
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CancelRecording
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseSettings
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::ClosePopover
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseSearch
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
 }
@@ -973,12 +973,17 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         SETTINGS_TABS, matching_settings_entries, settings_tab_for_digit, step_settings_tab,
     };
 
-    // Layer 1 & Layer 2 always block #root navigation, even when modals/popovers are open.
+    use super::state::OverlayStackSnapshot;
+
+    // Layer 1 & Layer 2 always block #root navigation for non-trusted overlays.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
             recording_shortcut: true,
-            settings_open: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Blocked
@@ -986,68 +991,133 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
             text_input_focused: true,
-            settings_open: true,
-            has_context_menu: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_context_menu: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Blocked
     );
 
-    // Layer 3 strict reverse Z-order: HostConsent > PluginModal > BuiltinDialog > Palette > Settings > ContextMenu > Popover > Workspace.
+    // Strict reverse Z-order: HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu >
+    // FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover > Workspace.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_host_consent: true,
-            has_plugin_modal: true,
-            settings_open: true,
-            ..Default::default()
+            recording_shortcut: true,
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_host_consent: true,
+                has_trusted_workbench_modal: true,
+                has_floating_plugin_modal: true,
+                settings_open: true,
+                ..Default::default()
+            },
         }),
         RootNavLayer::HostConsent
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: true,
-            has_builtin_dialog: true,
-            settings_open: true,
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_trusted_workbench_modal: true,
+                has_workbench_entry_menu: true,
+                has_floating_plugin_modal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::TrustedWorkbenchModal
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            text_input_focused: true,
+            overlays: OverlayStackSnapshot {
+                has_workbench_entry_menu: true,
+                has_floating_plugin_modal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::WorkbenchEntryMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: true,
+                has_builtin_dialog: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::PluginModal
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_builtin_dialog: true,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                has_builtin_dialog: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::BuiltinDialog
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            palette_open: true,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                palette_open: true,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Palette
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            settings_open: true,
-            has_context_menu: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                settings_open: true,
+                has_context_menu: true,
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Settings
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_context_menu: true,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_context_menu: true,
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::ContextMenu
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_app_menu: true,
+                has_popover: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        RootNavLayer::AppMenu
+    );
+    assert_eq!(
+        resolve_root_nav_layer(RootNavSnapshot {
+            overlays: OverlayStackSnapshot {
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Popover
@@ -1130,25 +1200,25 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     };
     let mut buf = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open);
     assert_eq!(ov.plugin_detail, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
     assert_eq!(ov.settings_search_index, None);
     assert!(!ov.settings_tab_kb_focused);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseContextMenu
     );
     assert_eq!(ov.context_menu_index, None);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert_eq!(ov.popover_index, None);
@@ -1422,20 +1492,20 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     );
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(!buf.form_fields.contains_key("settings:global-search"));
     assert!(ov.settings_open && ov.plugin_detail.is_some());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::LeavePluginDetail
     );
     assert!(ov.settings_open && ov.plugin_detail.is_none());
 
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
     assert!(!ov.settings_open);
@@ -1450,13 +1520,13 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
         TextInputState::with_text("webp"),
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::BlurSidebarForm
     );
     assert!(buf.active_form_key.is_none());
     assert!(buf.form_fields["settings:global-search"].is_empty());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::CloseSettings
     );
 
@@ -1616,13 +1686,13 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
     overlay.open_app_menu();
     overlay.info_open = true;
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseAppMenu
     );
     assert!(overlay.app_menu.is_none());
     assert!(overlay.info_open);
     assert_eq!(
-        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        overlay.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseInfo
     );
 }
@@ -1964,7 +2034,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(!ov.settings_open);
     let mut buffers = TextInputBuffers::default();
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1976,7 +2046,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert_eq!(ov.popover, Some(PopoverKind::PlaybackMode));
     assert!(!ov.settings_open);
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::ClosePopover
     );
     assert!(ov.popover.is_none());
@@ -1989,7 +2059,7 @@ fn presets_bind_cycle_and_direct_shortcuts_search_index_and_repaint_predicate() 
     assert!(ov.dialog.is_some());
     buffers.active_form_key = Some("preset_name".into());
     assert_eq!(
-        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false),
+        ov.dismiss_next_escape(&mut buffers, PluginModalLayer::None, false, false),
         EscapeStep::CloseBuiltinDialog
     );
     assert!(ov.dialog.is_none());
@@ -2071,37 +2141,50 @@ fn privacy_mode_action_binding_search_and_sync_contracts() {
 #[test]
 fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav_layer() {
     use super::nav::{RootNavLayer, RootNavSnapshot, resolve_root_nav_layer};
+    use super::state::OverlayStackSnapshot;
 
-    // 1. An inline sidebar form does NOT set `has_plugin_modal` (which tracks floating
-    //    center modals only), so foreground overlays keep their own RootNavLayer priority.
+    // 1. An inline sidebar form does NOT set `has_floating_plugin_modal`, so foreground
+    //    overlays keep their own RootNavLayer priority.
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            settings_open: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                settings_open: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Settings
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_builtin_dialog: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_builtin_dialog: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::BuiltinDialog
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_context_menu: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_context_menu: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::ContextMenu
     );
     assert_eq!(
         resolve_root_nav_layer(RootNavSnapshot {
-            has_plugin_modal: false,
-            has_popover: true,
+            overlays: OverlayStackSnapshot {
+                has_floating_plugin_modal: false,
+                has_popover: true,
+                ..Default::default()
+            },
             ..Default::default()
         }),
         RootNavLayer::Popover
@@ -2137,7 +2220,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         EscapeStep::CloseInfo,
     ] {
         assert_eq!(
-            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+            ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
             expected,
             "foreground overlay {expected:?} must dismiss before inline plugin form"
         );
@@ -2150,7 +2233,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
 
     // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup.
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
         EscapeStep::CancelPluginModal
     );
     assert!(
@@ -2159,11 +2242,60 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     );
     // Next Esc closes the floating sidebar drawer, then exits fullscreen.
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseDirPopup
     );
     assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, true),
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        EscapeStep::ExitFullscreen
+    );
+}
+
+#[test]
+fn floating_sidebar_escape_peels_search_and_source_tab_dropdown_before_drawer_and_fullscreen() {
+    let mut ov = OverlayState {
+        dir_popup: DirectoryPopup::Manual,
+        ..Default::default()
+    };
+    let mut buf = TextInputBuffers::default();
+    buf.active_form_key = Some("sb:demo.plugin:filter".into());
+    buf.search_open = true;
+    buf.search_input = TextInputState::with_text("episode");
+    let mut dropdown_open = true;
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::BlurSidebarForm
+    );
+    assert!(ov.dir_popup.is_open() && buf.search_open && dropdown_open);
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::ClearSearchText
+    );
+    assert!(ov.dir_popup.is_open() && buf.search_open && buf.search_input.is_empty());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseSearch
+    );
+    assert!(ov.dir_popup.is_open() && !buf.search_open && dropdown_open);
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseSourceTabDropdown
+    );
+    dropdown_open = false;
+    assert!(ov.dir_popup.is_open());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
+        EscapeStep::CloseDirPopup
+    );
+    assert!(!ov.dir_popup.is_open());
+
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, dropdown_open, true),
         EscapeStep::ExitFullscreen
     );
 }

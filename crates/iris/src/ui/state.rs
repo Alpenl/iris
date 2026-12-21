@@ -23,9 +23,6 @@ use iris_core::store::ColorLabel;
 use super::kit::text_buffer::TextInputBuffers;
 use crate::platform::FileAssociationStatus;
 
-#[cfg(test)]
-pub(in crate::ui) use super::CatalogUiState;
-
 /// Clamps a desired window size inside a display work area leaving `(24, 48)` margin.
 pub(in crate::ui) fn clamp_centered_size_in_display(
     desired: (f32, f32),
@@ -33,10 +30,11 @@ pub(in crate::ui) fn clamp_centered_size_in_display(
     display_h: f32,
     enforce_min: bool,
 ) -> (f32, f32) {
-    let w = desired.0.min((display_w - 24.).max(480.));
-    let h = desired.1.min((display_h - 48.).max(300.));
+    let (min_w, min_h) = iris_app::MIN_WINDOW_SIZE;
+    let w = desired.0.min((display_w - 24.).max(min_w));
+    let h = desired.1.min((display_h - 48.).max(min_h));
     if enforce_min {
-        (w.max(480.), h.max(300.))
+        (w.max(min_w), h.max(min_h))
     } else {
         (w, h)
     }
@@ -54,7 +52,7 @@ pub(in crate::ui) fn rect_overlaps_display(
     overlap_x >= 120. && rect.y >= display.y - 8. && rect.y <= max_y
 }
 
-/// Clamps a windowed rect's size (`>= 480x300`, `<= display`) and vertical origin (`>= min_y`)
+/// Clamps a windowed rect's size (`>= MIN_WINDOW_SIZE`, `<= display`) and vertical origin (`>= min_y`)
 /// so the titlebar stays reachable on `display`.
 pub(in crate::ui) fn clamp_rect_on_display(
     origin: (f32, f32),
@@ -62,8 +60,9 @@ pub(in crate::ui) fn clamp_rect_on_display(
     display: FitWindowRect,
     top_inset: f32,
 ) -> FitWindowRect {
-    let w = desired.0.clamp(480., display.w.max(480.));
-    let h = desired.1.clamp(300., display.h.max(300.));
+    let (min_w, min_h) = iris_app::MIN_WINDOW_SIZE;
+    let w = desired.0.clamp(min_w, display.w.max(min_w));
+    let h = desired.1.clamp(min_h, display.h.max(min_h));
     let min_y = display.y + top_inset.max(0.);
     let max_y = (display.y + display.h - 60.).max(min_y);
     FitWindowRect {
@@ -112,10 +111,165 @@ pub(in crate::ui) struct ContextMenu {
     pub(in crate::ui) target: ContextTarget,
 }
 
+/// Declarative Z-order of all blocking overlays and modals from lowest (painted first)
+/// to highest (painted last, highest keyboard & `Esc` priority).
+///
+/// Single source of truth shared across visual mounting (`ui/mod.rs`), capture-phase
+/// key handling (`handle_root_capture_key_down`), bubble-phase root navigation (`nav.rs`),
+/// `Esc` dismissal (`action_view.rs` / `state.rs`), and modal-open guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::ui) enum ActiveOverlayLayer {
+    Popover,
+    AppMenu,
+    ContextMenu,
+    Settings,
+    Palette,
+    BuiltinDialog,
+    FloatingPluginModal,
+    WorkbenchEntryMenu,
+    TrustedWorkbenchModal,
+    HostConsent,
+}
+
+impl ActiveOverlayLayer {
+    /// True for host-trusted security surfaces that must preempt all other modals,
+    /// text inputs, and shortcut recording.
+    pub(in crate::ui) const fn is_trusted(self) -> bool {
+        matches!(
+            self,
+            Self::HostConsent | Self::TrustedWorkbenchModal | Self::WorkbenchEntryMenu
+        )
+    }
+
+    /// True for centered modals (`Settings` and above), excluding anchored menus.
+    pub(in crate::ui) const fn is_modal(self) -> bool {
+        !matches!(self, Self::Popover | Self::AppMenu | Self::ContextMenu)
+    }
+}
+
+/// Window-independent snapshot of all active blocking overlay surfaces used to resolve
+/// the single top-most [`ActiveOverlayLayer`] identically across render, key routing,
+/// `Esc` dismissal, and modal-open guards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct OverlayStackSnapshot {
+    pub(in crate::ui) has_host_consent: bool,
+    pub(in crate::ui) has_trusted_workbench_modal: bool,
+    pub(in crate::ui) has_workbench_entry_menu: bool,
+    pub(in crate::ui) has_floating_plugin_modal: bool,
+    pub(in crate::ui) has_builtin_dialog: bool,
+    pub(in crate::ui) palette_open: bool,
+    pub(in crate::ui) settings_open: bool,
+    pub(in crate::ui) has_context_menu: bool,
+    pub(in crate::ui) has_app_menu: bool,
+    pub(in crate::ui) has_popover: bool,
+}
+
+impl OverlayStackSnapshot {
+    /// Resolves the single highest-priority active overlay layer in strict reverse Z-order.
+    pub(in crate::ui) const fn top_layer(self) -> Option<ActiveOverlayLayer> {
+        if self.has_host_consent {
+            Some(ActiveOverlayLayer::HostConsent)
+        } else if self.has_trusted_workbench_modal {
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal)
+        } else if self.has_workbench_entry_menu {
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu)
+        } else if self.has_floating_plugin_modal {
+            Some(ActiveOverlayLayer::FloatingPluginModal)
+        } else if self.has_builtin_dialog {
+            Some(ActiveOverlayLayer::BuiltinDialog)
+        } else if self.palette_open {
+            Some(ActiveOverlayLayer::Palette)
+        } else if self.settings_open {
+            Some(ActiveOverlayLayer::Settings)
+        } else if self.has_context_menu {
+            Some(ActiveOverlayLayer::ContextMenu)
+        } else if self.has_app_menu {
+            Some(ActiveOverlayLayer::AppMenu)
+        } else if self.has_popover {
+            Some(ActiveOverlayLayer::Popover)
+        } else {
+            None
+        }
+    }
+
+    /// True when no higher-priority modal (`BuiltinDialog`, `FloatingPluginModal`,
+    /// `WorkbenchEntryMenu`, `TrustedWorkbenchModal`, or `HostConsent`) blocks opening
+    /// Settings, Command Palette, or a new BuiltinDialog.
+    pub(in crate::ui) fn can_open_host_modal(self) -> bool {
+        self.top_layer()
+            .is_none_or(|layer| layer < ActiveOverlayLayer::BuiltinDialog)
+    }
+}
+
+/// Centralized form-field keys for host [`BuiltinDialog`] inputs (`TextInputBuffers::form_fields`).
+pub(in crate::ui) mod dialog_keys {
+    pub(in crate::ui) const URL: &str = "url";
+    pub(in crate::ui) const URL_RESOLVER: &str = "url-resolver";
+    pub(in crate::ui) const JUMP_TIME: &str = "jump_time";
+    pub(in crate::ui) const MARKER_LABEL: &str = "marker_label";
+    pub(in crate::ui) const GITHUB_PLUGIN_SPEC: &str = "github_plugin_spec";
+    pub(in crate::ui) const PRESET_NAME: &str = "preset_name";
+    pub(in crate::ui) const PRESET_DESC: &str = "preset_desc";
+
+    pub(in crate::ui) fn is_dialog_input(key: &str) -> bool {
+        matches!(
+            key,
+            URL | JUMP_TIME | MARKER_LABEL | GITHUB_PLUGIN_SPEC | PRESET_NAME | PRESET_DESC
+        )
+    }
+}
+
+/// Structured classification of a [`TextInputBuffers::form_fields`] key, eliminating
+/// ad-hoc prefix sniffing across focus capture, visibility checks, and `Esc` dismissal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum FormKeyScope<'a> {
+    PluginModal(&'a str),
+    SidebarPlugin {
+        plugin_id: &'a str,
+        input_id: &'a str,
+    },
+    Settings(&'a str),
+    BuiltinDialog(&'a str),
+    Other(&'a str),
+}
+
+impl FormKeyScope<'_> {
+    /// True for keys owned by a blocking modal overlay whose focus must be saved
+    /// when a trusted security modal temporarily covers it.
+    pub(in crate::ui) const fn belongs_to_modal_overlay(self) -> bool {
+        matches!(
+            self,
+            Self::Settings(_) | Self::PluginModal(_) | Self::BuiltinDialog(_)
+        )
+    }
+}
+
+/// Classifies a [`TextInputBuffers::form_fields`] key into its owning UI scope.
+pub(in crate::ui) fn classify_form_key(key: &str) -> FormKeyScope<'_> {
+    if let Some(rest) = key.strip_prefix("modal:") {
+        FormKeyScope::PluginModal(rest)
+    } else if let Some(rest) = key.strip_prefix("sb:") {
+        match rest.split_once(':') {
+            Some((plugin_id, input_id)) => FormKeyScope::SidebarPlugin {
+                plugin_id,
+                input_id,
+            },
+            None => FormKeyScope::Other(key),
+        }
+    } else if key.starts_with(settings_keys::PREFIX) {
+        FormKeyScope::Settings(key)
+    } else if dialog_keys::is_dialog_input(key) {
+        FormKeyScope::BuiltinDialog(key)
+    } else {
+        FormKeyScope::Other(key)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum FocusTarget {
     Viewport,
     Search,
+    Palette,
     Form(String),
 }
 
@@ -124,10 +278,12 @@ impl FocusTarget {
         self,
         inputs: &TextInputBuffers,
         search_visible: bool,
+        palette_visible: bool,
         field_visible: impl FnOnce(&str) -> bool,
     ) -> Self {
         match &self {
             Self::Search if inputs.search_open && search_visible => self,
+            Self::Palette if palette_visible => self,
             Self::Form(key) if inputs.form_fields.contains_key(key) && field_visible(key) => self,
             _ => Self::Viewport,
         }
@@ -137,9 +293,11 @@ impl FocusTarget {
 #[derive(Default)]
 pub(super) struct OverlayFocus {
     origin: Option<FocusTarget>,
-    // Settings inputs can be covered by a dialog or the shortcut recorder.
-    // Host consent can similarly suspend a plugin field within the overlay.
-    covered_field: Option<String>,
+    // Settings inputs covered by a built-in dialog or the shortcut recorder.
+    covered_settings_field: Option<String>,
+    // Any overlay input (Settings, BuiltinDialog, PluginModal, or Palette) covered
+    // when a trusted security prompt temporarily takes focus.
+    covered_by_trusted: Option<FocusTarget>,
 }
 
 impl OverlayFocus {
@@ -153,15 +311,25 @@ impl OverlayFocus {
         trusted: bool,
         overlay_focused: bool,
     ) -> bool {
-        // A trusted prompt can arrive over a settings or plugin field while
-        // the outer overlay already owns the original focus target.
+        // A trusted prompt can arrive over Settings, BuiltinDialog, PluginModal, or
+        // Palette while the outer overlay already owns the original focus target.
         blocking && (!self.active() || (trusted && !overlay_focused))
     }
 
-    pub(super) fn capture(&mut self, inputs: &mut TextInputBuffers, search: bool, form: bool) {
+    pub(super) fn capture(
+        &mut self,
+        inputs: &mut TextInputBuffers,
+        search: bool,
+        palette: bool,
+        form: bool,
+        for_trusted: bool,
+    ) {
         let target = if search && inputs.search_open {
             inputs.search_input.marked_range = None;
             FocusTarget::Search
+        } else if palette {
+            inputs.palette_input.marked_range = None;
+            FocusTarget::Palette
         } else if form && let Some(key) = inputs.active_form_key.take() {
             if let Some(field) = inputs.form_fields.get_mut(&key) {
                 field.marked_range = None;
@@ -172,25 +340,37 @@ impl OverlayFocus {
         };
         if self.origin.is_none() {
             self.origin = Some(target);
+        } else if for_trusted {
+            match target {
+                FocusTarget::Palette => self.covered_by_trusted = Some(FocusTarget::Palette),
+                FocusTarget::Form(key) if classify_form_key(&key).belongs_to_modal_overlay() => {
+                    self.covered_by_trusted = Some(FocusTarget::Form(key));
+                }
+                _ => {}
+            }
         } else if let FocusTarget::Form(key) = target
-            && (key.starts_with(settings_keys::PREFIX) || key.starts_with("modal:"))
+            && matches!(classify_form_key(&key), FormKeyScope::Settings(_))
         {
-            self.covered_field = Some(key);
+            self.covered_settings_field = Some(key);
         }
     }
 
     pub(super) fn release(
         &mut self,
         blocking: bool,
-        covering_form: bool,
+        trusted: bool,
+        covering_settings: bool,
         owns_handle: bool,
         focused_field: Option<&str>,
     ) -> Option<FocusTarget> {
         let target = if !blocking {
-            self.covered_field = None;
+            self.covered_by_trusted = None;
+            self.covered_settings_field = None;
             self.origin.take()
-        } else if !covering_form {
-            self.covered_field.take().map(FocusTarget::Form)
+        } else if !trusted && self.covered_by_trusted.is_some() {
+            self.covered_by_trusted.take()
+        } else if !trusted && !covering_settings {
+            self.covered_settings_field.take().map(FocusTarget::Form)
         } else {
             None
         };
@@ -387,12 +567,12 @@ pub(crate) enum BuiltinDialog {
 impl BuiltinDialog {
     pub(super) fn has_input(&self, key: &str) -> bool {
         match self {
-            Self::OpenUrl => key == "url",
-            Self::JumpToTime => key == "jump_time",
-            Self::EditTimeMarker { .. } => key == "marker_label",
-            Self::InstallGithubPlugin => key == "github_plugin_spec",
+            Self::OpenUrl => key == dialog_keys::URL,
+            Self::JumpToTime => key == dialog_keys::JUMP_TIME,
+            Self::EditTimeMarker { .. } => key == dialog_keys::MARKER_LABEL,
+            Self::InstallGithubPlugin => key == dialog_keys::GITHUB_PLUGIN_SPEC,
             Self::SavePreset { .. } | Self::EditPreset { .. } => {
-                matches!(key, "preset_name" | "preset_desc")
+                matches!(key, dialog_keys::PRESET_NAME | dialog_keys::PRESET_DESC)
             }
             Self::ConfirmUninstallPlugin { .. } => false,
         }
@@ -412,6 +592,7 @@ pub(super) enum EscapeStep {
     CloseSettings,
     ClosePopover,
     CloseInfo,
+    CloseSourceTabDropdown,
     CloseDirPopup,
     BlurSidebarForm,
     ClearSearchText,
@@ -502,6 +683,7 @@ pub(super) struct OverlayState {
     pub(super) recording_shortcut: Option<(String, String)>,
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
+    pub(super) pending_confirm_task: Option<Task<()>>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
     pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
@@ -539,6 +721,7 @@ impl Default for OverlayState {
             recording_shortcut: None,
             shortcut_conflict: None,
             pending_confirm: None,
+            pending_confirm_task: None,
             file_association_status: None,
             backup_selection: Default::default(),
         }
@@ -573,8 +756,15 @@ impl OverlayState {
         self.app_menu.take().is_some()
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn open_app_menu(&mut self) {
         self.close_blocking_overlays();
+        self.reset_menu_scroll();
+        self.app_menu = Some(AppMenuState::default());
+    }
+
+    pub(in crate::ui) fn open_app_menu_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_blocking_overlays_with_inputs(buffers);
         self.reset_menu_scroll();
         self.app_menu = Some(AppMenuState::default());
     }
@@ -584,11 +774,62 @@ impl OverlayState {
         self.dialog_error = None;
     }
 
+    pub(super) fn clear_pending_confirm(&mut self) {
+        self.pending_confirm = None;
+        self.pending_confirm_task = None;
+    }
+
+    fn close_palette_state(&mut self) {
+        self.palette_open = false;
+        self.palette_index = 0;
+    }
+
+    pub(in crate::ui) fn close_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_palette_state();
+        buffers.palette_input.clear();
+    }
+
+    /// Clears transient Settings / Palette / closed-dialog input state whenever those
+    /// overlay surfaces are no longer open (keeping buffer-free callers symmetric).
+    pub(in crate::ui) fn sync_closed_overlay_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        if !self.settings_open {
+            let has_transient = settings_keys::TRANSIENT
+                .iter()
+                .any(|key| buffers.form_fields.contains_key(*key))
+                || buffers
+                    .active_form_key
+                    .as_deref()
+                    .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::Settings(_)));
+            if has_transient {
+                settings_keys::clear_transient(buffers);
+            }
+        }
+        if !self.palette_open {
+            self.palette_index = 0;
+            if !buffers.palette_input.is_empty() {
+                buffers.palette_input.clear();
+            }
+        }
+        if self.dialog.is_none()
+            && buffers
+                .active_form_key
+                .as_deref()
+                .is_some_and(|key| matches!(classify_form_key(key), FormKeyScope::BuiltinDialog(_)))
+        {
+            buffers.active_form_key = None;
+        }
+    }
+
     fn close_blocking_overlays(&mut self) {
         self.close_menus();
         self.close_settings();
-        self.palette_open = false;
+        self.close_palette_state();
         self.close_dialog_state();
+    }
+
+    fn close_blocking_overlays_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_blocking_overlays();
+        self.sync_closed_overlay_inputs(buffers);
     }
 
     pub(super) fn close_menus(&mut self) {
@@ -636,9 +877,10 @@ impl OverlayState {
     ) -> bool {
         let key = key.into();
         if self.is_confirming(&key, now) {
-            self.pending_confirm = None;
+            self.clear_pending_confirm();
             true
         } else {
+            self.pending_confirm_task = None;
             self.pending_confirm = Some((key, now + ttl));
             false
         }
@@ -687,6 +929,7 @@ impl OverlayState {
         self.shortcut_conflict = None;
         self.shortcut_filter = ShortcutFilter::All;
         self.file_association_status = None;
+        self.clear_pending_confirm();
         self.reset_settings_scroll();
     }
 
@@ -695,7 +938,7 @@ impl OverlayState {
     /// inline sidebar plugin forms).
     pub(in crate::ui) fn close_overlays_keep_dir_popup(&mut self) {
         self.close_blocking_overlays();
-        self.pending_confirm = None;
+        self.clear_pending_confirm();
     }
 
     pub(super) fn close_all(&mut self) {
@@ -703,6 +946,12 @@ impl OverlayState {
         self.close_overlays_keep_dir_popup();
     }
 
+    pub(super) fn close_all_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
+        self.close_all();
+        self.sync_closed_overlay_inputs(buffers);
+    }
+
+    #[cfg(test)]
     pub(super) fn open_settings(&mut self, tab: Option<SettingsTab>) {
         self.close_all();
         if let Some(t) = tab {
@@ -712,11 +961,25 @@ impl OverlayState {
         self.settings_open = true;
     }
 
-    pub(super) fn toggle_settings(&mut self) -> bool {
+    pub(super) fn open_settings_with_inputs(
+        &mut self,
+        tab: Option<SettingsTab>,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_all_with_inputs(buffers);
+        if let Some(t) = tab {
+            self.settings_tab = t;
+        }
+        self.file_association_status = Some(crate::platform::file_association_status());
+        self.settings_open = true;
+    }
+
+    pub(super) fn toggle_settings_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
         if self.settings_open {
             self.close_settings();
+            self.sync_closed_overlay_inputs(buffers);
         } else {
-            self.open_settings(None);
+            self.open_settings_with_inputs(None, buffers);
         }
         self.settings_open
     }
@@ -726,11 +989,24 @@ impl OverlayState {
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
     }
 
+    #[cfg(test)]
     pub(super) fn toggle_palette(&mut self) -> bool {
         if self.palette_open {
-            self.palette_open = false;
+            self.close_palette_state();
         } else {
             self.close_all();
+            self.palette_scroll
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            self.palette_open = true;
+        }
+        self.palette_open
+    }
+
+    pub(super) fn toggle_palette_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        if self.palette_open {
+            self.close_palette_with_inputs(buffers);
+        } else {
+            self.close_all_with_inputs(buffers);
             self.palette_scroll
                 .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
             self.palette_open = true;
@@ -741,7 +1017,7 @@ impl OverlayState {
     pub(super) fn toggle_popover(&mut self, kind: PopoverKind) {
         let closing = self.popover == Some(kind);
         self.close_menus();
-        self.palette_open = false;
+        self.close_palette_state();
         self.close_dialog_state();
         if !closing {
             self.popover = Some(kind);
@@ -756,17 +1032,49 @@ impl OverlayState {
         self.context_menu = Some(menu);
     }
 
+    pub(super) fn open_context_menu_with_inputs(
+        &mut self,
+        menu: ContextMenu,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_blocking_overlays_with_inputs(buffers);
+        self.reset_menu_scroll();
+        self.context_menu = Some(menu);
+    }
+
+    #[cfg(test)]
     pub(super) fn open_dialog(&mut self, dialog: BuiltinDialog) {
         self.close_all();
         self.dialog = Some(dialog);
     }
 
+    pub(super) fn open_dialog_with_inputs(
+        &mut self,
+        dialog: BuiltinDialog,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.close_all_with_inputs(buffers);
+        self.dialog = Some(dialog);
+    }
+
     pub(super) fn open_dialog_over_settings(&mut self, dialog: BuiltinDialog) {
         self.close_menus();
-        self.palette_open = false;
+        self.close_palette_state();
         self.recording_shortcut = None;
+        self.shortcut_conflict = None;
         self.close_dialog_state();
         self.dialog = Some(dialog);
+    }
+
+    pub(super) fn open_dialog_over_settings_with_inputs(
+        &mut self,
+        dialog: BuiltinDialog,
+        buffers: &mut TextInputBuffers,
+    ) {
+        self.open_dialog_over_settings(dialog);
+        if !buffers.palette_input.is_empty() {
+            buffers.palette_input.clear();
+        }
     }
 
     pub(super) fn close_dialog(&mut self, buffers: &mut TextInputBuffers) -> bool {
@@ -784,99 +1092,144 @@ impl OverlayState {
         true
     }
 
-    /// Peels exactly one top-most UI layer on `Esc` without skipping levels.
+    /// Peels exactly one top-most non-trusted UI layer on `Esc` without skipping levels,
+    /// deriving modal/menu priority from [`OverlayStackSnapshot::top_layer`].
     pub(super) fn dismiss_next_escape(
         &mut self,
         buffers: &mut TextInputBuffers,
         plugin_modal: PluginModalLayer,
+        source_tab_dropdown_open: bool,
         is_fullscreen: bool,
     ) -> EscapeStep {
         if self.recording_shortcut.take().is_some() {
             self.shortcut_conflict = None;
-            EscapeStep::CancelRecording
-        } else if plugin_modal == PluginModalLayer::Floating {
-            buffers.clear_modal_fields();
-            EscapeStep::CancelPluginModal
-        } else if self.close_dialog(buffers) {
-            EscapeStep::CloseBuiltinDialog
-        } else if self.palette_open {
-            self.palette_open = false;
-            buffers.palette_input.clear();
-            EscapeStep::ClosePalette
-        } else if self.settings_open {
-            if let Some(key) = buffers
-                .active_form_key
-                .clone()
-                .filter(|k| k.starts_with(settings_keys::PREFIX))
-            {
-                if settings_keys::is_transient(&key)
-                    && let Some(st) = buffers.form_fields.get_mut(&key)
-                    && !st.is_empty()
-                {
-                    st.clear();
-                    if key == settings_keys::GLOBAL_SEARCH {
-                        self.settings_search_index = None;
-                        self.reset_settings_scroll();
-                    }
-                }
-                buffers.active_form_key = None;
-                EscapeStep::BlurSidebarForm
-            } else if buffers
-                .form_fields
-                .get(settings_keys::GLOBAL_SEARCH)
-                .is_some_and(|st| !st.text().trim().is_empty())
-            {
-                buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
-                self.settings_search_index = None;
-                self.reset_settings_scroll();
-                EscapeStep::BlurSidebarForm
-            } else if self.settings_tab == SettingsTab::Plugins
-                && self.plugins_view == PluginsView::Installed
-                && self.plugin_detail.take().is_some()
-            {
-                self.reset_settings_scroll();
-                EscapeStep::LeavePluginDetail
-            } else {
-                self.close_settings();
-                settings_keys::clear_transient(buffers);
-                EscapeStep::CloseSettings
+            return EscapeStep::CancelRecording;
+        }
+        let snapshot = OverlayStackSnapshot {
+            has_floating_plugin_modal: plugin_modal == PluginModalLayer::Floating,
+            has_builtin_dialog: self.dialog.is_some(),
+            palette_open: self.palette_open,
+            settings_open: self.settings_open,
+            has_context_menu: self.context_menu.is_some(),
+            has_app_menu: self.app_menu.is_some(),
+            has_popover: self.popover.is_some(),
+            ..Default::default()
+        };
+        match snapshot.top_layer() {
+            Some(ActiveOverlayLayer::FloatingPluginModal) => {
+                buffers.clear_modal_fields();
+                EscapeStep::CancelPluginModal
             }
-        } else if self.context_menu.take().is_some() {
-            self.context_menu_index = None;
-            EscapeStep::CloseContextMenu
-        } else if self.app_menu.take().is_some() {
-            EscapeStep::CloseAppMenu
-        } else if self.popover.take().is_some() {
-            self.popover_index = None;
-            EscapeStep::ClosePopover
-        } else if self.info_open {
-            self.info_open = false;
-            EscapeStep::CloseInfo
-        } else if plugin_modal == PluginModalLayer::Inline {
-            buffers.clear_modal_fields();
-            EscapeStep::CancelPluginModal
-        } else if self.dir_popup.is_open() {
-            self.dir_popup = DirectoryPopup::Hidden;
-            EscapeStep::CloseDirPopup
-        } else if buffers
-            .active_form_key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("sb:"))
-        {
-            buffers.active_form_key = None;
-            EscapeStep::BlurSidebarForm
-        } else if buffers.search_open && !buffers.search_input.is_empty() {
-            buffers.search_input.clear();
-            EscapeStep::ClearSearchText
-        } else if buffers.search_open {
-            buffers.search_open = false;
-            EscapeStep::CloseSearch
-        } else if is_fullscreen {
-            EscapeStep::ExitFullscreen
-        } else {
-            EscapeStep::Noop
+            Some(ActiveOverlayLayer::BuiltinDialog) => {
+                self.close_dialog(buffers);
+                EscapeStep::CloseBuiltinDialog
+            }
+            Some(ActiveOverlayLayer::Palette) => {
+                self.close_palette_with_inputs(buffers);
+                EscapeStep::ClosePalette
+            }
+            Some(ActiveOverlayLayer::Settings) => {
+                if let Some(key) = buffers
+                    .active_form_key
+                    .clone()
+                    .filter(|k| matches!(classify_form_key(k), FormKeyScope::Settings(_)))
+                {
+                    if settings_keys::is_transient(&key)
+                        && let Some(st) = buffers.form_fields.get_mut(&key)
+                        && !st.is_empty()
+                    {
+                        st.clear();
+                        if key == settings_keys::GLOBAL_SEARCH {
+                            self.settings_search_index = None;
+                            self.reset_settings_scroll();
+                        }
+                    }
+                    buffers.active_form_key = None;
+                    EscapeStep::BlurSidebarForm
+                } else if buffers
+                    .form_fields
+                    .get(settings_keys::GLOBAL_SEARCH)
+                    .is_some_and(|st| !st.text().trim().is_empty())
+                {
+                    buffers.form_fields.remove(settings_keys::GLOBAL_SEARCH);
+                    self.settings_search_index = None;
+                    self.reset_settings_scroll();
+                    EscapeStep::BlurSidebarForm
+                } else if self.settings_tab == SettingsTab::Plugins
+                    && self.plugins_view == PluginsView::Installed
+                    && self.plugin_detail.take().is_some()
+                {
+                    self.reset_settings_scroll();
+                    EscapeStep::LeavePluginDetail
+                } else {
+                    self.close_settings();
+                    settings_keys::clear_transient(buffers);
+                    EscapeStep::CloseSettings
+                }
+            }
+            Some(ActiveOverlayLayer::ContextMenu) => {
+                self.context_menu = None;
+                self.context_menu_index = None;
+                EscapeStep::CloseContextMenu
+            }
+            Some(ActiveOverlayLayer::AppMenu) => {
+                self.app_menu = None;
+                EscapeStep::CloseAppMenu
+            }
+            Some(ActiveOverlayLayer::Popover) => {
+                self.popover = None;
+                self.popover_index = None;
+                EscapeStep::ClosePopover
+            }
+            Some(
+                ActiveOverlayLayer::HostConsent
+                | ActiveOverlayLayer::TrustedWorkbenchModal
+                | ActiveOverlayLayer::WorkbenchEntryMenu,
+            ) => unreachable!("trusted security layers are dispatched before dismiss_next_escape"),
+            None => {
+                if self.info_open {
+                    self.info_open = false;
+                    EscapeStep::CloseInfo
+                } else if plugin_modal == PluginModalLayer::Inline {
+                    buffers.clear_modal_fields();
+                    EscapeStep::CancelPluginModal
+                } else if buffers.active_form_key.as_deref().is_some_and(|k| {
+                    matches!(classify_form_key(k), FormKeyScope::SidebarPlugin { .. })
+                }) {
+                    buffers.active_form_key = None;
+                    EscapeStep::BlurSidebarForm
+                } else if buffers.search_open && !buffers.search_input.is_empty() {
+                    buffers.search_input.clear();
+                    EscapeStep::ClearSearchText
+                } else if buffers.search_open {
+                    buffers.search_open = false;
+                    EscapeStep::CloseSearch
+                } else if source_tab_dropdown_open {
+                    EscapeStep::CloseSourceTabDropdown
+                } else if self.dir_popup.is_open() {
+                    self.dir_popup = DirectoryPopup::Hidden;
+                    EscapeStep::CloseDirPopup
+                } else if is_fullscreen {
+                    EscapeStep::ExitFullscreen
+                } else {
+                    EscapeStep::Noop
+                }
+            }
         }
     }
+}
+
+/// Identifies whichever window-captured pointer drag is currently active across
+/// chrome, viewport, text inputs, and plugin controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) enum ActivePointerDrag {
+    SidebarResize,
+    TextField,
+    Scrollbar(ScrollbarDrag),
+    Volume,
+    TimelineSeek,
+    PluginSlider,
+    ViewportPan,
 }
 
 /// Which virtualized list owns an active pointer scrollbar drag.
@@ -993,8 +1346,22 @@ impl ScrubState {
 
     /// Media changes invalidate every pointer interaction tied to the previous source.  A
     /// keyboard or side-button navigation can happen without a matching mouse-up, so leave no
-    /// drag capture, hover debounce, or wheel remainder attached to the next media item.
+    /// drag capture, hover debounce, click-to-toggle timer, or wheel remainder attached to
+    /// the next media item.
     pub(super) fn reset_for_media_change(&mut self) {
+        self.cancel_active_drags();
+    }
+
+    /// Cancels all scrub/volume/scrollbar pointer drags, hover preview state, wheel
+    /// remainders, and pending click-to-toggle timers. Returns `true` if any active drag
+    /// or hover state was cleared.
+    pub(in crate::ui) fn cancel_active_drags(&mut self) -> bool {
+        let had_drag = self.seeking
+            || self.seek_dragged
+            || self.dragging_volume
+            || self.scrollbar_drag.is_some()
+            || self.seek_preview_ratio.is_some()
+            || self.timeline_hover;
         self.timeline_hover = false;
         self.seeking = false;
         self.seek_dragged = false;
@@ -1003,6 +1370,8 @@ impl ScrubState {
         self.dragging_volume = false;
         self.scrollbar_drag = None;
         self.wheel = None;
+        self.click_seq = self.click_seq.wrapping_add(1);
+        had_drag
     }
 }
 
@@ -1653,6 +2022,7 @@ mod tests {
                 grab_offset: 12.,
             }),
             wheel: Some((super::WheelTarget::Seek, 24.)),
+            click_seq: 4,
             ..Default::default()
         };
 
@@ -1665,6 +2035,21 @@ mod tests {
         assert!(!scrub.dragging_volume);
         assert!(scrub.scrollbar_drag.is_none());
         assert!(scrub.wheel.is_none());
+        assert_eq!(scrub.click_seq, 5);
+
+        // cancel_active_drags returns false when idle while still invalidating pending click timers,
+        // and clears + bumps click_seq when dragging.
+        assert!(!scrub.cancel_active_drags());
+        assert_eq!(scrub.click_seq, 6);
+        scrub.dragging_volume = true;
+        scrub.scrollbar_drag = Some(ScrollbarDrag {
+            target: ScrollbarTarget::Queue,
+            grab_offset: 3.,
+        });
+        assert!(scrub.cancel_active_drags());
+        assert!(!scrub.dragging_volume);
+        assert!(scrub.scrollbar_drag.is_none());
+        assert_eq!(scrub.click_seq, 7);
     }
 
     #[test]
@@ -2042,5 +2427,182 @@ mod tests {
         assert!(cache.remove(&3, false).is_some());
         assert_eq!(cache.image_revision(), rev3);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn overlay_stack_snapshot_z_order_and_host_modal_guards() {
+        use super::{ActiveOverlayLayer, OverlayStackSnapshot};
+
+        let ordered = [
+            ActiveOverlayLayer::Popover,
+            ActiveOverlayLayer::AppMenu,
+            ActiveOverlayLayer::ContextMenu,
+            ActiveOverlayLayer::Settings,
+            ActiveOverlayLayer::Palette,
+            ActiveOverlayLayer::BuiltinDialog,
+            ActiveOverlayLayer::FloatingPluginModal,
+            ActiveOverlayLayer::WorkbenchEntryMenu,
+            ActiveOverlayLayer::TrustedWorkbenchModal,
+            ActiveOverlayLayer::HostConsent,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{:?} must be below {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        assert!(ActiveOverlayLayer::HostConsent.is_trusted());
+        assert!(ActiveOverlayLayer::TrustedWorkbenchModal.is_trusted());
+        assert!(ActiveOverlayLayer::WorkbenchEntryMenu.is_trusted());
+        assert!(!ActiveOverlayLayer::FloatingPluginModal.is_trusted());
+        assert!(!ActiveOverlayLayer::Popover.is_modal());
+        assert!(!ActiveOverlayLayer::AppMenu.is_modal());
+        assert!(!ActiveOverlayLayer::ContextMenu.is_modal());
+        assert!(ActiveOverlayLayer::Settings.is_modal());
+
+        // HostConsent > TrustedWorkbenchModal > WorkbenchEntryMenu > FloatingPluginModal > BuiltinDialog > Palette > Settings > ContextMenu > AppMenu > Popover
+        let mut snap = OverlayStackSnapshot {
+            has_host_consent: true,
+            has_trusted_workbench_modal: true,
+            has_workbench_entry_menu: true,
+            has_floating_plugin_modal: true,
+            has_builtin_dialog: true,
+            palette_open: true,
+            settings_open: true,
+            has_context_menu: true,
+            has_app_menu: true,
+            has_popover: true,
+        };
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::HostConsent));
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_host_consent = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::TrustedWorkbenchModal)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_trusted_workbench_modal = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::WorkbenchEntryMenu)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_workbench_entry_menu = false;
+        assert_eq!(
+            snap.top_layer(),
+            Some(ActiveOverlayLayer::FloatingPluginModal)
+        );
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_floating_plugin_modal = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::BuiltinDialog));
+        assert!(!snap.can_open_host_modal());
+
+        snap.has_builtin_dialog = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Palette));
+        assert!(snap.can_open_host_modal());
+
+        snap.palette_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Settings));
+        assert!(snap.can_open_host_modal());
+
+        snap.settings_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::ContextMenu));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_context_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::AppMenu));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_app_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Popover));
+        assert!(snap.can_open_host_modal());
+
+        snap.has_popover = false;
+        assert_eq!(snap.top_layer(), None);
+        assert!(snap.can_open_host_modal());
+    }
+
+    #[test]
+    fn classify_form_key_covers_dialogs_settings_and_plugin_scopes() {
+        use super::{FormKeyScope, classify_form_key, dialog_keys, settings_keys};
+
+        for key in [
+            dialog_keys::URL,
+            dialog_keys::JUMP_TIME,
+            dialog_keys::MARKER_LABEL,
+            dialog_keys::GITHUB_PLUGIN_SPEC,
+            dialog_keys::PRESET_NAME,
+            dialog_keys::PRESET_DESC,
+        ] {
+            assert_eq!(classify_form_key(key), FormKeyScope::BuiltinDialog(key));
+        }
+        assert_eq!(
+            classify_form_key(settings_keys::GLOBAL_SEARCH),
+            FormKeyScope::Settings(settings_keys::GLOBAL_SEARCH)
+        );
+        assert_eq!(
+            classify_form_key("modal:demo.plugin:auth:token"),
+            FormKeyScope::PluginModal("demo.plugin:auth:token")
+        );
+        assert_eq!(
+            classify_form_key("sb:demo.plugin:query"),
+            FormKeyScope::SidebarPlugin {
+                plugin_id: "demo.plugin",
+                input_id: "query",
+            }
+        );
+        assert_eq!(classify_form_key("unknown"), FormKeyScope::Other("unknown"));
+    }
+
+    #[test]
+    fn asymmetric_overlay_teardown_clears_transient_inputs_confirm_and_conflicts() {
+        use super::{ShortcutConflictInfo, settings_keys};
+        use crate::ui::kit::text_buffer::TextInputState;
+        use iris_core::keymap::ConflictTarget;
+
+        let mut ov = OverlayState::default();
+        let mut buf = TextInputBuffers::default();
+        ov.open_settings_with_inputs(Some(super::SettingsTab::Shortcuts), &mut buf);
+        ov.pending_confirm = Some(("k".into(), Instant::now() + Duration::from_secs(5)));
+        ov.shortcut_conflict = Some(ShortcutConflictInfo {
+            message: "conflict".into(),
+            target_id: "a".into(),
+            context_pred: "Workspace".into(),
+            canonical: "space".into(),
+            display: "Space".into(),
+            conflict_target: ConflictTarget::Reserved("Esc"),
+        });
+        ov.palette_index = 4;
+        buf.palette_input = TextInputState::with_text("old");
+        buf.form_fields.insert(
+            settings_keys::GLOBAL_SEARCH.into(),
+            TextInputState::with_text("query"),
+        );
+
+        // Opening a dialog over Settings clears shortcut_conflict, palette_index, and palette_input.
+        ov.open_dialog_over_settings_with_inputs(BuiltinDialog::InstallGithubPlugin, &mut buf);
+        assert!(ov.shortcut_conflict.is_none());
+        assert_eq!(ov.palette_index, 0);
+        assert!(buf.palette_input.is_empty());
+        assert!(ov.settings_open);
+
+        // Opening AppMenu tears down Settings + transient settings inputs + pending_confirm.
+        ov.open_app_menu_with_inputs(&mut buf);
+        assert!(!ov.settings_open);
+        assert!(ov.dialog.is_none());
+        assert!(ov.pending_confirm.is_none());
+        assert!(!buf.form_fields.contains_key(settings_keys::GLOBAL_SEARCH));
+
+        // Clearing modal fields bumps modal_session_gen so reopening the same modal resets scroll.
+        let gen0 = buf.modal_session_gen();
+        buf.clear_modal_fields();
+        assert!(buf.modal_session_gen() > gen0);
     }
 }

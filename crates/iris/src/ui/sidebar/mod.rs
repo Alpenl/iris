@@ -26,7 +26,7 @@ use iris_core::library::{SortBy, SortOrder};
 use iris_core::locale::UiLocale;
 use iris_core::settings::Side;
 
-use super::context_menu::{ContextMenu, ContextTarget};
+use super::context_menu::ContextTarget;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{Button, ellipsis_text, icon, tip};
 use super::state::BrowsePage;
@@ -54,21 +54,13 @@ fn open_sidebar_folder_menu(
     w: &mut Window,
     cx: &mut Context<WindowShell>,
 ) {
-    if matches!(
-        this.overlays.context_menu.as_ref().map(|m| &m.target),
-        Some(ContextTarget::SidebarFolder)
-    ) {
-        this.overlays.context_menu = None;
-        this.overlays.context_menu_index = None;
-    } else {
-        this.overlays.open_context_menu(ContextMenu {
-            pos: ev.position,
-            target: ContextTarget::SidebarFolder,
-        });
-    }
-    this.reconcile_input_focus(w, cx);
-    cx.stop_propagation();
-    this.notify_ui(cx);
+    this.toggle_context_menu_at(
+        ev.position,
+        ContextTarget::SidebarFolder,
+        |target| matches!(target, ContextTarget::SidebarFolder),
+        w,
+        cx,
+    );
 }
 
 fn files_action_bar(
@@ -360,10 +352,7 @@ pub(in crate::ui) fn home_crumb(model: &Entity<WindowShell>, loc: UiLocale, t: T
                 .child(loc.pick("首页", "Home"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, |this, _, w, cx| {
-                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
-                    {
-                        this.cancel_active_plugin_modal(Some(w), cx);
-                    }
+                    this.cancel_inline_plugin_form(Some(w), cx);
                     this.show_browse_page(BrowsePage::Home, cx);
                 })),
         )
@@ -467,25 +456,7 @@ fn page_switch(
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.catalog_ui.source_tab_dropdown_open = false;
-                    this.plugin_ui.active_slider_drag = None;
-                    if this.is_active_plugin_modal_inline() || this.catalog_ui.inline_form.is_some()
-                    {
-                        this.cancel_active_plugin_modal(Some(w), cx);
-                    }
-                    if target == SidebarMode::Browse && this.app.sidebar_mode() == target {
-                        // Clicking 浏览 again goes back to its root.
-                        this.catalog_ui.browse_page = BrowsePage::Home;
-                        this.catalog_ui.browse_page_gen = this.catalog().dir_generation();
-                    }
-                    this.app.set_sidebar_mode(target);
-                    if this.catalog_ui.sidebar_kb_active {
-                        this.sync_sidebar_kb_cursor();
-                    }
-                    this.sync_view_timer(cx);
-                    this.reconcile_input_focus(w, cx);
-                    this.broadcast_workspace_changed_now(Some(w), cx);
-                    this.notify_ui(cx);
+                    this.switch_visible_sidebar_mode(target, true, w, cx);
                 }))
         }))
 }
@@ -542,6 +513,7 @@ impl WindowShell {
         self.catalog_ui.source_tab_dropdown_open = false;
         self.plugin_ui.active_slider_drag = None;
         self.app.set_sidebar_mode(SidebarMode::Browse);
+        self.sync_exclusive_sidebar_location(cx);
         self.sync_view_timer(cx);
         self.notify_ui(cx);
     }
@@ -595,37 +567,6 @@ pub(in crate::ui) fn render_sidebar(
     };
 
     let browse_page = m.effective_browse_page();
-    // 刷剧模式 locks 浏览 to the preset's plugin: pull its first source in if another
-    // location is still active.
-    if mode == SidebarMode::Browse
-        && browse_page == BrowsePage::Location
-        && let Some(pid) = m.app.exclusive_sidebar_plugin()
-        && !matches!(m.catalog().active_source(), ActiveSource::Plugin(ps) if ps.plugin_id == pid)
-    {
-        let pid = pid.to_owned();
-        let weak = model.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                let still_needed = this.app.exclusive_sidebar_plugin() == Some(pid.as_str())
-                    && !matches!(
-                        this.catalog().active_source(),
-                        ActiveSource::Plugin(ps) if ps.plugin_id == pid
-                    );
-                let gen_now = this.catalog().dir_generation();
-                let retried = this
-                    .catalog_ui
-                    .exclusive_pull
-                    .as_ref()
-                    .is_some_and(|(p, g)| *p == pid && *g == gen_now);
-                if still_needed && !retried {
-                    this.open_plugin_location(&pid, cx);
-                    // A browse that never starts must not retry every frame.
-                    this.catalog_ui.exclusive_pull =
-                        Some((pid.clone(), this.catalog().dir_generation()));
-                }
-            });
-        });
-    }
     let mode_actions = match (mode, &browse_page) {
         (SidebarMode::Browse, BrowsePage::Location) if m.catalog().active_source().is_local() => {
             files_action_bar(model, window, hide_dividers, compact_header, t, cx)

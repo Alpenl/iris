@@ -16,6 +16,7 @@ use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::kit::ellipsis_text;
+use crate::ui::state::ActivePointerDrag;
 use crate::ui::views::model_listener;
 
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
@@ -235,6 +236,65 @@ fn should_allow_directory_hover(
 }
 
 impl WindowShell {
+    /// Returns the single active window-captured pointer drag (if any) across chrome,
+    /// text inputs, plugin sliders, and viewport gestures.
+    pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
+        if self.chrome.resizing_dir.is_some() {
+            Some(ActivePointerDrag::SidebarResize)
+        } else if self.text_inputs.is_dragging() {
+            Some(ActivePointerDrag::TextField)
+        } else if let Some(drag) = self.chrome.scrub.scrollbar_drag {
+            Some(ActivePointerDrag::Scrollbar(drag))
+        } else if self.chrome.scrub.dragging_volume {
+            Some(ActivePointerDrag::Volume)
+        } else if self.chrome.scrub.seeking {
+            Some(ActivePointerDrag::TimelineSeek)
+        } else if self.plugin_ui.active_slider_drag.is_some() {
+            Some(ActivePointerDrag::PluginSlider)
+        } else if self.active().drag_origin.is_some() {
+            Some(ActivePointerDrag::ViewportPan)
+        } else {
+            None
+        }
+    }
+
+    /// Cancels every active window-captured pointer drag (timeline scrub, volume,
+    /// scrollbar, sidebar resize, viewport pan/click/win-drag, text selection, plugin
+    /// slider, and custom workbench dial/range drags) on window blur or focus loss.
+    pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut cancelled = self.chrome.resizing_dir.take().is_some();
+        cancelled |= self.chrome.scrub.cancel_active_drags();
+        cancelled |= self.active_mut().clear_viewport_gestures();
+        cancelled |= self.text_inputs.clear_drag();
+        cancelled |= self.plugin_ui.active_slider_drag.take().is_some();
+        cancelled |= self.cancel_workbench_interactions(iris_app::DialCancelReason::FocusLost, cx);
+        cancelled
+    }
+
+    /// Arms (or refreshes) the 350ms seek-preview linger timeout after an explicit
+    /// timeline scrub or skip-range jump.
+    pub(in crate::ui) fn schedule_seek_preview_timeout(
+        &mut self,
+        ratio: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_ratio) = ratio {
+            self.chrome.scrub.seek_preview_ratio = Some(target_ratio);
+        }
+        self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.chrome.scrub.seeking
+                    && this.chrome.scrub.seek_preview_ratio.take().is_some()
+                {
+                    this.notify_ui(cx);
+                }
+            });
+        }));
+    }
+
     pub(in crate::ui) fn update_seek_preview(&mut self, x: Pixels) -> Option<f32> {
         let ratio = self
             .chrome
@@ -322,6 +382,7 @@ impl WindowShell {
         self.chrome.mouse_pos = None;
         if self.is_fullscreen() && !self.chrome.cursor_visible {
             // Release the window's hide before the pointer reaches a different display.
+            self.sync_cursor_hidden(false);
             self.wake_cursor(cx);
         }
         if !self.is_fullscreen() {
@@ -335,7 +396,8 @@ impl WindowShell {
         if self.overlays.dir_popup == DirectoryPopup::Hover && self.directory_hover_allowed(window)
         {
             self.overlays.dir_popup = DirectoryPopup::Hidden;
-            self.sync_view_timer(cx);
+            self.on_sidebar_hidden(None, cx);
+            self.chrome.pending_focus_reconcile = true;
             self.arm_chrome_hide(cx);
             dirty = true;
         } else if self.chrome.dock_revealed || (self.is_fullscreen() && self.chrome.cursor_visible)
@@ -399,11 +461,18 @@ impl WindowShell {
                 zone(ev.position),
             );
             if next != self.overlays.dir_popup {
-                if !self.overlays.dir_popup.is_open() && next.is_open() {
+                let was_open = self.overlays.dir_popup.is_open();
+                if !was_open && next.is_open() {
                     self.app.apply_default_sidebar_mode_on_open();
                 }
                 self.overlays.dir_popup = next;
-                self.sync_view_timer(cx);
+                if was_open && !next.is_open() {
+                    self.on_sidebar_hidden(Some(window), cx);
+                    self.reconcile_input_focus(window, cx);
+                } else {
+                    self.sync_exclusive_sidebar_location(cx);
+                    self.sync_view_timer(cx);
+                }
                 self.notify_ui(cx);
             }
         }
@@ -421,59 +490,111 @@ impl WindowShell {
         if self.titlebar_hover_poll_active() && !self.chrome.hide_armed {
             self.arm_chrome_hide(cx);
         }
-        if let Some((start_x, start_w)) = self.chrome.resizing_dir {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                let wb = self.app.workbench_mut().drag_sidebar_width(
-                    f32::from(ev.position.x),
-                    f32::from(window.viewport_size().width),
-                    start_x,
-                    start_w,
-                );
-                self.apply_workbench_changes(wb, None, cx);
-            } else {
-                self.chrome.resizing_dir = None;
-                let wb = self.app.workbench_mut().commit_directory_width();
-                self.apply_workbench_changes(wb, Some(window), cx);
-                self.reconcile_dock_hover(window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            return;
-        }
-        if self.handle_scrollbar_drag_move(ev, cx) {
-            return;
-        }
-        if self.chrome.scrub.dragging_volume {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                self.set_volume_from_x(ev.position.x, cx);
-            } else {
-                self.chrome.scrub.dragging_volume = false;
-                self.reconcile_dock_hover(window, cx);
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            return;
-        }
-        if self.chrome.scrub.seeking {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                self.chrome.scrub.seek_dragged = true;
-                #[cfg(any(debug_assertions, feature = "devtools"))]
-                {
-                    self.timeline_activity.drag_moves += 1;
+        match self.active_pointer_drag() {
+            Some(ActivePointerDrag::SidebarResize) => {
+                if let Some((start_x, start_w)) = self.chrome.resizing_dir {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let wb = self.app.workbench_mut().drag_sidebar_width(
+                            f32::from(ev.position.x),
+                            f32::from(window.viewport_size().width),
+                            start_x,
+                            start_w,
+                        );
+                        self.apply_workbench_changes(wb, None, cx);
+                    } else {
+                        self.chrome.resizing_dir = None;
+                        let wb = self.app.workbench_mut().commit_directory_width();
+                        self.apply_workbench_changes(wb, Some(window), cx);
+                        self.reconcile_dock_hover(window, cx);
+                        self.wake_cursor(cx);
+                        self.notify_ui(cx);
+                    }
                 }
-                let ratio = self.update_seek_preview(ev.position.x);
-                self.request_timeline_preview_at(ev.position.x, cx);
-                if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL
-                    && let Some(ratio) = ratio
-                {
-                    self.chrome.scrub.last_seek_drag = Instant::now();
-                    self.seek_to_ratio(ratio, false);
-                }
-            } else {
-                self.finish_seek(ev.position.x, cx);
+                return;
             }
-            self.notify_ui(cx);
-        } else if self.dock_is_visible() && self.chrome.scrub.timeline_hover {
+            Some(ActivePointerDrag::TextField) => {
+                if self.handle_text_field_drag_move(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            Some(ActivePointerDrag::PluginSlider) => {
+                // Integration hook: `land-manager` wires `handle_plugin_slider_drag_move` here.
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    self.plugin_ui.active_slider_drag = None;
+                    self.reconcile_dock_hover(window, cx);
+                    self.wake_cursor(cx);
+                    self.notify_ui(cx);
+                }
+                return;
+            }
+            Some(ActivePointerDrag::Scrollbar(_)) => {
+                let _ = self.handle_scrollbar_drag_move(ev, cx);
+                return;
+            }
+            Some(ActivePointerDrag::Volume) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.set_volume_from_x(ev.position.x, cx);
+                } else {
+                    self.chrome.scrub.dragging_volume = false;
+                    self.reconcile_dock_hover(window, cx);
+                    self.wake_cursor(cx);
+                    self.notify_ui(cx);
+                }
+                return;
+            }
+            Some(ActivePointerDrag::TimelineSeek) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    self.chrome.scrub.seek_dragged = true;
+                    #[cfg(any(debug_assertions, feature = "devtools"))]
+                    {
+                        self.timeline_activity.drag_moves += 1;
+                    }
+                    let ratio = self.update_seek_preview(ev.position.x);
+                    self.request_timeline_preview_at(ev.position.x, cx);
+                    if self.chrome.scrub.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL
+                        && let Some(ratio) = ratio
+                    {
+                        self.chrome.scrub.last_seek_drag = Instant::now();
+                        self.seek_to_ratio(ratio, false);
+                    }
+                } else {
+                    self.finish_seek(ev.position.x, cx);
+                    self.reconcile_dock_hover(window, cx);
+                }
+                self.notify_ui(cx);
+                return;
+            }
+            Some(ActivePointerDrag::ViewportPan) => {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if self
+                        .active()
+                        .pending_click_origin
+                        .is_some_and(|start| pointer_distance(start, ev.position) > 5.)
+                    {
+                        self.active_mut().pending_click_origin = None;
+                    }
+                    if let Some(origin) = self.active().drag_origin
+                        && self.image_geometry_ready()
+                    {
+                        self.active_mut().drag_origin = Some(ev.position);
+                        let delta = [
+                            f32::from(ev.position.x - origin.x) as f64,
+                            f32::from(ev.position.y - origin.y) as f64,
+                        ];
+                        let (viewport, media) = self.image_geometry();
+                        let previous = self.active().image;
+                        self.active_mut().image.pan_by(delta, viewport, media);
+                        self.apply_image_change(previous, cx);
+                    }
+                } else if self.active_mut().clear_viewport_gestures() {
+                    self.notify_ui(cx);
+                }
+                return;
+            }
+            None => {}
+        }
+        if self.dock_is_visible() && self.chrome.scrub.timeline_hover {
             self.request_timeline_preview_at(ev.position.x, cx);
             self.notify_ui(cx);
         }
@@ -486,36 +607,17 @@ impl WindowShell {
                 self.active_mut().pending_click_origin = None;
             }
             const WINDOW_DRAG_THRESHOLD: f32 = 4.0;
-            if self.plugin_ui.active_slider_drag.is_none()
-                && let Some(start) = self.active().pending_win_drag_origin
+            if let Some(start) = self.active().pending_win_drag_origin
                 && pointer_distance(start, ev.position) > WINDOW_DRAG_THRESHOLD
             {
-                self.active_mut().pending_win_drag_origin = None;
-                self.active_mut().pending_click_origin = None;
-                self.chrome.scrub.click_seq += 1;
+                self.active_mut().clear_viewport_gestures();
+                self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
                 platform::begin_window_drag(window);
                 self.wake_cursor(cx);
                 return;
             }
-            if let Some(origin) = self.active().drag_origin
-                && self.image_geometry_ready()
-            {
-                self.active_mut().drag_origin = Some(ev.position);
-                let delta = [
-                    f32::from(ev.position.x - origin.x) as f64,
-                    f32::from(ev.position.y - origin.y) as f64,
-                ];
-                let (viewport, media) = self.image_geometry();
-                let previous = self.active().image;
-                self.active_mut().image.pan_by(delta, viewport, media);
-                self.apply_image_change(previous, cx);
-            }
-        } else {
-            self.active_mut().pending_win_drag_origin = None;
-            self.active_mut().pending_click_origin = None;
-            if self.active_mut().drag_origin.take().is_some() {
-                self.notify_ui(cx);
-            }
+        } else if self.active_mut().clear_viewport_gestures() {
+            self.notify_ui(cx);
         }
         let vp = window.viewport_size();
         if self.is_fullscreen() || self.playback_view().kind().is_some() {
@@ -544,8 +646,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_mut().pending_win_drag_origin = None;
-        if let Some(start) = self.active_mut().pending_click_origin.take()
+        if self.handle_text_field_drag_up() {
+            cx.stop_propagation();
+        }
+        // Integration hook: `land-manager` wires `finish_plugin_slider_drag` here.
+        let click_origin = self.active_mut().pending_click_origin.take();
+        let drag_released = self.active_mut().clear_viewport_gestures();
+        if let Some(start) = click_origin
             && pointer_distance(start, ev.position) <= 5.
             && ev.position.x >= px(0.)
             && ev.position.y >= px(0.)
@@ -553,7 +660,7 @@ impl WindowShell {
             && ev.position.y < window.viewport_size().height
             && !self.input_context().overlay
         {
-            self.chrome.scrub.click_seq += 1;
+            self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
             let seq = self.chrome.scrub.click_seq;
             let generation = self.playback().load_generation();
             cx.spawn(async move |this, cx| {
@@ -585,7 +692,7 @@ impl WindowShell {
             self.notify_ui(cx);
         }
         self.finish_scrollbar_drag(cx);
-        if self.active_mut().drag_origin.take().is_some() {
+        if drag_released {
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
@@ -616,18 +723,7 @@ impl WindowShell {
         {
             self.seek_to_ratio(ratio, true);
         }
-        self.chrome.scrub.seek_preview_timeout = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(350))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.chrome.scrub.seeking
-                    && this.chrome.scrub.seek_preview_ratio.take().is_some()
-                {
-                    this.notify_ui(cx);
-                }
-            });
-        }));
+        self.schedule_seek_preview_timeout(None, cx);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
     }

@@ -11,10 +11,9 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Context, ElementInputHandler, Entity, FocusHandle, Font,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Rgba, ScrollHandle, ShapedLine, SharedString,
-    StatefulInteractiveElement, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, div,
-    fill, point, prelude::FluentBuilder, px, size,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Rgba, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextAlign,
+    TextRun, UnderlineStyle, Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
 use super::super::WindowShell;
@@ -56,6 +55,12 @@ impl ActiveTextLayout {
     }
 }
 
+pub(in crate::ui) struct TextFieldDrag {
+    pub(in crate::ui) slot: ActiveSlot,
+    pub(in crate::ui) form_key: Option<String>,
+    pub(in crate::ui) painted: PaintedTextLayout,
+}
+
 pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) overlay_focus: FocusHandle,
     pub(in crate::ui) search_focus: FocusHandle,
@@ -64,9 +69,9 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) modal_scroll: ScrollHandle,
-    modal_scroll_tag: RefCell<Option<String>>,
+    modal_scroll_tag: RefCell<Option<(u64, String)>>,
     pub(in crate::ui) active_layout: Rc<RefCell<Option<ActiveTextLayout>>>,
-    pub(in crate::ui) dragging_slot: Option<(ActiveSlot, Option<String>)>,
+    pub(in crate::ui) active_drag: Option<TextFieldDrag>,
 }
 
 impl Deref for TextInputHub {
@@ -95,16 +100,20 @@ impl TextInputHub {
             modal_scroll: ScrollHandle::new(),
             modal_scroll_tag: RefCell::new(None),
             active_layout: Rc::new(RefCell::new(None)),
-            dragging_slot: None,
+            active_drag: None,
         }
     }
 
     /// Returns the shared plugin-modal scroll handle, resetting scroll offset to the top
-    /// whenever the active modal identity changes.
+    /// whenever the active modal identity OR modal session generation changes.
     pub(in crate::ui) fn modal_scroll_for(&self, tag: &str) -> ScrollHandle {
+        let gen_id = self.buffers.modal_session_gen();
         let mut cur = self.modal_scroll_tag.borrow_mut();
-        if cur.as_deref() != Some(tag) {
-            *cur = Some(tag.to_owned());
+        if cur
+            .as_ref()
+            .is_none_or(|(g, t)| *g != gen_id || t.as_str() != tag)
+        {
+            *cur = Some((gen_id, tag.to_owned()));
             self.modal_scroll.set_offset(point(px(0.), px(0.)));
         }
         self.modal_scroll.clone()
@@ -120,8 +129,16 @@ impl TextInputHub {
         }
     }
 
+    pub(in crate::ui) fn is_dragging(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    pub(in crate::ui) fn clear_drag(&mut self) -> bool {
+        self.active_drag.take().is_some()
+    }
+
     pub(in crate::ui) fn reset_text_interaction(&mut self) {
-        self.dragging_slot = None;
+        self.active_drag = None;
         self.active_layout.borrow_mut().take();
     }
 
@@ -348,10 +365,7 @@ fn render_text_canvas(
     let active_layout = snap.active_layout.clone();
     let slot_id = snap.slot_id;
     let form_key_for_layout = snap.form_key_for_layout.clone();
-    let drag_target = (slot_id, form_key_for_layout.clone());
     let (focus_ime, entity_ime) = (snap.focus_handle.clone(), model.clone());
-    let weak_drag_move = model.downgrade();
-    let weak_drag_up = model.downgrade();
 
     canvas(
         move |_, w, _| {
@@ -442,40 +456,6 @@ fn render_text_canvas(
                 line: content_line,
             };
             *paint_field_layout.borrow_mut() = Some(painted.clone());
-            let drag_painted = painted.clone();
-            let drag_target_move = drag_target.clone();
-            let drag_target_up = drag_target;
-            w.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                if !phase.capture() {
-                    return;
-                }
-                let mut handled = false;
-                let _ = weak_drag_move.update(cx, |this, cx| {
-                    handled = this.handle_text_field_drag_move(
-                        &drag_target_move,
-                        &drag_painted,
-                        slot_id,
-                        ev,
-                        window,
-                        cx,
-                    );
-                });
-                if handled {
-                    cx.stop_propagation();
-                }
-            });
-            w.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
-                if !phase.capture() || ev.button != MouseButton::Left {
-                    return;
-                }
-                let mut handled = false;
-                let _ = weak_drag_up.update(cx, |this, _| {
-                    handled = this.handle_text_field_drag_up(&drag_target_up);
-                });
-                if handled {
-                    cx.stop_propagation();
-                }
-            });
             if focused {
                 *active_layout.borrow_mut() = Some(ActiveTextLayout {
                     slot: slot_id,

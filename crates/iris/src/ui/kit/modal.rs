@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use super::super::WindowShell;
+use super::super::views::model_listener;
 use super::{Button, ButtonSize, ButtonVariant, ellipsis_text, icon, panel_header, tip_in};
 use crate::assets::Icon;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
@@ -370,6 +371,37 @@ pub(in crate::ui) fn modal_shell(
                 .children(footer),
         )
         .into_any_element()
+}
+
+/// Full-window transparent click/scroll backdrop for anchored menus (`ContextMenu`,
+/// `Popover`, `AppMenu`). Dismisses on left or right click outside the menu panel
+/// and swallows scroll events so background surfaces stay stationary.
+pub(in crate::ui) fn menu_backdrop(
+    id: &'static str,
+    model: &Entity<WindowShell>,
+    on_dismiss: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
+) -> Stateful<Div> {
+    let left = on_dismiss.clone();
+    let right = on_dismiss;
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, move |this, _, window, cx| {
+                left(this, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            model_listener(model, move |this, _, window, cx| {
+                right(this, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 /// Both the app and context menus consume clicks inside the scrollable panel.

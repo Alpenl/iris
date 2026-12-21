@@ -18,6 +18,7 @@ use super::WindowShell;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use super::kit::{badge_pill, ellipsis_text, hstack};
+use super::nav::ListCursor;
 use super::state::{BuiltinDialog, SettingsTab};
 use super::strings::actions::{action_category_label, action_search_keywords, action_title};
 use super::strings::chrome;
@@ -705,10 +706,10 @@ impl WindowShell {
 
     pub(in crate::ui) fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let len = self.palette_entries().len();
-        let Some(cur) = palette_selected_index(self.overlays.palette_index, len) else {
+        let cur = palette_selected_index(self.overlays.palette_index, len);
+        let Some(next) = ListCursor::move_by(cur, delta, len) else {
             return;
         };
-        let next = (cur as isize + delta).rem_euclid(len as isize) as usize;
         self.overlays.palette_index = next;
         self.overlays.palette_scroll.scroll_to_item(next);
         self.notify_ui(cx);
@@ -734,8 +735,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.overlays.palette_open = false;
-        self.text_inputs.palette_input.clear();
+        self.overlays
+            .close_palette_with_inputs(&mut self.text_inputs);
         self.touch_dock_if_visible(cx);
         self.notify_ui(cx);
 
@@ -866,10 +867,11 @@ pub(super) fn render_command_palette(
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, |this, _, w, cx| {
-                this.overlays.palette_open = false;
-                this.text_inputs.palette_input.clear();
+                this.overlays
+                    .close_palette_with_inputs(&mut this.text_inputs);
                 this.reconcile_input_focus(w, cx);
                 this.touch_dock_if_visible(cx);
+                this.wake_cursor(cx);
                 cx.stop_propagation();
                 this.notify_ui(cx);
             }),

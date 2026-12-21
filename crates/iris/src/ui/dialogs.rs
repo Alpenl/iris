@@ -21,7 +21,7 @@ use super::kit::text_field::{
     FormEnterCallback, TextFieldKind, TextFieldSpec, TextInputState, render_text_field,
 };
 use super::plugin_runtime::annotations::{COLOR_LABELS, color_label_opt_name};
-use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
+use super::state::{AppearanceView, BuiltinDialog, SettingsTab, dialog_keys, settings_keys};
 use super::strings::presets as p_str;
 use super::views::model_listener;
 use super::window_manager::WindowManager;
@@ -49,7 +49,7 @@ impl WindowShell {
             self.notify_ui(cx);
             return true;
         }
-        cx.spawn(async move |this, cx| {
+        self.overlays.pending_confirm_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ttl).await;
             let _ = this.update(cx, |this, cx| {
                 if this
@@ -58,12 +58,11 @@ impl WindowShell {
                     .as_ref()
                     .is_some_and(|(k, until)| k == &key && Instant::now() >= *until)
                 {
-                    this.overlays.pending_confirm = None;
+                    this.overlays.clear_pending_confirm();
                     this.notify_ui(cx);
                 }
             });
-        })
-        .detach();
+        }));
         self.notify_ui(cx);
         false
     }
@@ -87,41 +86,45 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_host_consent() || self.has_floating_plugin_modal() {
+        if !self.can_open_host_modal() {
             return;
         }
         self.cancel_inline_plugin_form(Some(window), cx);
         self.begin_overlay_focus(window, cx);
         let initial_field = match &dialog {
             BuiltinDialog::OpenUrl => {
-                self.set_form_value("url", "");
-                self.set_form_value("url-resolver", "auto");
-                Some("url")
+                self.set_form_value(dialog_keys::URL, "");
+                self.set_form_value(dialog_keys::URL_RESOLVER, "auto");
+                Some(dialog_keys::URL)
             }
             BuiltinDialog::JumpToTime => {
                 let cur = format_time(self.playback_view().state().time_pos);
-                self.set_form_value("jump_time", cur);
-                if let Some(st) = self.text_inputs.form_fields.get_mut("jump_time") {
+                self.set_form_value(dialog_keys::JUMP_TIME, cur);
+                if let Some(st) = self.text_inputs.form_fields.get_mut(dialog_keys::JUMP_TIME) {
                     st.select_all();
                 }
-                Some("jump_time")
+                Some(dialog_keys::JUMP_TIME)
             }
             BuiltinDialog::EditTimeMarker { label, .. } => {
-                self.set_form_value("marker_label", label.as_str());
-                if let Some(st) = self.text_inputs.form_fields.get_mut("marker_label") {
+                self.set_form_value(dialog_keys::MARKER_LABEL, label.as_str());
+                if let Some(st) = self
+                    .text_inputs
+                    .form_fields
+                    .get_mut(dialog_keys::MARKER_LABEL)
+                {
                     st.select_all();
                 }
-                Some("marker_label")
+                Some(dialog_keys::MARKER_LABEL)
             }
             BuiltinDialog::InstallGithubPlugin => {
-                self.set_form_value("github_plugin_spec", "");
-                Some("github_plugin_spec")
+                self.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, "");
+                Some(dialog_keys::GITHUB_PLUGIN_SPEC)
             }
             BuiltinDialog::ConfirmUninstallPlugin { .. } => None,
             BuiltinDialog::SavePreset { .. } => {
-                self.set_form_value("preset_name", "");
-                self.set_form_value("preset_desc", "");
-                Some("preset_name")
+                self.set_form_value(dialog_keys::PRESET_NAME, "");
+                self.set_form_value(dialog_keys::PRESET_DESC, "");
+                Some(dialog_keys::PRESET_NAME)
             }
             BuiltinDialog::EditPreset { id } => {
                 let (name, desc) = self
@@ -129,19 +132,27 @@ impl WindowShell {
                     .find_preset(id)
                     .map(|p| (p.name, p.description))
                     .unwrap_or_default();
-                self.set_form_value("preset_name", name);
-                self.set_form_value("preset_desc", desc);
-                if let Some(st) = self.text_inputs.form_fields.get_mut("preset_name") {
+                self.set_form_value(dialog_keys::PRESET_NAME, name);
+                self.set_form_value(dialog_keys::PRESET_DESC, desc);
+                if let Some(st) = self
+                    .text_inputs
+                    .form_fields
+                    .get_mut(dialog_keys::PRESET_NAME)
+                {
                     st.select_all();
                 }
-                Some("preset_name")
+                Some(dialog_keys::PRESET_NAME)
             }
         };
         match dialog {
             BuiltinDialog::OpenUrl
             | BuiltinDialog::JumpToTime
-            | BuiltinDialog::EditTimeMarker { .. } => self.overlays.open_dialog(dialog),
-            _ => self.overlays.open_dialog_over_settings(dialog),
+            | BuiltinDialog::EditTimeMarker { .. } => self
+                .overlays
+                .open_dialog_with_inputs(dialog, &mut self.text_inputs),
+            _ => self
+                .overlays
+                .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs),
         }
         self.text_inputs.active_form_key = initial_field.map(str::to_owned);
         if initial_field.is_some() {
@@ -176,7 +187,10 @@ impl WindowShell {
             self.overlays.dialog,
             Some(BuiltinDialog::SavePreset { .. } | BuiltinDialog::EditPreset { .. })
         ) {
-            vec![("preset_name".into(), None), ("preset_desc".into(), None)]
+            vec![
+                (dialog_keys::PRESET_NAME.into(), None),
+                (dialog_keys::PRESET_DESC.into(), None),
+            ]
         } else if self.overlays.settings_open
             && self.overlays.dialog.is_none()
             && self.overlays.settings_tab == SettingsTab::Appearance
@@ -249,7 +263,7 @@ impl WindowShell {
         let loc = self.ui_locale();
         match dialog {
             BuiltinDialog::OpenUrl => {
-                let url = self.form_value("url").trim().to_string();
+                let url = self.form_value(dialog_keys::URL).trim().to_string();
                 if url.is_empty() {
                     self.overlays.dialog_error = Some(
                         loc.pick("请输入网络流或媒体地址", "Enter a stream or media URL")
@@ -258,7 +272,7 @@ impl WindowShell {
                     self.notify_ui(cx);
                     return;
                 }
-                let resolver = self.form_value("url-resolver").to_owned();
+                let resolver = self.form_value(dialog_keys::URL_RESOLVER).to_owned();
                 if self.app.window_occupancy().is_protected() {
                     let trimmed = url.trim();
                     if trimmed.is_empty() {
@@ -307,7 +321,7 @@ impl WindowShell {
                 self.close_builtin_dialog(w, cx);
             }
             BuiltinDialog::JumpToTime => {
-                let raw = self.form_value("jump_time").trim().to_string();
+                let raw = self.form_value(dialog_keys::JUMP_TIME).trim().to_string();
                 let (cur_pos, duration, is_live) = {
                     let st = self.playback_view().state();
                     (st.time_pos, st.duration, st.is_live)
@@ -350,7 +364,10 @@ impl WindowShell {
                 color,
                 ..
             } => {
-                let raw = self.form_value("marker_label").trim().to_string();
+                let raw = self
+                    .form_value(dialog_keys::MARKER_LABEL)
+                    .trim()
+                    .to_string();
                 let label = if raw.is_empty() {
                     format_time(position_ms as f64 / 1000.)
                 } else {
@@ -390,7 +407,10 @@ impl WindowShell {
                 self.native_annotation(Some(AnnotationEdit::UpsertMarker { marker }), cx);
             }
             BuiltinDialog::InstallGithubPlugin => {
-                let spec = self.form_value("github_plugin_spec").trim().to_string();
+                let spec = self
+                    .form_value(dialog_keys::GITHUB_PLUGIN_SPEC)
+                    .trim()
+                    .to_string();
                 let wid = self.window_id;
                 WindowManager::set_plugin_updater_target(wid, cx);
                 match self.app.install_plugin_from_github(&spec) {
@@ -414,8 +434,8 @@ impl WindowShell {
                 self.uninstall_plugin(&plugin_id, keep_data, cx);
             }
             BuiltinDialog::SavePreset { scope } => {
-                let name = self.form_value("preset_name").trim().to_string();
-                let desc = self.form_value("preset_desc").trim().to_string();
+                let name = self.form_value(dialog_keys::PRESET_NAME).trim().to_string();
+                let desc = self.form_value(dialog_keys::PRESET_DESC).trim().to_string();
                 if let Some(err) = validate_preset_form(loc, &name, &desc, Some(scope)) {
                     self.overlays.dialog_error = Some(err.into());
                     self.notify_ui(cx);
@@ -452,8 +472,8 @@ impl WindowShell {
                 }
             }
             BuiltinDialog::EditPreset { id } => {
-                let name = self.form_value("preset_name").trim().to_string();
-                let desc = self.form_value("preset_desc").trim().to_string();
+                let name = self.form_value(dialog_keys::PRESET_NAME).trim().to_string();
+                let desc = self.form_value(dialog_keys::PRESET_DESC).trim().to_string();
                 if let Some(err) = validate_preset_form(loc, &name, &desc, None) {
                     self.overlays.dialog_error = Some(err.into());
                     self.notify_ui(cx);
@@ -524,7 +544,7 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-jump-time",
-            "jump_time",
+            dialog_keys::JUMP_TIME,
             loc.pick(
                 "例如 01:30、1:02:03、90、45%、+30、-15",
                 "e.g. 01:30, 1:02:03, 90, 45%, +30, -15",
@@ -543,9 +563,9 @@ impl DialogCx<'_> {
                 chip_button(("jump-preset", ix), label, active, t).on_click(model_listener(
                     self.model,
                     move |this, _, w, cx| {
-                        this.set_form_value("jump_time", spec);
+                        this.set_form_value(dialog_keys::JUMP_TIME, spec);
                         this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some("jump_time".into());
+                        this.text_inputs.active_form_key = Some(dialog_keys::JUMP_TIME.into());
                         this.text_inputs.form_focus.focus(w, cx);
                         this.notify_ui(cx);
                     },
@@ -595,7 +615,7 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-marker-label",
-            "marker_label",
+            dialog_keys::MARKER_LABEL,
             loc.pick("输入标记备注说明", "Enter marker note"),
         );
         let color_row = div().w_full().flex().flex_wrap().gap(px(4.)).children(
@@ -604,7 +624,7 @@ impl DialogCx<'_> {
                 let name = color_label_opt_name(loc, opt);
                 chip_button(("marker-dlg-color", ix), name, color == opt, t).on_click(
                     model_listener(self.model, move |this, _, w, cx| {
-                        let cur_label = this.form_value("marker_label").to_owned();
+                        let cur_label = this.form_value(dialog_keys::MARKER_LABEL).to_owned();
                         this.overlays.dialog = Some(BuiltinDialog::EditTimeMarker {
                             id: id.clone(),
                             position_ms,
@@ -612,7 +632,7 @@ impl DialogCx<'_> {
                             color: opt,
                         });
                         this.overlays.dialog_error = None;
-                        this.text_inputs.active_form_key = Some("marker_label".into());
+                        this.text_inputs.active_form_key = Some(dialog_keys::MARKER_LABEL.into());
                         this.text_inputs.form_focus.focus(w, cx);
                         this.notify_ui(cx);
                     }),
@@ -649,7 +669,7 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-open-url",
-            "url",
+            dialog_keys::URL,
             loc.pick(
                 "https://example.com/live/stream.m3u8 或 video.mp4",
                 "https://example.com/live/stream.m3u8 or video.mp4",
@@ -684,7 +704,7 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let inp = self.input(
             "dlg-gh-plugin-spec",
-            "github_plugin_spec",
+            dialog_keys::GITHUB_PLUGIN_SPEC,
             loc.pick(
                 "iris-plugins/iris-plugin-bilibili 或 github:owner/repo#v0.0.2",
                 "iris-plugins/iris-plugin-bilibili or github:owner/repo#v0.0.2",
@@ -724,9 +744,10 @@ impl DialogCx<'_> {
                     let active = cur_val.trim().eq_ignore_ascii_case(&spec);
                     chip_button(("gh-preset", ix), format!("{label} ({spec})"), active, t).on_click(
                         model_listener(self.model, move |this, _, w, cx| {
-                            this.set_form_value("github_plugin_spec", spec.clone());
+                            this.set_form_value(dialog_keys::GITHUB_PLUGIN_SPEC, spec.clone());
                             this.overlays.dialog_error = None;
-                            this.text_inputs.active_form_key = Some("github_plugin_spec".into());
+                            this.text_inputs.active_form_key =
+                                Some(dialog_keys::GITHUB_PLUGIN_SPEC.into());
                             this.text_inputs.form_focus.focus(w, cx);
                             this.notify_ui(cx);
                         }),
@@ -840,12 +861,12 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let name_inp = self.input(
             "dlg-preset-name",
-            "preset_name",
+            dialog_keys::PRESET_NAME,
             p_str::name_placeholder(loc),
         );
         let desc_inp = self.input(
             "dlg-preset-desc",
-            "preset_desc",
+            dialog_keys::PRESET_DESC,
             p_str::desc_placeholder(loc),
         );
         let update_scope = |field: fn(&mut PresetCaptureScope) -> &mut bool| {
@@ -910,12 +931,12 @@ impl DialogCx<'_> {
         let (loc, t) = (self.loc, self.t);
         let name_inp = self.input(
             "dlg-preset-name",
-            "preset_name",
+            dialog_keys::PRESET_NAME,
             p_str::name_placeholder(loc),
         );
         let desc_inp = self.input(
             "dlg-preset-desc",
-            "preset_desc",
+            dialog_keys::PRESET_DESC,
             p_str::desc_placeholder(loc),
         );
         let content = div()
@@ -1034,7 +1055,9 @@ pub(super) fn render_builtin_dialog(
     let cur_win_size = m.current_window_size_for_preset(Some(window));
     let (title, submit_label, body) = match dialog {
         BuiltinDialog::OpenUrl => dcx.open_url(),
-        BuiltinDialog::JumpToTime => dcx.jump_to_time(cur_pos, cur_dur, m.form_value("jump_time")),
+        BuiltinDialog::JumpToTime => {
+            dcx.jump_to_time(cur_pos, cur_dur, m.form_value(dialog_keys::JUMP_TIME))
+        }
         BuiltinDialog::EditTimeMarker {
             id,
             position_ms,
@@ -1042,7 +1065,7 @@ pub(super) fn render_builtin_dialog(
             ..
         } => dcx.edit_time_marker(id, position_ms, color),
         BuiltinDialog::InstallGithubPlugin => {
-            dcx.install_github_plugin(m.form_value("github_plugin_spec"))
+            dcx.install_github_plugin(m.form_value(dialog_keys::GITHUB_PLUGIN_SPEC))
         }
         BuiltinDialog::ConfirmUninstallPlugin {
             plugin_id,

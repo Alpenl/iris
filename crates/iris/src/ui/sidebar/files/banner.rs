@@ -14,7 +14,7 @@ use super::should_collapse_source_tabs;
 use crate::assets::Icon;
 use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
-use crate::ui::context_menu::{ContextMenu, ContextTarget};
+use crate::ui::context_menu::ContextTarget;
 use crate::ui::kit::IconSize;
 use crate::ui::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_field};
 use crate::ui::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, icon, tip, vstack};
@@ -226,32 +226,28 @@ fn render_source_tools(
                 .on_left_down(model_listener(
                     model,
                     move |this, ev: &MouseDownEvent, w, cx| {
-                        let same = matches!(
-                            this.overlays.context_menu.as_ref().map(|cm| &cm.target),
-                            Some(ContextTarget::PluginSource {
-                                plugin_id,
-                                source_id,
-                                ..
-                            }) if plugin_id == &pid && source_id == &sid
+                        this.toggle_context_menu_at(
+                            ev.position,
+                            ContextTarget::PluginSource {
+                                plugin_id: pid.clone(),
+                                source_id: sid.clone(),
+                                source_name: sname.clone(),
+                                configurable,
+                                removable,
+                            },
+                            |target| {
+                                matches!(
+                                    target,
+                                    ContextTarget::PluginSource {
+                                        plugin_id,
+                                        source_id,
+                                        ..
+                                    } if plugin_id == &pid && source_id == &sid
+                                )
+                            },
+                            w,
+                            cx,
                         );
-                        if same {
-                            this.overlays.context_menu = None;
-                            this.overlays.context_menu_index = None;
-                        } else {
-                            this.overlays.open_context_menu(ContextMenu {
-                                pos: ev.position,
-                                target: ContextTarget::PluginSource {
-                                    plugin_id: pid.clone(),
-                                    source_id: sid.clone(),
-                                    source_name: sname.clone(),
-                                    configurable,
-                                    removable,
-                                },
-                            });
-                        }
-                        this.reconcile_input_focus(w, cx);
-                        cx.stop_propagation();
-                        this.notify_ui(cx);
                     },
                 )),
         );

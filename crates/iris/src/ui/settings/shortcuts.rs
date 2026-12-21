@@ -16,7 +16,9 @@ use super::super::kit::text_field::{TextFieldKind, TextFieldSpec, render_text_fi
 use super::super::kit::{
     Button, ButtonSize, ButtonVariant, badge_pill, ellipsis_text, hstack, section_label, vstack,
 };
-use super::super::state::{SettingsTab, ShortcutConflictInfo, ShortcutFilter, settings_keys};
+use super::super::state::{
+    ActiveOverlayLayer, SettingsTab, ShortcutConflictInfo, ShortcutFilter, settings_keys,
+};
 use super::super::strings::presets as p_str;
 use super::super::strings::settings::{self as s_str, workspace as s_ws};
 use super::super::views::model_listener;
@@ -374,6 +376,7 @@ fn recording_banner(
                 .child(
                     chip_button("cancel-rec-banner", s_str::cancel_label(loc), false, t).on_click(
                         model_listener(model, |this, _, w, cx| {
+                            this.overlays.shortcut_conflict = None;
                             this.stop_recording_shortcut(w, cx);
                             this.notify_ui(cx);
                         }),
@@ -1152,11 +1155,8 @@ fn render_shortcut_recorder_row(
                         .hover(|s| s.bg(t.hover).border_color(t.accent))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(model_listener(model, move |this, _, w, cx| {
-                            if !this.overlays.settings_open
+                            if this.top_overlay_layer() != Some(ActiveOverlayLayer::Settings)
                                 || this.overlays.settings_tab != SettingsTab::Shortcuts
-                                || this.overlays.dialog.is_some()
-                                || this.has_host_consent()
-                                || this.has_floating_plugin_modal()
                             {
                                 return;
                             }

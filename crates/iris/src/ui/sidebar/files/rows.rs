@@ -19,12 +19,12 @@ use iris_core::settings::SidebarRowDensity;
 use crate::assets::{Icon, custom_icon_path, icon_path};
 use crate::theme::{SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
-use crate::ui::context_menu::{ContextMenu, ContextTarget};
+use crate::ui::context_menu::ContextTarget;
 use crate::ui::kit::IconSize;
 use crate::ui::kit::list_row::{
     MediaRowSpec, folder_row, media_row, media_row_id, row_action_icon, with_kb_focus_ring,
 };
-use crate::ui::kit::{Button, badge_pill, ellipsis_text, hstack, icon, tip};
+use crate::ui::kit::{Button, badge_pill, ellipsis_text, hstack, icon, stable_element_id, tip};
 use crate::ui::views::model_listener;
 
 const ENTRY_ACTION_BTN_SIZE: f32 = 20.;
@@ -90,11 +90,7 @@ pub(super) fn directory_action_id(
     uri: &MediaUri,
     action_id: &str,
 ) -> ElementId {
-    use std::hash::{BuildHasher, RandomState};
-    use std::sync::LazyLock;
-
-    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    ElementId::named_usize(prefix, HASHER.hash_one((uri, action_id)) as usize)
+    stable_element_id(prefix, (uri, action_id))
 }
 
 pub(super) fn directory_row_present(rows: &[DirRow], uri: &MediaUri) -> bool {
@@ -130,14 +126,7 @@ fn load_more_row_id(
     folder_id: Option<&str>,
     next_page: &str,
 ) -> ElementId {
-    use std::hash::{BuildHasher, RandomState};
-    use std::sync::LazyLock;
-
-    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    ElementId::named_usize(
-        "dir-more",
-        HASHER.hash_one((plugin_id, source_id, folder_id, next_page)) as usize,
-    )
+    stable_element_id("dir-more", (plugin_id, source_id, folder_id, next_page))
 }
 
 fn entry_text(text: Option<&str>) -> Option<String> {
@@ -226,18 +215,17 @@ fn context_menu_listener(
     folder_id: Option<String>,
 ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     model_listener(model, move |this, ev: &MouseDownEvent, w, cx| {
-        this.overlays.open_context_menu(ContextMenu {
-            pos: ev.position,
-            target: ContextTarget::Media {
+        this.open_context_menu_at(
+            ev.position,
+            ContextTarget::Media {
                 uri: uri.clone(),
                 title: title.clone(),
                 kind,
                 folder_id: folder_id.clone(),
             },
-        });
-        this.reconcile_input_focus(w, cx);
-        cx.stop_propagation();
-        this.notify_ui(cx);
+            w,
+            cx,
+        );
     })
 }
 
@@ -333,6 +321,7 @@ fn folder_item_row(
             return;
         }
         this.catalog_ui.sidebar_kb_active = false;
+        this.catalog_ui.dir_focus_index = None;
         this.open_catalog_item(item.clone(), cx);
     }))
     .into_any_element()
@@ -506,6 +495,8 @@ pub(super) fn render_dir_row(
                 if this.catalog().rows().first() != Some(&expected) {
                     return;
                 }
+                this.catalog_ui.sidebar_kb_active = false;
+                this.catalog_ui.dir_focus_index = None;
                 if let Some(p) = &parent_local {
                     this.clear_search_on_navigation();
                     this.open_path(p, cx);

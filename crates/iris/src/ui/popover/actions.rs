@@ -13,7 +13,7 @@ use crate::ui::actions::{
     RotateCw, TakeScreenshot, ToggleFavorite, ToggleFilmstrip, ToggleHFlip, ToggleImageSize,
     ToggleInfo, ToggleMute, ToggleSlideshow, ToggleVFlip,
 };
-use crate::ui::nav::ListCursor;
+use crate::ui::nav::{ListCursor, MenuKeyAction};
 use crate::ui::state::PopoverKind;
 use iris_core::settings::OnEof;
 
@@ -308,38 +308,22 @@ impl WindowShell {
         if len == 0 {
             return false;
         }
-        match key {
-            "up" | "down" => {
-                let delta = if key == "down" { 1 } else { -1 };
-                self.overlays.popover_index =
-                    ListCursor::move_by(self.overlays.popover_index, delta, len);
-                if let Some(ix) = self.overlays.popover_index
-                    && let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child)
-                {
+        let current = ListCursor::clamp(self.overlays.popover_index, len);
+        match ListCursor::handle_menu_key(key, current, len, false, |_| true) {
+            Some(MenuKeyAction::Move(ix)) => {
+                self.overlays.popover_index = Some(ix);
+                if let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child) {
                     self.overlays.menu_scroll.scroll_to_item(child_ix);
                 }
                 self.notify_ui(cx);
                 true
             }
-            "home" | "end" => {
-                self.overlays.popover_index = ListCursor::edge(key == "end", len);
-                if let Some(ix) = self.overlays.popover_index
-                    && let Some(child_ix) = entries.get(ix).and_then(|e| e.scroll_child)
-                {
-                    self.overlays.menu_scroll.scroll_to_item(child_ix);
-                }
-                self.notify_ui(cx);
-                true
-            }
-            "enter" => {
-                let Some(idx) = ListCursor::clamp(self.overlays.popover_index, len) else {
-                    return false;
-                };
+            Some(MenuKeyAction::Activate(idx)) => {
                 let entry = entries.swap_remove(idx);
                 self.execute_popover_action(entry.action, window, cx);
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 }

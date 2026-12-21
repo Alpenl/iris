@@ -21,6 +21,7 @@ pub(super) use actions::PopoverAction;
 
 use super::WindowShell;
 use super::kit::list_row::with_kb_focus_ring;
+use super::kit::modal::menu_backdrop;
 use super::kit::{ellipsis_text, tip};
 use super::nav::ListCursor;
 use super::plugin_ui::overlay::resolve_overlay_color;
@@ -653,32 +654,13 @@ pub(super) fn render_popover(
         }
     };
 
-    div()
-        .id("popover-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_popover(cx);
-                this.reconcile_input_focus(window, cx);
-                this.reconcile_dock_hover(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_popover(cx);
-                this.reconcile_input_focus(window, cx);
-                this.reconcile_dock_hover(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(panel)
+    menu_backdrop("popover-backdrop", model, |this, window, cx| {
+        this.dismiss_popover(cx);
+        this.reconcile_input_focus(window, cx);
+        this.reconcile_dock_hover(window, cx);
+        this.notify_ui(cx);
+    })
+    .child(panel)
 }
 
 #[cfg(test)]

@@ -438,9 +438,12 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_open_host_modal() {
+            return;
+        }
         self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
-        self.clear_settings_transient_fields();
-        self.overlays.open_settings(tab);
+        self.overlays
+            .open_settings_with_inputs(tab, &mut self.text_inputs);
         if let Some(window) = window {
             self.reconcile_input_focus(window, cx);
         }
@@ -451,8 +454,9 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.clear_settings_transient_fields();
-        let opened = self.overlays.toggle_settings();
+        let opened = self
+            .overlays
+            .toggle_settings_with_inputs(&mut self.text_inputs);
         if opened {
             self.cancel_inline_plugin_form(window, cx);
         }

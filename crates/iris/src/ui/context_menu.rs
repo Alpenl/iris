@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled, Window, px,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
@@ -24,11 +24,11 @@ use super::actions::{
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
-use super::kit::modal::{menu_divider, menu_panel, menu_row};
+use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::kit::{ellipsis_text, hstack};
-use super::nav::ListCursor;
+use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
-use super::state::{BuiltinDialog, PopoverKind};
+use super::state::{ActiveOverlayLayer, BuiltinDialog, PopoverKind};
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
@@ -227,39 +227,22 @@ pub(super) fn render_context_menu(
     let x = f32::from(menu.pos.x).clamp(8., (vw - menu_w - 8.).max(8.));
     let y = f32::from(menu.pos.y).clamp(8., (vh - est_h - 8.).max(8.));
 
-    div()
-        .id("context-backdrop")
-        .absolute()
-        .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_context_menu(cx);
-                this.reconcile_input_focus(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            model_listener(model, |this, _, window, cx| {
-                this.dismiss_context_menu(cx);
-                this.reconcile_input_focus(window, cx);
-                cx.stop_propagation();
-                this.notify_ui(cx);
-            }),
-        )
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(
-            menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
-                .left(px(x))
-                .top(px(y))
-                .children(items),
-        )
-        .child(super::kit::list_row::scroll_indicator(
-            m.overlays.menu_scroll.clone(),
-            t,
-        ))
+    menu_backdrop("context-backdrop", model, |this, window, cx| {
+        this.dismiss_context_menu(cx);
+        this.reconcile_input_focus(window, cx);
+        this.reconcile_dock_hover(window, cx);
+        this.notify_ui(cx);
+    })
+    .child(
+        menu_panel("context-menu", menu_w, max_h, &m.overlays.menu_scroll, t)
+            .left(px(x))
+            .top(px(y))
+            .children(items),
+    )
+    .child(super::kit::list_row::scroll_indicator(
+        m.overlays.menu_scroll.clone(),
+        t,
+    ))
 }
 
 fn build_context_entries(
@@ -602,12 +585,17 @@ fn viewport_context_entries(
         }
     }
     if m.photo_transfer.exporting() {
+        let cancelling = m.photo_transfer.export_cancelling();
         out.push(ContextEntry::item(
             "cm-vp-cancel-export",
             Some(Icon::Close),
-            loc.pick("取消复制照片", "Cancel Photo Export"),
+            if cancelling {
+                loc.pick("正在取消复制照片…", "Cancelling Photo Export…")
+            } else {
+                loc.pick("取消复制照片", "Cancel Photo Export")
+            },
             None,
-            false,
+            cancelling,
             ContextAction::CancelPhotoExport,
         ));
     } else if (kind == Some(Kind::Photo) || m.gallery_open()) && m.can_export_photos() {
@@ -1149,6 +1137,56 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn open_context_menu_at(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .top_overlay_layer()
+            .is_some_and(ActiveOverlayLayer::is_modal)
+        {
+            return;
+        }
+        self.overlays
+            .open_context_menu_with_inputs(ContextMenu { pos, target }, &mut self.text_inputs);
+        self.reconcile_input_focus(window, cx);
+        cx.stop_propagation();
+        self.notify_ui(cx);
+    }
+
+    pub(in crate::ui) fn toggle_context_menu_at(
+        &mut self,
+        pos: Point<Pixels>,
+        target: ContextTarget,
+        same_target: impl FnOnce(&ContextTarget) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .top_overlay_layer()
+            .is_some_and(ActiveOverlayLayer::is_modal)
+        {
+            return;
+        }
+        if self
+            .overlays
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| same_target(&menu.target))
+        {
+            self.dismiss_context_menu(cx);
+            self.reconcile_input_focus(window, cx);
+            self.reconcile_dock_hover(window, cx);
+            cx.stop_propagation();
+            self.notify_ui(cx);
+            return;
+        }
+        self.open_context_menu_at(pos, target, window, cx);
+    }
+
     fn dismiss_context_menu(&mut self, cx: &mut Context<Self>) {
         self.overlays.context_menu = None;
         self.overlays.context_menu_index = None;
@@ -1173,45 +1211,24 @@ impl WindowShell {
             window.scale_factor() as f64,
         );
         let len = entries.len();
-        match key {
-            "up" | "down" => {
-                let delta = if key == "down" { 1 } else { -1 };
-                let next = ListCursor::skip_non_selectable(
-                    self.overlays.context_menu_index,
-                    delta,
-                    len,
-                    |i| entries[i].is_selectable(),
-                );
-                if let Some(idx) = next {
-                    self.overlays.context_menu_index = Some(idx);
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
+        match ListCursor::handle_menu_key(key, self.overlays.context_menu_index, len, false, |i| {
+            entries[i].is_selectable()
+        }) {
+            Some(MenuKeyAction::Move(idx)) => {
+                self.overlays.context_menu_index = Some(idx);
+                self.overlays.menu_scroll.scroll_to_item(idx);
+                self.notify_ui(cx);
+                true
             }
-            "home" | "end" => {
-                let next =
-                    ListCursor::edge_selectable(key == "end", len, |i| entries[i].is_selectable());
-                if let Some(idx) = next {
-                    self.overlays.context_menu_index = Some(idx);
-                    self.overlays.menu_scroll.scroll_to_item(idx);
-                    self.notify_ui(cx);
-                    return true;
-                }
-                false
-            }
-            "enter" => {
-                let Some(idx) = self.overlays.context_menu_index else {
-                    return false;
-                };
+            Some(MenuKeyAction::Activate(idx)) => {
                 if let Some(ContextEntry::Item { action, .. }) = entries.into_iter().nth(idx) {
                     self.execute_context_action(action, window, cx);
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -1318,7 +1335,7 @@ impl WindowShell {
                 self.export_filtered_photos(cx);
             }
             ContextAction::CancelPhotoExport => {
-                self.photo_transfer.cancel_export();
+                let _ = self.photo_transfer.cancel_export();
                 self.notify_ui(cx);
             }
             ContextAction::RotateCw => {
