@@ -2,7 +2,7 @@
 
 All notable changes to Iris are documented in this file.
 
-## Unreleased
+## [v0.0.53] — 2026-12-21
 
 - Build the bundled macOS libmpv without the standalone Swift UI so older macOS runtimes can load it. Keep native subtitle language discovery and VideoToolbox playback.
 - Keep the displayed video frame during Windows window resizing and restore the saved position across launches. Hide the video surface when its desktop is inactive.

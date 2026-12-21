@@ -2254,7 +2254,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
 name = "iris"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "iris-app"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "anyhow",
  "futures",
@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "iris-base"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "iris-core"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "iris-mpv"
-version = "0.0.52"
+version = "0.0.53"
 
 [[package]]
 name = "iris-plugin-guides"
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-host"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "aes",
  "anyhow",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "iris-updater"
-version = "0.0.52"
+version = "0.0.53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
