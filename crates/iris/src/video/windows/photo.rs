@@ -402,6 +402,8 @@ impl Renderer {
                 viewport,
                 uploads,
             });
+            self.visual.SetTransform(None::<&IDCompositionTransform>)?;
+            self.visual.SetClip(None::<&IDCompositionClip>)?;
             self.visual.SetContent(None::<&IUnknown>)?;
             self.visual.RemoveAllVisuals()?;
             self.visual.SetOffsetX2(ox)?;
@@ -471,7 +473,6 @@ impl Renderer {
                     // fail and must not leave the unconverted photo on screen.
                     self.comp.Commit()?;
                 }
-                self.visual.SetContent(&self.swap)?;
             }
             self.photos = None;
             self.layout = None;

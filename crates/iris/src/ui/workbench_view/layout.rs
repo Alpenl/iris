@@ -470,12 +470,12 @@ fn render_flow(
             })
         });
         if has_video {
-            let rect = shell.active().rect.clone();
+            let probe = shell.active().probe.clone();
             container = container.relative().child(
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let Some(video) = rect.get() else {
+                        let Some(video) = probe.get().rect else {
                             window.paint_quad(fill(bounds, color));
                             return;
                         };

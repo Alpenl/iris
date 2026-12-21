@@ -1,12 +1,10 @@
 //! Independent D3D11 device, composed on a click-through underlay HWND synced
-//! after the matching GPUI frame behind its transparent `WS_EX_NOREDIRECTIONBITMAP`
+//! to the client rect behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP`
 //! window.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,15 +25,16 @@ use windows::Win32::{
         },
         DirectComposition::{
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
-            DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
-            IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
+            DCompositionCreateDevice, IDCompositionClip, IDCompositionDevice,
+            IDCompositionScaleTransform, IDCompositionTarget, IDCompositionTransform,
+            IDCompositionVisual,
         },
         Dwm::DwmFlush,
         Dxgi::{
             Common::*, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
             DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-            DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+            IDXGIFactory2, IDXGISwapChain1,
         },
     },
     System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
@@ -63,10 +62,37 @@ fn render_timeout(retry: bool, photo: bool, elapsed: Duration) -> Option<Duratio
 struct Layout {
     rect: [f64; 4],
     scale: f64,
+    video_size: Option<(f32, f32)>,
     monitor_check: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     force_reset: bool,
     stopped: bool,
+}
+
+impl Layout {
+    fn same_frame(self, other: &Self) -> bool {
+        self.rect == other.rect && self.scale == other.scale && self.video_size == other.video_size
+    }
+
+    fn can_refit(self, committed: Option<Self>, latest: &Self) -> bool {
+        // A frame drained by mpv while a native photo is on screen is not
+        // necessarily attached to the visual. Only refit published content.
+        !latest.stopped
+            && self.same_frame(latest)
+            && self.video_size.is_some()
+            && committed.is_some_and(|old| old.video_size == self.video_size)
+    }
+
+    fn discard_if_superseded(self, latest: &Self, committed: &mut Option<Self>) -> bool {
+        if !latest.stopped && self.same_frame(latest) {
+            return false;
+        }
+        // The discarded chain may hold mpv's only new frame. Even if the
+        // requested size returned to the previously committed A (A→B→A),
+        // the next wake must redraw mpv's retained frame, not confirm A.
+        *committed = None;
+        true
+    }
 }
 
 pub(super) struct WinVideoSurface {
@@ -75,7 +101,6 @@ pub(super) struct WinVideoSurface {
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
     underlay: Option<crate::platform::WinVideoUnderlay>,
-    scale: Cell<f64>,
     last_monitor_check: Instant,
 }
 
@@ -107,14 +132,13 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let layout = Arc::new(Mutex::new(Layout {
             rect: [0., 0., 1., 1.],
             scale,
+            video_size: None,
             monitor_check: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             force_reset: false,
             stopped: false,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
-        let underlay_cover = underlay.underlay_cover();
-        crate::platform::register_video_underlay_wake(top_hwnd_raw, wake.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
         let shared = layout.clone();
@@ -131,7 +155,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     Renderer::new(
                         top_hwnd,
                         video_hwnd,
-                        underlay_cover.clone(),
                         render_mpv.clone(),
                         callback_wake.clone(),
                     )
@@ -180,8 +203,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             }
                             // Check minimized state on GPUI's top-level HWND, never the popup underlay.
                             minimized = unsafe { IsIconic(top_hwnd).as_bool() };
-                            let handoff_generation =
-                                crate::platform::underlay_handoff_generation(top_hwnd);
                             let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
                             if layout.monitor_check != last_check_gen || (due && photo_visible) {
                                 last_check_gen = layout.monitor_check;
@@ -200,36 +221,19 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                         .into())
                                 } else {
                                     unsafe {
-                                        renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
+                                        renderer.draw(
+                                            layout, minimized, &pending, srgb, &reset_tx, &shared,
+                                        )
                                     }
                                 }
                                 #[cfg(not(any(debug_assertions, feature = "devtools")))]
                                 unsafe {
-                                    renderer.draw(layout, minimized, &pending, srgb, &reset_tx)
+                                    renderer
+                                        .draw(layout, minimized, &pending, srgb, &reset_tx, &shared)
                                 }
                             };
                             match draw_res {
                                 Ok(()) => {
-                                    // A covered handoff is revealed only after
-                                    // this worker has completed the resize,
-                                    // present, and DComp commit for the new
-                                    // layout. The generation check drops a
-                                    // frame that raced a newer layout request.
-                                    let valid_handoff_layout = !minimized
-                                        && layout.rect.iter().all(|value| value.is_finite())
-                                        && layout.scale.is_finite()
-                                        && layout.scale > 0.
-                                        && layout.rect[2] > 0.
-                                        && layout.rect[3] > 0.;
-                                    if valid_handoff_layout
-                                        && let Some(generation) = handoff_generation
-                                        && crate::platform::underlay_handoff_generation(top_hwnd)
-                                            == Some(generation)
-                                    {
-                                        crate::platform::signal_video_underlay_ready(
-                                            top_hwnd, generation,
-                                        );
-                                    }
                                     retry_frame = false;
                                     logged_frame_error = false;
                                     consecutive_frame_errors = 0;
@@ -266,7 +270,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     let Some(rebuilt) = rebuild_renderer(
                                         top_hwnd,
                                         video_hwnd,
-                                        underlay_cover.clone(),
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -342,14 +345,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     wake,
                     worker: Some(worker),
                     underlay: Some(underlay),
-                    scale: Cell::new(scale),
                     last_monitor_check: Instant::now(),
                 },
                 reset_rx,
             )),
             Err(e) => {
                 let _ = worker.join();
-                crate::platform::unregister_video_underlay_wake(top_hwnd_raw);
                 drop(underlay);
                 Err(e)
             }
@@ -364,7 +365,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             .update(planes);
         if changed && accepted && !planes.is_empty() {
             // A new still may arrive long after the last window event.
-            self.update_display(None);
+            self.request_monitor_check();
         }
         if changed
             && matches!(
@@ -410,39 +411,41 @@ impl VideoSurfaceBackend for WinVideoSurface {
         true
     }
 
-    fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.set_frame_deferred(x, y, w, h);
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>) {
+        // A monitor transition may change both dimensions and DPI. The worker
+        // can wake from mpv independently, so publish both under the same lock.
+        let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        layout.rect = rect;
+        layout.video_size = video_size;
+        if let Some(scale) = scale
+            && scale.is_finite()
+            && scale > 0.
+            && scale != layout.scale
+        {
+            layout.scale = scale;
+            layout.monitor_check = layout.monitor_check.wrapping_add(1);
+            self.last_monitor_check = Instant::now();
+        }
+        drop(layout);
         self.request_redraw();
     }
 
-    fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
-        let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
-        let rect = [x, y, w, h];
-        if layout.rect == rect {
-            return;
-        }
-        layout.rect = rect;
-    }
-
-    fn set_scale(&mut self, scale: f64) {
-        let scale_valid = scale.is_finite() && scale > 0.;
-        let scale_changed = scale_valid && self.scale.replace(scale) != scale;
-        if self.update_display(scale_changed.then_some(scale)) {
+    fn sync_display(&mut self, _scale: f64) {
+        // Window events can precede layout. Refresh ICC without changing
+        // the scale of a viewport sampled on the previous display.
+        if self.request_monitor_check() {
             self.request_redraw();
         }
     }
 }
 
 impl WinVideoSurface {
-    fn update_display(&mut self, scale: Option<f64>) -> bool {
-        if scale.is_none() && self.last_monitor_check.elapsed() < MONITOR_POLL_INTERVAL {
+    fn request_monitor_check(&mut self) -> bool {
+        if self.last_monitor_check.elapsed() < MONITOR_POLL_INTERVAL {
             return false;
         }
         self.last_monitor_check = Instant::now();
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(scale) = scale {
-            layout.scale = scale;
-        }
         layout.monitor_check = layout.monitor_check.wrapping_add(1);
         true
     }
@@ -457,9 +460,6 @@ impl WinVideoSurface {
             if worker.join().is_err() {
                 log::error!("video worker panicked");
             }
-        }
-        if let Some(underlay) = self.underlay.as_ref() {
-            crate::platform::unregister_video_underlay_wake(underlay.top_hwnd());
         }
         // Release the underlay HWND strictly AFTER the worker exits and drops its DComp target.
         self.underlay.take();
@@ -528,9 +528,9 @@ fn skip_render_update(render: &RenderContext) -> iris_mpv::Result<bool> {
 }
 
 /// Present queues work. DComp can commit the visual while the GPU is still
-/// drawing the first replacement buffer. Drain only this device's rendering
-/// before the desktop flush, once per mpv photo load.
-fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
+/// drawing the first replacement buffer. Fence only the render device on
+/// a chain change or photo handoff. Steady video never waits on this event.
+fn wait_for_render(device: &ID3D11Device) -> Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::{Foundation::HANDLE, Graphics::Dxgi::IDXGIDevice2};
     use windows_sys::Win32::{
@@ -552,7 +552,7 @@ fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
         // pending for normal frame recovery if rendering has not finished.
         match WaitForSingleObject(event.as_raw_handle(), 2000) {
             WAIT_OBJECT_0 => device.GetDeviceRemovedReason()?,
-            WAIT_TIMEOUT => anyhow::bail!("photo GPU work timed out"),
+            WAIT_TIMEOUT => anyhow::bail!("GPU work timed out"),
             _ => return Err(std::io::Error::last_os_error().into()),
         }
     }
@@ -562,7 +562,6 @@ fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
 fn rebuild_renderer(
     top_hwnd: HWND,
     video_hwnd: HWND,
-    underlay_cover: Arc<AtomicBool>,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -593,15 +592,7 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe {
-            Renderer::new(
-                top_hwnd,
-                video_hwnd,
-                underlay_cover.clone(),
-                mpv.clone(),
-                wake.clone(),
-            )
-        } {
+        match unsafe { Renderer::new(top_hwnd, video_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -635,6 +626,7 @@ struct Renderer {
     hwnd: HWND,
     render: RenderContext,
     swap: IDXGISwapChain1,
+    factory: IDXGIFactory2,
     comp: IDCompositionDevice,
     target: IDCompositionTarget,
     _root_visual: IDCompositionVisual,
@@ -645,7 +637,6 @@ struct Renderer {
     // Keeping both objects is intentional: this is not GPUI's device/context.
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
-    underlay_cover: Arc<AtomicBool>,
     layout: Option<Layout>,
     photos: Option<photo::Scene>,
     size: (u32, u32),
@@ -657,7 +648,6 @@ impl Renderer {
     unsafe fn new(
         top_hwnd: HWND,
         video_hwnd: HWND,
-        underlay_cover: Arc<AtomicBool>,
         mpv: RenderHandle,
         wake: mpsc::SyncSender<()>,
     ) -> Result<Self> {
@@ -691,7 +681,9 @@ impl Renderer {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            // CreateSwapChainForComposition requires flip sequential. Preserve
+            // the last displayed buffer while another chain replaces it.
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             ..Default::default()
         };
@@ -743,6 +735,7 @@ impl Renderer {
             hwnd: top_hwnd,
             render,
             swap,
+            factory,
             comp,
             target,
             _root_visual: root_visual,
@@ -752,7 +745,6 @@ impl Renderer {
             visual,
             _device: device,
             _context: context,
-            underlay_cover,
             layout: None,
             photos: None,
             size: (1, 1),
@@ -796,20 +788,8 @@ impl Renderer {
         pending: &Mutex<photo::Requests>,
         srgb: bool,
         reset: &UnboundedSender<VideoReset>,
+        latest: &Mutex<Layout>,
     ) -> Result<()> {
-        let handoff_pending = self.underlay_cover.load(Ordering::Acquire)
-            && !crate::platform::handoff_frame_ready(self.hwnd);
-        if self.underlay_cover.load(Ordering::Acquire) && !handoff_pending {
-            // The frame has already been rendered and queued for reveal. Avoid
-            // detaching it again while the UI thread consumes the ready post.
-            return Ok(());
-        }
-        if handoff_pending {
-            // Keep the popup and its opaque backdrop visible while replacing
-            // the visual. Hiding this independent HWND would expose the
-            // transparent GPUI host and the desktop for a compositor tick.
-            unsafe { self.detach_visual()? };
-        }
         let valid_geometry = layout.rect.iter().all(|v| v.is_finite())
             && layout.scale.is_finite()
             && layout.scale > 0.
@@ -833,16 +813,14 @@ impl Renderer {
             photo::Draw::Video => None,
             photo::Draw::Handoff(request) => Some(request),
         };
-        let geometry_changed = self
-            .layout
-            .is_none_or(|prev| prev.rect != layout.rect || prev.scale != layout.scale);
+        let geometry_changed = self.layout.is_none_or(|prev| !prev.same_frame(&layout));
         let needs_attach = !self.visual_attached;
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
         let size_changed = size != self.size;
-        let immediate_present = geometry_changed || size_changed || needs_attach || handoff_pending;
+        let immediate_present = geometry_changed || size_changed || needs_attach;
         use super::SwapAction;
         let action = SwapAction::for_update(
             new_frame,
@@ -855,23 +833,59 @@ impl Renderer {
             SwapAction::Confirm => return self.confirm_photo_present(handoff, pending),
             SwapAction::Render | SwapAction::Clear => {}
         }
-        if size_changed {
+        // Moving the popup immediately also changes its clip. Place the
+        // retained image before allocating or drawing a larger back buffer.
+        if size_changed
+            && self.has_frame
+            && self.visual_attached
+            && let Some(video) = layout.video_size
+            && let Some((scale, dx, dy)) = retained_frame_fit(self.size, size, video)
+            && layout.can_refit(
+                self.layout,
+                &latest.lock().unwrap_or_else(PoisonError::into_inner),
+            )
+        {
+            // SAFETY: This thread exclusively owns the visual tree. Clip the
+            // transformed letterbox to the new viewport, including sidebars.
             unsafe {
-                // Ensure no swapchain render target remains bound before resizing.
-                self._context.OMSetRenderTargets(None, None);
-                self._context.Flush();
-                self.swap.ResizeBuffers(
-                    0,
-                    size.0,
-                    size.1,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )?;
+                let transform = self.comp.CreateScaleTransform()?;
+                transform.SetScaleX2(scale)?;
+                transform.SetScaleY2(scale)?;
+                let clip = self.comp.CreateRectangleClip()?;
+                clip.SetLeft2(-dx / scale)?;
+                clip.SetTop2(-dy / scale)?;
+                clip.SetRight2((size.0 as f32 - dx) / scale)?;
+                clip.SetBottom2((size.1 as f32 - dy) / scale)?;
+                let bounds: &IDCompositionClip = &clip;
+                self.visual.SetClip(bounds)?;
+                let affine: &IDCompositionTransform = &transform;
+                self.visual.SetTransform(affine)?;
+                self.visual.SetOffsetX2(ox + dx)?;
+                self.visual.SetOffsetY2(oy + dy)?;
+                self.comp.Commit()?;
             }
-            self.size = size;
         }
+        // ResizeBuffers discards the displayed buffers before a replacement
+        // is ready. Keep the old chain bound and publish the first new buffer
+        // and its offsets in a single DComp commit. Steady playback reuses it.
+        let replacement = if size_changed {
+            unsafe {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: size.0,
+                    Height: size.1,
+                    ..self.swap.GetDesc1()?
+                };
+                Some(
+                    self.factory
+                        .CreateSwapChainForComposition(&self._device, &desc, None)?,
+                )
+            }
+        } else {
+            None
+        };
+        let swap = replacement.as_ref().unwrap_or(&self.swap);
         if action == SwapAction::Render {
-            let texture: ID3D11Texture2D = unsafe { self.swap.GetBuffer(0)? };
+            let texture: ID3D11Texture2D = unsafe { swap.GetBuffer(0)? };
             unsafe {
                 self.render.render_d3d11(texture.as_raw())?;
             }
@@ -880,33 +894,48 @@ impl Renderer {
             unsafe {
                 // Avoid stalling geometry/resize commits on VSync so the video
                 // swapchain tracks GPUI's immediate `WM_SIZE` repaints tightly.
-                self.swap
-                    .Present(u32::from(!immediate_present), Default::default())
+                swap.Present(u32::from(!immediate_present), Default::default())
                     .ok()?;
-                if immediate_present {
-                    // A continuously playing flip-model swapchain can have
-                    // queued presents after the first few minutes of playback.
-                    // Drain the DWM queue before committing the new visual
-                    // offset, otherwise the shell can reach its new bounds
-                    // while the underlay still presents an older frame.
-                    let _ = DwmFlush();
-                }
             }
             self.render.report_swap();
         } else {
             // Keep an opaque black backing surface sized to the viewport before
             // the first video frame arrives so WS_EX_NOREDIRECTIONBITMAP never
             // punches through to the desktop wallpaper.
-            unsafe { clear_swap_black(&self._device, &self._context, &self.swap)? };
+            unsafe { clear_swap_black(&self._device, &self._context, swap)? };
         }
         // Commit visual offset *after* presenting the resized buffer so DComp
         // does not briefly display a stale-sized frame at the new offset.
         if immediate_present {
+            if replacement.is_some() {
+                // Present enqueues the first buffer independently of DComp.
+                // Do not expose it until the GPU has finished rendering it.
+                wait_for_render(&self._device)?;
+            }
+            // A newer request already queued a wake. Never bind a replacement
+            // rendered for obsolete geometry during a burst of resize events.
+            {
+                let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                if layout.discard_if_superseded(&current, &mut self.layout) {
+                    return Ok(());
+                }
+            }
             unsafe {
+                // Restate the intended content on a retry too. An earlier
+                // SetContent may have succeeded before a later operation failed.
+                self.visual.SetTransform(None::<&IDCompositionTransform>)?;
+                self.visual.SetClip(None::<&IDCompositionClip>)?;
+                self.visual.SetContent(swap)?;
                 self.visual.SetOffsetX2(ox)?;
                 self.visual.SetOffsetY2(oy)?;
                 self.attach_visual(false)?;
                 self.comp.Commit()?;
+            }
+            if let Some(new_swap) = replacement {
+                // Commit accepted the replacement. Retire the old chain now,
+                // without stalling the next resize on a desktop-wide flush.
+                self.swap = new_swap;
+                self.size = size;
             }
             self.layout = Some(layout);
         }
@@ -928,7 +957,7 @@ impl Renderer {
             // all locks, once per photo handoff, never during normal video.
             unsafe {
                 self.comp.WaitForCommitCompletion()?;
-                wait_for_photo_render(&self._device)?;
+                wait_for_render(&self._device)?;
                 DwmFlush()?;
             }
             pending
@@ -953,6 +982,25 @@ fn client_pixel_size(hwnd: HWND) -> Option<(u32, u32)> {
     } else {
         None
     }
+}
+
+/// Map the previous letterboxed image into the next viewport without
+/// stretching the picture. Both viewports use mpv's centered aspect fit.
+fn retained_frame_fit(
+    old: (u32, u32),
+    new: (u32, u32),
+    (vw, vh): (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    if !vw.is_finite() || !vh.is_finite() || vw <= 0. || vh <= 0. {
+        return None;
+    }
+    let fit = |(w, h): (u32, u32)| (w as f32 / vw).min(h as f32 / vh);
+    let ratio = fit(new) / fit(old);
+    (ratio.is_finite() && ratio > 0.).then_some((
+        ratio,
+        (new.0 as f32 - old.0 as f32 * ratio) * 0.5,
+        (new.1 as f32 - old.1 as f32 * ratio) * 0.5,
+    ))
 }
 
 fn physical_rect(
@@ -1097,8 +1145,129 @@ fn monitor_profile(monitor: isize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayProfile, MONITOR_POLL_INTERVAL, physical_rect, render_timeout};
-    use std::time::Duration;
+    use super::{
+        DisplayProfile, Layout, MONITOR_POLL_INTERVAL, WinVideoSurface, physical_rect,
+        render_timeout,
+    };
+    use crate::video::{SwapAction, VideoSurfaceBackend};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn retained_video_edges_track_the_new_client_before_the_first_resized_frame() {
+        let windowed = (1280, 800);
+        let maximized = (1920, 1040);
+        let video = (3840., 2160.);
+        let (scale, left, top) = super::retained_frame_fit(windowed, maximized, video).unwrap();
+        assert!((left - 35.556).abs() < 0.01 && (top + 40. * scale).abs() < 0.01);
+        assert!((left + 1280. * scale - 1884.444).abs() < 0.01);
+        let (back, x, y) = super::retained_frame_fit(maximized, windowed, video).unwrap();
+        assert!((x + back * left).abs() < 0.01 && (y - 40.).abs() < 0.01);
+        assert!((scale * back - 1.).abs() < 0.001);
+        assert_eq!(
+            super::retained_frame_fit(windowed, (640, 400), (1080., 1920.)),
+            Some((0.5, 0., 0.))
+        );
+        assert!(super::retained_frame_fit(windowed, maximized, (0., f32::NAN)).is_none());
+    }
+
+    fn initial_layout() -> Layout {
+        Layout {
+            rect: [0., 0., 1280., 720.],
+            scale: 1.,
+            video_size: None,
+            monitor_check: 0,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            force_reset: false,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn retained_fit_requires_a_published_video_and_a_current_matching_layout() {
+        let video = Layout {
+            video_size: Some((1920., 1080.)),
+            ..initial_layout()
+        };
+        let target = Layout {
+            scale: 1.5,
+            ..video
+        };
+        assert!(target.can_refit(Some(video), &target));
+        assert!(!target.can_refit(None, &target));
+        assert!(!target.can_refit(Some(initial_layout()), &target));
+        assert!(!target.can_refit(Some(video), &video));
+        assert!(!target.can_refit(
+            Some(video),
+            &Layout {
+                stopped: true,
+                ..target
+            }
+        ));
+        let rotated = Layout {
+            video_size: Some((1080., 1920.)),
+            ..target
+        };
+        assert!(!rotated.can_refit(Some(video), &rotated));
+        assert!(!target.can_refit(Some(video), &rotated));
+    }
+
+    #[test]
+    fn discarded_resize_redraws_the_only_paused_frame_even_at_the_original_size() {
+        let a = initial_layout();
+        for b in [
+            Layout {
+                rect: [0., 0., 1920., 1080.],
+                ..a
+            },
+            Layout { scale: 1.5, ..a },
+        ] {
+            let mut committed = Some(a);
+            assert!(b.discard_if_superseded(&a, &mut committed));
+            for handoff in [false, true] {
+                assert_eq!(
+                    SwapAction::for_update(false, true, committed.is_none(), handoff),
+                    SwapAction::Render,
+                );
+            }
+        }
+        let mut committed = Some(a);
+        assert!(!a.discard_if_superseded(
+            &Layout {
+                monitor_check: 1,
+                ..a
+            },
+            &mut committed
+        ));
+        assert!(committed.is_some());
+        assert!(a.discard_if_superseded(&Layout { stopped: true, ..a }, &mut committed));
+    }
+
+    #[test]
+    fn dpi_and_rect_are_published_together_and_hide_preserves_scale() {
+        let (wake, rx) = mpsc::sync_channel(2);
+        let mut surface = WinVideoSurface {
+            layout: Arc::new(Mutex::new(initial_layout())),
+            photos: Default::default(),
+            wake,
+            worker: None,
+            underlay: None,
+            last_monitor_check: Instant::now(),
+        };
+        let rect = [24., 18., 800., 480.];
+        surface.sync_display(1.5);
+        assert_eq!(surface.layout.lock().unwrap().scale, 1.);
+        surface.set_frame(rect, Some(1.5), Some((1920., 1080.)));
+        assert!(rx.try_recv().is_ok());
+        let published = *surface.layout.lock().unwrap();
+        assert_eq!((published.rect, published.scale), (rect, 1.5));
+        assert!(published.monitor_check > 0);
+        surface.set_frame([0.; 4], None, None);
+        let hidden = *surface.layout.lock().unwrap();
+        assert_eq!((hidden.rect, hidden.scale), ([0.; 4], 1.5));
+        surface.set_frame(rect, Some(1.5), Some((1920., 1080.)));
+        assert_eq!(surface.layout.lock().unwrap().rect, rect);
+    }
 
     #[test]
     fn photo_poll_does_not_restart_on_each_render_wake_or_wake_idle_video() {

@@ -144,8 +144,9 @@ impl WindowShell {
             let position = window.mouse_position();
             let inside = self
                 .active()
-                .rect
+                .probe
                 .get()
+                .rect
                 .is_some_and(|rect| rect.contains_point(position));
             self.toggle_image_size_at(inside.then_some(position), window, cx);
         }

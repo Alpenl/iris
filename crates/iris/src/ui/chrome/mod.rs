@@ -21,8 +21,8 @@ use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
 
 use self::geometry::{
     ActiveVideoFit, FullscreenExitContext, FullscreenTransitionAction, PresetResizeInput,
-    WindowCycleInput, WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect,
-    WindowSnapshotInput, rect_approx_eq_within, rect_has_positive_geometry,
+    WindowCyclePlan, WindowFitInput, WindowGeometryState, WindowRect, WindowSnapshotInput,
+    rect_approx_eq_within, rect_has_positive_geometry,
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
@@ -1036,21 +1036,12 @@ impl WindowShell {
         if self.has_blocking_overlay() {
             return;
         }
-        let fs = window.is_fullscreen();
-        let input = WindowCycleInput {
-            fullscreen: fs,
-            maximized: !fs && window.is_maximized(),
-            bounds: bounds_to_window_rect(window.bounds()),
-            raw_display: active_display_work_bounds(window, cx),
-            fit_enabled: self.fit_window_to_video_active(),
-            active_video: self.active_video_display_size(),
-            chrome_insets: self.fit_chrome_insets(window, cx),
-        };
-        match self
-            .chrome
-            .geometry
-            .plan_window_cycle(input, Instant::now())
-        {
+        let input = self.window_snapshot_input(window, cx);
+        match self.chrome.geometry.plan_window_cycle(
+            input,
+            active_display_work_bounds(window, cx),
+            Instant::now(),
+        ) {
             WindowCyclePlan::Noop => {}
             WindowCyclePlan::ScheduleBounds(target) => {
                 self.schedule_set_window_bounds(window, target, cx);
@@ -1065,11 +1056,11 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
+    fn window_snapshot_input(&self, window: &Window, cx: &App) -> WindowSnapshotInput {
         let wb = window.window_bounds();
         let fs = window.is_fullscreen();
         let max = !fs && (window.is_maximized() || matches!(wb, gpui::WindowBounds::Maximized(_)));
-        let input = WindowSnapshotInput {
+        WindowSnapshotInput {
             fullscreen: fs,
             maximized: max,
             bounds: bounds_to_window_rect(window.bounds()),
@@ -1077,7 +1068,11 @@ impl WindowShell {
             fit_enabled: self.fit_window_to_video_active(),
             active_video: self.active_video_display_size(),
             chrome_insets: self.fit_chrome_insets(window, cx),
-        };
+        }
+    }
+
+    pub(super) fn snapshot_window_state(&mut self, window: &Window, cx: &App) -> bool {
+        let input = self.window_snapshot_input(window, cx);
         self.chrome.geometry.record_window_snapshot(
             input,
             || active_display_work_bounds(window, cx),

@@ -99,17 +99,13 @@ pub(super) trait VideoSurfaceBackend: Sized {
         false
     }
 
-    fn set_frame(&self, x: f64, y: f64, w: f64, h: f64);
+    /// The logical rectangle and its backing scale come from the same layout.
+    /// An absent scale preserves the attachment's current backing scale.
+    /// Only centered, uncropped video supplies its rotated display dimensions.
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>);
 
-    /// Update geometry without waking an independently composed surface. The
-    /// Windows backend uses this during a shell/video handoff and is woken by
-    /// the native post-present sync instead. In-process surfaces can update
-    /// immediately through the default implementation.
-    fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.set_frame(x, y, w, h);
-    }
-
-    fn set_scale(&mut self, scale: f64);
+    /// Refresh display-dependent resources even when the viewport did not move.
+    fn sync_display(&mut self, scale: f64);
 
     fn set_photos(&mut self, planes: &[PhotoPlane]) -> bool;
 
@@ -180,16 +176,17 @@ impl VideoSurface {
         self.0.set_photos(planes)
     }
 
-    pub(crate) fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.0.set_frame(x, y, w, h);
+    pub(crate) fn set_frame(
+        &mut self,
+        rect: [f64; 4],
+        scale: Option<f64>,
+        video_size: Option<(f32, f32)>,
+    ) {
+        self.0.set_frame(rect, scale, video_size);
     }
 
-    pub(crate) fn set_frame_deferred(&self, x: f64, y: f64, w: f64, h: f64) {
-        self.0.set_frame_deferred(x, y, w, h);
-    }
-
-    pub(crate) fn set_scale(&mut self, scale: f64) {
-        self.0.set_scale(scale);
+    pub(crate) fn sync_display(&mut self, scale: f64) {
+        self.0.sync_display(scale);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -322,15 +319,15 @@ mod tests {
             self.redraws.set(self.redraws.get() + 1);
         }
 
-        fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-            self.frame.set([x, y, w, h]);
+        fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, _: Option<(f32, f32)>) {
+            self.frame.set(rect);
+            if let Some(scale) = scale {
+                self.scale = scale;
+            }
             self.request_redraw();
         }
 
-        fn set_scale(&mut self, scale: f64) {
-            self.scale = scale;
-            self.request_redraw();
-        }
+        fn sync_display(&mut self, _: f64) {}
 
         #[cfg(any(debug_assertions, feature = "devtools"))]
         fn debug_force_device_reset(&self) -> bool {
@@ -341,8 +338,7 @@ mod tests {
     #[test]
     fn video_surface_delegates_through_shared_backend_trait() {
         fn exercise<B: VideoSurfaceBackend>(surface: &mut B) -> bool {
-            surface.set_frame(10.0, 20.0, 1280.0, 720.0);
-            surface.set_scale(1.75);
+            surface.set_frame([10.0, 20.0, 1280.0, 720.0], Some(1.75), None);
             #[cfg(any(debug_assertions, feature = "devtools"))]
             {
                 surface.debug_force_device_reset()
@@ -357,6 +353,6 @@ mod tests {
         assert!(exercise(&mut backend));
         assert_eq!(backend.frame.get(), [10.0, 20.0, 1280.0, 720.0]);
         assert_eq!(backend.scale, 1.75);
-        assert_eq!(backend.redraws.get(), 2);
+        assert_eq!(backend.redraws.get(), 1);
     }
 }

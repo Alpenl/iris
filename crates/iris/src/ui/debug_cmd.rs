@@ -430,7 +430,7 @@ impl WindowShell {
                     self.overlays.popover,
                     self.chrome.dock_revealed,
                     window.is_fullscreen(),
-                    self.active().rect.get().map(|r| r.0),
+                    self.active().probe.get().rect.map(|r| r.0),
                     self.chrome.probes.dock_bounds.get().map(|b| (
                         b.origin.x,
                         b.origin.y,

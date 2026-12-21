@@ -99,7 +99,7 @@ pub(in crate::ui) fn clamp_rect_on_display(
     }
 }
 
-/// Persisted or live custom windowed geometry (State 2). Never stores Fullscreen or Maximized.
+/// GPUI restore placement for State 2. Never stores Fullscreen or Maximized.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CustomWindowBounds {
     pub(super) origin: Option<(f32, f32)>,
@@ -396,25 +396,17 @@ impl WindowFitPlan {
     }
 }
 
-/// Inputs sampled from the live window for `snapshot_window_state`.
+/// Sample both coordinate spaces together for persistence and the Enter cycle.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowSnapshotInput {
     pub(super) fullscreen: bool,
     pub(super) maximized: bool,
+    /// Live client bounds used by native moves, video fit and centering.
     pub(super) bounds: WindowRect,
+    /// Inverse of GPUI's startup placement. On Windows, GPUI 0.3 splits the
+    /// non-client area evenly between opposite sides in both directions.
+    /// WM_MOVE instead reports the true client origin of our custom frame.
     pub(super) restore_bounds: WindowRect,
-    pub(super) fit_enabled: bool,
-    pub(super) active_video: Option<(f32, f32)>,
-    pub(super) chrome_insets: (f32, f32),
-}
-
-/// Inputs sampled from the live window for `perform_window_size_cycle`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct WindowCycleInput {
-    pub(super) fullscreen: bool,
-    pub(super) maximized: bool,
-    pub(super) bounds: WindowRect,
-    pub(super) raw_display: platform::DisplayWorkBounds,
     pub(super) fit_enabled: bool,
     pub(super) active_video: Option<(f32, f32)>,
     pub(super) chrome_insets: (f32, f32),
@@ -1050,14 +1042,15 @@ impl WindowGeometryState {
     /// strictly excluding `Maximized` and skipping any duplicate states).
     pub(super) fn plan_window_cycle(
         &mut self,
-        input: WindowCycleInput,
+        input: WindowSnapshotInput,
+        raw_display: platform::DisplayWorkBounds,
         now: Instant,
     ) -> WindowCyclePlan {
         self.fit.snap_generation = None;
         if input.fullscreen && self.has_pending_exit_bounds() {
             return WindowCyclePlan::Noop;
         }
-        let display = self.effective_windowed_display(input.raw_display, input.fullscreen, now);
+        let display = self.effective_windowed_display(raw_display, input.fullscreen, now);
         let default_centered = default_centered_rect(
             display,
             input.fit_enabled,
@@ -1077,19 +1070,25 @@ impl WindowGeometryState {
             // moves/resizes into `custom_window_bounds`; never overwrite that with an auto-fitted
             // or screen-height-clamped portrait rectangle.
             if !input.fit_enabled
-                && rect_is_valid(input.bounds)
+                && rect_is_valid(input.restore_bounds)
                 && !rect_approx_eq(input.bounds, default_centered)
             {
-                self.custom_window_bounds = Some(CustomWindowBounds::from_rect(input.bounds));
+                self.custom_window_bounds =
+                    Some(CustomWindowBounds::from_rect(input.restore_bounds));
             }
             CurrentWindowPresentation::Windowed(input.bounds)
         };
-        let resolved_custom = resolve_custom_rect_for_fit(
-            self.custom_window_bounds,
-            display,
-            default_centered,
-            fit_video,
-        );
+        // Enter applies a native client rect. Convert only when windowed,
+        // using this frame's observed offset rather than guessing its insets.
+        let mut custom = self.custom_window_bounds;
+        if matches!(current, CurrentWindowPresentation::Windowed(_))
+            && let Some((x, y)) = custom.as_mut().and_then(|c| c.origin.as_mut())
+        {
+            *x += input.bounds.x - input.restore_bounds.x;
+            *y += input.bounds.y - input.restore_bounds.y;
+        }
+        let resolved_custom =
+            resolve_custom_rect_for_fit(custom, display, default_centered, fit_video);
         let (cw, ch) = input.chrome_insets;
         match next_window_cycle_target(current, default_centered, resolved_custom) {
             WindowCycleTarget::DefaultCentered(target) => {
@@ -1149,7 +1148,7 @@ impl WindowGeometryState {
         }
         if !input.fullscreen && !input.maximized && !self.is_pending_startup() {
             let display = self.effective_windowed_display(raw_display(), false, now);
-            let rect = input.bounds;
+            let rect = input.restore_bounds;
             if rect_is_valid(rect) {
                 let prev_size = self.last_window_size;
                 let prev_origin = self.last_window_origin;
@@ -1182,7 +1181,7 @@ impl WindowGeometryState {
                             input.active_video,
                             input.chrome_insets,
                         );
-                        if !rect_approx_eq(rect, default_centered) {
+                        if !rect_approx_eq(input.bounds, default_centered) {
                             self.custom_window_bounds = Some(CustomWindowBounds::from_rect(rect));
                         }
                     }
@@ -1311,9 +1310,9 @@ mod tests {
 
     use super::{
         ActiveVideoFit, CurrentWindowPresentation, CustomWindowBounds, FullscreenExitContext,
-        FullscreenTransitionAction, PresetResizeInput, WindowBoundsApplyAction, WindowCycleInput,
-        WindowCyclePlan, WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState,
-        WindowRect, WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
+        FullscreenTransitionAction, PresetResizeInput, WindowBoundsApplyAction, WindowCyclePlan,
+        WindowCycleTarget, WindowFitInput, WindowFitPlan, WindowGeometryState, WindowRect,
+        WindowSnapshotInput, centered_rect_in_display, next_window_cycle_target,
         rect_has_positive_geometry, rect_is_valid, resolve_custom_rect,
         resolve_custom_rect_for_fit, resolve_window_bounds_apply, resolve_windowed_display_bounds,
     };
@@ -1798,7 +1797,7 @@ mod tests {
 
         // Press Enter in fullscreen -> queues AwaitingFullscreenExit(DefaultCentered).
         let cycle = geom.plan_window_cycle(
-            WindowCycleInput {
+            WindowSnapshotInput {
                 fullscreen: true,
                 maximized: false,
                 bounds: WindowRect {
@@ -1807,18 +1806,19 @@ mod tests {
                     w: 1470.,
                     h: 956.,
                 },
-                raw_display: fs_space,
+                restore_bounds: custom_rect,
                 fit_enabled: true,
                 active_video: Some((1280., 720.)),
                 chrome_insets: (0., 0.),
             },
+            fs_space,
             t0 + Duration::from_millis(200),
         );
         assert_eq!(cycle, WindowCyclePlan::ExitFullscreen);
 
         // Duplicate Enter while still exiting fullscreen is ignored cleanly.
         let dup = geom.plan_window_cycle(
-            WindowCycleInput {
+            WindowSnapshotInput {
                 fullscreen: true,
                 maximized: false,
                 bounds: WindowRect {
@@ -1827,11 +1827,12 @@ mod tests {
                     w: 1470.,
                     h: 956.,
                 },
-                raw_display: fs_space,
+                restore_bounds: custom_rect,
                 fit_enabled: true,
                 active_video: Some((1280., 720.)),
                 chrome_insets: (0., 0.),
             },
+            fs_space,
             t0 + Duration::from_millis(210),
         );
         assert_eq!(dup, WindowCyclePlan::Noop);
@@ -1994,6 +1995,73 @@ mod tests {
         assert!(snap_max.maximized);
         assert!(!snap_max.fullscreen);
         assert_eq!(snap_max.normal_size, Some((1000., 640.)));
+    }
+
+    #[test]
+    fn asymmetric_frame_keeps_saved_placement_across_restarts_and_manual_moves() {
+        let now = Instant::now();
+        let display = DisplayWorkBounds {
+            x: 0.,
+            y: 0.,
+            w: 1920.,
+            h: 1080.,
+            top_inset: 0.,
+            left_inset: 0.,
+            right_inset: 0.,
+            bottom_inset: 0.,
+        };
+        // Measured at 100% DPI on Windows: the outer rect is (525,94,1296,808),
+        // the client begins at (533,94), and GPUI's restore rect at (533,98).
+        let mut initial = InitialWindowState {
+            origin: Some((533., 98.)),
+            size: (1280., 800.),
+            mode: InitialWindowMode::Windowed,
+        };
+        let snapshot = |(x, y)| {
+            let restore_bounds = WindowRect {
+                x,
+                y,
+                w: 1280.,
+                h: 800.,
+            };
+            WindowSnapshotInput {
+                fullscreen: false,
+                maximized: false,
+                bounds: WindowRect {
+                    y: y - 4.,
+                    ..restore_bounds
+                },
+                restore_bounds,
+                fit_enabled: false,
+                active_video: None,
+                chrome_insets: (0., 0.),
+            }
+        };
+        for _ in 0..10 {
+            let mut geom = WindowGeometryState::new(1., initial, true);
+            let input = snapshot(initial.origin.unwrap());
+            assert!(!geom.record_window_snapshot(input, || display, now));
+            let saved = geom.shutdown_snapshot();
+            assert_eq!(saved.normal_origin, Some((533., 98.)));
+            assert_eq!(saved.normal_size, Some(initial.size));
+            initial.origin = saved.normal_origin;
+        }
+
+        // A deliberate move must be saved, while Enter must send the original
+        // client position (not the GPUI placement) to the native bounds setter.
+        let mut geom = WindowGeometryState::new(1., initial, true);
+        let moved = snapshot((183., 202.));
+        geom.record_window_snapshot(moved, || display, now);
+        assert_eq!(geom.shutdown_snapshot().normal_origin, Some((183., 202.)));
+        assert_eq!(
+            geom.plan_window_cycle(moved, display, now),
+            WindowCyclePlan::EnterFullscreen
+        );
+        let centered = snapshot((320., 144.));
+        assert_eq!(
+            geom.plan_window_cycle(centered, display, now),
+            WindowCyclePlan::ScheduleBounds(moved.bounds)
+        );
     }
 
     #[test]
@@ -2489,9 +2557,11 @@ mod tests {
         };
         geom.record_window_snapshot(initial, || display, now);
         geom.request_video_snap(Some(42));
+        let resized = WindowRect { w: 900., ..bounds };
         assert!(geom.record_window_snapshot(
             WindowSnapshotInput {
-                bounds: WindowRect { w: 900., ..bounds },
+                bounds: resized,
+                restore_bounds: resized,
                 ..initial
             },
             || display,

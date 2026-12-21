@@ -72,75 +72,36 @@ fn format_photo_zoom(scale: Option<f64>) -> String {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct SurfaceProbeState {
-    rect: Option<VideoRect>,
+pub(super) struct SurfaceProbeState {
+    pub(super) rect: Option<VideoRect>,
     window_size: Option<[f64; 2]>,
     scale: Option<f64>,
+    video_size: Option<(f32, f32)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SurfaceProbeDelta {
-    rect_changed: bool,
-    window_size_changed: bool,
-    scale_changed: bool,
-}
-
-impl SurfaceProbeDelta {
-    const fn frame_changed(self) -> bool {
-        self.rect_changed || self.window_size_changed
+impl SurfaceProbeState {
+    /// Retain the most recent valid measurement for each part of the layout.
+    /// Window size matters even if the video rect stays fixed (AppKit flips
+    /// coordinates). Rotation and aspect changes can leave both unchanged.
+    fn sample(
+        mut self,
+        rect: VideoRect,
+        window_size: [f64; 2],
+        scale: f64,
+        video_size: Option<(f32, f32)>,
+    ) -> Self {
+        if rect.0.iter().all(|value| value.is_finite()) && rect.0[2] >= 0. && rect.0[3] >= 0. {
+            self.rect = Some(rect);
+        }
+        if window_size.iter().all(|n| n.is_finite() && *n >= 0.) {
+            self.window_size = Some(window_size);
+        }
+        if scale.is_finite() && scale > 0. {
+            self.scale = Some(scale);
+        }
+        self.video_size = video_size;
+        self
     }
-
-    const fn any(self) -> bool {
-        self.frame_changed() || self.scale_changed
-    }
-}
-
-/// Computes whether the native video surface needs a scale or frame update.
-///
-/// Tracks `window_size` alongside `VideoRect` so a window resize that leaves
-/// GPUI's video rect unchanged (e.g. toggling a right-docked sidebar with
-/// `fit_window_to_video` enabled, or changing bottom-bar height in non-flipped
-/// AppKit coordinates) still re-applies `VideoSurface::set_frame`.
-fn probe_surface_delta(
-    prev: SurfaceProbeState,
-    rect: VideoRect,
-    window_size: [f64; 2],
-    scale: f64,
-) -> (SurfaceProbeState, SurfaceProbeDelta) {
-    // GPUI normally supplies finite bounds, but a transient invalid layout must never reach
-    // the native surface. Windows keeps the raw rectangle and would otherwise propagate NaN or
-    // infinity into DComp geometry. Preserve the last accepted rectangle until a valid frame
-    // arrives, while still allowing finite zero-sized bounds to hide the surface during layout.
-    let rect_valid =
-        rect.0.iter().all(|value| value.is_finite()) && rect.0[2] >= 0.0 && rect.0[3] >= 0.0;
-    let rect_changed = rect_valid && prev.rect != Some(rect);
-    let window_size_changed = window_size[0].is_finite()
-        && window_size[1].is_finite()
-        && window_size[0] >= 0.0
-        && window_size[1] >= 0.0
-        && prev.window_size != Some(window_size);
-    let scale_changed = scale.is_finite() && scale > 0. && prev.scale != Some(scale);
-    let next = SurfaceProbeState {
-        rect: if rect_changed { Some(rect) } else { prev.rect },
-        window_size: if window_size_changed {
-            Some(window_size)
-        } else {
-            prev.window_size
-        },
-        scale: if scale_changed {
-            Some(scale)
-        } else {
-            prev.scale
-        },
-    };
-    (
-        next,
-        SurfaceProbeDelta {
-            rect_changed,
-            window_size_changed,
-            scale_changed,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -232,13 +193,11 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
 /// [`WindowShell::shutdown`].
 pub(in crate::ui) struct Viewport {
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
-    pub(super) rect: Rc<Cell<Option<VideoRect>>>,
+    pub(super) probe: Rc<Cell<SurfaceProbeState>>,
     /// Height of the `render_viewport` layout box, captured by its outer bounds probe.
     /// This is distinct from `Window::viewport_size()`, which includes a docked titlebar
     /// and therefore cannot anchor the floating dock in the correct coordinate space.
     pub(super) layout_height: Rc<Cell<Option<f32>>>,
-    pub(super) window_size: Rc<Cell<Option<[f64; 2]>>>,
-    pub(super) scale: Rc<Cell<Option<f64>>>,
     pub(super) workbench_hidden: Rc<Cell<bool>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
@@ -250,10 +209,8 @@ impl Viewport {
     pub(super) fn new(video: Option<VideoSurface>) -> Self {
         Self {
             video: Rc::new(RefCell::new(video)),
-            rect: Rc::new(Cell::new(None)),
+            probe: Rc::default(),
             layout_height: Rc::new(Cell::new(None)),
-            window_size: Rc::new(Cell::new(None)),
-            scale: Rc::new(Cell::new(None)),
             workbench_hidden: Rc::new(Cell::new(false)),
             image: ImageView::default(),
             drag_origin: None,
@@ -273,10 +230,14 @@ impl Viewport {
             return;
         }
         self.workbench_hidden.set(hidden);
-        self.rect.set(None);
+        self.probe.set(SurfaceProbeState {
+            rect: None,
+            video_size: None,
+            ..self.probe.get()
+        });
         self.layout_height.set(None);
         if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
-            v.set_frame(0.0, 0.0, 0.0, 0.0);
+            v.set_frame([0.; 4], None, None);
         }
     }
 
@@ -322,7 +283,13 @@ impl WindowShell {
     }
 
     pub(super) fn image_geometry(&self) -> ([f64; 2], [f64; 2]) {
-        let rect = self.active().rect.get().map(|r| r.0).unwrap_or([0.; 4]);
+        let rect = self
+            .active()
+            .probe
+            .get()
+            .rect
+            .map(|r| r.0)
+            .unwrap_or([0.; 4]);
         let (w, h) = self.playback_view().display_size();
         let width = if self.photos.comparing() {
             rect[2] * 0.5
@@ -343,8 +310,9 @@ impl WindowShell {
     pub(super) fn photo_backing_scale(&self) -> f64 {
         // Use the same prepaint sample as the viewport rect while moving between displays.
         self.active()
-            .scale
+            .probe
             .get()
+            .scale
             .unwrap_or_else(|| self.chrome.geometry.last_scale())
     }
 
@@ -407,8 +375,9 @@ impl WindowShell {
             0.
         };
         self.active()
-            .rect
+            .probe
             .get()
+            .rect
             .is_some_and(|rect| rect.accepts_photo_pinch(point, top, &self.chrome.probes))
     }
 
@@ -446,7 +415,7 @@ impl WindowShell {
     }
 
     fn photo_pointer(&self, point: Point<Pixels>) -> Option<[f64; 2]> {
-        let rect = self.active().rect.get()?;
+        let rect = self.active().probe.get().rect?;
         let mut local = rect.local_position(point);
         if self.photos.comparing() && local[0] >= rect.0[2] * 0.5 {
             local[0] -= rect.0[2] * 0.5;
@@ -757,11 +726,13 @@ impl WindowShell {
 }
 
 /// Reports the viewport's pixel bounds to the native video surface.
-fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
-    let last_rect = vp.rect.clone();
+fn bounds_probe(
+    model: &Entity<WindowShell>,
+    vp: &Viewport,
+    video_size: Option<(f32, f32)>,
+) -> impl IntoElement + use<> {
+    let probe = vp.probe.clone();
     let last_layout_height = vp.layout_height.clone();
-    let last_window_size = vp.window_size.clone();
-    let last_scale = vp.scale.clone();
     let workbench_hidden = vp.workbench_hidden.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
@@ -789,60 +760,27 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
                 f32::from(vp_size.height) as f64,
             ];
             let scale = window.scale_factor() as f64;
-            let prev = SurfaceProbeState {
-                rect: last_rect.get(),
-                window_size: last_window_size.get(),
-                scale: last_scale.get(),
-            };
-            let (next, delta) = probe_surface_delta(prev, r, win_size, scale);
-            let underlay_needs_frame = platform::video_underlay_needs_frame(window);
-            if !delta.any() && !layout_height_changed && !underlay_needs_frame {
+            let prev = probe.get();
+            let next = prev.sample(r, win_size, scale, video_size);
+            if next == prev && !layout_height_changed {
                 return;
             }
-            if delta.rect_changed {
-                last_rect.set(next.rect);
-            }
-            if delta.window_size_changed {
-                last_window_size.set(next.window_size);
-            }
-            if delta.scale_changed {
-                last_scale.set(next.scale);
-            }
-            if delta.any() || underlay_needs_frame {
-                // The Windows video surface is an independent DComp target.
-                // Cover it before waking the render worker so a logical layout
-                // change cannot become visible before this shell frame is
-                // presented. The cover is removed by the posted native sync
-                // message scheduled below.
-                platform::prepare_video_underlay_frame(window);
-            }
-            if let Some(v) = video.borrow_mut().as_mut() {
-                if delta.scale_changed {
-                    v.set_scale(scale);
-                }
-                if delta.frame_changed() {
-                    // A window resize may require reapplying the last frame even when this
-                    // probe delivered an invalid rectangle.  Never forward that transient
-                    // NaN/Inf rectangle to the native compositor.  `next.rect` is either the
-                    // newly accepted finite bounds or the previous finite bounds retained by
-                    // `probe_surface_delta`.
-                    if let Some(VideoRect([x, y, w, h])) = next.rect {
-                        v.set_frame_deferred(x, y, w, h);
-                    }
-                }
+            probe.set(next);
+            if next != prev
+                && let Some(VideoRect(rect)) = next.rect
+                && let Some(v) = video.borrow_mut().as_mut()
+            {
+                // Publish one complete layout. A transient invalid probe retains the
+                // previous finite bounds, even when the window size or DPI changes.
+                v.set_frame(rect, next.scale, next.video_size);
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
-                // The Windows video surface is a separate top-level DWM target.
-                // Move it only after this GPUI frame has been presented so a
-                // native resize cannot expose a new video rectangle alongside
-                // the previous shell frame.
-                platform::sync_video_underlay_after_frame(w);
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
                     // The dock was rendered before this frame's bounds probe.
                     if layout_height_changed
-                        || ((delta.rect_changed || delta.scale_changed)
+                        || ((prev.rect != next.rect || prev.scale != next.scale)
                             && this.playback_view().kind() == Some(Kind::Photo))
                     {
                         this.notify_ui(cx);
@@ -1029,9 +967,17 @@ pub(in crate::ui) fn render_viewport(
     let t = ThemeTokens::of(cx);
     let m = model.read(cx);
     let vp = m.active();
-    let probe = bounds_probe(model, vp);
-
     let session = m.playback_view();
+    // Only a complete, centered image can be re-fitted from the old buffer.
+    // For cropped or panned video the missing pixels must come from mpv.
+    let video_size = if session.state().aspect == iris_core::player::AspectMode::Original
+        && !vp.image.zoomed()
+    {
+        m.active_video_display_size()
+    } else {
+        None
+    };
+    let probe = bounds_probe(model, vp, video_size);
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
     let dock_kind = if m.app.active_custom_workbench().is_some() {
@@ -1350,7 +1296,7 @@ pub(in crate::ui) fn render_viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::{SurfaceProbeState, VideoRect, probe_surface_delta};
+    use super::{SurfaceProbeState, VideoRect};
 
     #[test]
     fn floating_dock_top_floors_fractional_dpi_rounding_carry() {
@@ -1431,96 +1377,48 @@ mod tests {
     }
 
     #[test]
-    fn surface_probe_rejects_negative_frames_and_window_sizes() {
-        let previous = SurfaceProbeState {
-            rect: Some(VideoRect([1., 2., 800., 600.])),
-            window_size: Some([800., 600.]),
-            scale: Some(1.),
-        };
-        let (next, delta) =
-            probe_surface_delta(previous, VideoRect([1., 2., -1., 600.]), [-1., 600.], 1.);
-        assert_eq!(next, previous);
-        assert!(!delta.any());
+    fn surface_probe_preserves_valid_measurements_during_transient_invalid_layout() {
+        let rect = VideoRect([1., 2., 800., 600.]);
+        let original = SurfaceProbeState::default().sample(rect, [800., 600.], 1., None);
+        assert_eq!(
+            original.sample(VideoRect([1., 2., -1., 600.]), [-1., 600.], 1., None),
+            original
+        );
+        assert_eq!(
+            original.sample(rect, [f64::NAN, 600.], f64::INFINITY, None),
+            original
+        );
+        let invalid = VideoRect([0., f64::NAN, 800., 600.]);
+        assert_eq!(original.sample(invalid, [800., 600.], 1., None), original);
+        let resized = original.sample(invalid, [900., 600.], 1., None);
+        assert_eq!(resized.rect, Some(rect));
+        assert_eq!(resized.window_size, Some([900., 600.]));
+        assert_eq!(
+            original.sample(VideoRect([0.; 4]), [0.; 2], 1., None).rect,
+            Some(VideoRect([0.; 4]))
+        );
     }
 
     #[test]
-    fn bounds_probe_reapplies_frame_on_window_size_change_and_deduplicates_steady_frames() {
-        let video_rect = VideoRect([0., 0., 852., 480.]);
-
-        // Initial layout reports both scale and frame.
-        let (state, first) =
-            probe_surface_delta(SurfaceProbeState::default(), video_rect, [852., 480.], 2.0);
-        assert!(first.scale_changed);
-        assert!(first.frame_changed());
-        assert!(first.any());
-
-        // Steady-state repaint with unchanged rect, window size, and scale deduplicates cleanly.
-        let (state, steady) = probe_surface_delta(state, video_rect, [852., 480.], 2.0);
-        assert!(!steady.any());
-        assert!(!steady.frame_changed());
-        assert!(!steady.scale_changed);
-
-        // Opening a 420pt right sidebar with fit-to-video widens the window to 1272x480 while
-        // keeping the video rect at [0, 0, 852, 480]: frame sync must still fire.
-        let (state, opened) = probe_surface_delta(state, video_rect, [1272., 480.], 2.0);
-        assert!(!opened.rect_changed);
-        assert!(opened.window_size_changed);
-        assert!(opened.frame_changed());
-        assert!(!opened.scale_changed);
-
-        // Closing the right sidebar narrows the window back to 852x480 with the same video rect:
-        // frame sync must fire again so the native surface never stays at 852 - 420 = 432.
-        let (state, closed) = probe_surface_delta(state, video_rect, [852., 480.], 2.0);
-        assert!(!closed.rect_changed);
-        assert!(closed.window_size_changed);
-        assert!(closed.frame_changed());
-        assert!(!closed.scale_changed);
-
-        // Changing bottom chrome height while keeping (x, y, w, h) identical still changes
-        // non-flipped AppKit `ay = bounds.height - (y + h)`, so window height changes must sync.
-        let docked_rect = VideoRect([0., 36., 852., 480.]);
-        let (state, _) = probe_surface_delta(state, docked_rect, [852., 560.], 2.0);
-        let (state, dock_hidden) = probe_surface_delta(state, docked_rect, [852., 516.], 2.0);
-        assert!(!dock_hidden.rect_changed);
-        assert!(dock_hidden.window_size_changed);
-        assert!(dock_hidden.frame_changed());
-
-        // Display scale change alone updates scale without calling set_frame.
-        let (state, dpi) = probe_surface_delta(state, docked_rect, [852., 516.], 1.0);
-        assert!(dpi.scale_changed);
-        assert!(!dpi.frame_changed());
-
-        // Non-finite scale or window size never churns or overwrites cached geometry.
-        let (next, invalid) =
-            probe_surface_delta(state, docked_rect, [f64::NAN, 516.], f64::INFINITY);
-        assert!(!invalid.any());
-        assert_eq!(next, state);
-
-        // A transient invalid bounds rectangle must likewise preserve the last valid frame.
-        let (next, invalid_rect) = probe_surface_delta(
-            state,
-            VideoRect([0.0, f64::NAN, 852.0, 480.0]),
-            [852.0, 516.0],
-            1.0,
-        );
-        assert!(!invalid_rect.rect_changed);
-        assert!(!invalid_rect.any());
-        assert_eq!(next, state);
-
-        // A resize can coincide with a transient invalid probe.  Keep the resize signal so
-        // the backend re-applies its frame, but retain the previous finite rectangle for that
-        // call instead of forwarding the invalid sample.
-        let (next, invalid_resize) = probe_surface_delta(
-            state,
-            VideoRect([0.0, f64::NAN, 852.0, 480.0]),
-            [900.0, 516.0],
-            1.0,
-        );
-        assert!(!invalid_resize.rect_changed);
-        assert!(invalid_resize.window_size_changed);
-        assert!(invalid_resize.frame_changed());
-        assert_eq!(next.rect, state.rect);
-        assert_eq!(next.window_size, Some([900.0, 516.0]));
+    fn bounds_probe_republishes_window_dpi_and_video_changes_at_a_fixed_rect() {
+        let rect = VideoRect([0., 0., 852., 480.]);
+        let win = [852., 480.];
+        let initial = SurfaceProbeState::default().sample(rect, win, 2., None);
+        assert_eq!(initial.rect, Some(rect));
+        assert_eq!(initial.scale, Some(2.));
+        assert_eq!(initial.sample(rect, win, 2., None), initial);
+        for resized in [[1272., 480.], [852., 516.]] {
+            let opened = initial.sample(rect, resized, 2., None);
+            assert_ne!(opened, initial);
+            assert_eq!(opened.sample(rect, win, 2., None), initial);
+        }
+        let dpi = initial.sample(rect, win, 1., None);
+        assert_ne!(dpi, initial);
+        assert_eq!(dpi.scale, Some(1.));
+        let playing = initial.sample(rect, win, 2., Some((1920., 1080.)));
+        assert_ne!(playing, initial);
+        assert_ne!(playing.sample(rect, win, 2., Some((1080., 1920.))), playing);
+        assert_eq!(playing.sample(rect, win, 2., None), initial);
     }
 
     #[test]
@@ -1583,7 +1481,10 @@ mod tests {
     #[test]
     fn workbench_hide_toggles_visibility_and_invalidates_cached_rect_without_resetting_image() {
         let mut vp = super::Viewport::new(None);
-        vp.rect.set(Some(VideoRect([0., 0., 640., 360.])));
+        vp.probe.set(SurfaceProbeState {
+            rect: Some(VideoRect([0., 0., 640., 360.])),
+            ..Default::default()
+        });
         vp.image
             .toggle_actual_size([640., 360.], [1920., 1080.], 2.0);
         let saved_image = vp.image;
@@ -1591,18 +1492,21 @@ mod tests {
         assert!(!vp.is_hidden_for_workbench());
         vp.set_hidden_for_workbench(true);
         assert!(vp.is_hidden_for_workbench());
-        assert!(vp.rect.get().is_none());
+        assert!(vp.probe.get().rect.is_none());
         assert_eq!(vp.image, saved_image);
 
         // Idempotent second call leaves state unchanged.
-        vp.rect.set(Some(VideoRect([1., 1., 10., 10.])));
+        vp.probe.set(SurfaceProbeState {
+            rect: Some(VideoRect([1., 1., 10., 10.])),
+            ..Default::default()
+        });
         vp.set_hidden_for_workbench(true);
-        assert!(vp.rect.get().is_some());
+        assert!(vp.probe.get().rect.is_some());
 
         // Revealing clears cached rect so the next bounds probe restores native bounds.
         vp.set_hidden_for_workbench(false);
         assert!(!vp.is_hidden_for_workbench());
-        assert!(vp.rect.get().is_none());
+        assert!(vp.probe.get().rect.is_none());
         assert_eq!(vp.image, saved_image);
     }
 }
