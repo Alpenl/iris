@@ -2,6 +2,16 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.54] — 2026-12-21
+
+- Unify modal stacking order so Enter, Escape, and focus handling stay locked to the visible top dialog or prompt.
+- Synchronize plugin playback-stop notifications and subtitle revision tracking so active plugins stay aligned with playback state.
+- Keep multi-window playback yield symmetric when starting or resuming media across windows.
+- Apply consistent bidirectional text and path sanitization across dialogs, logs, and plugins, alongside unified fail-closed write guards for persisted state.
+- Localize built-in workbench preset labels and descriptions and unify workbench bar drag behavior.
+- Advance the plugin API and bundled official plugins to `0.1.1` while remaining compatible with `0.0.3` and `0.1.0` plugins.
+- Bound decoded UI image and SVG caches and harden Windows updater test reliability.
+
 ## [v0.0.53] — 2026-12-21
 
 - Build the bundled macOS libmpv without the standalone Swift UI so older macOS runtimes can load it. Keep native subtitle language discovery and VideoToolbox playback.
