@@ -197,4 +197,6 @@ cargo test --locked -p iris-plugin-host --test plugin_v2_official -- --ignored -
 
 Windows 10 19045 另用 v0.0.52 正式安装版，在隔离配置写入损坏的 `startup-health.json`。用 `--safe-mode` 和启动时通过 Win32 合成按住左 Shift 两种方式打开本地 PNG，均见到安全模式标识、管理插件和正常重启按钮，均未创建安装记录。随后普通启动同一张图，安全模式标识消失，出现两个内置包的安装记录。三次启动的健康记录摘要保持不变。这个测试只验证启动界面与落盘结果，未读取正式包的内部执行计数。
 
-本次未覆盖 Windows 自定义工作台实窗、两平台正式包性能配对、物理 Shift、读屏软件、拔屏或外部服务商凭据自然过期。
+同一 Windows 正式包的 `--check-plugin-archive` 接受 `example.amber-dial` 和 `example.deep-cinema`。通过应用授权页在隔离配置中安装琥珀唱盘，打开 360.8 秒的 4K 视频。从 00:12 暂停位置点选圆环 75% 处，显示 04:30，UI Automation 的 RangeValue 为 270.2115 秒。通过 UI Automation 将焦点移到滑块并设为 142，读回 142，界面显示 02:22。另开文件出现独立标准窗口，关闭后原唱盘仍在。歌词窗可关闭再打开，退出工作台后该子窗消失，主窗恢复原生视频层。
+
+本次未覆盖两平台正式包性能配对、物理 Shift、读屏软件、拔屏或外部服务商凭据自然过期。
