@@ -12,8 +12,8 @@
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
 //! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
-//!   compact 40px Win11 caption strip: `[Pin]` + OS trio (`WindowControlArea::{Min, Max, Close}`)
-//!   with shared inactive dimming & `#C42B1C` Close hover
+//!   compact 40px Win11 caption strip: `[Pin]` + OS trio when windowed, or
+//!   `[Minimize]` `[Exit Fullscreen]` `[Close]` in fullscreen.
 
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
@@ -175,7 +175,7 @@ pub(super) fn render_titlebar(
                 }),
             )
         })
-        .when(!mac, |d| {
+        .when(!mac && !m.is_fullscreen(), |d| {
             d.child(
                 // Leave the native top resize edge above the Windows drag area.
                 div()
@@ -1785,22 +1785,71 @@ struct WinCaptionStyle {
     hover_bg: Rgba,
     active_bg: Rgba,
     maximized: bool,
+    fullscreen: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WinCaption {
+    Minimize,
+    Size,
+    Close,
+}
+
+impl WinCaption {
+    fn native_area(self, fullscreen: bool) -> Option<WindowControlArea> {
+        (!fullscreen).then_some(match self {
+            Self::Minimize => WindowControlArea::Min,
+            Self::Size => WindowControlArea::Max,
+            Self::Close => WindowControlArea::Close,
+        })
+    }
+
+    fn glyph(self, fullscreen: bool, maximized: bool) -> Icon {
+        match self {
+            Self::Minimize => Icon::Minimize,
+            Self::Size if fullscreen => Icon::FullscreenExit,
+            Self::Size if maximized => Icon::Restore,
+            Self::Size => Icon::Maximize,
+            Self::Close => Icon::Close,
+        }
+    }
+
+    fn activate_fullscreen(
+        self,
+        shell: &mut WindowShell,
+        window: &mut Window,
+        cx: &mut Context<WindowShell>,
+    ) {
+        if !window.is_fullscreen() {
+            return;
+        }
+        match self {
+            Self::Minimize => window.minimize_window(),
+            Self::Size => shell.toggle_fullscreen(&super::actions::ToggleFullscreen, window, cx),
+            Self::Close => shell.close_window(window, cx),
+        }
+    }
 }
 
 fn win_caption_btn(
-    id: impl Into<ElementId>,
-    group: &'static str,
-    area: WindowControlArea,
-    glyph: Icon,
+    model: &Entity<WindowShell>,
+    button: WinCaption,
     style: WinCaptionStyle,
-    tooltip_label: Option<&'static str>,
+    loc: UiLocale,
 ) -> Stateful<Div> {
-    // Do NOT call `stop_propagation()` or attach `on_click`: GPUI's Win32 NC
-    // handlers dispatch SW_MINIMIZE, SW_MAXIMIZE/SW_NORMAL, Win11 Snap Layouts, and WM_CLOSE natively.
-    // Inset the `WindowControlArea` top by 4px when unmaximized so Win32 `HTTOP`/`HTTOPRIGHT`
-    // top-edge resize works over the caption strip while keeping maximized `(max_x, 0)` flush.
-    div()
-        .id(id)
+    let (group, label) = match button {
+        WinCaption::Minimize => ("win-min", loc.pick("最小化", "Minimize")),
+        WinCaption::Size if style.fullscreen => (
+            "win-exit-fullscreen",
+            loc.pick("退出全屏", "Exit Fullscreen"),
+        ),
+        WinCaption::Size if style.maximized => ("win-max", loc.pick("还原", "Restore")),
+        WinCaption::Size => ("win-max", loc.pick("最大化", "Maximize")),
+        WinCaption::Close => ("win-close", loc.pick("关闭", "Close")),
+    };
+    let glyph = button.glyph(style.fullscreen, style.maximized);
+    let control = div()
+        .id((group, glyph as usize))
         .group(group)
         .relative()
         .w(px(WIN_CAPTION_BTN_W))
@@ -1811,24 +1860,45 @@ fn win_caption_btn(
         .justify_center()
         .hover(move |s| s.bg(style.hover_bg))
         .active(move |s| s.bg(style.active_bg))
-        .when_some(tooltip_label, |d, label| d.tooltip(tip(label, None)))
-        .child(
-            div()
-                .absolute()
-                .top(if style.maximized { px(0.) } else { px(4.) })
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .window_control_area(area),
-        )
         .child(
             icon_px(glyph, px(11.), style.rest_fg)
                 .group_hover(group, move |s| s.text_color(style.hover_fg)),
-        )
+        );
+    if let Some(area) = button.native_area(style.fullscreen) {
+        // Let Win32 handle non-client clicks and Snap Layouts. Keep the top
+        // 4px free for HTTOP/HTTOPRIGHT when the window can be resized.
+        return control
+            .when(area != WindowControlArea::Max, |d| {
+                d.tooltip(tip(label, None))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(if style.maximized { px(0.) } else { px(4.) })
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .window_control_area(area),
+            );
+    }
+    // GPUI 0.3 skips WM_NCHITTEST in fullscreen. The entire strip is client
+    // space, including the top screen pixel, so dispatch the same shell actions.
+    let weak = model.downgrade();
+    control
+        .role(Role::Button)
+        .aria_label(label)
+        .tooltip(tip(label, None))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(model_listener(model, move |this, _, window, cx| {
+            button.activate_fullscreen(this, window, cx);
+        }))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            let _ = weak.update(cx, |this, cx| button.activate_fullscreen(this, window, cx));
+        })
 }
 
-/// Windows 11 compact 40px caption strip shared by both window frames: `Pin`, then the OS
-/// trio (`Minimize`, `Maximize/Restore`, `Close`) bound to GPUI `WindowControlArea`.
+/// Windows 11 compact 40px caption strip shared by every window presentation.
 /// All four share size, hover and inactive-window dimming; pinning only fills the symbol.
 fn win_controls(
     model: &Entity<WindowShell>,
@@ -1849,13 +1919,14 @@ fn win_controls(
         hover_bg: t.hover,
         active_bg: t.selected,
         maximized,
+        fullscreen: m.is_fullscreen(),
     };
     let close_style = WinCaptionStyle {
         rest_fg,
         hover_fg: rgb(0xFFFFFF),
         hover_bg: rgb(0xC42B1C),
         active_bg: rgb(0xB32719),
-        maximized,
+        ..neutral
     };
 
     let pinned = m.always_on_top_target();
@@ -1885,51 +1956,42 @@ fn win_controls(
         ),
     );
 
-    let min_btn = win_caption_btn(
-        "win-min",
-        "win-min",
-        WindowControlArea::Min,
-        Icon::Minimize,
-        neutral,
-        Some(loc.pick("最小化", "Minimize")),
-    );
-
-    let max_btn = win_caption_btn(
-        ("win-max", usize::from(maximized)),
-        "win-max",
-        WindowControlArea::Max,
-        if maximized {
-            Icon::Restore
-        } else {
-            Icon::Maximize
-        },
-        neutral,
-        None,
-    );
-
-    let close_btn = win_caption_btn(
-        "win-close",
-        "win-close",
-        WindowControlArea::Close,
-        Icon::Close,
-        close_style,
-        Some(loc.pick("关闭", "Close")),
-    );
-
     div()
         .h_full()
         .flex_none()
         .flex()
         .items_center()
         .child(pin_btn)
-        .child(min_btn)
-        .child(max_btn)
-        .child(close_btn)
+        .child(win_caption_btn(model, WinCaption::Minimize, neutral, loc))
+        .child(win_caption_btn(model, WinCaption::Size, neutral, loc))
+        .child(win_caption_btn(model, WinCaption::Close, close_style, loc))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{AppMenuAction, AppMenuState, app_menu_action_id, app_menu_selected_index};
+
+    #[test]
+    fn fullscreen_caption_uses_client_clicks_and_exits_even_when_previously_maximized() {
+        use super::{Icon, WinCaption, WindowControlArea};
+        for (button, area, glyph) in [
+            (WinCaption::Minimize, WindowControlArea::Min, Icon::Minimize),
+            (
+                WinCaption::Size,
+                WindowControlArea::Max,
+                Icon::FullscreenExit,
+            ),
+            (WinCaption::Close, WindowControlArea::Close, Icon::Close),
+        ] {
+            assert_eq!(button.native_area(false), Some(area));
+            assert_eq!(button.native_area(true), None);
+            for maximized in [false, true] {
+                assert_eq!(button.glyph(true, maximized), glyph);
+            }
+        }
+        assert_eq!(WinCaption::Size.glyph(false, false), Icon::Maximize);
+        assert_eq!(WinCaption::Size.glyph(false, true), Icon::Restore);
+    }
 
     #[test]
     fn app_menu_selection_tracks_action_when_workbench_rows_shift() {

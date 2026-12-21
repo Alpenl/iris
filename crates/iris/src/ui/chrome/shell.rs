@@ -42,6 +42,15 @@ pub(in crate::ui) struct ShellPresentation {
 }
 
 impl ShellPresentation {
+    /// The hidden macOS fullscreen header reveals the filename chip instead.
+    pub(super) fn top_hover_height(self, t: &crate::theme::ThemeTokens) -> gpui::Pixels {
+        if self.titlebar == TitlebarState::Hidden {
+            t.control_h_md + gpui::px(crate::theme::FLOAT_GAP + 12.)
+        } else {
+            t.titlebar_h + gpui::px(8.)
+        }
+    }
+
     /// Relative to the video. A docked titlebar has already moved the video down.
     /// Reserve the entire hover area so the inspector never moves under the pointer.
     pub(in crate::ui) fn inspector_top(
@@ -49,12 +58,15 @@ impl ShellPresentation {
         fullscreen: bool,
         t: &crate::theme::ThemeTokens,
     ) -> f32 {
-        if fullscreen {
-            crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.)
-        } else if self.titlebar == TitlebarState::OverlayHover {
+        let top = if self.titlebar == TitlebarState::OverlayHover {
             f32::from(t.titlebar_h) + 12.
         } else {
             12.
+        };
+        if fullscreen {
+            top.max(crate::theme::FLOAT_GAP + (f32::from(t.control_h_md) + 8.).max(36.))
+        } else {
+            top
         }
     }
 }
@@ -93,9 +105,12 @@ pub(in crate::ui) fn resolve_shell_presentation(
 ) -> ShellPresentation {
     // While browsing, the same header spans the sidebar and the player. Over media
     // alone it is an overlay, so revealing it never changes the video surface.
-    let titlebar = if fullscreen {
+    // macOS provides its own fullscreen controls. Windows needs the Iris header
+    // even for the standard frame, without reserving any video layout height.
+    let titlebar = if fullscreen && !crate::platform::IS_WINDOWS {
         TitlebarState::Hidden
-    } else if shell.frame == WindowFrame::Frameless && has_media && !sidebar_docked {
+    } else if fullscreen || (shell.frame == WindowFrame::Frameless && has_media && !sidebar_docked)
+    {
         TitlebarState::OverlayHover
     } else {
         TitlebarState::Docked
@@ -383,6 +398,18 @@ mod tests {
                         caption_bottom + 24.,
                         "{size:?} {frame:?} sidebar={open}"
                     );
+                    let fullscreen = resolve_shell_presentation(config, true, true, open);
+                    if crate::platform::IS_WINDOWS {
+                        assert!(
+                            fullscreen.inspector_top(true, &tokens) * 2. >= caption_bottom + 24.
+                        );
+                        assert!(fullscreen.top_hover_height(&tokens) >= tokens.titlebar_h);
+                    } else {
+                        assert_eq!(
+                            fullscreen.top_hover_height(&tokens),
+                            tokens.control_h_md + gpui::px(crate::theme::FLOAT_GAP + 12.)
+                        );
+                    }
                 }
             }
         }
@@ -414,9 +441,20 @@ mod tests {
                         );
                         assert!(!should_poll_titlebar_hover(pres, false));
                         let fullscreen = resolve_shell_presentation(config, true, media, sidebar);
-                        assert_eq!(fullscreen.titlebar, TitlebarState::Hidden);
+                        assert_eq!(
+                            fullscreen.titlebar,
+                            if crate::platform::IS_WINDOWS {
+                                TitlebarState::OverlayHover
+                            } else {
+                                TitlebarState::Hidden
+                            }
+                        );
                         assert!(!fullscreen.viewport_drag_window);
-                        assert!(!should_poll_titlebar_hover(fullscreen, true));
+                        assert_eq!(
+                            should_poll_titlebar_hover(fullscreen, true),
+                            crate::platform::IS_WINDOWS
+                        );
+                        assert!(!should_poll_titlebar_hover(fullscreen, false));
                     }
                 }
             }

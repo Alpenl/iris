@@ -956,7 +956,7 @@ impl WindowShell {
     pub(in crate::ui) fn app_menu_visible(&self) -> bool {
         !platform::IS_MACOS
             && self.overlays.app_menu.is_some()
-            && !self.is_fullscreen()
+            && self.shell_presentation().titlebar != TitlebarState::Hidden
             && !self.has_active_modal()
             && self.overlays.popover.is_none()
             && self.overlays.context_menu.is_none()

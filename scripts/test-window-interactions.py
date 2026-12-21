@@ -478,7 +478,36 @@ def check_frameless(session):
     wait(session.query_ui_json, lambda s: s["window_frame"] == "standard", "return to standard")
     header("docked")
     session.resize(1200, 660)
-    return {"video_rect": first, "drawer_window": small["window"]}
+    report = {"video_rect": first, "drawer_window": small["window"]}
+    if sys.platform == "win32":
+        # The standard frame becomes a client-side hover strip in fullscreen.
+        # Win32 non-client caption areas no longer receive clicks in this mode.
+        key(session, "f")
+        wait(lambda: reply(session, "state"), lambda r: " fullscreen=true " in r, "fullscreen")
+        full_rect = wait(lambda: video_rect(session), lambda r: r and r[0] == r[1] == 0,
+                         "video filling the fullscreen viewport")
+        # A state change can precede the native resize. Send the gesture only
+        # once the fullscreen viewport has painted, in its new coordinates.
+        session.move_mouse(380, 220)
+        hidden = header("overlay_hover", False)
+        check(not hidden["shell"]["viewport_drag_window"], "fullscreen can drag the window")
+        session.move_mouse(380, 0)
+        header("overlay_hover")
+        check(video_rect(session) == full_rect, "fullscreen header moved the video")
+        session.move_mouse(380, 220)
+        header("overlay_hover", False)
+        # Exit is the centre of the three 40px caption buttons at the right edge.
+        exit_x = hidden["window"]["w"] - 60
+        session.move_mouse(exit_x, 8)
+        header("overlay_hover")
+        reply(session, f"click {exit_x:.1f} 8")
+        wait(lambda: reply(session, "state"), lambda r: " fullscreen=false " in r,
+             "exit via the fullscreen caption button")
+        wait(lambda: video_rect(session), lambda r: r and r[1] > 0,
+             "restored video below the docked header")
+        header("docked")
+        report["fullscreen_hover_exit"] = True
+    return report
 
 
 def check_toolbar(session):

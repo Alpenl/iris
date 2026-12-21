@@ -30,7 +30,7 @@ pub(in crate::ui) use self::shell::{FloatingDockGeometry, TitlebarState};
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
-use crate::theme::{FLOAT_GAP, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
 /// Extra trigger margin above the bottom dock height so moving toward the bottom edge
@@ -135,13 +135,14 @@ impl DirectoryZone {
     fn at(
         position: Point<Pixels>,
         viewport: Size<Pixels>,
+        top_inset: Pixels,
         dock_h: Pixels,
         side: Side,
         panel_w: Pixels,
     ) -> Self {
         if position.x < px(0.)
             || position.x >= viewport.width
-            || position.y < px(0.)
+            || position.y < top_inset
             || position.y >= viewport.height - dock_h
         {
             return Self::Outside;
@@ -629,10 +630,11 @@ impl WindowShell {
     }
 
     /// True when the fullscreen filename chip at the top corner should be rendered
-    /// (revealed either alongside the bottom dock or on top-edge hover).
+    /// (the overlay header already contains the filename and media info).
     pub(in crate::ui) fn fullscreen_name_chip_visible(&self) -> bool {
         self.is_fullscreen()
             && (self.chrome.dock_revealed || self.chrome.titlebar_hover)
+            && !self.show_overlay_titlebar()
             && (self.playback_view().current().is_some()
                 || self.playback_view().current_title().is_some())
     }
@@ -1112,7 +1114,7 @@ impl WindowShell {
             && pos.x >= px(0.)
             && pos.x < vp.width
             && pos.y >= px(0.)
-            && pos.y <= px(f32::from(t.control_h_md) + FLOAT_GAP + 12.);
+            && pos.y <= self.shell_presentation().top_hover_height(&t);
         self.chrome.titlebar_hover = in_top_hot;
         // Clear `dock_revealed` before probing so stale pre-transition `dock_bounds`
         // cannot hold the bottom dock open upon entering fullscreen.
@@ -1333,6 +1335,7 @@ impl WindowShell {
                 || self.chrome.scrub.dragging_volume
                 || self.chrome.scrub.scrollbar_drag.is_some();
             let cursor_held_by_pointer = self.plugin_ui.active_slider_drag.is_some()
+                || self.show_overlay_titlebar()
                 || over_dock
                 || over_filmstrip
                 || over_info;
@@ -1609,15 +1612,26 @@ mod tests {
         for width in [960., 1920.] {
             let viewport = gpui::size(px(width), px(720.));
             for side in [Side::Left, Side::Right] {
-                let zone = |distance: f32, y: f32| {
+                let zone_with_header = |distance: f32, y: f32, header_h: f32| {
                     let x = if side == Side::Left {
                         distance
                     } else {
                         width - distance
                     };
-                    DirectoryZone::at(gpui::point(px(x), px(y)), viewport, px(44.), side, px(280.))
+                    DirectoryZone::at(
+                        gpui::point(px(x), px(y)),
+                        viewport,
+                        px(header_h),
+                        px(44.),
+                        side,
+                        px(280.),
+                    )
                 };
+                let zone = |distance, y| zone_with_header(distance, y, 0.);
                 assert_eq!(zone(1., 0.), Edge);
+                assert_eq!(zone_with_header(1., 0., 36.), Outside);
+                assert_eq!(zone_with_header(1., 35., 36.), Outside);
+                assert_eq!(zone_with_header(1., 36., 36.), Edge);
                 assert_eq!(zone(4., 675.), Edge);
                 assert_eq!(zone(5., 360.), Panel);
                 assert_eq!(zone(279., 360.), Panel);

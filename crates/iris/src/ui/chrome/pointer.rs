@@ -47,10 +47,10 @@ pub(in crate::ui) fn render_top_pill(
     let mut out =
         Vec::with_capacity(usize::from(banner.is_some()) + usize::from(status_msg.is_some()));
     let pres = m.shell_presentation();
-    let top_margin = if fullscreen {
-        FLOAT_GAP
-    } else if m.titlebar_visible() {
+    let top_margin = if m.titlebar_visible() {
         f32::from(t.titlebar_h) + 12.
+    } else if fullscreen {
+        FLOAT_GAP
     } else {
         12.
     };
@@ -366,22 +366,29 @@ impl WindowShell {
             self.chrome.last_pointer_pos = Some(ev.position);
         }
         let t = ThemeTokens::of(cx);
+        let pres = self.shell_presentation();
         if self.is_fullscreen()
             && ev.pressed_button.is_none()
             && self.directory_hover_allowed(window)
         {
             let viewport = window.viewport_size();
             let dock_excl = if self.dock_is_visible() {
-                self.effective_dock_height(t)
-                    + self.shell_presentation().floating_dock.margin_bottom
+                self.effective_dock_height(t) + pres.floating_dock.margin_bottom
             } else {
                 0.
             };
             let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
+            // Top corners belong to the header, including the Close button.
+            let top_inset = if pres.titlebar == super::TitlebarState::OverlayHover {
+                t.titlebar_h
+            } else {
+                px(0.)
+            };
             let zone = |position| {
                 DirectoryZone::at(
                     position,
                     viewport,
+                    top_inset,
                     px(dock_excl),
                     self.settings().directory_side,
                     px(sidebar_w),
@@ -400,19 +407,14 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
-        let hot_h = if self.is_fullscreen() {
-            f32::from(t.control_h_md) + FLOAT_GAP + 12.
-        } else {
-            f32::from(t.titlebar_h) + 8.
-        };
         let in_hot = !self.has_blocking_overlay()
             && ev.position.x >= px(0.)
             && ev.position.x < window.viewport_size().width
             && ev.position.y >= px(0.)
-            && ev.position.y <= px(hot_h);
+            && ev.position.y <= pres.top_hover_height(&t);
         if in_hot != self.chrome.titlebar_hover {
             self.chrome.titlebar_hover = in_hot;
-            if self.shell_presentation().titlebar != super::TitlebarState::Docked {
+            if pres.titlebar != super::TitlebarState::Docked {
                 self.notify_ui(cx);
             }
         }
