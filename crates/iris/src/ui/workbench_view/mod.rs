@@ -29,16 +29,17 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Rgba,
-    ScrollHandle, SharedString, Styled, Window, div, px,
+    AccessibleAction, AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use iris_api::v2::{
     Id, SubtitleTransferMode, WireU64, enhance::Chapter as ApiChapter, enhance::SubtitleFormat,
 };
 use iris_api::{Color, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode};
 use iris_app::{
-    AuxiliaryAction, ButtonMeaning, CatalogEntryKey, DialCancelReason, DialReleaseOutcome,
-    DialStepOutcome, NewCatalogVisit, PlayEntryGate, WorkbenchExitReason,
+    AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome, CatalogEntryKey, DialCancelReason,
+    DialReleaseOutcome, DialStepOutcome, NewCatalogVisit, PlayEntryGate, WorkbenchExitReason,
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 use iris_core::media_uri::MediaUri;
@@ -48,6 +49,7 @@ use iris_plugin_host::{
 
 use super::actions::OpenFile;
 use super::state::PopoverKind;
+use super::views::model_listener;
 use super::window_manager::WindowManager;
 use super::{IrisWindow, WindowShell};
 use crate::theme::ThemeTokens;
@@ -196,8 +198,11 @@ impl WorkbenchUiState {
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
         self.last_region_sync = None;
+        self.decor_effective_secs.set(0.0);
         self.decor_last_instant.set(None);
         self.last_grid_columns.set(None);
+        self.list_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 }
 
@@ -538,6 +543,131 @@ pub(super) fn compute_button_meaning(
         target: target.map(str::to_owned),
         semantic_token,
     }
+}
+
+/// Shared declarative button interaction metadata for both Canvas and Flow workbench buttons.
+pub(super) struct WorkbenchButtonSpec<'a> {
+    pub(super) node_id: &'a str,
+    pub(super) action: ViewAction,
+    pub(super) target: Option<&'a str>,
+    pub(super) item: Option<&'a ItemBindContext>,
+}
+
+/// Wires focus, AccessKit activation, polarity-checked press/release, and keyboard (`Enter`/`Space`)
+/// handlers consistently across Canvas and Flow custom-workbench buttons.
+pub(super) fn bind_workbench_button_interactions<F>(
+    btn: gpui::Stateful<gpui::Div>,
+    model: &Entity<WindowShell>,
+    rctx: &WorkbenchRenderCtx,
+    spec: WorkbenchButtonSpec<'_>,
+    hit_test: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(Point<Pixels>) -> bool + Clone + 'static,
+{
+    let t = rctx.tokens;
+    let wb_id = rctx.workbench_instance_id;
+    let action = spec.action;
+    let id_down = spec.node_id.to_owned();
+    let id_up = spec.node_id.to_owned();
+    let target_down = spec.target.map(str::to_owned);
+    let target_up = spec.target.map(str::to_owned);
+    let target_key = spec.target.map(str::to_owned);
+    let target_a11y = spec.target.map(str::to_owned);
+    let item_down = spec.item.cloned();
+    let item_up = spec.item.cloned();
+    let item_key = spec.item.cloned();
+    let item_a11y = spec.item.cloned();
+    let hit_down = hit_test.clone();
+    let hit_up = hit_test;
+    let weak_a11y = model.downgrade();
+
+    btn.cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .key_context("WorkbenchButton")
+        .focus_visible(|s| s.border_1().border_color(t.accent))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            let target_ref = target_a11y.as_deref();
+            let item_ref = item_a11y.as_ref();
+            let _ = weak_a11y.update(cx, |shell, cx| {
+                shell.execute_workbench_action(wb_id, action, target_ref, item_ref, window, cx);
+            });
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
+                if shell.has_active_modal() || !hit_down(ev.position) {
+                    return;
+                }
+                let meaning = compute_button_meaning(
+                    shell,
+                    &id_down,
+                    action,
+                    target_down.as_deref(),
+                    item_down.as_ref(),
+                );
+                if let Some(wb) = shell.app.active_custom_workbench_mut()
+                    && wb.workbench_instance_id == wb_id
+                {
+                    wb.button.press(meaning);
+                    shell.notify_ui(cx);
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            model_listener(model, move |shell, ev: &MouseUpEvent, window, cx| {
+                let inside = hit_up(ev.position);
+                let current_meaning = compute_button_meaning(
+                    shell,
+                    &id_up,
+                    action,
+                    target_up.as_deref(),
+                    item_up.as_ref(),
+                );
+                let outcome = shell
+                    .app
+                    .active_custom_workbench_mut()
+                    .filter(|wb| wb.workbench_instance_id == wb_id)
+                    .map(|wb| wb.button.release(&current_meaning, inside))
+                    .unwrap_or(ButtonReleaseOutcome::Idle);
+                if let ButtonReleaseOutcome::Execute(meaning) = outcome {
+                    cx.stop_propagation();
+                    shell.execute_workbench_action(
+                        wb_id,
+                        meaning.action,
+                        meaning.target.as_deref(),
+                        item_up.as_ref(),
+                        window,
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_key_down(model_listener(
+            model,
+            move |shell, ev: &KeyDownEvent, window, cx| {
+                if shell.has_active_modal() {
+                    return;
+                }
+                let mods = ev.keystroke.modifiers;
+                if mods.alt || mods.control || mods.platform {
+                    return;
+                }
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    shell.execute_workbench_action(
+                        wb_id,
+                        action,
+                        target_key.as_deref(),
+                        item_key.as_ref(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ))
 }
 
 /// Hit testing and accessible actions must use the same page as the viewport.
@@ -1140,9 +1270,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             ViewAction::ChooseSubtitle => {
-                self.overlays.toggle_popover(PopoverKind::Subtitles);
-                self.reconcile_input_focus(window, cx);
-                self.notify_ui(cx);
+                self.toggle_popover(PopoverKind::Subtitles, window, cx);
             }
             ViewAction::TranslateTrack => {
                 self.open_subtitle_transfer_prompt(window, cx);
@@ -1963,5 +2091,34 @@ mod tests {
         assert_eq!(wide.columns, 6);
         let narrow = iris_api::GridMetrics::compute(564.0, 180.0, 12.0, 3, 1);
         assert_eq!(narrow.columns, 3);
+    }
+
+    #[test]
+    fn workbench_ui_reset_on_exit_clears_decor_clock_and_scroll_state() {
+        let mut state = WorkbenchUiState::default();
+        let t0 = Instant::now();
+        let _ = state.sample_effective_playback_secs(true, 1.0, t0);
+        let advanced = state.sample_effective_playback_secs(
+            true,
+            1.0,
+            t0 + std::time::Duration::from_millis(200),
+        );
+        assert!(advanced > 0.1);
+        state.last_pre_enter_normal_size = Some((1280, 720));
+        state.last_region_sync = Some((Id(1), Id(2), 3, 4));
+        state.last_grid_columns.set(Some(6));
+        state.list_scroll.set_offset(gpui::point(px(0.), px(-120.)));
+        state.grid_scroll.set_offset(gpui::point(px(0.), px(-240.)));
+
+        state.reset_on_exit();
+
+        assert!(state.entry_menu.is_none());
+        assert!(state.last_pre_enter_normal_size.is_none());
+        assert!(state.last_region_sync.is_none());
+        assert_eq!(state.decor_effective_secs.get(), 0.0);
+        assert!(state.decor_last_instant.get().is_none());
+        assert!(state.last_grid_columns.get().is_none());
+        assert_eq!(state.list_scroll.offset(), gpui::point(px(0.), px(0.)));
+        assert_eq!(state.grid_scroll.offset(), gpui::point(px(0.), px(0.)));
     }
 }

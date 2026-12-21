@@ -7,7 +7,7 @@
 //! the same rules as local previews.
 
 use std::borrow::Borrow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -158,6 +158,8 @@ pub(in crate::ui) struct InlineSvgCache {
     global_generation: u64,
     total_bytes: usize,
     frame_scheduled: Cell<usize>,
+    frame_budget_armed: Cell<bool>,
+    frame_scheduled_keys: RefCell<Vec<(String, u64, u32, u32)>>,
 }
 
 impl InlineSvgCache {
@@ -196,11 +198,49 @@ impl InlineSvgCache {
         })
     }
 
-    pub(in crate::ui) fn reset_frame_budget(&self) {
-        self.frame_scheduled.set(0);
+    /// Arms the shared per-frame SVG raster budget once per GPUI render frame.
+    /// Returns `true` only for the first entrypoint in a frame so callers register
+    /// a single `on_next_frame` reset instead of resetting per surface (sidebar + modal).
+    pub(in crate::ui) fn arm_frame_budget(&self) -> bool {
+        !self.frame_budget_armed.replace(true)
     }
 
-    pub(in crate::ui) fn try_reserve_frame_slot(&self, owner: &str) -> bool {
+    pub(in crate::ui) fn reset_frame_budget(&self) {
+        self.frame_budget_armed.set(false);
+        self.frame_scheduled.set(0);
+        self.frame_scheduled_keys.borrow_mut().clear();
+    }
+
+    pub(in crate::ui) fn is_scheduled_this_frame(
+        &self,
+        owner: &str,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let svg_hash = hash_svg_bytes(svg);
+        self.frame_scheduled_keys
+            .borrow()
+            .iter()
+            .any(|(o, h, w, ht)| *h == svg_hash && *w == width && *ht == height && o == owner)
+    }
+
+    pub(in crate::ui) fn try_reserve_frame_slot_for(
+        &self,
+        owner: &str,
+        svg: &str,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let svg_hash = hash_svg_bytes(svg);
+        if self
+            .frame_scheduled_keys
+            .borrow()
+            .iter()
+            .any(|(o, h, w, ht)| *h == svg_hash && *w == width && *ht == height && o == owner)
+        {
+            return false;
+        }
         let scheduled = self.frame_scheduled.get();
         if scheduled >= MAX_INLINE_SVG_FRAME_SCHEDULE {
             return false;
@@ -213,6 +253,9 @@ impl InlineSvgCache {
             return false;
         }
         self.frame_scheduled.set(scheduled + 1);
+        self.frame_scheduled_keys
+            .borrow_mut()
+            .push((owner.to_owned(), svg_hash, width, height));
         true
     }
 
@@ -664,5 +707,27 @@ mod tests {
         let empty_img = Arc::new(RenderImage::new(Vec::<Frame>::new()));
         assert!(validate_inline_svg_image(empty_img).is_none());
         assert!(validate_inline_svg_image(dummy_img(MAX_INLINE_SVG_RASTER_DIM + 1, 1)).is_none());
+    }
+
+    #[test]
+    fn inline_svg_frame_budget_is_shared_across_surfaces_and_deduplicates_same_frame() {
+        let cache = InlineSvgCache::default();
+        assert!(cache.arm_frame_budget());
+        // Second surface (e.g., modal rendered alongside sidebar) shares the same frame budget.
+        assert!(!cache.arm_frame_budget());
+
+        let svg = "<svg viewBox=\"0 0 16 16\"/>";
+        assert!(!cache.is_scheduled_this_frame("p.a", svg, 16, 16));
+        assert!(cache.try_reserve_frame_slot_for("p.a", svg, 16, 16));
+        assert!(cache.is_scheduled_this_frame("p.a", svg, 16, 16));
+        // Duplicate occurrence in the same frame neither reserves another slot nor consumes budget.
+        assert!(!cache.try_reserve_frame_slot_for("p.a", svg, 16, 16));
+        assert_eq!(cache.frame_scheduled.get(), 1);
+
+        // Next frame resets both armed state and deduplication table.
+        cache.reset_frame_budget();
+        assert!(cache.arm_frame_budget());
+        assert!(!cache.is_scheduled_this_frame("p.a", svg, 16, 16));
+        assert!(cache.try_reserve_frame_slot_for("p.a", svg, 16, 16));
     }
 }

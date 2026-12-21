@@ -27,6 +27,18 @@ use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
 
 pub(in crate::ui) use svg_cache::InlineSvgCache;
 use svg_cache::{InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM};
+pub(in crate::ui) use widgets::ActiveSliderDrag;
+
+fn ensure_svg_frame_budget(model: &Entity<WindowShell>, m: &WindowShell, window: &Window) {
+    if m.plugin_ui.inline_svgs.arm_frame_budget() {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, _| {
+                this.plugin_ui.inline_svgs.reset_frame_budget();
+            });
+        });
+    }
+}
 
 pub(in crate::ui) const MAX_VISIBLE_STATUS_BADGES: usize = 2;
 
@@ -287,7 +299,7 @@ pub(in crate::ui) fn render_plugin_sidebar(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
-    m.plugin_ui.inline_svgs.reset_frame_budget();
+    ensure_svg_frame_budget(model, m, window);
     let loc = m.ui_locale();
     let panels: Vec<(String, SidebarPanel)> = m
         .visible_sidebar_panels()
@@ -812,7 +824,7 @@ pub(in crate::ui) fn render_inline_plugin_form(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
-    m.plugin_ui.inline_svgs.reset_frame_budget();
+    ensure_svg_frame_budget(model, m, window);
     let t = ThemeTokens::of(cx);
     let loc = m.ui_locale();
     let exclusive = m.app.exclusive_sidebar_plugin().is_some();
@@ -874,8 +886,8 @@ pub(in crate::ui) fn render_plugin_modal(
     cx: &App,
 ) -> Option<AnyElement> {
     let m = model.read(cx);
-    m.plugin_ui.inline_svgs.reset_frame_budget();
-    if m.has_host_consent() || m.is_active_plugin_modal_inline() {
+    ensure_svg_frame_budget(model, m, window);
+    if m.has_trusted_modal() || m.is_active_plugin_modal_inline() {
         return None;
     }
     let loc = m.ui_locale();

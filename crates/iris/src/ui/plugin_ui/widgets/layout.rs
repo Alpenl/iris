@@ -408,19 +408,7 @@ fn resolve_remote_image_content(
     rctx: &mut WidgetRenderCtx<'_>,
     resource: RemoteResource,
 ) -> Option<AnyElement> {
-    let shell = rctx.model.read(rctx.cx);
-    let cached = shell.cached_widget_thumbnail(rctx.pid, &resource);
-    if cached.is_none()
-        && rctx.missing_thumbs.len() < 8
-        && shell.needs_widget_thumbnail(rctx.pid, &resource)
-        && !rctx
-            .missing_thumbs
-            .iter()
-            .any(|(p, r)| p == rctx.pid && r == &resource)
-    {
-        rctx.missing_thumbs.push((rctx.pid.to_string(), resource));
-    }
-    cached.map(|render_img| {
+    super::resolve_widget_thumbnail(rctx, Some(&resource)).map(|render_img| {
         img(render_img)
             .size_full()
             .object_fit(ObjectFit::Contain)
@@ -462,6 +450,15 @@ fn schedule_missing_inline_svg(
     target_w: u32,
     target_h: u32,
 ) {
+    if rctx
+        .model
+        .read(rctx.cx)
+        .plugin_ui
+        .inline_svgs
+        .is_scheduled_this_frame(rctx.pid, trimmed, target_w, target_h)
+    {
+        return;
+    }
     let Some(prep) = prepare_normalized_svg(trimmed, target_w, target_h) else {
         return;
     };
@@ -470,7 +467,7 @@ fn schedule_missing_inline_svg(
         .read(rctx.cx)
         .plugin_ui
         .inline_svgs
-        .try_reserve_frame_slot(rctx.pid);
+        .try_reserve_frame_slot_for(rctx.pid, &prep.trimmed_svg, target_w, target_h);
     if !can_schedule {
         return;
     }

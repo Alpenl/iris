@@ -1,7 +1,7 @@
 //! Multi-window lifecycle: launch preparation, window creation, auxiliary windows,
 //! open-request routing, close cleanup, and idempotent application shutdown.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,9 +31,162 @@ use super::{ManagedWindow, WindowManager};
 use crate::platform;
 use crate::theme::ThemeTokens;
 use crate::ui::native_photo::{DecodeScope, Decoded, LaunchDecode, PhotoRequest};
-use crate::ui::{IrisWindow, WindowInitSpec};
+use crate::ui::{IrisWindow, WindowInitSpec, WindowShell};
 
 const MAX_TOTAL_AUXILIARY_WINDOWS: usize = WORKBENCH_MAX_AUXILIARY_WINDOWS;
+
+pub(super) type AuxWindowKey = (u64, WorkbenchId, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxiliaryWindowSlot<H> {
+    Pending { attempt_id: u64 },
+    Open { attempt_id: u64, handle: H },
+}
+
+impl<H> AuxiliaryWindowSlot<H> {
+    fn attempt_id(&self) -> u64 {
+        match self {
+            Self::Pending { attempt_id } | Self::Open { attempt_id, .. } => *attempt_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxiliaryOpenReserve<H> {
+    AlreadyOpen(H),
+    AlreadyPending,
+    AtCapacity,
+    Reserved(u64),
+}
+
+/// Generation-fenced registry for pending and live auxiliary workbench windows.
+///
+/// Every open attempt allocates a monotonic `attempt_id` so close+reopen races
+/// cannot steal a newer attempt's slot in the window builder or remove a live
+/// replacement handle on a stale open failure.
+pub(super) struct AuxiliaryWindowRegistry<H = AnyWindowHandle> {
+    next_attempt_id: u64,
+    slots: BTreeMap<AuxWindowKey, AuxiliaryWindowSlot<H>>,
+}
+
+impl<H> Default for AuxiliaryWindowRegistry<H> {
+    fn default() -> Self {
+        Self {
+            next_attempt_id: 1,
+            slots: BTreeMap::new(),
+        }
+    }
+}
+
+impl<H: Copy + PartialEq> AuxiliaryWindowRegistry<H> {
+    fn begin_open(&mut self, key: AuxWindowKey, max_total: usize) -> AuxiliaryOpenReserve<H> {
+        if let Some(existing) = self.slots.get(&key) {
+            return match *existing {
+                AuxiliaryWindowSlot::Open { handle, .. } => {
+                    AuxiliaryOpenReserve::AlreadyOpen(handle)
+                }
+                AuxiliaryWindowSlot::Pending { .. } => AuxiliaryOpenReserve::AlreadyPending,
+            };
+        }
+        if self.slots.len() >= max_total {
+            return AuxiliaryOpenReserve::AtCapacity;
+        }
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
+        self.slots
+            .insert(key, AuxiliaryWindowSlot::Pending { attempt_id });
+        AuxiliaryOpenReserve::Reserved(attempt_id)
+    }
+
+    fn attach_in_builder(&mut self, key: &AuxWindowKey, attempt_id: u64, handle: H) -> bool {
+        let Some(slot) = self.slots.get_mut(key) else {
+            return false;
+        };
+        if matches!(slot, AuxiliaryWindowSlot::Pending { attempt_id: cur } if *cur == attempt_id) {
+            *slot = AuxiliaryWindowSlot::Open { attempt_id, handle };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_open_ok(
+        &mut self,
+        key: &AuxWindowKey,
+        attempt_id: u64,
+        handle: H,
+        still_matching: bool,
+    ) -> bool {
+        let registered =
+            self.slots.get(key) == Some(&AuxiliaryWindowSlot::Open { attempt_id, handle });
+        if registered && !still_matching {
+            self.slots.remove(key);
+            return false;
+        }
+        registered && still_matching
+    }
+
+    /// Removes the slot ONLY if it still belongs to `attempt_id`.
+    /// Returns `true` iff this failed attempt owned and cleared the slot.
+    fn finish_open_err(&mut self, key: &AuxWindowKey, attempt_id: u64) -> bool {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.attempt_id() == attempt_id)
+        {
+            self.slots.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_key(&mut self, key: &AuxWindowKey) -> Option<H> {
+        match self.slots.remove(key) {
+            Some(AuxiliaryWindowSlot::Open { handle, .. }) => Some(handle),
+            Some(AuxiliaryWindowSlot::Pending { .. }) | None => None,
+        }
+    }
+
+    fn remove_by_handle(&mut self, mut matches: impl FnMut(&H) -> bool) -> Option<AuxWindowKey> {
+        let key = self.slots.iter().find_map(|(k, slot)| match slot {
+            AuxiliaryWindowSlot::Open { handle, .. } if matches(handle) => Some(k.clone()),
+            _ => None,
+        })?;
+        self.slots.remove(&key);
+        Some(key)
+    }
+
+    fn contains_key(&self, key: &AuxWindowKey) -> bool {
+        self.slots.contains_key(key)
+    }
+
+    fn take_for_parent(&mut self, parent_window_id: u64) -> Vec<H> {
+        let keys: Vec<_> = self
+            .slots
+            .keys()
+            .filter(|(pid, _, _)| *pid == parent_window_id)
+            .cloned()
+            .collect();
+        let mut handles = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(AuxiliaryWindowSlot::Open { handle, .. }) = self.slots.remove(&key) {
+                handles.push(handle);
+            }
+        }
+        handles
+    }
+
+    fn take_all(&mut self) -> Vec<H> {
+        std::mem::take(&mut self.slots)
+            .into_values()
+            .filter_map(|slot| match slot {
+                AuxiliaryWindowSlot::Open { handle, .. } => Some(handle),
+                AuxiliaryWindowSlot::Pending { .. } => None,
+            })
+            .collect()
+    }
+}
 
 pub(in crate::ui) struct LocalOpen {
     prepared: anyhow::Result<player::Prepared>,
@@ -241,52 +394,59 @@ impl WindowManager {
         let Some(parent_shell) = parent.shell.upgrade() else {
             return;
         };
-        let shell = parent_shell.read(cx);
-        let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
-            wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
-        }) else {
-            return;
+        let (initial_size, aux_title) = {
+            let shell = parent_shell.read(cx);
+            let Some(wb) = shell.app.active_custom_workbench().filter(|wb| {
+                wb.workbench_instance_id == workbench_id && wb.auxiliary_open.contains(&target_id)
+            }) else {
+                return;
+            };
+            let initial_size = wb
+                .spec
+                .auxiliary
+                .iter()
+                .find(|a| a.id == target_id)
+                .and_then(|a| a.initial_size)
+                .map(|[w, h]| size(px(w as f32), px(h as f32)))
+                .unwrap_or_else(|| size(px(420.), px(320.)));
+            let plugin_name = shell.plugins().display_name(&wb.plugin_id);
+            (initial_size, format!("{plugin_name} · {target_id} — Iris"))
         };
-        if let Some(existing) = mgr.auxiliary_windows.get(&key).copied() {
-            if let Some(handle) = existing {
+
+        let attempt_id = match cx
+            .global_mut::<Self>()
+            .auxiliary_windows
+            .begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        {
+            AuxiliaryOpenReserve::AlreadyOpen(handle) => {
                 let _ = handle.update(cx, |_, window, cx| {
                     window.activate_window();
                     cx.activate(true);
                 });
+                return;
             }
-            return;
-        }
-        if mgr.auxiliary_windows.len() >= MAX_TOTAL_AUXILIARY_WINDOWS {
-            parent_shell.update(cx, |shell, cx| {
-                shell.app.close_auxiliary_window(&target_id);
-                let msg = match shell.ui_locale() {
-                    UiLocale::ZhHans => {
-                        format!("辅助窗口数量已达上限（最多 {MAX_TOTAL_AUXILIARY_WINDOWS} 个）")
-                    }
-                    UiLocale::En => {
-                        format!("Maximum auxiliary windows reached ({MAX_TOTAL_AUXILIARY_WINDOWS})")
-                    }
-                };
-                shell.show_toast(msg, cx);
-            });
-            return;
-        }
+            AuxiliaryOpenReserve::AlreadyPending => return,
+            AuxiliaryOpenReserve::AtCapacity => {
+                parent_shell.update(cx, |shell, cx| {
+                    shell.app.close_auxiliary_window(&target_id);
+                    let msg = match shell.ui_locale() {
+                        UiLocale::ZhHans => {
+                            format!("辅助窗口数量已达上限（最多 {MAX_TOTAL_AUXILIARY_WINDOWS} 个）")
+                        }
+                        UiLocale::En => {
+                            format!(
+                                "Maximum auxiliary windows reached ({MAX_TOTAL_AUXILIARY_WINDOWS})"
+                            )
+                        }
+                    };
+                    shell.show_toast(msg, cx);
+                });
+                return;
+            }
+            AuxiliaryOpenReserve::Reserved(attempt_id) => attempt_id,
+        };
 
-        let initial_size = wb
-            .spec
-            .auxiliary
-            .iter()
-            .find(|a| a.id == target_id)
-            .and_then(|a| a.initial_size)
-            .map(|[w, h]| size(px(w as f32), px(h as f32)))
-            .unwrap_or_else(|| size(px(420.), px(320.)));
-        let plugin_name = shell.plugins().display_name(&wb.plugin_id);
-        let aux_title = format!("{plugin_name} · {target_id} — Iris");
         let options = Self::build_auxiliary_window_options(&parent, initial_size, aux_title, cx);
-
-        cx.global_mut::<Self>()
-            .auxiliary_windows
-            .insert(key.clone(), None);
         let parent_root = parent.root.clone();
         let key_in_builder = key.clone();
         let open_task = cx.open_window(options, move |window, cx| {
@@ -298,16 +458,15 @@ impl WindowManager {
                     cx,
                 )
             });
-            // The parent may have switched workbenches while GPUI opened the window.
-            if cx.has_global::<Self>()
-                && let Some(slot) = cx
-                    .global_mut::<Self>()
-                    .auxiliary_windows
-                    .get_mut(&key_in_builder)
-                && slot.is_none()
-            {
-                *slot = Some(window.window_handle());
-            } else {
+            // The parent may have switched workbenches or closed+reopened this target while GPUI
+            // opened the window. Only the matching attempt generation may claim the slot.
+            let attached = cx.has_global::<Self>()
+                && cx.global_mut::<Self>().auxiliary_windows.attach_in_builder(
+                    &key_in_builder,
+                    attempt_id,
+                    window.window_handle(),
+                );
+            if !attached {
                 window.remove_window();
             }
             view
@@ -316,7 +475,14 @@ impl WindowManager {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             cx.update(|cx| {
-                Self::finish_open_auxiliary_window(parent, workbench_id, key, opened, cx)
+                Self::finish_open_auxiliary_window(
+                    parent,
+                    workbench_id,
+                    key,
+                    attempt_id,
+                    opened,
+                    cx,
+                )
             });
         })
         .detach();
@@ -369,7 +535,8 @@ impl WindowManager {
     fn finish_open_auxiliary_window(
         parent: ManagedWindow,
         workbench_id: WorkbenchId,
-        key: (u64, WorkbenchId, String),
+        key: AuxWindowKey,
+        attempt_id: u64,
         opened: anyhow::Result<WindowHandle<crate::ui::workbench_view::AuxiliaryWorkbenchWindow>>,
         cx: &mut App,
     ) {
@@ -388,15 +555,16 @@ impl WindowManager {
             }
             return;
         }
-        let mgr = cx.global_mut::<Self>();
         match opened {
             Ok(handle) => {
-                let registered = mgr.auxiliary_windows.get(&key) == Some(&Some(handle.into()));
-                if registered && !still_matching {
-                    mgr.auxiliary_windows.remove(&key);
-                }
+                let keep_open = cx.global_mut::<Self>().auxiliary_windows.finish_open_ok(
+                    &key,
+                    attempt_id,
+                    handle.into(),
+                    still_matching,
+                );
                 let _ = handle.update(cx, |_, window, _| {
-                    if registered && still_matching {
+                    if keep_open {
                         window.activate_window();
                     } else {
                         window.remove_window();
@@ -405,7 +573,11 @@ impl WindowManager {
             }
             Err(err) => {
                 log::warn!("opening auxiliary workbench window failed: {err:#}");
-                if mgr.auxiliary_windows.remove(&key).is_some()
+                let owned_slot = cx
+                    .global_mut::<Self>()
+                    .auxiliary_windows
+                    .finish_open_err(&key, attempt_id);
+                if owned_slot
                     && still_matching
                     && let Some(shell) = parent.shell.upgrade()
                 {
@@ -428,12 +600,8 @@ impl WindowManager {
         if !cx.has_global::<Self>() {
             return;
         }
-        let removed = cx.global_mut::<Self>().auxiliary_windows.remove(&(
-            parent_window_id,
-            workbench_id,
-            target_id.to_owned(),
-        ));
-        if let Some(Some(handle)) = removed {
+        let key = (parent_window_id, workbench_id, target_id.to_owned());
+        if let Some(handle) = cx.global_mut::<Self>().auxiliary_windows.remove_key(&key) {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             });
@@ -459,20 +627,9 @@ impl WindowManager {
         if !cx.has_global::<Self>() {
             return Vec::new();
         }
-        let mgr = cx.global_mut::<Self>();
-        let keys: Vec<_> = mgr
+        cx.global_mut::<Self>()
             .auxiliary_windows
-            .keys()
-            .filter(|(pid, _, _)| *pid == parent_window_id)
-            .cloned()
-            .collect();
-        let mut handles = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(Some(handle)) = mgr.auxiliary_windows.remove(&key) {
-                handles.push(handle);
-            }
-        }
-        handles
+            .take_for_parent(parent_window_id)
     }
 
     /// Returns whether any window other than `window_id` is currently registered and alive.
@@ -710,7 +867,7 @@ impl WindowManager {
             .handle
             .update(cx, |iris, window, cx| {
                 let mut bounds = window.bounds();
-                let mut normal = !window.is_fullscreen() && !window.is_maximized();
+                let mut normal = WindowShell::is_normal_window(window);
                 // Cascade from the same normal size that exiting the workbench
                 // restores. Its temporary frame belongs only to the source window.
                 if normal
@@ -960,14 +1117,7 @@ impl WindowManager {
         let occupancies = Self::collect_occupancies(&windows, cx);
         let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
         match decision {
-            OpenRouteDecision::OpenNewWindow => {
-                Self::spawn_window_with_action(
-                    Some(source_id),
-                    WindowLaunchAction::UserUrl { url, resolver },
-                    cx,
-                );
-            }
-            _ => {
+            OpenRouteDecision::UseCurrentWindow => {
                 if let Some(shell) = current_ix
                     .and_then(|ix| windows.get(ix))
                     .and_then(|w| w.shell.upgrade())
@@ -977,6 +1127,28 @@ impl WindowManager {
                     });
                 }
             }
+            OpenRouteDecision::ReuseWindow(ix) => {
+                if let Some(win) = windows.get(ix) {
+                    let _ = win.handle.update(cx, |iris, window, cx| {
+                        window.activate_window();
+                        iris.shell_entity().update(cx, |m, cx| {
+                            let _ = m.open_user_url(&url, &resolver, cx);
+                        });
+                    });
+                    cx.activate(true);
+                }
+            }
+            OpenRouteDecision::OpenNewWindow => {
+                Self::spawn_window_with_action(
+                    Some(source_id),
+                    WindowLaunchAction::UserUrl { url, resolver },
+                    cx,
+                );
+            }
+            OpenRouteDecision::ActivateOnly => {
+                Self::activate_or_reopen(cx);
+            }
+            OpenRouteDecision::AttachSubtitles(_) | OpenRouteDecision::ReviewPluginPackage(_) => {}
         }
     }
 
@@ -1007,12 +1179,10 @@ impl WindowManager {
             if mgr.shutting_down_app {
                 return;
             }
-            let aux_key = mgr.auxiliary_windows.iter().find_map(|(k, h)| {
-                h.is_some_and(|h| h.window_id() == closed)
-                    .then(|| k.clone())
-            });
+            let aux_key = mgr
+                .auxiliary_windows
+                .remove_by_handle(|h| h.window_id() == closed);
             if let Some(key) = aux_key {
-                mgr.auxiliary_windows.remove(&key);
                 let parent_shell = mgr
                     .windows
                     .iter()
@@ -1097,12 +1267,12 @@ impl WindowManager {
             mgr.shutting_down_app = true;
             (
                 std::mem::take(&mut mgr.windows),
-                std::mem::take(&mut mgr.auxiliary_windows),
+                mgr.auxiliary_windows.take_all(),
             )
         };
         crate::instance::stop_windows_ipc_listener();
 
-        for handle in aux_handles.into_values().flatten() {
+        for handle in aux_handles {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
 
@@ -1143,5 +1313,99 @@ impl WindowManager {
         mgr.now_playing_owner = None;
         mgr.pending_playback_claims.clear();
         mgr.plugin_host.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iris_api::v2::Id as WorkbenchId;
+
+    use super::{AuxiliaryOpenReserve, AuxiliaryWindowRegistry, MAX_TOTAL_AUXILIARY_WINDOWS};
+
+    #[test]
+    fn auxiliary_registry_prevents_builder_steal_on_close_reopen_race() {
+        let mut reg = AuxiliaryWindowRegistry::<u32>::default();
+        let key = (1, WorkbenchId(7), "lyrics".to_owned());
+
+        let AuxiliaryOpenReserve::Reserved(attempt1) =
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        else {
+            panic!("first open should reserve");
+        };
+        assert_eq!(
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            AuxiliaryOpenReserve::AlreadyPending
+        );
+
+        // Parent closes pending attempt #1, then immediately reopens attempt #2.
+        assert_eq!(reg.remove_key(&key), None);
+        let AuxiliaryOpenReserve::Reserved(attempt2) =
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        else {
+            panic!("reopen should reserve a fresh attempt");
+        };
+        assert_ne!(attempt1, attempt2);
+
+        // Stale builder from attempt #1 must NOT steal attempt #2's slot.
+        assert!(!reg.attach_in_builder(&key, attempt1, 101));
+        assert!(!reg.finish_open_ok(&key, attempt1, 101, true));
+
+        // Attempt #2's builder claims its slot cleanly and stays open.
+        assert!(reg.attach_in_builder(&key, attempt2, 202));
+        assert!(reg.finish_open_ok(&key, attempt2, 202, true));
+        assert_eq!(
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            AuxiliaryOpenReserve::AlreadyOpen(202)
+        );
+    }
+
+    #[test]
+    fn auxiliary_registry_prevents_stale_failure_from_orphaning_live_replacement() {
+        let mut reg = AuxiliaryWindowRegistry::<u32>::default();
+        let key = (1, WorkbenchId(7), "lyrics".to_owned());
+
+        let AuxiliaryOpenReserve::Reserved(attempt1) =
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        else {
+            panic!("first open should reserve");
+        };
+        assert_eq!(reg.remove_key(&key), None);
+
+        let AuxiliaryOpenReserve::Reserved(attempt2) =
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS)
+        else {
+            panic!("reopen should reserve");
+        };
+        assert!(reg.attach_in_builder(&key, attempt2, 202));
+        assert!(reg.finish_open_ok(&key, attempt2, 202, true));
+
+        // Attempt #1 now fails asynchronously: must NOT delete attempt #2's live handle!
+        assert!(!reg.finish_open_err(&key, attempt1));
+        assert!(reg.contains_key(&key));
+        assert_eq!(
+            reg.begin_open(key.clone(), MAX_TOTAL_AUXILIARY_WINDOWS),
+            AuxiliaryOpenReserve::AlreadyOpen(202)
+        );
+
+        // Closing the parent cleans up attempt #2's live handle cleanly.
+        assert_eq!(reg.take_for_parent(1), vec![202]);
+        assert!(!reg.contains_key(&key));
+    }
+
+    #[test]
+    fn auxiliary_registry_enforces_capacity_and_cleans_up_mismatched_open() {
+        let mut reg = AuxiliaryWindowRegistry::<u32>::default();
+        let k1 = (1, WorkbenchId(1), "a".to_owned());
+        let k2 = (1, WorkbenchId(1), "b".to_owned());
+
+        let AuxiliaryOpenReserve::Reserved(a1) = reg.begin_open(k1.clone(), 1) else {
+            panic!("expected reservation");
+        };
+        assert_eq!(reg.begin_open(k2, 1), AuxiliaryOpenReserve::AtCapacity);
+        assert!(reg.attach_in_builder(&k1, a1, 11));
+        // If parent switched workbenches before completion (`still_matching == false`),
+        // `finish_open_ok` removes the slot and tells caller to destroy the window.
+        assert!(!reg.finish_open_ok(&k1, a1, 11, false));
+        assert!(!reg.contains_key(&k1));
     }
 }

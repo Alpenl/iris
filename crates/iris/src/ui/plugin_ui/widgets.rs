@@ -30,6 +30,8 @@ const DIVIDER_MARGIN: f32 = 2.;
 mod controls;
 mod layout;
 
+pub(in crate::ui) use controls::ActiveSliderDrag;
+
 const MAX_WIDGET_DEPTH: usize = 4;
 
 type ValCallback<T> = Rc<dyn Fn(&mut WindowShell, T, &mut Window, &mut Context<WindowShell>)>;
@@ -788,7 +790,7 @@ fn render_single_button_widget(
     .into_any_element()
 }
 
-fn resolve_widget_thumbnail(
+pub(super) fn resolve_widget_thumbnail(
     rctx: &mut WidgetRenderCtx<'_>,
     thumbnail: Option<&RemoteResource>,
 ) -> Option<Arc<RenderImage>> {

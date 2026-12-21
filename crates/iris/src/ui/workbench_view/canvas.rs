@@ -18,7 +18,7 @@ use iris_api::{
     ArcSpec, ButtonShape, Color, DecorClock, DecorNode, RangeShape, TextFormat, TextSpec,
     ViewAction, ViewNode,
 };
-use iris_app::{ButtonReleaseOutcome, format_workbench_numeric_binding};
+use iris_app::format_workbench_numeric_binding;
 
 use super::super::WindowShell;
 use super::super::plugin_ui::overlay::{
@@ -26,9 +26,9 @@ use super::super::plugin_ui::overlay::{
 };
 use super::super::views::model_listener;
 use super::{
-    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, WorkbenchRenderCtx, compute_button_meaning,
-    resolve_button_icon_uri, resolve_decor_color, resolve_decor_svg_uri, resolve_localized_text,
-    resolve_view_color,
+    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, WorkbenchButtonSpec, WorkbenchRenderCtx,
+    bind_workbench_button_interactions, resolve_button_icon_uri, resolve_decor_color,
+    resolve_decor_svg_uri, resolve_localized_text, resolve_view_color,
 };
 use crate::theme::ThemeTokens;
 
@@ -1288,17 +1288,6 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
     };
 
     let elem_id = SharedString::from(format!("wb-btn-{}-{}", wb_id.0, spec.node_id));
-    let id_down = spec.node_id.to_owned();
-    let id_up = spec.node_id.to_owned();
-    let id_key = spec.node_id.to_owned();
-    let target_down = spec.target.map(str::to_owned);
-    let target_up = spec.target.map(str::to_owned);
-    let target_key = spec.target.map(str::to_owned);
-    let target_a11y = spec.target.map(str::to_owned);
-    let tx_down = shared_tx.clone();
-    let tx_up = shared_tx;
-    let weak_a11y = model.downgrade();
-
     let mut btn = div()
         .id(elem_id)
         .absolute()
@@ -1312,103 +1301,32 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
         .gap(px(4.))
         .bg(bg)
         .text_color(fg)
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .key_context("WorkbenchButton")
-        .focus_visible(|s| s.border_1().border_color(t.accent))
         .role(Role::Button)
-        .aria_label(aria_label)
-        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            let target_ref = target_a11y.as_deref();
-            let _ = weak_a11y.update(cx, |shell, cx| {
-                shell.execute_workbench_action(wb_id, action, target_ref, None, window, cx);
-            });
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if shell.has_active_modal() {
-                    return;
-                }
-                if let Some((center, radius)) = circle_geom
-                    && let Some(tx) = tx_down.get()
-                    && let Some(pt) = tx.to_logical(ev.position)
-                {
-                    let dx = pt[0] - center[0];
-                    let dy = pt[1] - center[1];
-                    if dx * dx + dy * dy > radius * radius {
-                        return;
-                    }
-                }
-                let meaning =
-                    compute_button_meaning(shell, &id_down, action, target_down.as_deref(), None);
-                if let Some(wb) = shell.app.active_custom_workbench_mut()
-                    && wb.workbench_instance_id == wb_id
-                {
-                    wb.button.press(meaning);
-                    shell.notify_ui(cx);
-                }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            model_listener(model, move |shell, ev: &MouseUpEvent, window, cx| {
-                let inside = if let Some((center, radius)) = circle_geom
-                    && let Some(tx) = tx_up.get()
-                    && let Some(pt) = tx.to_logical(ev.position)
-                {
-                    let dx = pt[0] - center[0];
-                    let dy = pt[1] - center[1];
-                    dx * dx + dy * dy <= radius * radius
-                } else {
-                    true
-                };
-                let current_meaning =
-                    compute_button_meaning(shell, &id_up, action, target_up.as_deref(), None);
-                let outcome = shell
-                    .app
-                    .active_custom_workbench_mut()
-                    .filter(|wb| wb.workbench_instance_id == wb_id)
-                    .map(|wb| wb.button.release(&current_meaning, inside))
-                    .unwrap_or(ButtonReleaseOutcome::Idle);
-                if let ButtonReleaseOutcome::Execute(meaning) = outcome {
-                    cx.stop_propagation();
-                    shell.execute_workbench_action(
-                        wb_id,
-                        meaning.action,
-                        meaning.target.as_deref(),
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_key_down(model_listener(
-            model,
-            move |shell, ev: &KeyDownEvent, window, cx| {
-                if shell.has_active_modal() {
-                    return;
-                }
-                let mods = ev.keystroke.modifiers;
-                if mods.alt || mods.control || mods.platform {
-                    return;
-                }
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    let _ = &id_key;
-                    cx.stop_propagation();
-                    shell.execute_workbench_action(
-                        wb_id,
-                        action,
-                        target_key.as_deref(),
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        ));
+        .aria_label(aria_label);
+
+    btn = bind_workbench_button_interactions(
+        btn,
+        model,
+        rctx,
+        WorkbenchButtonSpec {
+            node_id: spec.node_id,
+            action,
+            target: spec.target,
+            item: None,
+        },
+        move |pos| {
+            if let Some((center, radius)) = circle_geom
+                && let Some(tx) = shared_tx.get()
+                && let Some(pt) = tx.to_logical(pos)
+            {
+                let dx = pt[0] - center[0];
+                let dy = pt[1] - center[1];
+                dx * dx + dy * dy <= radius * radius
+            } else {
+                true
+            }
+        },
+    );
 
     if is_circle {
         btn = btn.rounded_full();

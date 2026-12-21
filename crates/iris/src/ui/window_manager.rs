@@ -18,20 +18,19 @@ mod lifecycle;
 mod placement;
 mod sync;
 
-use std::collections::BTreeMap;
 #[cfg(any(debug_assertions, feature = "devtools"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use gpui::{AnyWindowHandle, App, AppContext as _, Global, Task, WeakEntity, WindowHandle};
-use iris_api::v2::Id as WorkbenchId;
-use iris_app::{AUTO_CHECK_INTERVAL, StartupWorkbench, UpdaterController, UpdaterEvent};
+use gpui::{App, AppContext as _, Global, Task, WeakEntity, WindowHandle};
+use iris_app::{StartupWorkbench, UpdaterController, UpdaterEvent};
 use iris_core::player::Session;
 use iris_core::safe_mode::{LaunchMode, StartupHealthStore};
 use iris_plugin_host::{PluginHost, PluginRegistry, PluginUpdaterConfig, PluginUpdaterHandle};
 
+use lifecycle::AuxiliaryWindowRegistry;
 pub(in crate::ui) use lifecycle::LocalOpen;
 pub(crate) use lifecycle::{LaunchPaths, WindowLaunchAction};
 #[allow(unused_imports)]
@@ -39,6 +38,7 @@ pub(crate) use placement::{
     cascade_window_bounds, centered_on_display, clamp_auxiliary_window_bounds,
     resolve_window_placement, select_macos_now_playing_owner,
 };
+use sync::PeriodicCheckOutcome;
 pub(in crate::ui) use sync::PluginLifecycleBroadcast;
 
 use super::{IrisWindow, WindowShell};
@@ -89,9 +89,9 @@ pub(crate) struct WindowManager {
     updater: UpdaterController,
     media_keys: Option<platform::MediaKeyBridge>,
     now_playing_owner: Option<u64>,
-    // A pending native open reserves the same slot as its eventual handle.
-    // Workbench instances can reuse a target name, including after a package update.
-    auxiliary_windows: BTreeMap<(u64, WorkbenchId, String), Option<AnyWindowHandle>>,
+    // Pending and open auxiliary windows share one generation-fenced registry so
+    // close+reopen races can never steal slots or orphan a live OS window on late failure.
+    auxiliary_windows: AuxiliaryWindowRegistry,
     pending_playback_claims: Vec<u64>,
     shutting_down_app: bool,
     syncing_workbench: bool,
@@ -174,7 +174,7 @@ impl WindowManager {
             updater,
             media_keys,
             now_playing_owner: None,
-            auxiliary_windows: BTreeMap::new(),
+            auxiliary_windows: AuxiliaryWindowRegistry::default(),
             pending_playback_claims: Vec::new(),
             shutting_down_app: false,
             syncing_workbench: false,
@@ -237,12 +237,10 @@ impl WindowManager {
             cx.background_executor()
                 .timer(STARTUP_UPDATE_CHECK_DELAY)
                 .await;
-            loop {
-                let keep_going = cx.update(Self::run_periodic_auto_checks);
-                if !keep_going {
-                    break;
-                }
-                cx.background_executor().timer(AUTO_CHECK_INTERVAL).await;
+            while let PeriodicCheckOutcome::Next(next_wait) =
+                cx.update(Self::run_periodic_auto_checks)
+            {
+                cx.background_executor().timer(next_wait).await;
             }
         })
         .detach();

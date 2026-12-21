@@ -37,13 +37,56 @@ const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
 /// reveals the dock comfortably without having to hit the exact bottom pixel row.
 pub(super) const DOCK_REVEAL_MARGIN: f32 = 24.0;
 
-fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
+pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
     WindowRect {
         x: f32::from(bounds.origin.x),
         y: f32::from(bounds.origin.y),
         w: f32::from(bounds.size.width),
         h: f32::from(bounds.size.height),
     }
+}
+
+#[inline]
+pub(in crate::ui) fn is_window_maximized(window: &Window) -> bool {
+    !window.is_fullscreen()
+        && (window.is_maximized()
+            || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)))
+}
+
+#[inline]
+pub(in crate::ui) fn is_normal_window(window: &Window) -> bool {
+    !window.is_fullscreen() && !is_window_maximized(window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum NormalWindowResizePlan {
+    ApplyNow,
+    DeferCheckLiveWindow,
+    Skip,
+}
+
+pub(in crate::ui) fn plan_normal_window_resize(
+    window_is_normal: Option<bool>,
+) -> NormalWindowResizePlan {
+    match window_is_normal {
+        Some(true) => NormalWindowResizePlan::ApplyNow,
+        Some(false) => NormalWindowResizePlan::Skip,
+        None => NormalWindowResizePlan::DeferCheckLiveWindow,
+    }
+}
+
+fn should_restart_chrome_hide_timer(
+    armed: bool,
+    has_task: bool,
+    current_deadline: Option<Instant>,
+    desired_max_wait: Duration,
+    now: Instant,
+) -> bool {
+    if !armed || !has_task {
+        return true;
+    }
+    let desired_deadline = now + desired_max_wait;
+    current_deadline.is_none_or(|cur| cur > desired_deadline)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -501,6 +544,9 @@ pub(super) struct WindowChromeState {
     pub(super) resizing_dir: Option<(f32, f32)>,
     pub(super) last_cursor_activity: Instant,
     pub(super) hide_armed: bool,
+    hide_seq: u64,
+    hide_deadline: Option<Instant>,
+    hide_task: Option<gpui::Task<()>>,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -542,6 +588,9 @@ impl WindowChromeState {
             resizing_dir: None,
             last_cursor_activity: now,
             hide_armed: false,
+            hide_seq: 0,
+            hide_deadline: None,
+            hide_task: None,
             mouse_pos: None,
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -554,6 +603,21 @@ impl WindowChromeState {
 }
 
 impl WindowShell {
+    #[inline]
+    pub(in crate::ui) fn bounds_to_window_rect(bounds: Bounds<Pixels>) -> WindowRect {
+        bounds_to_window_rect(bounds)
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_window_maximized(window: &Window) -> bool {
+        is_window_maximized(window)
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_normal_window(window: &Window) -> bool {
+        is_normal_window(window)
+    }
+
     #[inline]
     pub(in crate::ui) fn is_fullscreen(&self) -> bool {
         self.chrome.geometry.is_fullscreen()
@@ -598,6 +662,7 @@ impl WindowShell {
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.overlays.close_all();
+        self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.sync_view_timer(cx);
@@ -766,7 +831,41 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.apply_window_resize_with_min(desired, (480., 300.), window, cx);
+        self.apply_window_resize_with_min(desired, MIN_WINDOW_SIZE, window, cx);
+    }
+
+    /// Restores a saved normal-window size strictly when the live window is neither
+    /// fullscreen nor maximized. When `window` is `None`, defers to the live `Window`
+    /// and checks `is_normal_window` there instead of assuming `true`.
+    pub(in crate::ui) fn restore_normal_window_size(
+        &mut self,
+        desired: (f32, f32),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = (
+            desired.0.max(MIN_WINDOW_SIZE.0),
+            desired.1.max(MIN_WINDOW_SIZE.1),
+        );
+        match plan_normal_window_resize(window.as_deref().map(is_normal_window)) {
+            NormalWindowResizePlan::ApplyNow => {
+                self.apply_preset_window_resize(clamped, window, cx);
+            }
+            NormalWindowResizePlan::Skip => {}
+            NormalWindowResizePlan::DeferCheckLiveWindow => {
+                let window_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    let _ = window_handle.update(cx, |_, window, app| {
+                        let _ = this.update(app, |this, cx| {
+                            if is_normal_window(window) {
+                                this.apply_preset_window_resize(clamped, Some(window), cx);
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     pub(in crate::ui) fn apply_window_resize_with_min(
@@ -798,9 +897,7 @@ impl WindowShell {
             return;
         };
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (window.is_maximized()
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let max = is_window_maximized(window);
         let input = PresetResizeInput {
             desired,
             fullscreen: fs,
@@ -840,9 +937,7 @@ impl WindowShell {
         }
         self.chrome.geometry.clear_resize_settle_task();
         let fs = window.is_fullscreen();
-        let max = !fs
-            && (window.is_maximized()
-                || matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_)));
+        let max = is_window_maximized(window);
         let insets = self.fit_insets_resolver(cx);
         let size = window.viewport_size();
         let input = WindowFitInput {
@@ -909,8 +1004,7 @@ impl WindowShell {
         let enabled = self.fit_window_to_video_active();
         let (chrome_w, chrome_h) = self.fit_chrome_insets(window, cx);
         if !enabled
-            || window.is_fullscreen()
-            || window.is_maximized()
+            || !is_normal_window(window)
             || (chrome_w <= 0.5 && chrome_h <= 0.5)
             || self.active_video_display_size().is_none()
         {
@@ -926,8 +1020,7 @@ impl WindowShell {
                 let _ = this.update(app, |this, cx| {
                     this.chrome.geometry.clear_settle_task();
                     if !this.fit_window_to_video_active()
-                        || window.is_fullscreen()
-                        || window.is_maximized()
+                        || !is_normal_window(window)
                         || this.chrome.resizing_dir.is_some()
                     {
                         return;
@@ -1052,7 +1145,7 @@ impl WindowShell {
     fn window_snapshot_input(&self, window: &Window, cx: &App) -> WindowSnapshotInput {
         let wb = window.window_bounds();
         let fs = window.is_fullscreen();
-        let max = !fs && (window.is_maximized() || matches!(wb, gpui::WindowBounds::Maximized(_)));
+        let max = is_window_maximized(window);
         WindowSnapshotInput {
             fullscreen: fs,
             maximized: max,
@@ -1088,6 +1181,7 @@ impl WindowShell {
         if fs {
             self.cancel_inline_plugin_form(Some(window), cx);
         }
+        self.clear_plugin_slider_drag();
         self.overlays.dir_popup = DirectoryPopup::Hidden;
         self.catalog_ui.sidebar_kb_active = false;
         self.sync_view_timer(cx);
@@ -1115,8 +1209,20 @@ impl WindowShell {
         self.chrome.cursor_visible = true;
         let now = Instant::now();
         self.chrome.last_cursor_activity = now;
-        platform::sync_fullscreen_shell(window, fs, self.always_on_top_target());
+        let always_on_top = self.always_on_top_target();
+        platform::sync_fullscreen_shell(window, fs, always_on_top);
         if platform::IS_MACOS {
+            if fs {
+                if self.native_always_on_top {
+                    platform::set_always_on_top(window, false);
+                    self.native_always_on_top = false;
+                }
+            } else {
+                if !always_on_top && self.native_always_on_top {
+                    platform::set_always_on_top(window, false);
+                }
+                self.native_always_on_top = always_on_top;
+            }
             self.sync_macos_traffic_lights(window, cx);
         }
         let fit_enabled = self.fit_window_to_video_active();
@@ -1234,41 +1340,84 @@ impl WindowShell {
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
         let dock_pinned =
             self.settings().timeline_visibility == iris_core::settings::TimelineVisibility::Always;
-        let needs_timer = (self.chrome.dock_revealed && !dock_pinned)
-            || (self.is_fullscreen() && self.chrome.cursor_visible)
-            || self.titlebar_hover_poll_active();
-        if needs_timer && !self.chrome.hide_armed {
-            self.chrome.hide_armed = true;
-            let window_handle = self.window_handle;
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let wait = window_handle
-                        .update(cx, |_, window, app| {
-                            this.update(app, |this, cx| this.hide_check(window, cx))
-                                .ok()
-                                .flatten()
+        let mut desired_wait: Option<Duration> = None;
+        let mut want = |wait: Duration| {
+            desired_wait = Some(match desired_wait {
+                Some(cur) => cur.min(wait),
+                None => wait,
+            });
+        };
+        if self.chrome.dock_revealed && !dock_pinned {
+            want(Duration::from_millis(100));
+        }
+        if self.titlebar_hover_poll_active() {
+            want(Duration::from_millis(120));
+        }
+        if self.is_fullscreen() && self.chrome.cursor_visible {
+            let delay = Duration::from_millis(self.settings().fullscreen_hide_ms);
+            let remaining = delay.saturating_sub(self.chrome.last_cursor_activity.elapsed());
+            want(remaining);
+        }
+        let Some(max_wait) = desired_wait else {
+            return;
+        };
+        let now = Instant::now();
+        if !should_restart_chrome_hide_timer(
+            self.chrome.hide_armed,
+            self.chrome.hide_task.is_some(),
+            self.chrome.hide_deadline,
+            max_wait,
+            now,
+        ) {
+            return;
+        }
+        let seq = self.chrome.hide_seq.wrapping_add(1);
+        self.chrome.hide_seq = seq;
+        self.chrome.hide_armed = true;
+        self.chrome.hide_deadline = Some(now);
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let wait = window_handle
+                    .update(cx, |_, window, app| {
+                        this.update(app, |this, cx| {
+                            if this.chrome.hide_seq != seq || !this.chrome.hide_armed {
+                                return None;
+                            }
+                            let next = this.hide_check(window, cx);
+                            if this.chrome.hide_seq == seq {
+                                this.chrome.hide_deadline = next.map(|d| Instant::now() + d);
+                            }
+                            next
                         })
                         .ok()
-                        .flatten();
-                    let Some(wait) = wait else {
-                        break;
-                    };
-                    cx.background_executor().timer(wait).await;
-                }
-            })
-            .detach();
-        }
+                        .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait) = wait else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        });
+        self.chrome.hide_task = Some(task);
     }
 
     fn hide_check(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Duration> {
-        // Activation changes can race the detached polling task and do not always
+        // Activation changes can race the polling task and do not always
         // deliver a pointer-exit event. Never auto-hide fullscreen chrome while this
         // window is inactive. The activation observer restores the visible state and
         // native cursor before the next active frame.
         if !window.is_window_active() {
-            self.chrome.titlebar_hover = false;
-            self.chrome.cursor_visible = true;
+            let changed = std::mem::take(&mut self.chrome.titlebar_hover)
+                || !std::mem::replace(&mut self.chrome.cursor_visible, true);
             self.chrome.hide_armed = false;
+            self.chrome.hide_deadline = None;
+            self.chrome.hide_task = None;
+            if changed {
+                self.notify_ui(cx);
+            }
             return None;
         }
         self.reconcile_pointer_inside_window(window, cx);
@@ -1304,12 +1453,10 @@ impl WindowShell {
             });
         };
         // A modal or a drag re-arms the check on dismissal. Native edge exits
-        // and plugin slider drags still need a live pointer check.
+        // still need a live pointer check.
         if self.chrome.dock_revealed {
             if self.dock_held_by_interaction() {
-                if self.plugin_ui.active_slider_drag.is_some() {
-                    schedule(Duration::from_millis(100));
-                }
+                // Re-armed explicitly when the popover or drag finishes.
             } else if self.pointer_holds_dock(window, cx) {
                 schedule(Duration::from_millis(100));
             } else {
@@ -1324,18 +1471,14 @@ impl WindowShell {
                 || self.chrome.resizing_dir.is_some()
                 || self.chrome.scrub.seeking
                 || self.chrome.scrub.dragging_volume
-                || self.chrome.scrub.scrollbar_drag.is_some();
-            let cursor_held_by_pointer = self.plugin_ui.active_slider_drag.is_some()
-                || self.show_overlay_titlebar()
-                || over_dock
-                || over_filmstrip
-                || over_info;
+                || self.chrome.scrub.scrollbar_drag.is_some()
+                || self.plugin_ui.active_slider_drag.is_some();
+            let cursor_held_by_pointer =
+                self.show_overlay_titlebar() || over_dock || over_filmstrip || over_info;
             if cursor_held_by_interaction {
                 // Re-armed explicitly when the overlay, sidebar popup, or drag ends.
             } else if cursor_held_by_pointer {
-                if platform::IS_MACOS || self.plugin_ui.active_slider_drag.is_some() {
-                    schedule(Duration::from_millis(250));
-                }
+                schedule(Duration::from_millis(250));
             } else {
                 let idle = self.chrome.last_cursor_activity.elapsed();
                 if idle < delay {
@@ -1356,6 +1499,8 @@ impl WindowShell {
 
         if next_wait.is_none() {
             self.chrome.hide_armed = false;
+            self.chrome.hide_deadline = None;
+            self.chrome.hide_task = None;
         }
         next_wait
     }
@@ -1501,8 +1646,64 @@ mod tests {
 
     use super::{
         DOCK_REVEAL_MARGIN, DirectoryPopup, DirectoryZone, DockRevealZoneInput, FeedbackState,
-        RenderThrottleState, display_work_bounds, pointer_in_dock_reveal_zone, should_wake_chrome,
+        NormalWindowResizePlan, RenderThrottleState, display_work_bounds,
+        plan_normal_window_resize, pointer_in_dock_reveal_zone, should_restart_chrome_hide_timer,
+        should_wake_chrome,
     };
+
+    #[test]
+    fn normal_window_resize_plan_never_assumes_true_when_window_is_absent() {
+        assert_eq!(
+            plan_normal_window_resize(Some(true)),
+            NormalWindowResizePlan::ApplyNow
+        );
+        assert_eq!(
+            plan_normal_window_resize(Some(false)),
+            NormalWindowResizePlan::Skip
+        );
+        assert_eq!(
+            plan_normal_window_resize(None),
+            NormalWindowResizePlan::DeferCheckLiveWindow
+        );
+    }
+
+    #[test]
+    fn chrome_hide_timer_restarts_when_shorter_poll_becomes_needed() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        // Unarmed or dropped task always starts.
+        assert!(should_restart_chrome_hide_timer(
+            false,
+            false,
+            None,
+            Duration::from_millis(2000),
+            now
+        ));
+        assert!(should_restart_chrome_hide_timer(
+            true,
+            false,
+            Some(now + Duration::from_millis(100)),
+            Duration::from_millis(120),
+            now
+        ));
+        // Sleeping for 2000ms fullscreen cursor hide -> moving onto overlay titlebar (120ms) preempts.
+        assert!(should_restart_chrome_hide_timer(
+            true,
+            true,
+            Some(now + Duration::from_millis(2000)),
+            Duration::from_millis(120),
+            now
+        ));
+        // Already waking in 100ms -> 2000ms cursor check does not need restart.
+        assert!(!should_restart_chrome_hide_timer(
+            true,
+            true,
+            Some(now + Duration::from_millis(100)),
+            Duration::from_millis(2000),
+            now
+        ));
+    }
 
     #[test]
     fn dock_reveal_zone_gates_bottom_edge_and_excludes_open_sidebar() {

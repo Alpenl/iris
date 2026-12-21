@@ -2,17 +2,31 @@
 //! playback claims, and macOS Now Playing / media-key arbitration.
 
 use std::collections::BTreeSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::App;
-use iris_app::{UpdateApplyAction, UpdaterEvent, WorkbenchSyncSnapshot};
+use iris_app::{AUTO_CHECK_INTERVAL, UpdateApplyAction, UpdaterEvent, WorkbenchSyncSnapshot};
 use iris_core::locale::UiLocale;
 use iris_core::settings::AutoUpdateMode;
 
-use super::WindowManager;
 use super::placement::{resolve_playback_claim_winner, select_macos_now_playing_owner};
+use super::{STARTUP_UPDATE_CHECK_DELAY, WindowManager};
 use crate::platform;
 use crate::ui::WindowShell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeriodicCheckOutcome {
+    Next(Duration),
+    Stop,
+}
+
+fn periodic_check_when_empty(shutting_down: bool, pending_opens: usize) -> PeriodicCheckOutcome {
+    if shutting_down || pending_opens == 0 {
+        PeriodicCheckOutcome::Stop
+    } else {
+        PeriodicCheckOutcome::Next(STARTUP_UPDATE_CHECK_DELAY)
+    }
+}
 
 /// Plugin lifecycle mutation broadcast from one window to all sibling windows so stale
 /// plugin detail views, slider drags, form fields, and per-window SVG caches clear cleanly.
@@ -312,39 +326,55 @@ impl WindowManager {
                     active_elsewhere.extend(shell.read(cx).app.active_playing_plugin_ids());
                 }
             }
-            let _ = target.handle.update(cx, |iris, window, cx| {
-                iris.shell_entity().update(cx, |shell, cx| {
-                    let out = shell
-                        .app
-                        .flush_shared_idle_github_updates(&active_elsewhere);
-                    if out.status_changed || !out.effects.is_empty() {
-                        shell.apply_plugin_outcome(out, Some(window), cx);
-                    }
-                });
-            });
+            let flushed = target
+                .handle
+                .update(cx, |iris, window, cx| {
+                    iris.shell_entity().update(cx, |shell, cx| {
+                        let out = shell
+                            .app
+                            .flush_shared_idle_github_updates(&active_elsewhere);
+                        let non_empty = out.status_changed
+                            || out.claimed_playback
+                            || out.dirty_slots != Default::default()
+                            || out.domain != Default::default()
+                            || !out.effects.is_empty();
+                        if non_empty {
+                            shell.apply_plugin_outcome(out, Some(window), cx);
+                        }
+                        non_empty
+                    })
+                })
+                .unwrap_or(false);
+            if flushed {
+                Self::broadcast_github_mirror(target.id, cx);
+            }
         }
     }
 
     // ---- App-level client UpdaterController coordination ----
 
-    pub(super) fn run_periodic_auto_checks(cx: &mut App) -> bool {
+    pub(super) fn run_periodic_auto_checks(cx: &mut App) -> PeriodicCheckOutcome {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
-            return false;
+            return PeriodicCheckOutcome::Stop;
         }
         let windows = Self::live_windows(cx);
         if windows.is_empty() {
-            return false;
+            let mgr = cx.global::<Self>();
+            return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
         }
         let (mode, now) = match windows.first().and_then(|w| w.shell.upgrade()) {
             Some(shell) => (shell.read(cx).settings().auto_update, Instant::now()),
-            None => return false,
+            None => {
+                let mgr = cx.global::<Self>();
+                return periodic_check_when_empty(mgr.shutting_down_app, mgr.pending_opens);
+            }
         };
         let _ = cx
             .global_mut::<Self>()
             .updater
             .check_for_updates(false, mode, now);
         if cx.global::<Self>().plugin_updater.is_none() {
-            return true;
+            return PeriodicCheckOutcome::Next(AUTO_CHECK_INTERVAL);
         }
         // Trigger a single app-wide GitHub plugin auto-check on the MRU window.
         let mru_id = windows[0].id;
@@ -358,7 +388,7 @@ impl WindowManager {
             });
             Self::broadcast_github_mirror(mru_id, cx);
         }
-        true
+        PeriodicCheckOutcome::Next(AUTO_CHECK_INTERVAL)
     }
 
     pub(super) fn on_app_updater_event(event: UpdaterEvent, cx: &mut App) {
@@ -707,5 +737,26 @@ impl WindowManager {
         {
             shell.update(cx, |shell, cx| shell.handle_platform_media_key(key, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeriodicCheckOutcome, STARTUP_UPDATE_CHECK_DELAY, periodic_check_when_empty};
+
+    #[test]
+    fn periodic_auto_check_retries_during_transient_pending_open_gap() {
+        assert_eq!(
+            periodic_check_when_empty(false, 1),
+            PeriodicCheckOutcome::Next(STARTUP_UPDATE_CHECK_DELAY)
+        );
+        assert_eq!(
+            periodic_check_when_empty(false, 0),
+            PeriodicCheckOutcome::Stop
+        );
+        assert_eq!(
+            periodic_check_when_empty(true, 1),
+            PeriodicCheckOutcome::Stop
+        );
     }
 }

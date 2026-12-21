@@ -179,10 +179,15 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn bottom_drawer_open(&self) -> bool {
-        self.sidebar_is_bottom_drawer() && self.overlays.dir_popup.is_open()
+        self.app.active_custom_workbench().is_none()
+            && self.sidebar_is_bottom_drawer()
+            && self.overlays.dir_popup.is_open()
     }
 
     pub(in crate::ui) fn sidebar_is_visible(&self) -> bool {
+        if self.app.active_custom_workbench().is_some() {
+            return false;
+        }
         if self.sidebar_floats() {
             self.overlays.dir_popup.is_open()
         } else {
@@ -240,6 +245,7 @@ impl WindowShell {
     pub(in crate::ui) fn dismiss_floating_sidebar_if_open(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_floats() && self.overlays.dir_popup.is_open() {
             self.cancel_inline_plugin_form(None, cx);
+            self.clear_plugin_slider_drag();
             self.overlays.dir_popup = super::DirectoryPopup::Hidden;
             self.catalog_ui.sidebar_kb_active = false;
             self.catalog_ui.source_tab_dropdown_open = false;
@@ -250,7 +256,9 @@ impl WindowShell {
 
     /// The sidebar is open and docked beside the video, taking layout width.
     pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
-        !self.sidebar_floats() && self.settings().directory_open
+        self.app.active_custom_workbench().is_none()
+            && !self.sidebar_floats()
+            && self.settings().directory_open
     }
 
     /// Rendered logical width of the sidebar body (full viewport width for bottom drawer).

@@ -2,16 +2,48 @@
 
 use gpui::{Bounds, Pixels, Size, WindowBounds, point, px, size};
 use iris_api::workbench_view::{WORKBENCH_MIN_HEIGHT, WORKBENCH_MIN_WIDTH};
-use iris_app::{InitialWindowMode, InitialWindowState};
+use iris_app::{InitialWindowMode, InitialWindowState, MIN_WINDOW_SIZE};
+
+use crate::ui::WindowShell;
 
 pub(super) const CASCADE_STEP_PX: f32 = 28.0;
+const DISPLAY_MARGIN_X: f32 = 12.0;
+const DISPLAY_MARGIN_Y: f32 = 24.0;
 
-fn bounds_to_fit_rect(b: Bounds<Pixels>) -> iris_app::FitWindowRect {
-    iris_app::FitWindowRect {
-        x: f32::from(b.origin.x),
-        y: f32::from(b.origin.y),
-        w: f32::from(b.size.width),
-        h: f32::from(b.size.height),
+struct DisplayMarginClamp {
+    size: Size<Pixels>,
+    min_x: Pixels,
+    min_y: Pixels,
+    max_x: Pixels,
+    max_y: Pixels,
+}
+
+fn clamp_size_in_display_margins(
+    desired: Size<Pixels>,
+    min_size: (f32, f32),
+    display: Bounds<Pixels>,
+) -> DisplayMarginClamp {
+    let min_w = px(min_size.0);
+    let min_h = px(min_size.1);
+    let max_w = (display.size.width - px(DISPLAY_MARGIN_X * 2.)).max(min_w);
+    let max_h = (display.size.height - px(DISPLAY_MARGIN_Y * 2.)).max(min_h);
+    let clamped_size = size(
+        desired.width.clamp(min_w, max_w),
+        desired.height.clamp(min_h, max_h),
+    );
+    let min_x = display.origin.x + px(DISPLAY_MARGIN_X);
+    let min_y = display.origin.y + px(DISPLAY_MARGIN_Y);
+    let max_x = (display.origin.x + display.size.width - clamped_size.width - px(DISPLAY_MARGIN_X))
+        .max(min_x);
+    let max_y =
+        (display.origin.y + display.size.height - clamped_size.height - px(DISPLAY_MARGIN_Y))
+            .max(min_y);
+    DisplayMarginClamp {
+        size: clamped_size,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
     }
 }
 
@@ -38,8 +70,8 @@ pub(crate) fn centered_on_display(
 fn display_matches_candidate(d: Bounds<Pixels>, candidate: Bounds<Pixels>) -> bool {
     d.contains(&candidate.center())
         || crate::ui::state::rect_overlaps_display(
-            bounds_to_fit_rect(candidate),
-            bounds_to_fit_rect(d),
+            WindowShell::bounds_to_window_rect(candidate),
+            WindowShell::bounds_to_window_rect(d),
             f32::from(d.origin.y),
         )
 }
@@ -68,7 +100,7 @@ pub(crate) fn resolve_window_placement<Id: Copy>(
             let clamped = crate::ui::state::clamp_rect_on_display(
                 (x, y),
                 initial.size,
-                bounds_to_fit_rect(d),
+                WindowShell::bounds_to_window_rect(d),
                 0.,
             );
             (
@@ -107,30 +139,26 @@ pub(crate) fn cascade_window_bounds(
     default_size: Size<Pixels>,
     display: Bounds<Pixels>,
 ) -> Bounds<Pixels> {
-    let max_w = (display.size.width - px(24.)).max(px(480.));
-    let max_h = (display.size.height - px(48.)).max(px(300.));
     let base = match anchor {
         Some(a) if anchor_is_normal => {
-            let w = a.size.width.clamp(px(480.), max_w);
-            let h = a.size.height.clamp(px(300.), max_h);
-            Bounds::new(a.origin, size(w, h))
+            let clamp = clamp_size_in_display_margins(a.size, MIN_WINDOW_SIZE, display);
+            Bounds::new(a.origin, clamp.size)
         }
         _ => centered_on_display(default_size, Some(display)),
     };
+    let clamp = clamp_size_in_display_margins(base.size, MIN_WINDOW_SIZE, display);
     let step = px(CASCADE_STEP_PX);
-    let min_x = display.origin.x + px(12.);
-    let min_y = display.origin.y + px(24.);
-    let max_x = (display.origin.x + display.size.width - base.size.width - px(12.)).max(min_x);
-    let max_y = (display.origin.y + display.size.height - base.size.height - px(24.)).max(min_y);
-
     let mut x = base.origin.x + step;
     let mut y = base.origin.y + step;
-    if x > max_x || y > max_y {
-        x = (min_x + step).min(max_x);
-        y = (min_y + step).min(max_y);
+    if x > clamp.max_x || y > clamp.max_y {
+        x = (clamp.min_x + step).min(clamp.max_x);
+        y = (clamp.min_y + step).min(clamp.max_y);
     }
     Bounds::new(
-        point(x.clamp(min_x, max_x), y.clamp(min_y, max_y)),
+        point(
+            x.clamp(clamp.min_x, clamp.max_x),
+            y.clamp(clamp.min_y, clamp.max_y),
+        ),
         base.size,
     )
 }
@@ -142,28 +170,20 @@ pub(crate) fn clamp_auxiliary_window_bounds(
     parent_bounds: Option<Bounds<Pixels>>,
     display: Option<Bounds<Pixels>>,
 ) -> Bounds<Pixels> {
-    let min_w = px(WORKBENCH_MIN_WIDTH as f32);
-    let min_h = px(WORKBENCH_MIN_HEIGHT as f32);
+    let min_size = (WORKBENCH_MIN_WIDTH as f32, WORKBENCH_MIN_HEIGHT as f32);
     let Some(d) = display else {
-        let w = desired.width.max(min_w);
-        let h = desired.height.max(min_h);
+        let w = desired.width.max(px(min_size.0));
+        let h = desired.height.max(px(min_size.1));
         return Bounds::new(point(px(40.), px(40.)), size(w, h));
     };
-    let max_w = (d.size.width - px(24.)).max(min_w);
-    let max_h = (d.size.height - px(48.)).max(min_h);
-    let w = desired.width.clamp(min_w, max_w);
-    let h = desired.height.clamp(min_h, max_h);
-    let min_x = d.origin.x + px(12.);
-    let min_y = d.origin.y + px(24.);
-    let max_x = (d.origin.x + d.size.width - w - px(12.)).max(min_x);
-    let max_y = (d.origin.y + d.size.height - h - px(24.)).max(min_y);
+    let clamp = clamp_size_in_display_margins(desired, min_size, d);
     let (raw_x, raw_y) = if let Some(parent) = parent_bounds {
-        let right_x = parent.origin.x + parent.size.width + px(12.);
-        if right_x <= max_x {
+        let right_x = parent.origin.x + parent.size.width + px(DISPLAY_MARGIN_X);
+        if right_x <= clamp.max_x {
             (right_x, parent.origin.y)
         } else {
-            let left_x = parent.origin.x - w - px(12.);
-            if left_x >= min_x {
+            let left_x = parent.origin.x - clamp.size.width - px(DISPLAY_MARGIN_X);
+            if left_x >= clamp.min_x {
                 (left_x, parent.origin.y)
             } else {
                 (
@@ -173,12 +193,15 @@ pub(crate) fn clamp_auxiliary_window_bounds(
             }
         }
     } else {
-        let centered = Bounds::centered_at(d.center(), size(w, h));
+        let centered = Bounds::centered_at(d.center(), clamp.size);
         (centered.origin.x, centered.origin.y)
     };
     Bounds::new(
-        point(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y)),
-        size(w, h),
+        point(
+            raw_x.clamp(clamp.min_x, clamp.max_x),
+            raw_y.clamp(clamp.min_y, clamp.max_y),
+        ),
+        clamp.size,
     )
 }
 

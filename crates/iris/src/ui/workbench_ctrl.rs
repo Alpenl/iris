@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use gpui::{Context, Window};
 use iris_app::{
-    GuardedPresetSwitchOutcome, PresetSwitchOutcome, WorkbenchDomainChanges, WorkbenchEnterOutcome,
-    WorkbenchExitReason, WorkbenchSyncSnapshot,
+    GuardedPresetSwitchOutcome, MIN_WINDOW_SIZE, PresetSwitchOutcome, WorkbenchDomainChanges,
+    WorkbenchEnterOutcome, WorkbenchExitReason, WorkbenchSyncSnapshot,
 };
 use iris_core::catalog::SidebarMode;
 use iris_core::library::{SortBy, SortOrder};
@@ -19,17 +19,34 @@ use iris_core::settings::{
 
 use super::WindowShell;
 use super::actions::{app_menus, rebind_keys};
-use super::chrome::DirectoryPopup;
+use super::chrome::{DirectoryPopup, is_normal_window};
 use super::state::{AppearanceView, BuiltinDialog, SettingsTab, settings_keys};
 use super::strings::{presets as p_str, settings as s_str};
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 use crate::platform;
 use crate::theme::{ActiveLocale, ThemeFonts, ThemeTokens};
 
-fn is_normal_window(window: &Window) -> bool {
-    !window.is_fullscreen()
-        && !window.is_maximized()
-        && !matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlwaysOnTopSyncAction {
+    Noop,
+    Apply(bool),
+}
+
+fn plan_native_always_on_top_sync(
+    is_macos: bool,
+    fullscreen: bool,
+    pending_startup_fullscreen: bool,
+    target: bool,
+    current_native: bool,
+) -> AlwaysOnTopSyncAction {
+    if is_macos && (fullscreen || pending_startup_fullscreen) {
+        return AlwaysOnTopSyncAction::Noop;
+    }
+    if target == current_native {
+        AlwaysOnTopSyncAction::Noop
+    } else {
+        AlwaysOnTopSyncAction::Apply(target)
+    }
 }
 
 fn reconcile_sidebar_visibility_state(
@@ -90,11 +107,12 @@ impl WindowShell {
         // `sidebar_is_visible` here would already observe the new docked value.  Use the cached
         // shell snapshot for the old docked visibility while retaining the window-local floating
         // popup state.
-        let sidebar_visible_before = if self.sidebar_floats() {
-            self.overlays.dir_popup.is_open()
-        } else {
-            previous.directory_open
-        };
+        let sidebar_visible_before = self.app.active_custom_workbench().is_none()
+            && if self.sidebar_floats() {
+                self.overlays.dir_popup.is_open()
+            } else {
+                previous.directory_open
+            };
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
         } else {
@@ -150,11 +168,30 @@ impl WindowShell {
                 &mut self.catalog_ui.sidebar_kb_active,
                 &mut self.catalog_ui.source_tab_dropdown_open,
             );
+            if !sidebar_visible_after {
+                self.clear_plugin_slider_drag();
+            }
             if let Some(window) = window {
                 self.reconcile_input_focus(window, cx);
             } else {
                 self.chrome.pending_focus_reconcile = true;
             }
+        }
+    }
+
+    /// Synchronizes OS always-on-top level against `always_on_top_target()` while
+    /// respecting macOS fullscreen isolation (never floats an `NSWindow` inside a
+    /// macOS fullscreen Space) and pending startup fullscreen grace.
+    pub(in crate::ui) fn sync_native_always_on_top(&mut self, window: &Window) {
+        if let AlwaysOnTopSyncAction::Apply(pinned) = plan_native_always_on_top_sync(
+            platform::IS_MACOS,
+            window.is_fullscreen(),
+            self.chrome.geometry.is_pending_startup_fullscreen(),
+            self.always_on_top_target(),
+            self.native_always_on_top,
+        ) {
+            self.native_always_on_top = pinned;
+            platform::set_always_on_top(window, pinned);
         }
     }
 
@@ -178,12 +215,18 @@ impl WindowShell {
             platform::mark_app_menus_dirty();
         }
         if changes.always_on_top_changed.is_some() {
-            let pinned = self.always_on_top_target();
-            self.native_always_on_top = pinned;
-            if let Some(w) = window.as_deref()
-                && !(platform::IS_MACOS && w.is_fullscreen())
-            {
-                platform::set_always_on_top(w, pinned);
+            if let Some(w) = window.as_deref() {
+                self.sync_native_always_on_top(w);
+            } else {
+                let window_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    let _ = window_handle.update(cx, |_, window, app| {
+                        let _ = this.update(app, |this, _| {
+                            this.sync_native_always_on_top(window);
+                        });
+                    });
+                })
+                .detach();
             }
         }
         self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
@@ -420,6 +463,7 @@ impl WindowShell {
         self.workbench_assets = None;
         self.workbench_ui.reset_on_exit();
         self.active_mut().set_hidden_for_workbench(false);
+        self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
@@ -431,15 +475,8 @@ impl WindowShell {
         let cleared_ids = outcome.cleared_sidebar_plugins.clone();
         self.apply_plugin_outcome(outcome.plugin_outcome, Some(window), cx);
         self.apply_workbench_changes(outcome.workbench, Some(window), cx);
-        if had_custom_workbench
-            && let Some((w, h)) = restore_wb_size
-            && is_normal_window(window)
-        {
-            self.apply_preset_window_resize(
-                ((w as f32).max(480.), (h as f32).max(300.)),
-                Some(window),
-                cx,
-            );
+        if had_custom_workbench && let Some((w, h)) = restore_wb_size {
+            self.restore_normal_window_size((w as f32, h as f32), Some(window), cx);
         }
         let wid = self.window_id;
         cx.defer(move |cx| {
@@ -466,11 +503,49 @@ impl WindowShell {
         }
         let b = window.bounds();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        if w.is_finite() && h.is_finite() && w >= 480. && h >= 300. {
+        if w.is_finite() && h.is_finite() && w >= MIN_WINDOW_SIZE.0 && h >= MIN_WINDOW_SIZE.1 {
             Some((w.round() as u32, h.round() as u32))
         } else {
             None
         }
+    }
+
+    /// Single source of truth for tearing down window-local custom workbench UI resources
+    /// (assets, workbench-scoped trusted modals, scroll/decor/grid state, hidden native viewport,
+    /// child auxiliary windows, menus, and cached shell config).
+    pub(in crate::ui) fn teardown_custom_workbench_ui(
+        &mut self,
+        clear_all_workbench_modals: bool,
+        restore_size: Option<(u32, u32)>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_all_workbench_modals {
+            self.trusted_modals.clear_workbench_scoped();
+        } else {
+            self.trusted_modals
+                .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
+        }
+        self.workbench_assets = None;
+        self.workbench_ui.reset_on_exit();
+        self.active_mut().set_hidden_for_workbench(false);
+        self.clear_plugin_slider_drag();
+        self.overlays.close_menus();
+        let wid = self.window_id;
+        cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
+
+        self.refresh_cached_shell_config();
+        self.reconcile_app_menu();
+        if platform::IS_MACOS
+            && let Some(w) = window.as_deref()
+        {
+            self.sync_macos_traffic_lights(w, cx);
+        }
+        if let Some((w, h)) = restore_size {
+            self.restore_normal_window_size((w as f32, h as f32), window, cx);
+        }
+        self.sync_view_timer(cx);
+        self.sync_viewport_effects(cx);
     }
 
     fn enter_custom_workbench_inner(
@@ -505,8 +580,21 @@ impl WindowShell {
                 closed_auxiliary,
                 ..
             }) => {
+                let next_pre_enter_normal_size = self
+                    .app
+                    .active_custom_workbench()
+                    .and_then(|wb| wb.pre_enter_normal_size);
+                // Reset any previous workbench's UI state (A -> B switch) and sidebar-hosted
+                // interactions before the sidebar unmounts.
+                self.workbench_ui.reset_on_exit();
+                self.workbench_ui.last_pre_enter_normal_size = next_pre_enter_normal_size;
                 self.trusted_modals
                     .remove_kind(super::workbench_view::TrustedModalKind::WorkbenchConsent);
+                self.trusted_modals
+                    .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
+                self.active_mut().set_hidden_for_workbench(false);
+                self.cancel_inline_plugin_form(Some(window), cx);
+                self.clear_plugin_slider_drag();
                 self.overlays.close_all();
                 if let Some(previous_id) = previous_id
                     && !closed_auxiliary.is_empty()
@@ -541,6 +629,7 @@ impl WindowShell {
                         cx,
                     );
                 }
+                self.sync_view_timer(cx);
                 self.sync_viewport_effects(cx);
                 self.reconcile_input_focus(window, cx);
                 self.notify_ui(cx);
@@ -596,36 +685,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let wid = self.window_id;
         let outcome = self.app.exit_custom_workbench(reason);
-        self.trusted_modals.clear_workbench_scoped();
-        self.workbench_assets = None;
-        self.workbench_ui.reset_on_exit();
-        self.active_mut().set_hidden_for_workbench(false);
-        self.overlays.close_menus();
-        cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
-
-        self.refresh_cached_shell_config();
+        let restore_size = outcome.as_ref().and_then(|o| o.restore_normal_size);
         self.sync_theme_tokens(cx);
-        self.reconcile_app_menu();
-        if platform::IS_MACOS {
-            self.sync_macos_traffic_lights(window, cx);
+        self.teardown_custom_workbench_ui(true, restore_size, Some(window), cx);
+        if let Some(notice) = outcome.and_then(|o| o.fault_notice) {
+            self.show_error_toast(notice, cx);
         }
-        if let Some(out) = outcome {
-            if let Some((w, h)) = out.restore_normal_size
-                && is_normal_window(window)
-            {
-                self.apply_preset_window_resize(
-                    ((w as f32).max(480.), (h as f32).max(300.)),
-                    Some(window),
-                    cx,
-                );
-            }
-            if let Some(notice) = out.fault_notice {
-                self.show_error_toast(notice, cx);
-            }
-        }
-        self.sync_viewport_effects(cx);
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
     }
@@ -636,6 +702,10 @@ impl WindowShell {
     }
 
     pub(super) fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if mode != SidebarMode::Browse {
+            self.cancel_inline_plugin_form(None, cx);
+            self.clear_plugin_slider_drag();
+        }
         self.app.set_sidebar_mode(mode);
         if !self.sidebar_floats() {
             if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
@@ -692,12 +762,15 @@ impl WindowShell {
         window: Option<&Window>,
     ) -> Option<(f32, f32)> {
         if let Some(w) = window
-            && !w.is_fullscreen()
-            && !w.is_maximized()
+            && is_normal_window(w)
         {
             let b = w.bounds();
             let (width, height) = (f32::from(b.size.width), f32::from(b.size.height));
-            if width.is_finite() && height.is_finite() && width >= 480. && height >= 300. {
+            if width.is_finite()
+                && height.is_finite()
+                && width >= MIN_WINDOW_SIZE.0
+                && height >= MIN_WINDOW_SIZE.1
+            {
                 return Some((width, height));
             }
         }
@@ -714,15 +787,11 @@ impl WindowShell {
         self.overlays.close_menus();
         if self.app.active_custom_workbench().is_none()
             && (self.workbench_assets.is_some()
-                || self.workbench_ui.last_pre_enter_normal_size.is_some())
+                || self.active().is_hidden_for_workbench()
+                || self.workbench_ui.last_pre_enter_normal_size.is_some()
+                || self.workbench_ui.entry_menu.is_some())
         {
-            self.workbench_assets = None;
-            self.trusted_modals
-                .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
-            self.workbench_ui.reset_on_exit();
-            self.active_mut().set_hidden_for_workbench(false);
-            let wid = self.window_id;
-            cx.defer(move |cx| WindowManager::close_auxiliary_windows_for_parent(wid, cx));
+            self.teardown_custom_workbench_ui(false, None, window.as_deref_mut(), cx);
         }
         for pid in &outcome.cleared_sidebar_plugins {
             self.clear_plugin_sidebar_runtime(pid);
@@ -755,6 +824,7 @@ impl WindowShell {
         &mut self,
         id: &str,
         confirmed: bool,
+        is_reapply: bool,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -795,12 +865,12 @@ impl WindowShell {
                     .find_preset(&outcome.active_preset_id)
                     .map(|p| p_str::preset_display_name(loc, &p))
                     .unwrap_or_else(|| outcome.active_preset_name.clone());
-                self.apply_preset_switch_outcome(
-                    *outcome,
-                    window,
-                    cx,
-                    Some(p_str::switched_toast(loc, &name)),
-                );
+                let toast = if is_reapply {
+                    p_str::reapplied_toast(loc, &name)
+                } else {
+                    p_str::switched_toast(loc, &name)
+                };
+                self.apply_preset_switch_outcome(*outcome, window, cx, Some(toast));
             }
         }
     }
@@ -811,7 +881,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.activate_preset_inner(id, false, window, cx);
+        self.activate_preset_inner(id, false, false, window, cx);
     }
 
     /// Confirms a pending global preset switch after warning about actively streaming plugins
@@ -824,7 +894,7 @@ impl WindowShell {
         let Some((preset_id, _)) = self.trusted_modals.take_preset_stream_guard() else {
             return;
         };
-        self.activate_preset_inner(&preset_id, true, Some(window), cx);
+        self.activate_preset_inner(&preset_id, true, false, Some(window), cx);
     }
 
     /// Cancels a pending global preset stream guard without disturbing active streams.
@@ -846,55 +916,11 @@ impl WindowShell {
 
     pub(in crate::ui) fn reapply_active_preset(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let active_id = self.settings().active_preset.clone();
-        let win_size = self.current_window_size_for_preset(window.as_deref());
-        let peer_streams = WindowManager::peer_active_stream_plugins(self.window_id, cx);
-        match self.app.try_switch_preset_guarded(
-            &active_id,
-            win_size,
-            &peer_streams,
-            false,
-            Instant::now(),
-        ) {
-            GuardedPresetSwitchOutcome::NotFound => {}
-            GuardedPresetSwitchOutcome::NeedsConfirmation {
-                preset_id,
-                affected_plugins,
-            } => {
-                self.overlays.close_menus();
-                self.trusted_modals
-                    .push(super::workbench_view::TrustedModal::PresetStreamGuard {
-                        preset_id,
-                        affected_plugins,
-                    });
-                if let Some(w) = window.as_deref_mut() {
-                    self.reconcile_input_focus(w, cx);
-                } else {
-                    self.chrome.pending_focus_reconcile = true;
-                }
-                self.wake_cursor(cx);
-                self.notify_ui(cx);
-            }
-            GuardedPresetSwitchOutcome::Switched(outcome) => {
-                self.trusted_modals
-                    .remove_kind(super::workbench_view::TrustedModalKind::PresetStreamGuard);
-                let loc = self.ui_locale();
-                let name = self
-                    .app
-                    .find_preset(&outcome.active_preset_id)
-                    .map(|p| p_str::preset_display_name(loc, &p))
-                    .unwrap_or_else(|| outcome.active_preset_name.clone());
-                self.apply_preset_switch_outcome(
-                    *outcome,
-                    window,
-                    cx,
-                    Some(p_str::reapplied_toast(loc, &name)),
-                );
-            }
-        }
+        self.activate_preset_inner(&active_id, false, true, window, cx);
     }
 
     pub(in crate::ui) fn update_preset_from_current(
@@ -1060,7 +1086,9 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use super::reconcile_sidebar_visibility_state;
+    use super::{
+        AlwaysOnTopSyncAction, plan_native_always_on_top_sync, reconcile_sidebar_visibility_state,
+    };
 
     #[test]
     fn hidden_sidebar_releases_keyboard_and_dropdown_state() {
@@ -1075,5 +1103,31 @@ mod tests {
         reconcile_sidebar_visibility_state(true, &mut kb, &mut dropdown);
         assert!(kb);
         assert!(dropdown);
+    }
+
+    #[test]
+    fn native_always_on_top_sync_blocks_macos_fullscreen_and_skips_matching_state() {
+        // macOS fullscreen or pending startup fullscreen must never pin the fullscreen NSWindow.
+        assert_eq!(
+            plan_native_always_on_top_sync(true, true, false, true, false),
+            AlwaysOnTopSyncAction::Noop
+        );
+        assert_eq!(
+            plan_native_always_on_top_sync(true, false, true, true, false),
+            AlwaysOnTopSyncAction::Noop
+        );
+        // Windowed macOS and Windows apply whenever target diverges from current_native.
+        assert_eq!(
+            plan_native_always_on_top_sync(true, false, false, true, false),
+            AlwaysOnTopSyncAction::Apply(true)
+        );
+        assert_eq!(
+            plan_native_always_on_top_sync(false, true, false, true, false),
+            AlwaysOnTopSyncAction::Apply(true)
+        );
+        assert_eq!(
+            plan_native_always_on_top_sync(false, false, false, true, true),
+            AlwaysOnTopSyncAction::Noop
+        );
     }
 }

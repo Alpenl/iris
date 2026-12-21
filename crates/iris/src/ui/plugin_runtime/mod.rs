@@ -44,16 +44,66 @@ pub(in crate::ui) struct PluginUiState {
     pub(super) view_timers: BTreeMap<ViewTimerSlot, ((String, u32), gpui::Task<()>)>,
     pub(in crate::ui) browse_timeout: Option<gpui::Task<()>>,
     pub(in crate::ui) resolve_timeout: Option<gpui::Task<()>>,
+    pub(in crate::ui) inline_form_timeout: Option<gpui::Task<()>>,
     pub(in crate::ui) overlay_wake: Option<gpui::Task<()>>,
     pub(super) glyphs: overlay::GlyphCache,
     pub(super) thumbnails: ThumbnailCache<Arc<RenderImage>>,
     pub(in crate::ui) inline_svgs: super::plugin_ui::InlineSvgCache,
     pub(super) marker_page: usize,
+    pub(super) marker_page_gen: u64,
     pub(in crate::ui) expanded_diagnostics: Option<String>,
-    pub(in crate::ui) active_slider_drag: Option<String>,
+    pub(in crate::ui) active_slider_drag: Option<super::plugin_ui::ActiveSliderDrag>,
     pub(in crate::ui) status_overflow_anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(in crate::ui) overflow_from_status: bool,
     pub(in crate::ui) section_collapsed: BTreeMap<String, bool>,
+}
+
+fn section_key_owner(section_key: &str) -> Option<&str> {
+    let (len_str, rest) = section_key.split_once(':')?;
+    let pid_len: usize = len_str.parse().ok()?;
+    let pid = rest.get(..pid_len)?;
+    rest.as_bytes()
+        .get(pid_len)
+        .is_some_and(|&b| b == b':')
+        .then_some(pid)
+}
+
+impl PluginUiState {
+    pub(super) fn marker_page_for(&self, generation: u64) -> usize {
+        if self.marker_page_gen == generation {
+            self.marker_page
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn set_marker_page(&mut self, generation: u64, page: usize) {
+        self.marker_page_gen = generation;
+        self.marker_page = page;
+    }
+
+    pub(in crate::ui) fn reset_marker_page(&mut self) {
+        self.marker_page = 0;
+        self.marker_page_gen = 0;
+    }
+
+    pub(in crate::ui) fn prune_plugin(&mut self, plugin_id: &str) {
+        if self.expanded_diagnostics.as_deref() == Some(plugin_id) {
+            self.expanded_diagnostics = None;
+        }
+        self.section_collapsed
+            .retain(|key, _| section_key_owner(key) != Some(plugin_id));
+    }
+
+    pub(in crate::ui) fn retain_plugins(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        if let Some(pid) = self.expanded_diagnostics.as_deref()
+            && !keep(pid)
+        {
+            self.expanded_diagnostics = None;
+        }
+        self.section_collapsed
+            .retain(|key, _| section_key_owner(key).is_some_and(&mut keep));
+    }
 }
 
 pub(super) fn desired_view_timers_for_ui(
@@ -118,7 +168,7 @@ impl WindowShell {
         if !self.plugin_ui.section_collapsed.contains_key(&section_key)
             && self.plugin_ui.section_collapsed.len() >= 256
         {
-            self.plugin_ui.section_collapsed.clear();
+            let _ = self.plugin_ui.section_collapsed.pop_first();
         }
         self.plugin_ui.section_collapsed.insert(section_key, next);
         self.notify_ui(cx);
@@ -152,6 +202,7 @@ impl WindowShell {
     }
 
     pub(super) fn advance_plugin_media(&mut self, cx: &mut Context<Self>) -> bool {
+        self.plugin_ui.reset_marker_page();
         let (ok, out) = self.app.advance_plugin_media();
         self.apply_plugin_outcome(out, None, cx);
         ok
@@ -239,7 +290,9 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{desired_view_timers_for_ui, view_timer_spec_is_current};
+    use super::{
+        PluginUiState, desired_view_timers_for_ui, section_key_owner, view_timer_spec_is_current,
+    };
     use iris_app::ViewTimerSlot;
 
     #[test]
@@ -272,5 +325,45 @@ mod tests {
         assert!(view_timer_spec_is_current(Some(&old), &old));
         assert!(!view_timer_spec_is_current(Some(&new), &old));
         assert!(!view_timer_spec_is_current(None, &old));
+    }
+
+    #[test]
+    fn marker_page_resets_automatically_across_media_generations_and_prunes_plugin_ui_state() {
+        let mut ui = PluginUiState::default();
+        assert_eq!(ui.marker_page_for(1), 0);
+        ui.set_marker_page(1, 3);
+        assert_eq!(ui.marker_page_for(1), 3);
+        // Switching to a new media generation yields page 0 without leaking page 3.
+        assert_eq!(ui.marker_page_for(2), 0);
+        ui.reset_marker_page();
+        assert_eq!(ui.marker_page_for(1), 0);
+
+        assert_eq!(
+            section_key_owner("11:iris.guides:0:General"),
+            Some("iris.guides")
+        );
+        assert_eq!(section_key_owner("7:foo:bar:1:Misc"), Some("foo:bar"));
+        assert_eq!(section_key_owner("99:short:0:Misc"), None);
+
+        ui.expanded_diagnostics = Some("iris.guides".into());
+        ui.section_collapsed
+            .insert("11:iris.guides:0:General".into(), true);
+        ui.section_collapsed
+            .insert("11:iris.webdav:0:Servers".into(), false);
+        ui.prune_plugin("iris.guides");
+        assert!(ui.expanded_diagnostics.is_none());
+        assert!(
+            !ui.section_collapsed
+                .contains_key("11:iris.guides:0:General")
+        );
+        assert!(
+            ui.section_collapsed
+                .contains_key("11:iris.webdav:0:Servers")
+        );
+
+        ui.expanded_diagnostics = Some("iris.webdav".into());
+        ui.retain_plugins(|pid| pid == "other.plugin");
+        assert!(ui.expanded_diagnostics.is_none());
+        assert!(ui.section_collapsed.is_empty());
     }
 }

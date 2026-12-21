@@ -43,21 +43,31 @@ impl WindowShell {
         }
     }
 
+    fn auto_load_more_key(
+        &self,
+        plugin_id: &str,
+        source_id: &str,
+        folder_id: Option<String>,
+        next_page: String,
+    ) -> AutoLoadMoreKey {
+        AutoLoadMoreKey {
+            dir_generation: self.catalog().dir_generation(),
+            plugin_id: plugin_id.to_owned(),
+            source_id: source_id.to_owned(),
+            folder_id,
+            next_page,
+        }
+    }
+
     pub(super) fn browse_local_source(&mut self, cx: &mut Context<Self>) {
         self.clear_search_on_navigation();
+        self.cancel_inline_plugin_form(None, cx);
         self.catalog_ui.dir_focus_index = None;
         self.catalog_ui.auto_load_more_key = None;
         self.catalog_ui.source_tab_dropdown_open = false;
         self.reset_directory_scroll();
         let out = self.app.browse_local_source();
-        self.plugin_ui.browse_timeout = None;
-        if out
-            .effects
-            .contains(&iris_app::PluginSideEffect::ResetThumbnails)
-        {
-            self.plugin_ui.thumbnails.reset();
-        }
-        self.sync_view_timer(cx);
+        self.apply_plugin_outcome(out, None, cx);
         self.ensure_filmstrip_thumbnails(cx);
         self.notify_ui(cx);
     }
@@ -271,12 +281,11 @@ impl WindowShell {
         if is_new_view && query.is_none() {
             self.clear_search_on_navigation();
         }
-        let next_key = page.as_ref().map(|next_page| AutoLoadMoreKey {
-            dir_generation: self.catalog().dir_generation(),
-            plugin_id: plugin_id.to_owned(),
-            source_id: source_id.to_owned(),
-            folder_id: folder_id.clone(),
-            next_page: next_page.clone(),
+        if is_new_view {
+            self.cancel_inline_plugin_form(None, cx);
+        }
+        let next_key = page.as_ref().map(|next_page| {
+            self.auto_load_more_key(plugin_id, source_id, folder_id.clone(), next_page.clone())
         });
         let (_, out) = self.app.browse_plugin_source(
             plugin_id,
@@ -290,6 +299,7 @@ impl WindowShell {
             self.catalog_ui.dir_focus_index = None;
             self.catalog_ui.source_tab_dropdown_open = false;
             self.reset_directory_scroll();
+            self.refresh_gallery(cx);
         }
         self.catalog_ui.auto_load_more_key = next_key;
         self.apply_plugin_outcome(out, None, cx);
@@ -323,13 +333,8 @@ impl WindowShell {
         {
             return;
         }
-        let key = AutoLoadMoreKey {
-            dir_generation: self.catalog().dir_generation(),
-            plugin_id: plugin_id.clone(),
-            source_id: source_id.clone(),
-            folder_id: folder_id.clone(),
-            next_page: next_page.clone(),
-        };
+        let key =
+            self.auto_load_more_key(&plugin_id, &source_id, folder_id.clone(), next_page.clone());
         if self.catalog_ui.auto_load_more_key.as_ref() == Some(&key) {
             return;
         }
@@ -361,10 +366,8 @@ impl WindowShell {
         variant: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog().has_remote_load() {
-            self.catalog_ui.remote_load = None;
-        }
-        let _ = self.app.cancel_remote_media_load();
+        self.cancel_media_loads();
+        self.end_photo_peek(None, cx);
         let out = self.app.resolve_plugin_entry(
             plugin_id,
             source_id,
@@ -405,13 +408,7 @@ impl WindowShell {
             }
             DirectStreamTarget::Remote(req) => {
                 let out = self.app.prepare_direct_remote_entry();
-                self.plugin_ui.browse_timeout = None;
-                if out
-                    .effects
-                    .contains(&iris_app::PluginSideEffect::ResetThumbnails)
-                {
-                    self.plugin_ui.thumbnails.reset();
-                }
+                self.apply_plugin_outcome(out, None, cx);
                 self.overlays.close_variants_popover();
                 self.sync_favorite_scan_handle();
                 self.open_remote_media(*req, cx);
@@ -421,6 +418,7 @@ impl WindowShell {
 
     fn open_remote_media(&mut self, mut req: RemoteMediaRequest, cx: &mut Context<Self>) {
         self.cancel_media_loads();
+        self.end_photo_peek(None, cx);
         self.save_progress_sync();
         if !self.advance_plugin_media(cx) {
             return;

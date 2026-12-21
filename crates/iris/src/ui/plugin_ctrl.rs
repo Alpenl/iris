@@ -27,49 +27,45 @@ struct PluginEffectFlags {
     focus_reconcile: bool,
 }
 
-struct PluginOutcomeSummary<'a> {
-    domain: &'a iris_app::PluginDomainChanges,
-    dirty_slots: iris_plugin_host::DirtySlots,
-    status_changed: bool,
-    sidebar_plugins_visible: bool,
-    now: Instant,
+#[inline]
+fn plugin_outcome_non_empty(out: &PluginBatchOutcome) -> bool {
+    out.status_changed
+        || out.claimed_playback
+        || out.dirty_slots != Default::default()
+        || out.domain != Default::default()
+        || !out.effects.is_empty()
 }
 
-fn sidebar_slider_drag_owner(scope: &str) -> Option<&str> {
-    let rest = scope.strip_prefix("sb:")?;
-    let (len_str, after_len) = rest.split_once(':')?;
-    let pid_len: usize = len_str.parse().ok()?;
-    let pid = after_len.get(..pid_len)?;
-    after_len
-        .as_bytes()
-        .get(pid_len)
-        .is_some_and(|&b| b == b':')
-        .then_some(pid)
+#[inline]
+fn is_stale_cursor_error(pagination: bool, kind: iris_api::SourceErrorKind) -> bool {
+    pagination
+        && matches!(
+            kind,
+            iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
+        )
 }
 
 fn should_clear_slider_drag(
-    active_drag: Option<&str>,
+    active_drag: Option<(&str, Option<&str>)>,
     close_overlays: bool,
-    has_host_consent: bool,
-    has_active_plugin_modal: bool,
+    has_trusted_modal: bool,
+    active_plugin_modal: Option<(&str, &str)>,
+    sidebar_visible: bool,
     has_sidebar_panel_for_owner: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let Some(scope) = active_drag else {
+    let Some((owner_pid, drag_modal_id)) = active_drag else {
         return false;
     };
-    if close_overlays || has_host_consent {
+    if close_overlays || has_trusted_modal {
         return true;
     }
-    if scope.starts_with("md:") {
-        return !has_active_plugin_modal;
+    if let Some(modal_id) = drag_modal_id {
+        return active_plugin_modal != Some((owner_pid, modal_id));
     }
-    if scope.starts_with("sb:") {
-        if has_active_plugin_modal {
-            return true;
-        }
-        return !sidebar_slider_drag_owner(scope).is_some_and(has_sidebar_panel_for_owner);
+    if active_plugin_modal.is_some() || !sidebar_visible {
+        return true;
     }
-    true
+    !has_sidebar_panel_for_owner(owner_pid)
 }
 
 impl WindowShell {
@@ -80,22 +76,58 @@ impl WindowShell {
             .is_some_and(|f| f.plugin_id == pid)
     }
 
-    /// True when the active plugin modal is hosted inline inside the 浏览 sidebar
-    /// instead of a floating center modal dialog.
-    pub(in crate::ui) fn is_active_plugin_modal_inline(&self) -> bool {
-        !self.has_host_consent()
-            && self.sidebar_is_visible()
+    fn is_plugin_modal_hosted_inline(&self) -> bool {
+        self.sidebar_is_visible()
             && self.app.sidebar_mode() == SidebarMode::Browse
+            && self.effective_browse_page() == BrowsePage::InlineForm
             && self
                 .plugins()
                 .active_modal()
                 .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
     }
 
+    /// True when the active plugin modal is hosted inline inside the 浏览 sidebar
+    /// instead of a floating center modal dialog.
+    pub(in crate::ui) fn is_active_plugin_modal_inline(&self) -> bool {
+        !self.has_host_consent() && self.is_plugin_modal_hosted_inline()
+    }
+
     /// True when a plugin modal is open as a floating center dialog rather than hosted
     /// inline inside the Browse sidebar.
     pub(in crate::ui) fn has_floating_plugin_modal(&self) -> bool {
-        self.plugins().active_modal().is_some() && !self.is_active_plugin_modal_inline()
+        self.plugins().active_modal().is_some() && !self.is_plugin_modal_hosted_inline()
+    }
+
+    /// Single source of truth clearing `inline_form` and restoring the Browse page
+    /// (`Location` when editing the currently active plugin source, otherwise `Home`).
+    fn clear_inline_plugin_form(&mut self, expected_plugin: Option<&str>) -> bool {
+        if let Some(pid) = expected_plugin
+            && !self.is_inline_form_expecting(pid)
+        {
+            return false;
+        }
+        self.plugin_ui.inline_form_timeout = None;
+        let Some(inline) = self.catalog_ui.inline_form.take() else {
+            return false;
+        };
+        if self.catalog_ui.browse_page == BrowsePage::InlineForm {
+            let return_to_location = inline.editing_source.as_ref().is_some_and(|(sid, _)| {
+                matches!(
+                    self.catalog().active_source(),
+                    ActiveSource::Plugin(ps)
+                        if ps.plugin_id == inline.plugin_id
+                            && ps.source_id == *sid
+                            && expected_plugin.is_none_or(|dead| dead != inline.plugin_id)
+                )
+            });
+            self.catalog_ui.browse_page = if return_to_location {
+                BrowsePage::Location
+            } else {
+                BrowsePage::Home
+            };
+            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+        }
+        true
     }
 
     /// Cancels an active (or still-loading) inline sidebar plugin form without ever
@@ -164,29 +196,76 @@ impl WindowShell {
         self.try_dispatch_pending_launch_action(Some(window), cx);
     }
 
-    /// Applies [`PluginBatchOutcome`]: dispatches platform/GPUI side effects in deterministic
-    /// order, syncs modal focus & timers, and repaints the window when visible UI changed.
+    /// Applies [`PluginBatchOutcome`]: drains follow-up workspace/queue/state broadcasts
+    /// iteratively (preserving `window` without recursive re-reconciliation), dispatches
+    /// platform/GPUI side effects in deterministic order, syncs modal focus & timers, and
+    /// repaints the window once when visible UI changed.
     pub(in crate::ui) fn apply_plugin_outcome(
         &mut self,
         outcome: PluginBatchOutcome,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if outcome.claimed_playback {
-            WindowManager::defer_claim_active_playback(self.window_id, cx);
-        }
-        let sidebar_plugins_visible = self.visible_plugin_panel().is_some();
-        let mut flags = self.apply_plugin_domain_phase(&outcome, sidebar_plugins_visible, cx);
         let now = Instant::now();
-        self.apply_plugin_side_effects(outcome.effects, now, &mut window, &mut flags, cx);
+        let mut combined_domain = iris_app::PluginDomainChanges::default();
+        let mut combined_slots = iris_plugin_host::DirtySlots::default();
+        let mut status_changed = false;
+        let mut sidebar_plugins_visible = false;
+        let mut flags = PluginEffectFlags::default();
+        let mut pending = vec![outcome];
+
+        for _ in 0..8 {
+            if pending.is_empty() {
+                break;
+            }
+            let batch = std::mem::take(&mut pending);
+            for next in batch {
+                if next.claimed_playback {
+                    WindowManager::defer_claim_active_playback(self.window_id, cx);
+                }
+                let sb_vis = self.visible_plugin_panel().is_some();
+                sidebar_plugins_visible |= sb_vis;
+                status_changed |= next.status_changed;
+                combined_slots.merge(next.dirty_slots);
+                combined_domain = combined_domain.merge(next.domain);
+
+                let step_flags = self.apply_plugin_domain_phase(&next, sb_vis, cx);
+                flags.dirty |= step_flags.dirty;
+                flags.workspace_dirty |= step_flags.workspace_dirty;
+                flags.queue_dirty |= step_flags.queue_dirty;
+                flags.state_dirty |= step_flags.state_dirty;
+                flags.focus_reconcile |= step_flags.focus_reconcile;
+
+                self.apply_plugin_side_effects(next.effects, now, &mut window, &mut flags, cx);
+            }
+            if std::mem::take(&mut flags.workspace_dirty) {
+                let out = self.app.broadcast_plugin_workspace_changed(now);
+                if plugin_outcome_non_empty(&out) {
+                    pending.push(out);
+                }
+            }
+            if std::mem::take(&mut flags.queue_dirty) {
+                let out = self.app.broadcast_plugin_queue_changed(now);
+                if plugin_outcome_non_empty(&out) {
+                    pending.push(out);
+                }
+                if let Some(warning) = self.queue_save_warning() {
+                    self.show_error_toast(warning, cx);
+                }
+            }
+            if std::mem::take(&mut flags.state_dirty) {
+                let out = self.app.broadcast_plugin_state_changed(now);
+                if plugin_outcome_non_empty(&out) {
+                    pending.push(out);
+                }
+            }
+        }
+
         self.finalize_plugin_outcome(
-            PluginOutcomeSummary {
-                domain: &outcome.domain,
-                dirty_slots: outcome.dirty_slots,
-                status_changed: outcome.status_changed,
-                sidebar_plugins_visible,
-                now,
-            },
+            &combined_domain,
+            combined_slots,
+            status_changed,
+            sidebar_plugins_visible,
             window,
             flags,
             cx,
@@ -220,30 +299,34 @@ impl WindowShell {
                 self.overlays.close_all();
             }
         }
-        if d.modal_changed
-            && self.plugins().active_modal().is_none()
-            && self.catalog_ui.inline_form.is_some()
-        {
-            self.catalog_ui.inline_form = None;
-            if self.catalog_ui.browse_page == BrowsePage::InlineForm {
-                self.catalog_ui.browse_page = if self.catalog().active_source().is_local() {
-                    BrowsePage::Home
-                } else {
-                    BrowsePage::Location
-                };
-                self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+        if d.modal_changed {
+            if self.plugins().active_modal().is_none() {
+                if self.clear_inline_plugin_form(None) {
+                    flags.dirty = true;
+                }
+            } else if self
+                .plugins()
+                .active_modal()
+                .is_some_and(|(pid, _)| self.is_inline_form_expecting(pid))
+            {
+                self.plugin_ui.inline_form_timeout = None;
             }
-            flags.dirty = true;
         }
         if self.has_trusted_modal() || self.has_floating_plugin_modal() {
             self.overlays.close_app_menu();
             self.cancel_workbench_interactions(DialCancelReason::ModalOpened, cx);
         }
         let clear_slider_drag = should_clear_slider_drag(
-            self.plugin_ui.active_slider_drag.as_deref(),
+            self.plugin_ui
+                .active_slider_drag
+                .as_ref()
+                .map(|d| (d.plugin_id.as_str(), d.modal_id.as_deref())),
             d.close_overlays,
             self.has_trusted_modal(),
-            self.plugins().active_modal().is_some(),
+            self.plugins()
+                .active_modal()
+                .map(|(pid, modal)| (pid, modal.id.as_str())),
+            self.sidebar_is_visible(),
             |owner| {
                 self.plugins().is_ready(owner)
                     && self
@@ -254,7 +337,7 @@ impl WindowShell {
             },
         );
         if clear_slider_drag {
-            self.plugin_ui.active_slider_drag = None;
+            self.clear_plugin_slider_drag();
         }
         if d.stream_meta_cleared {
             self.overlays.close_variants_popover();
@@ -510,13 +593,18 @@ impl WindowShell {
         &mut self,
         open: Option<bool>,
         mode: Option<SidebarMode>,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if open == Some(false) || mode.is_some_and(|m| m != SidebarMode::Browse) {
+            self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
+            self.clear_plugin_slider_drag();
+        }
         if let Some(mode) = mode {
             self.app.set_sidebar_mode(mode);
         }
         if open == Some(false) {
+            self.catalog_ui.sidebar_kb_active = false;
             self.catalog_ui.source_tab_dropdown_open = false;
             if self.sidebar_floats() {
                 self.overlays.dir_popup = DirectoryPopup::Hidden;
@@ -606,6 +694,7 @@ impl WindowShell {
             }
             PluginSideEffect::MediaOpenSucceeded => {
                 self.plugin_ui.resolve_timeout = None;
+                self.plugin_ui.reset_marker_page();
                 self.catalog_ui.remote_load = None;
                 self.app.catalog_visits_mut().cancel_in_flight_play();
                 self.overlays.close_menus();
@@ -623,6 +712,7 @@ impl WindowShell {
                 flags.dirty = true;
             }
             PluginSideEffect::PlaybackStopped => {
+                self.plugin_ui.reset_marker_page();
                 if self.reset_ui_for_media_stop_or_change(true, cx) {
                     flags.focus_reconcile = true;
                 }
@@ -637,20 +727,23 @@ impl WindowShell {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_plugin_outcome(
         &mut self,
-        summary: PluginOutcomeSummary<'_>,
+        d: &iris_app::PluginDomainChanges,
+        dirty_slots: iris_plugin_host::DirtySlots,
+        status_changed: bool,
+        sidebar_plugins_visible: bool,
         mut window: Option<&mut Window>,
         mut flags: PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
-        let PluginOutcomeSummary {
-            domain: d,
-            dirty_slots,
-            status_changed,
-            sidebar_plugins_visible,
-            now,
-        } = summary;
+        if !self.plugins().has_pending_browse() {
+            self.plugin_ui.browse_timeout = None;
+        }
+        if !self.plugins().has_pending_resolve() {
+            self.plugin_ui.resolve_timeout = None;
+        }
         if dirty_slots.preset || status_changed || d.uninstalled_changed || d.presets_changed {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
         }
@@ -659,42 +752,37 @@ impl WindowShell {
         }
         if status_changed || d.uninstalled_changed {
             self.reconcile_plugin_workbench_pending(None);
+            if let Some(pid) = self
+                .catalog_ui
+                .inline_form
+                .as_ref()
+                .map(|f| f.plugin_id.clone())
+                && !self.is_plugin_enabled_live(&pid)
+                && self.clear_inline_plugin_form(Some(&pid))
+            {
+                flags.dirty = true;
+                flags.focus_reconcile = true;
+            }
         }
+        let mut workbench_exited = false;
         if dirty_slots.workbench_region
             || d.workbench_region_changed
             || status_changed
             || d.uninstalled_changed
         {
-            flags.dirty |= self.reconcile_custom_workbench_ui(window.as_deref_mut(), cx);
+            workbench_exited = self.reconcile_custom_workbench_ui(window.as_deref_mut(), cx);
+            flags.dirty |= workbench_exited;
+            flags.focus_reconcile |= workbench_exited;
         }
         if status_changed || dirty_slots.sidebar || dirty_slots.modal || d.modal_changed {
             self.prune_inline_svgs();
         }
-        if flags.workspace_dirty {
-            self.broadcast_workspace_changed_now(window.as_deref_mut(), cx);
-        }
-        if flags.queue_dirty {
-            self.broadcast_queue_changed_now(window.as_deref_mut(), cx);
-            if let Some(warning) = self.queue_save_warning() {
-                self.show_error_toast(warning, cx);
-            }
-        }
-        if flags.state_dirty {
-            let state_out = self.app.broadcast_plugin_state_changed(now);
-            if state_out.status_changed
-                || state_out.claimed_playback
-                || state_out.dirty_slots != Default::default()
-                || state_out.domain != Default::default()
-                || !state_out.effects.is_empty()
-            {
-                self.apply_plugin_outcome(state_out, window.as_deref_mut(), cx);
-            }
-        }
 
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
-        // A deferred modal dismissal may be consumed by a later, unrelated poll.
+        // A deferred modal dismissal or workbench teardown may be consumed by a later poll.
         let needs_focus_reconcile = self.chrome.pending_focus_reconcile
             || flags.focus_reconcile
+            || workbench_exited
             || needs_modal_sync
             || d.modal_changed
             || d.close_overlays
@@ -729,12 +817,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let out = self.app.broadcast_plugin_workspace_changed(Instant::now());
-        if out.status_changed
-            || out.claimed_playback
-            || out.dirty_slots != Default::default()
-            || out.domain != Default::default()
-            || !out.effects.is_empty()
-        {
+        if plugin_outcome_non_empty(&out) {
             self.apply_plugin_outcome(out, window, cx);
         }
     }
@@ -745,12 +828,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let out = self.app.broadcast_plugin_queue_changed(Instant::now());
-        if out.status_changed
-            || out.claimed_playback
-            || out.dirty_slots != Default::default()
-            || out.domain != Default::default()
-            || !out.effects.is_empty()
-        {
+        if plugin_outcome_non_empty(&out) {
             self.apply_plugin_outcome(out, window, cx);
         }
     }
@@ -858,6 +936,39 @@ impl WindowShell {
         self.apply_plugin_outcome(out, Some(window), cx);
     }
 
+    fn finish_inline_form_request(
+        &mut self,
+        plugin_id: &str,
+        had_error_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugins().active_modal().is_some() {
+            self.plugin_ui.inline_form_timeout = None;
+            return;
+        }
+        if had_error_toast || self.app.is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
+            if self.clear_inline_plugin_form(Some(plugin_id)) {
+                self.notify_ui(cx);
+            }
+            return;
+        }
+        let pid = plugin_id.to_owned();
+        let timer = cx.background_executor().timer(Duration::from_secs(5));
+        self.plugin_ui.inline_form_timeout = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugin_ui.inline_form_timeout = None;
+                if this.is_inline_form_expecting(&pid)
+                    && this.plugins().active_modal().is_none()
+                    && !this.plugins().is_plugin_attaching_or_loading(&pid)
+                    && this.clear_inline_plugin_form(Some(&pid))
+                {
+                    this.notify_ui(cx);
+                }
+            });
+        }));
+    }
+
     /// Opens a plugin's add-location command as an inline 浏览 sidebar form.
     pub(in crate::ui) fn open_inline_source_add(
         &mut self,
@@ -870,6 +981,10 @@ impl WindowShell {
         if self.plugins().active_modal().is_some() {
             self.cancel_active_plugin_modal(Some(window), cx);
         }
+        if self.app.is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
+            self.invoke_plugin_command(plugin_id, command_id, window, cx);
+            return;
+        }
         self.catalog_ui.inline_form = Some(InlinePluginForm {
             plugin_id: plugin_id.to_owned(),
             editing_source: None,
@@ -877,7 +992,15 @@ impl WindowShell {
             focus_field: None,
         });
         self.show_browse_page(BrowsePage::InlineForm, cx);
-        self.invoke_plugin_command(plugin_id, command_id, window, cx);
+        let out = self
+            .app
+            .invoke_plugin_command(plugin_id, command_id, Instant::now());
+        let had_error = out
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }));
+        self.apply_plugin_outcome(out, Some(window), cx);
+        self.finish_inline_form_request(plugin_id, had_error, cx);
     }
 
     /// Opens a plugin location's Configure form inline inside the 浏览 sidebar,
@@ -894,6 +1017,16 @@ impl WindowShell {
         if self.plugins().active_modal().is_some() {
             self.cancel_active_plugin_modal(Some(window), cx);
         }
+        if self.app.is_safe_mode() || !self.is_plugin_enabled_live(plugin_id) {
+            self.manage_plugin_source(
+                plugin_id,
+                source_id,
+                iris_api::SourceManageAction::Configure,
+                window,
+                cx,
+            );
+            return;
+        }
         self.catalog_ui.inline_form = Some(InlinePluginForm {
             plugin_id: plugin_id.to_owned(),
             editing_source: Some((source_id.to_owned(), source_name.to_owned())),
@@ -901,13 +1034,19 @@ impl WindowShell {
             focus_field: focus_field.map(str::to_owned),
         });
         self.show_browse_page(BrowsePage::InlineForm, cx);
-        self.manage_plugin_source(
+        let out = self.app.manage_plugin_source(
             plugin_id,
             source_id,
             iris_api::SourceManageAction::Configure,
-            window,
-            cx,
+            Instant::now(),
         );
+        let had_error = out
+            .effects
+            .iter()
+            .any(|e| matches!(e, PluginSideEffect::ShowToast { is_error: true, .. }));
+        self.apply_plugin_outcome(out, Some(window), cx);
+        self.finish_inline_form_request(plugin_id, had_error, cx);
+        self.notify_ui(cx);
     }
 
     /// Unconditionally dismisses the active plugin modal (`Esc` / Cancel / scrim click),
@@ -917,26 +1056,9 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let inline = self.catalog_ui.inline_form.take();
-        if inline.is_some() && self.catalog_ui.browse_page == BrowsePage::InlineForm {
-            let return_to_location = inline
-                .as_ref()
-                .and_then(|f| f.editing_source.as_ref())
-                .is_some_and(|(sid, _)| {
-                    matches!(
-                        self.catalog().active_source(),
-                        iris_app::ActiveSource::Plugin(ps) if ps.source_id == *sid
-                    )
-                });
-            self.catalog_ui.browse_page = if return_to_location {
-                BrowsePage::Location
-            } else {
-                BrowsePage::Home
-            };
-            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-        }
+        let had_inline = self.clear_inline_plugin_form(None);
         let Some(out) = self.app.cancel_active_plugin_modal(Instant::now()) else {
-            if inline.is_some() {
+            if had_inline {
                 self.notify_ui(cx);
             }
             return;
@@ -944,10 +1066,10 @@ impl WindowShell {
         if self
             .plugin_ui
             .active_slider_drag
-            .as_deref()
-            .is_some_and(|s| s.starts_with("md:"))
+            .as_ref()
+            .is_some_and(|d| d.modal_id.is_some())
         {
-            self.plugin_ui.active_slider_drag = None;
+            self.clear_plugin_slider_drag();
         }
         self.text_inputs.clear_modal_fields();
         self.apply_plugin_outcome(out, window, cx);
@@ -1017,26 +1139,19 @@ impl WindowShell {
     pub(super) fn clear_plugin_sidebar_runtime(&mut self, id: &str) {
         self.text_inputs.clear_plugin_sidebar_fields(id);
         self.plugin_ui.inline_svgs.evict_owner(id);
-        if self
-            .catalog_ui
-            .inline_form
-            .as_ref()
-            .is_some_and(|f| f.plugin_id == id)
-        {
-            self.catalog_ui.inline_form = None;
-            if self.catalog_ui.browse_page == BrowsePage::InlineForm {
-                self.catalog_ui.browse_page = BrowsePage::Home;
-                self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
-            }
+        self.plugin_ui.prune_plugin(id);
+        self.clear_inline_plugin_form(Some(id));
+        if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if pid == id) {
+            self.catalog_ui.browse_page = BrowsePage::Home;
+            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         }
         if self
             .plugin_ui
             .active_slider_drag
-            .as_deref()
-            .and_then(sidebar_slider_drag_owner)
-            == Some(id)
+            .as_ref()
+            .is_some_and(|d| d.modal_id.is_none() && d.plugin_id == id)
         {
-            self.plugin_ui.active_slider_drag = None;
+            self.clear_plugin_slider_drag();
         }
     }
 
@@ -1171,14 +1286,7 @@ impl WindowShell {
         };
 
         if let Some(err) = error {
-            let stale_cursor = pagination
-                && (matches!(
-                    err.kind,
-                    iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
-                ) || err.message.to_ascii_lowercase().contains("cursor")
-                    || err.message.to_ascii_lowercase().contains("expired")
-                    || err.message.to_ascii_lowercase().contains("stale"));
-            if stale_cursor {
+            if is_stale_cursor_error(pagination, err.kind) {
                 let already_recovering = self
                     .app
                     .catalog_visits()
@@ -1264,7 +1372,7 @@ impl WindowShell {
     /// surfacing at most one fault notice without blocking the window.
     pub(in crate::ui) fn reconcile_custom_workbench_ui(
         &mut self,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         let exit = self.app.reconcile_custom_workbench();
@@ -1272,6 +1380,7 @@ impl WindowShell {
         let had_ui_state = self.workbench_assets.is_some()
             || self.active().is_hidden_for_workbench()
             || self.workbench_ui.last_pre_enter_normal_size.is_some()
+            || self.workbench_ui.entry_menu.is_some()
             || self.app.last_workbench_fault_notice().is_some();
 
         if let Some(wb) = self.app.active_custom_workbench() {
@@ -1294,37 +1403,16 @@ impl WindowShell {
             .and_then(|e| e.fault_notice)
             .or_else(|| self.app.last_workbench_fault_notice().map(str::to_owned));
 
-        self.workbench_assets = None;
-        self.trusted_modals
-            .remove_kind(TrustedModalKind::SubtitleTransfer);
-        self.workbench_ui.reset_on_exit();
-        self.active_mut().set_hidden_for_workbench(false);
-        self.refresh_cached_shell_config();
-
-        let wid = self.window_id;
-        cx.defer(move |cx| {
-            WindowManager::close_auxiliary_windows_for_parent(wid, cx);
-        });
-
-        let normal_win = window.as_deref().is_none_or(|w| {
-            !w.is_fullscreen()
-                && !w.is_maximized()
-                && !matches!(w.window_bounds(), gpui::WindowBounds::Maximized(_))
-        });
-        if let Some((w, h)) = restore_size
-            && normal_win
-        {
-            self.apply_preset_window_resize(
-                ((w as f32).max(480.), (h as f32).max(300.)),
-                window,
-                cx,
-            );
-        }
+        self.teardown_custom_workbench_ui(false, restore_size, window.as_deref_mut(), cx);
         if let Some(notice) = fault_notice {
             self.app.clear_workbench_fault_notice();
             self.show_error_toast(notice, cx);
         }
-        self.sync_viewport_effects(cx);
+        if let Some(w) = window {
+            self.reconcile_input_focus(w, cx);
+        } else {
+            self.chrome.pending_focus_reconcile = true;
+        }
         true
     }
 
@@ -1364,8 +1452,15 @@ impl WindowShell {
 
     pub(super) fn reload_plugins(&mut self, cx: &mut Context<Self>) {
         let (enabled_ids, out) = self.app.reload_plugins(Instant::now());
-        self.plugin_ui.active_slider_drag = None;
+        self.clear_plugin_slider_drag();
         self.plugin_ui.inline_svgs.clear_all();
+        self.plugin_ui
+            .retain_plugins(|pid| enabled_ids.iter().any(|id| id == pid));
+        if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if !enabled_ids.iter().any(|id| id == pid))
+        {
+            self.catalog_ui.browse_page = BrowsePage::Home;
+            self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+        }
         self.apply_plugin_outcome(out, None, cx);
         self.reconcile_plugin_presets(None, cx);
         self.reconcile_custom_workbench_ui(None, cx);
@@ -1415,8 +1510,15 @@ impl WindowShell {
                 }
             }
             PluginLifecycleBroadcast::Reloaded(enabled_ids) => {
-                self.plugin_ui.active_slider_drag = None;
+                self.clear_plugin_slider_drag();
                 self.plugin_ui.inline_svgs.clear_all();
+                self.plugin_ui
+                    .retain_plugins(|pid| enabled_ids.iter().any(|id| id == pid));
+                if matches!(&self.catalog_ui.browse_page, BrowsePage::PluginPanel(pid) if !enabled_ids.iter().any(|id| id == pid))
+                {
+                    self.catalog_ui.browse_page = BrowsePage::Home;
+                    self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
+                }
                 self.reconcile_plugin_workbench_pending(Some(enabled_ids));
                 self.text_inputs
                     .retain_enabled_sidebar_fields(|pid| enabled_ids.iter().any(|id| id == pid));
@@ -1426,7 +1528,7 @@ impl WindowShell {
                     self.clear_plugin_sidebar_runtime(pid);
                     self.clear_plugin_workbench_pending(pid);
                 }
-                self.plugin_ui.active_slider_drag = None;
+                self.clear_plugin_slider_drag();
             }
         }
         let detail_missing = self
@@ -1552,95 +1654,126 @@ mod tests {
     use super::super::workbench_view::TrustedModalStack;
     use super::{
         TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live,
-        should_clear_slider_drag, sidebar_slider_drag_owner,
+        is_stale_cursor_error, should_clear_slider_drag,
     };
 
     #[test]
-    fn sidebar_slider_drag_owner_parses_length_prefixed_plugin_ids() {
-        assert_eq!(
-            sidebar_slider_drag_owner("sb:11:iris.guides:0:2"),
-            Some("iris.guides")
-        );
-        assert_eq!(
-            sidebar_slider_drag_owner("sb:7:foo:bar:1:0"),
-            Some("foo:bar")
-        );
-        assert_eq!(
-            sidebar_slider_drag_owner("md:11:iris.guides:4:auth:0"),
-            None
-        );
-        assert_eq!(sidebar_slider_drag_owner("sb:99:short:0:0"), None);
+    fn stale_cursor_recovery_uses_structured_error_kind_only() {
+        use iris_api::SourceErrorKind;
+
+        assert!(is_stale_cursor_error(true, SourceErrorKind::NotFound));
+        assert!(is_stale_cursor_error(true, SourceErrorKind::Config));
+        // Non-pagination errors never trigger stale-cursor pagination recovery.
+        assert!(!is_stale_cursor_error(false, SourceErrorKind::NotFound));
+        assert!(!is_stale_cursor_error(false, SourceErrorKind::Config));
+        // Auth/Network errors never trigger stale-cursor requery regardless of text.
+        assert!(!is_stale_cursor_error(true, SourceErrorKind::Auth));
+        assert!(!is_stale_cursor_error(true, SourceErrorKind::Network));
     }
 
     #[test]
-    fn slider_drag_clearing_preserves_active_sidebar_drags_and_clears_modal_or_removed_panels() {
-        let sb_scope = Some("sb:11:iris.guides:0:1");
-        let md_scope = Some("md:11:iris.guides:4:auth:0");
+    fn slider_drag_clearing_matches_modal_identity_and_sidebar_visibility() {
+        let sb_drag = Some(("iris.guides", None));
+        let md_drag = Some(("iris.guides", Some("auth")));
 
-        // Sidebar drag survives when no modal is open and owning panel remains present.
+        // Sidebar drag survives when no modal is open, sidebar is visible, and panel remains present.
         assert!(!should_clear_slider_drag(
-            sb_scope,
+            sb_drag,
             false,
             false,
-            false,
+            None,
+            true,
             |pid| pid == "iris.guides"
         ));
-        // Sidebar drag clears on overlay close, modal open, consent open, or panel removal.
+        // Sidebar drag clears on overlay close, modal open, trusted modal, sidebar hide, or panel removal.
         assert!(should_clear_slider_drag(
-            sb_scope,
+            sb_drag,
             true,
             false,
-            false,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_scope,
-            false,
-            true,
-            false,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            sb_scope,
-            false,
-            false,
+            None,
             true,
             |_| true
         ));
         assert!(should_clear_slider_drag(
-            sb_scope,
+            sb_drag,
+            false,
+            true,
+            None,
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_drag,
             false,
             false,
+            Some(("iris.guides", "auth")),
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_drag,
             false,
+            false,
+            None,
+            false,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            sb_drag,
+            false,
+            false,
+            None,
+            true,
             |pid| pid == "other.plugin"
         ));
 
-        // Modal drag stays alive while modal is open and clears when modal closes or consent opens.
+        // Modal drag stays alive ONLY while the exact `(plugin_id, modal_id)` stays active.
         assert!(!should_clear_slider_drag(
-            md_scope,
+            md_drag,
             false,
             false,
-            true,
+            Some(("iris.guides", "auth")),
+            false,
             |_| false
         ));
+        // Replacing modal with another modal (same plugin or different plugin) clears the drag!
         assert!(should_clear_slider_drag(
-            md_scope,
+            md_drag,
             false,
             false,
-            false,
-            |_| true
-        ));
-        assert!(should_clear_slider_drag(
-            md_scope,
-            false,
-            true,
+            Some(("iris.guides", "settings")),
             true,
             |_| true
         ));
         assert!(should_clear_slider_drag(
-            md_scope,
+            md_drag,
+            false,
+            false,
+            Some(("other.plugin", "auth")),
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            md_drag,
+            false,
+            false,
+            None,
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            md_drag,
+            false,
+            true,
+            Some(("iris.guides", "auth")),
+            true,
+            |_| true
+        ));
+        assert!(should_clear_slider_drag(
+            md_drag,
             true,
             false,
+            Some(("iris.guides", "auth")),
             true,
             |_| true
         ));

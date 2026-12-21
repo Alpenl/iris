@@ -2,22 +2,19 @@
 
 use gpui::{
     AccessibleAction, AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, fill, img,
-    point, prelude::FluentBuilder, px, svg,
+    ObjectFit, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, fill, img, point, prelude::FluentBuilder, px, svg,
 };
 use iris_api::{
     ButtonShape, Color, FlowDirection, ImageBindSpec, TextFormat, TextSpec, ViewAction,
     ViewBinding, ViewNode,
 };
-use iris_app::ButtonReleaseOutcome;
 
 use super::super::super::kit::{IconSize, ellipsis_text, hstack, icon as kit_icon};
-use super::super::super::views::model_listener;
 use super::super::super::{IrisWindow, TitlebarState, WindowShell};
 use super::super::{
-    ItemBindContext, WorkbenchRenderCtx, compute_button_meaning, resolve_button_icon_uri,
-    resolve_localized_text, resolve_view_color,
+    ItemBindContext, WorkbenchButtonSpec, WorkbenchRenderCtx, bind_workbench_button_interactions,
+    resolve_button_icon_uri, resolve_localized_text, resolve_view_color,
 };
 use super::{LayoutNodeCtx, host_button, render_empty_workbench_fallback, render_view_node};
 use crate::assets::Icon;
@@ -624,106 +621,19 @@ fn attach_flow_button_handlers(
     spec: &FlowButtonSpec<'_>,
     item: Option<&ItemBindContext>,
 ) -> gpui::Stateful<gpui::Div> {
-    let t = rctx.tokens;
-    let wb_id = rctx.workbench_instance_id;
-    let action = spec.action;
-    let id_down = spec.node_id.to_owned();
-    let id_up = spec.node_id.to_owned();
-    let target_down = spec.target.map(str::to_owned);
-    let target_up = spec.target.map(str::to_owned);
-    let target_key = spec.target.map(str::to_owned);
-    let target_a11y = spec.target.map(str::to_owned);
-    let item_down = item.cloned();
-    let item_up = item.cloned();
-    let item_key = item.cloned();
-    let item_a11y = item.cloned();
-    let weak_a11y = model.downgrade();
-
-    btn.cursor_pointer()
-        .focusable()
-        .tab_stop(true)
-        .key_context("WorkbenchButton")
-        .focus_visible(|s| s.border_1().border_color(t.accent))
-        .hover(|s| s.opacity(0.9))
-        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-            let target_ref = target_a11y.as_deref();
-            let item_ref = item_a11y.as_ref();
-            let _ = weak_a11y.update(cx, |shell, cx| {
-                shell.execute_workbench_action(wb_id, action, target_ref, item_ref, window, cx);
-            });
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            model_listener(model, move |shell, _: &MouseDownEvent, _, _| {
-                if shell.has_active_modal() {
-                    return;
-                }
-                let meaning = compute_button_meaning(
-                    shell,
-                    &id_down,
-                    action,
-                    target_down.as_deref(),
-                    item_down.as_ref(),
-                );
-                if let Some(wb) = shell.app.active_custom_workbench_mut()
-                    && wb.workbench_instance_id == wb_id
-                {
-                    wb.button.press(meaning);
-                }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            model_listener(model, move |shell, _: &MouseUpEvent, window, cx| {
-                let current = compute_button_meaning(
-                    shell,
-                    &id_up,
-                    action,
-                    target_up.as_deref(),
-                    item_up.as_ref(),
-                );
-                let outcome = shell
-                    .app
-                    .active_custom_workbench_mut()
-                    .filter(|wb| wb.workbench_instance_id == wb_id)
-                    .map(|wb| wb.button.release(&current, true))
-                    .unwrap_or(ButtonReleaseOutcome::Idle);
-                if let ButtonReleaseOutcome::Execute(meaning) = outcome {
-                    cx.stop_propagation();
-                    shell.execute_workbench_action(
-                        wb_id,
-                        meaning.action,
-                        meaning.target.as_deref(),
-                        item_up.as_ref(),
-                        window,
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_key_down(model_listener(
-            model,
-            move |shell, ev: &KeyDownEvent, window, cx| {
-                if shell.has_active_modal() {
-                    return;
-                }
-                let mods = ev.keystroke.modifiers;
-                if mods.alt || mods.control || mods.platform {
-                    return;
-                }
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    shell.execute_workbench_action(
-                        wb_id,
-                        action,
-                        target_key.as_deref(),
-                        item_key.as_ref(),
-                        window,
-                        cx,
-                    );
-                }
-            },
-        ))
+    bind_workbench_button_interactions(
+        btn,
+        model,
+        rctx,
+        WorkbenchButtonSpec {
+            node_id: spec.node_id,
+            action: spec.action,
+            target: spec.target,
+            item,
+        },
+        |_| true,
+    )
+    .hover(|s| s.opacity(0.9))
 }
 
 pub(super) struct TextNodeSpec<'a> {

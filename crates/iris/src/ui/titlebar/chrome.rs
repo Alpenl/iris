@@ -408,7 +408,12 @@ impl WinCaption {
             return;
         }
         match self {
-            Self::Minimize => window.minimize_window(),
+            Self::Minimize => {
+                shell.chrome.titlebar_hover = false;
+                shell.chrome.cursor_visible = true;
+                shell.notify_ui(cx);
+                window.minimize_window();
+            }
             Self::Size => shell.toggle_fullscreen(&ToggleFullscreen, window, cx),
             Self::Close => shell.close_window(window, cx),
         }
@@ -492,7 +497,7 @@ pub(super) fn win_controls(
     t: ThemeTokens,
 ) -> impl IntoElement {
     let loc = m.ui_locale();
-    let maximized = window.is_maximized();
+    let maximized = WindowShell::is_window_maximized(window);
     let rest_fg = if window.is_window_active() {
         t.text_muted
     } else {

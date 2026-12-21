@@ -173,6 +173,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
+        self.plugin_ui.reset_marker_page();
         self.native_annotation(None, cx);
     }
 
@@ -733,6 +734,7 @@ fn render_photo_annotations_panel(
 fn render_marker_row(
     model: &Entity<WindowShell>,
     index: usize,
+    generation: u64,
     marker: TimeMarker,
     loc: UiLocale,
     t: ThemeTokens,
@@ -787,6 +789,9 @@ fn render_marker_row(
                         .child(ellipsis_text(seek_text).flex_1()),
                 )
                 .on_click(model_listener(model, move |this, _, _, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
                     let out = this.app.playback_mut().seek_absolute(time);
                     this.apply_playback_action(out, cx);
                 })),
@@ -794,6 +799,9 @@ fn render_marker_row(
         .child(
             chip_button(("marker-edit", index), loc.pick("编辑", "Edit"), false, t).on_click(
                 model_listener(model, move |this, _, w, cx| {
+                    if this.playback().load_generation() != generation {
+                        return;
+                    }
                     this.open_builtin_dialog(
                         BuiltinDialog::EditTimeMarker {
                             id: edit_id.clone(),
@@ -815,6 +823,9 @@ fn render_marker_row(
                 t,
             )
             .on_click(model_listener(model, move |this, _, _, cx| {
+                if this.playback().load_generation() != generation {
+                    return;
+                }
                 this.native_annotation(
                     Some(StoreAnnotationEdit::RemoveMarker {
                         id: remove_id.clone(),
@@ -831,11 +842,12 @@ fn render_media_markers_panel(
     ratings: Vec<gpui::AnyElement>,
     colors: Vec<gpui::AnyElement>,
 ) -> gpui::AnyElement {
-    let (model, m, loc, t) = (rctx.model, rctx.shell, rctx.loc, rctx.t);
+    let (model, m, loc, generation, t) =
+        (rctx.model, rctx.shell, rctx.loc, rctx.generation, rctx.t);
     let marker_count = value.markers.len();
     let has_chapters = !m.playback_view().state().chapters.is_empty();
     let pages = marker_count.div_ceil(8).max(1);
-    let page = m.plugin_ui.marker_page.min(pages - 1);
+    let page = m.plugin_ui.marker_page_for(generation).min(pages - 1);
     let mut all_markers: Vec<TimeMarker> = value.markers.values().cloned().collect();
     all_markers.sort_by(|a, b| a.position_ms.cmp(&b.position_ms).then(a.id.cmp(&b.id)));
     let marker_rows = all_markers
@@ -843,7 +855,7 @@ fn render_media_markers_panel(
         .skip(page * 8)
         .take(8)
         .enumerate()
-        .map(|(i, marker)| render_marker_row(model, i, marker, loc, t));
+        .map(|(i, marker)| render_marker_row(model, i, generation, marker, loc, t));
     let header_text = match loc {
         UiLocale::ZhHans => format!("个人标记 · {marker_count} 个时间标记"),
         UiLocale::En => format!("Annotations · {marker_count} marker(s)"),
@@ -872,7 +884,10 @@ fn render_media_markers_panel(
                         false,
                         t,
                     )
-                    .on_click(model_listener(model, |this, _, _, cx| {
+                    .on_click(model_listener(model, move |this, _, _, cx| {
+                        if this.playback().load_generation() != generation {
+                            return;
+                        }
                         let position =
                             (this.playback_view().state().time_pos.max(0.) * 1000.).round() as u64;
                         let id = this.next_quick_marker_id(position);
@@ -899,7 +914,10 @@ fn render_media_markers_panel(
                         )
                         .on_click(model_listener(
                             model,
-                            |this, _, _, cx| {
+                            move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
                                 this.copy_markers_markdown(cx);
                             },
                         )),
@@ -913,7 +931,10 @@ fn render_media_markers_panel(
                         )
                         .on_click(model_listener(
                             model,
-                            |this, _, _, cx| {
+                            move |this, _, _, cx| {
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
                                 this.copy_markers_ffmetadata(cx);
                             },
                         )),
@@ -927,7 +948,11 @@ fn render_media_markers_panel(
                     .child(
                         chip_button("marker-prev-page", loc.pick("上一页", "Prev"), false, t)
                             .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.plugin_ui.marker_page = page.saturating_sub(1);
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.plugin_ui
+                                    .set_marker_page(generation, page.saturating_sub(1));
                                 this.notify_ui(cx);
                             })),
                     )
@@ -939,7 +964,11 @@ fn render_media_markers_panel(
                     .child(
                         chip_button("marker-next-page", loc.pick("下一页", "Next"), false, t)
                             .on_click(model_listener(model, move |this, _, _, cx| {
-                                this.plugin_ui.marker_page = (page + 1).min(pages - 1);
+                                if this.playback().load_generation() != generation {
+                                    return;
+                                }
+                                this.plugin_ui
+                                    .set_marker_page(generation, (page + 1).min(pages - 1));
                                 this.notify_ui(cx);
                             })),
                     ),
