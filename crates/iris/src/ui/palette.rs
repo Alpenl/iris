@@ -670,10 +670,9 @@ impl WindowShell {
         );
         let loc = self.ui_locale();
         if let UpdaterState::ReadyToRestart {
-            info,
-            can_replace_in_place: true,
-            ..
+            info, replacement, ..
         } = self.app.updater_state()
+            && replacement.can_replace_in_place()
         {
             let title = match loc {
                 UiLocale::ZhHans => format!("立即重启并更新至 Iris v{}", info.version),

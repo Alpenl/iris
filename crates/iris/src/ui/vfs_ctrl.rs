@@ -179,7 +179,9 @@ impl WindowShell {
     }
 
     pub(super) fn open_bookmark(&mut self, bm: &PinnedBookmark, cx: &mut Context<Self>) {
-        match self.app.prepare_open_bookmark(bm) {
+        let (action, outcome) = self.app.prepare_open_bookmark(bm);
+        self.apply_plugin_outcome(outcome, None, cx);
+        match action {
             BookmarkAction::OpenLocal(path) => {
                 self.sync_view_timer(cx);
                 self.notify_ui(cx);

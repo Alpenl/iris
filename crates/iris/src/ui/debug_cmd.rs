@@ -612,7 +612,7 @@ impl WindowShell {
                 self.photo_ready()
             } else {
                 !self.media_load_pending()
-                    && self.playback_view().state().loaded
+                    && self.playback_view().is_loaded()
                     && !self.playback_view().is_failed()
             },
             self.photo_debug_fields(),
@@ -903,7 +903,7 @@ impl WindowShell {
             "workbench-dial" => {
                 let wb = self.app.active_custom_workbench();
                 let preview = wb
-                    .and_then(|wb| wb.dial.dragging())
+                    .and_then(|wb| wb.range.dragging().filter(|d| d.is_arc()))
                     .map_or(-1.0, |d| d.preview_ratio);
                 let [x, y, r, start, sweep] = wb
                     .and_then(|_| self.workbench_ui.arc_geometry.get())

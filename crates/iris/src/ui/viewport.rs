@@ -1027,7 +1027,7 @@ pub(in crate::ui) fn render_viewport(
     let media_failed = has_media && session.is_failed() && !m.media_load_pending();
     let has_visual_surface = has_media
         && !media_failed
-        && session.state().loaded
+        && session.is_loaded()
         && matches!(kind, Some(Kind::Video | Kind::Photo));
     let mpv_photo = has_visual_surface
         && kind == Some(Kind::Photo)

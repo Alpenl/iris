@@ -204,7 +204,7 @@ impl WindowShell {
             let st = view.state();
             (
                 view.kind(),
-                st.loaded,
+                view.is_loaded(),
                 st.is_live,
                 view.may_share_current_identity(),
                 view.current_media_uri().is_some(),
@@ -244,8 +244,14 @@ impl WindowShell {
                 color: None,
             },
         };
-        let (target, uri, edit, cancel, host_job) = match self.app.begin_host_annotation(Some(edit))
-        {
+        let iris_app::PendingHostAnnotation {
+            job_id,
+            target,
+            uri,
+            edit,
+            cancel,
+            host_job,
+        } = match self.app.begin_host_annotation(Some(edit)) {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
@@ -260,7 +266,7 @@ impl WindowShell {
             let (result, _lease) = job.await;
             let ok = result.is_ok();
             let _ = this.update(cx, |this, cx| {
-                let completed = this.app.finish_host_annotation(true, result);
+                let completed = this.app.finish_host_annotation(job_id, true, result);
                 this.apply_plugin_outcome(completed.outcome, None, cx);
                 if ok {
                     let prefix = this.ui_locale().pick("已添加标记", "Marker Added");
@@ -300,7 +306,10 @@ impl WindowShell {
         let (uri, cur_pos) = {
             let view = self.playback_view();
             let st = view.state();
-            if !matches!(view.kind(), Some(Kind::Video | Kind::Audio)) || !st.loaded || st.is_live {
+            if !matches!(view.kind(), Some(Kind::Video | Kind::Audio))
+                || !view.is_loaded()
+                || st.is_live
+            {
                 return;
             }
             let uri = view

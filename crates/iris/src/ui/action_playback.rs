@@ -244,8 +244,8 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let st = self.playback_view().state();
-        if !st.loaded || st.is_live {
+        let view = self.playback_view();
+        if !view.is_loaded() || view.state().is_live {
             return;
         }
         let (mode, wb, queue_changed) = self.app.toggle_single_loop();

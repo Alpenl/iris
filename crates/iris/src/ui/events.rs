@@ -43,7 +43,7 @@ impl WindowShell {
             self.apply_plugin_outcome(seek_out, None, cx);
         }
         if changes.loaded_or_reconfigured {
-            if was_decoding_photo && self.playback_view().state().loaded {
+            if was_decoding_photo && self.playback_view().is_loaded() {
                 self.catalog_ui.slideshow.photo_ready(now);
             }
             self.announce_plugin_media_if_loaded(cx);
@@ -804,10 +804,13 @@ impl WindowShell {
         let Some(bridge) = &mut self.media_keys else {
             return;
         };
-        let state = self.app.playback_view().state();
+        let view = self.app.playback_view();
+        let loaded = view.is_loaded();
+        let state = view.state();
         let media = snapshot.as_ref().map(|info| platform::NowPlaying {
             title: Cow::Borrowed(info.title.as_str()),
             is_video: info.is_video,
+            loaded,
             state,
         });
         bridge.update_now_playing(media);

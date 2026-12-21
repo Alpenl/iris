@@ -120,12 +120,13 @@ pub(super) fn compute_more_layout(m: &WindowShell, window: &Window) -> MoreLayou
     let is_video = kind == Some(Kind::Video);
     let is_photo = kind == Some(Kind::Photo);
     let is_visual = matches!(kind, Some(Kind::Video | Kind::Photo));
+    let loaded = session.is_loaded();
     let can_jump_time = matches!(kind, Some(Kind::Video | Kind::Audio))
-        && state.loaded
+        && loaded
         && !state.is_live
         && state.duration.is_finite()
         && state.duration > 0.;
-    let can_frame_step = is_video && state.loaded && !state.is_live;
+    let can_frame_step = is_video && loaded && !state.is_live;
     let vis = m.current_dock_visibility(window);
     let overflow = kind
         .and_then(|k| vis.map(|v| v.overflow_controls(k)))

@@ -647,10 +647,8 @@ struct UpdatePillSpec {
 fn update_pill_spec(state: &UpdaterState, loc: UiLocale) -> Option<UpdatePillSpec> {
     match state {
         UpdaterState::ReadyToRestart {
-            info,
-            can_replace_in_place,
-            ..
-        } if *can_replace_in_place => Some(UpdatePillSpec {
+            info, replacement, ..
+        } if replacement.can_replace_in_place() => Some(UpdatePillSpec {
             id: "win-upd-ready",
             glyph: Icon::ArrowUp,
             label: match loc {
@@ -678,35 +676,34 @@ fn update_pill_spec(state: &UpdaterState, loc: UiLocale) -> Option<UpdatePillSpe
             highlight: true,
             action: UpdatePillAction::Restart,
         }),
-        UpdaterState::Available {
-            info,
-            can_replace_in_place,
-            ..
-        } => Some(UpdatePillSpec {
-            id: "win-upd-avail",
-            glyph: Icon::ArrowUp,
-            label: match loc {
-                UiLocale::ZhHans => format!("新版本 v{}", info.version),
-                UiLocale::En => format!("Update v{}", info.version),
-            },
-            tooltip_text: if *can_replace_in_place {
-                loc.pick(
-                    "发现新版本，点击后台下载并准备更新",
-                    "Update available — click to download in background",
-                )
-            } else {
-                loc.pick(
-                    "发现新版本，点击打开更新设置",
-                    "Update available — click to open Update Settings",
-                )
-            },
-            highlight: true,
-            action: if *can_replace_in_place {
-                UpdatePillAction::Download
-            } else {
-                UpdatePillAction::OpenSettings
-            },
-        }),
+        UpdaterState::Available { info, replacement } => {
+            let can_replace_in_place = replacement.can_replace_in_place();
+            Some(UpdatePillSpec {
+                id: "win-upd-avail",
+                glyph: Icon::ArrowUp,
+                label: match loc {
+                    UiLocale::ZhHans => format!("新版本 v{}", info.version),
+                    UiLocale::En => format!("Update v{}", info.version),
+                },
+                tooltip_text: if can_replace_in_place {
+                    loc.pick(
+                        "发现新版本，点击后台下载并准备更新",
+                        "Update available — click to download in background",
+                    )
+                } else {
+                    loc.pick(
+                        "发现新版本，点击打开更新设置",
+                        "Update available — click to open Update Settings",
+                    )
+                },
+                highlight: true,
+                action: if can_replace_in_place {
+                    UpdatePillAction::Download
+                } else {
+                    UpdatePillAction::OpenSettings
+                },
+            })
+        }
         UpdaterState::Downloading {
             info,
             downloaded_bytes,

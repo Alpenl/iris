@@ -481,8 +481,14 @@ impl WindowManager {
                 if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
                     return;
                 }
-                let action = cx.global_mut::<Self>().updater.finish_relaunch(checked);
-                if let Some(action) = action {
+                if let Some((action, transition)) =
+                    cx.global_mut::<Self>().updater.finish_relaunch(checked)
+                {
+                    if transition.state_changed
+                        && !matches!(action, UpdateApplyAction::Unavailable(_))
+                    {
+                        Self::mirror_app_updater_state(transition.toast, cx);
+                    }
                     Self::handle_update_action(source_id, action, cx);
                 }
             });
@@ -653,29 +659,34 @@ impl WindowManager {
             if let Some(shell) = w.shell.upgrade() {
                 let m = shell.read(cx);
                 let np = m.app.current_now_playing_snapshot();
-                let st = m.playback_view().state().clone();
+                let view = m.playback_view();
+                let loaded = view.is_loaded();
+                let st = view.state().clone();
                 let has_media = np.is_some();
                 let playing = has_media && m.app.holds_active_playback_claim();
                 candidates.push((w.id, has_media, playing));
-                snapshots.push((w.id, np, st));
+                snapshots.push((w.id, np, loaded, st));
             }
         }
         let next_owner = select_macos_now_playing_owner(current_owner, &candidates);
         let chosen = next_owner.and_then(|owner_id| {
             snapshots
                 .into_iter()
-                .find(|(id, _, _)| *id == owner_id)
-                .and_then(|(_, np, st)| np.map(|info| (info, st)))
+                .find(|(id, _, _, _)| *id == owner_id)
+                .and_then(|(_, np, loaded, st)| np.map(|info| (info, loaded, st)))
         });
 
         let mgr = cx.global_mut::<Self>();
         mgr.now_playing_owner = next_owner;
         if let Some(bridge) = mgr.media_keys.as_mut() {
-            let media = chosen.as_ref().map(|(info, st)| platform::NowPlaying {
-                title: std::borrow::Cow::Borrowed(info.title.as_str()),
-                is_video: info.is_video,
-                state: st,
-            });
+            let media = chosen
+                .as_ref()
+                .map(|(info, loaded, st)| platform::NowPlaying {
+                    title: std::borrow::Cow::Borrowed(info.title.as_str()),
+                    is_video: info.is_video,
+                    loaded: *loaded,
+                    state: st,
+                });
             bridge.update_now_playing(media);
         }
     }

@@ -726,6 +726,8 @@ pub(crate) enum MediaKey {
 pub(crate) struct NowPlaying<'a> {
     pub(crate) title: std::borrow::Cow<'a, str>,
     pub(crate) is_video: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) loaded: bool,
     pub(crate) state: &'a iris_core::player::PlaybackState,
 }
 

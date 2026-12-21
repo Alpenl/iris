@@ -205,7 +205,14 @@ impl WindowShell {
         job: Result<Option<PendingHostAnnotation>, PluginBatchOutcome>,
         cx: &mut Context<Self>,
     ) {
-        let (target, uri, edit, cancel, host_job) = match job {
+        let PendingHostAnnotation {
+            job_id,
+            target,
+            uri,
+            edit,
+            cancel,
+            host_job,
+        } = match job {
             Ok(Some(args)) => args,
             Ok(None) => return,
             Err(outcome) => {
@@ -220,7 +227,7 @@ impl WindowShell {
         cx.spawn(async move |this, cx| {
             let (result, _lease) = job.await;
             let _ = this.update(cx, |this, cx| {
-                let completed = this.app.finish_host_annotation(saving, result);
+                let completed = this.app.finish_host_annotation(job_id, saving, result);
                 this.apply_plugin_outcome(completed.outcome, None, cx);
                 if let Some(snapshot) = completed.shared {
                     let id = this.window_id;

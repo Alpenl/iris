@@ -1205,6 +1205,15 @@ impl WindowShell {
             return;
         }
 
+        let Some(page_gen) = self
+            .app
+            .catalog_visits()
+            .visit(visit_id)
+            .map(iris_app::CatalogVisit::page_generation)
+        else {
+            return;
+        };
+
         if pagination {
             let Some(last_entries) = self
                 .plugins()
@@ -1219,9 +1228,10 @@ impl WindowShell {
                 .app
                 .catalog_visits()
                 .visit(visit_id)
-                .and_then(|v| v.next_cursor.clone());
+                .and_then(|v| v.next_cursor().map(str::to_owned));
             let _ = self.app.catalog_visits_mut().apply_page(
                 visit_id,
+                page_gen,
                 req_cursor.as_deref(),
                 last_entries,
                 next_page,
@@ -1231,7 +1241,7 @@ impl WindowShell {
             let _ = self
                 .app
                 .catalog_visits_mut()
-                .apply_page(visit_id, None, entries, next_page);
+                .apply_page(visit_id, page_gen, None, entries, next_page);
         }
 
         if self

@@ -1044,7 +1044,7 @@ impl WindowShell {
         let session = self.playback_view();
         session.kind() == Some(Kind::Photo)
             && !self.media_load_pending()
-            && session.state().loaded
+            && session.is_loaded()
             && !session.is_failed()
             && !self.photo_open_failed()
             && if session.native_photo_rotation().is_some() {

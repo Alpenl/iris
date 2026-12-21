@@ -292,11 +292,12 @@ pub(super) fn resolve_decor_color(color: &Color, opacity: f32, t: ThemeTokens) -
 /// Single source of truth resolving displayed playback `(seconds, ratio)` across
 /// active linear bar drag, radial dial drag/confirm hold, and live playback state.
 pub(super) fn resolve_displayed_playback(shell: &WindowShell, now: Instant) -> (f64, f64) {
-    let st = shell.playback_view().state();
+    let view = shell.playback_view();
+    let st = view.state();
     let media_gen = shell.plugins().generation().media;
     if let Some(wb) = shell.app.active_custom_workbench() {
         wb.displayed_position(st.time_pos, st.duration, media_gen, now)
-    } else if st.loaded
+    } else if view.is_loaded()
         && !st.is_live
         && st.duration.is_finite()
         && st.duration > 0.0
@@ -354,7 +355,7 @@ pub(super) fn build_binding_map(
 fn resolve_selected_entry_name(shell: &WindowShell) -> Option<String> {
     let visits = shell.app.catalog_visits();
     if let Some(wb) = shell.app.active_custom_workbench()
-        && let Some(entry) = wb.pages.current.as_ref()
+        && let Some(entry) = wb.pages.current()
         && let Some(key) = entry.selected_entry.as_ref()
     {
         if let Some(vid) = entry.visit_id
@@ -402,13 +403,17 @@ pub(super) fn resolve_button_icon_uri(
     icon_id: &str,
     action: ViewAction,
 ) -> Option<SharedString> {
-    let st = shell.playback_view().state();
-    let effective_id =
-        if action == ViewAction::TogglePlayback && icon_id == "play" && st.loaded && !st.paused {
-            "pause"
-        } else {
-            icon_id
-        };
+    let view = shell.playback_view();
+    let st = view.state();
+    let effective_id = if action == ViewAction::TogglePlayback
+        && icon_id == "play"
+        && view.is_loaded()
+        && !st.paused
+    {
+        "pause"
+    } else {
+        icon_id
+    };
     let lookup_plugin_icon = |key: &str| -> Option<SharedString> {
         let lease = shell.workbench_assets.as_ref()?;
         let asset_path = if let Some(wb) = shell.app.active_custom_workbench()
@@ -462,10 +467,11 @@ pub(super) fn compute_button_meaning(
     target: Option<&str>,
     item: Option<&ItemBindContext>,
 ) -> ButtonMeaning {
-    let st = shell.playback_view().state();
+    let view = shell.playback_view();
+    let st = view.state();
     let semantic_token = match action {
         ViewAction::TogglePlayback => {
-            if st.loaded && !st.paused {
+            if view.is_loaded() && !st.paused {
                 "pause".to_owned()
             } else {
                 "play".to_owned()
@@ -493,7 +499,7 @@ pub(super) fn compute_button_meaning(
                 shell
                     .app
                     .active_custom_workbench()
-                    .and_then(|wb| wb.pages.current.as_ref())
+                    .and_then(|wb| wb.pages.current())
                     .and_then(|p| p.selected_entry.as_ref())
             })
             .map(|k| {
@@ -810,7 +816,7 @@ impl WindowShell {
         if out.error.is_some()
             && let Some(wb) = self.app.active_custom_workbench_mut()
         {
-            wb.dial.on_seek_error();
+            wb.range.on_seek_error();
         }
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);
@@ -843,17 +849,19 @@ impl WindowShell {
             || self
                 .app
                 .active_custom_workbench()
-                .is_some_and(|wb| wb.bar_drag.is_dragging())
+                .is_some_and(|wb| wb.range.is_dragging_bar())
         {
             return;
         }
         let (pos, duration, seekable) = {
-            let st = self.playback_view().state();
-            let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+            let view = self.playback_view();
+            let st = view.state();
+            let seekable =
+                view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
             (st.time_pos, st.duration, seekable)
         };
         if let Some(wb) = self.app.active_custom_workbench_mut()
-            && let DialStepOutcome::SeekAbsolute(target_secs) = wb.dial.adjust_dial(
+            && let DialStepOutcome::SeekAbsolute(target_secs) = wb.range.adjust_range(
                 node_id,
                 adjustment,
                 pos,
@@ -876,8 +884,10 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let (duration, seekable, media_gen) = {
-            let st = self.playback_view().state();
-            let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+            let view = self.playback_view();
+            let st = view.state();
+            let seekable =
+                view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
             (st.duration, seekable, self.plugins().generation().media)
         };
         let seekable =
@@ -887,19 +897,22 @@ impl WindowShell {
                 return;
             };
             if wb.workbench_instance_id != expected_workbench_id
-                || !wb.dial.dragging().is_some_and(|d| d.target_id == node_id)
+                || !wb
+                    .range
+                    .dragging()
+                    .is_some_and(|d| d.is_arc() && d.target_id == node_id)
             {
                 return;
             }
             let Some(point) = release_point else {
-                wb.dial.cancel(DialCancelReason::LayoutDiscontinuity);
+                wb.range.cancel(DialCancelReason::LayoutDiscontinuity);
                 self.notify_ui(cx);
                 return;
             };
             // Mouse-up need not be preceded by a matching move event.
-            wb.dial.move_pointer(point);
-            wb.dial
-                .release(media_gen, node_id, seekable, duration, Instant::now())
+            wb.range.move_arc_pointer(point);
+            wb.range
+                .release_arc(media_gen, node_id, seekable, duration, Instant::now())
         };
         match outcome {
             DialReleaseOutcome::SeekAbsolute(target_secs) => {
@@ -1082,7 +1095,7 @@ impl WindowShell {
                     let selected_key = self
                         .app
                         .active_custom_workbench()
-                        .and_then(|wb| wb.pages.current.as_ref())
+                        .and_then(|wb| wb.pages.current())
                         .and_then(|p| p.selected_entry.clone())
                         .or_else(|| {
                             self.app
@@ -1102,11 +1115,11 @@ impl WindowShell {
                 let (Some(key), Some(pid), Some(sid)) = (key, plugin_id, source_id) else {
                     return;
                 };
-                match self
-                    .app
-                    .catalog_visits_mut()
-                    .begin_play_entry(key.clone(), Instant::now())
-                {
+                match self.app.catalog_visits_mut().begin_play_entry(
+                    &pid,
+                    key.clone(),
+                    Instant::now(),
+                ) {
                     PlayEntryGate::SuppressedDuplicate => return,
                     PlayEntryGate::Submit { .. } => {}
                 }
@@ -1143,7 +1156,7 @@ impl WindowShell {
                     let sel = self
                         .app
                         .active_custom_workbench()
-                        .and_then(|wb| wb.pages.current.as_ref())
+                        .and_then(|wb| wb.pages.current())
                         .and_then(|p| p.selected_entry.clone());
                     self.navigate_workbench_to(dest, active_vid, sel, window, cx);
                     self.notify_ui(cx);
@@ -1161,8 +1174,7 @@ impl WindowShell {
                 .app
                 .active_custom_workbench()?
                 .pages
-                .current
-                .as_ref()
+                .current()
                 .and_then(|p| p.selected_entry.as_ref())
                 .or(visit.selected_entry_id.as_ref())?,
         };
@@ -1176,7 +1188,7 @@ impl WindowShell {
         if key.provider_installation_id != installation
             || visit.provider_installation_id != installation
             || key.source_id != visit.source_id
-            || visit.error.is_some()
+            || visit.error().is_some()
         {
             return None;
         }

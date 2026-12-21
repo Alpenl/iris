@@ -205,7 +205,7 @@ impl TransportControls {
         let state = media.state;
         let status = if state.ended {
             MediaPlaybackStatus::Stopped
-        } else if !state.loaded {
+        } else if !media.loaded {
             MediaPlaybackStatus::Changing
         } else if state.paused {
             MediaPlaybackStatus::Paused
@@ -258,6 +258,7 @@ mod tests {
         bridge.update_now_playing(Some(NowPlaying {
             title: "clip".into(),
             is_video: true,
+            loaded: false,
             state: &iris_core::player::PlaybackState::default(),
         }));
         assert!(matches!(LazyCell::get(&bridge.controls), Some(None)));

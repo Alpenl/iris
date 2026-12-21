@@ -191,8 +191,9 @@ pub(super) fn render_canvas(
     let st = view.state();
     let now = Instant::now();
 
-    let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
-    let is_actively_playing = st.loaded && !st.paused && !st.ended && !st.buffering;
+    let loaded = view.is_loaded();
+    let seekable = loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+    let is_actively_playing = loaded && !st.paused && !st.ended && !st.buffering;
     let effective_playback_secs =
         shell
             .workbench_ui
@@ -430,8 +431,8 @@ pub(super) fn render_canvas(
                             .app
                             .active_custom_workbench()
                             .filter(|wb| wb.workbench_instance_id == wb_id)
-                            .and_then(|wb| wb.dial.dragging())
-                            .is_some_and(|d| d.target_id == id_move);
+                            .and_then(|wb| wb.range.dragging())
+                            .is_some_and(|d| d.is_arc() && d.target_id == id_move);
                         if !dragging_this {
                             return;
                         }
@@ -440,7 +441,7 @@ pub(super) fn render_canvas(
                                 && let Some(wb) = shell.app.active_custom_workbench_mut()
                             {
                                 // Preview ONLY — ZERO seeks emitted during move!
-                                let _ = wb.dial.move_pointer(logical_pt);
+                                let _ = wb.range.move_arc_pointer(logical_pt);
                                 shell.notify_ui(cx);
                             }
                         } else {
@@ -947,9 +948,12 @@ fn render_canvas_arc_range_overlay(
                     return;
                 };
                 let (pos, duration, seekable, media_gen) = {
-                    let st = shell.playback_view().state();
-                    let seekable =
-                        st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+                    let view = shell.playback_view();
+                    let st = view.state();
+                    let seekable = view.is_loaded()
+                        && !st.is_live
+                        && st.duration.is_finite()
+                        && st.duration > 0.0;
                     (
                         st.time_pos,
                         st.duration,
@@ -962,7 +966,7 @@ fn render_canvas_arc_range_overlay(
                     .active_custom_workbench_mut()
                     .filter(|wb| wb.workbench_instance_id == wb_id)
                     .is_some_and(|wb| {
-                        wb.dial.press(
+                        wb.range.press_arc(
                             &id_down, arc, hit_width, logical_pt, pos, duration, seekable,
                             media_gen,
                         )
@@ -1049,10 +1053,11 @@ fn render_canvas_bar_range_overlay(
                             return;
                         }
                         let _ = weak_move.update(cx, |shell, cx| {
-                            let matches_this = shell
-                                .app
-                                .active_custom_workbench()
-                                .is_some_and(|wb| wb.bar_drag.is_dragging_target(&id_cap_move));
+                            let matches_this =
+                                shell.app.active_custom_workbench().is_some_and(|wb| {
+                                    wb.range.is_dragging_bar()
+                                        && wb.range.is_dragging_target(&id_cap_move)
+                                });
                             if !matches_this {
                                 return;
                             }
@@ -1060,7 +1065,7 @@ fn render_canvas_bar_range_overlay(
                                 let ratio = f64::from(f32::from(ev.position.x - bounds.origin.x))
                                     / f64::from(bw);
                                 if let Some(wb) = shell.app.active_custom_workbench_mut()
-                                    && wb.bar_drag.update_ratio(&id_cap_move, ratio).is_some()
+                                    && wb.range.update_bar_ratio(&id_cap_move, ratio).is_some()
                                 {
                                     shell.notify_ui(cx);
                                 }
@@ -1080,10 +1085,11 @@ fn render_canvas_bar_range_overlay(
                             return;
                         }
                         let _ = weak_up.update(cx, |shell, cx| {
-                            let matches_this = shell
-                                .app
-                                .active_custom_workbench()
-                                .is_some_and(|wb| wb.bar_drag.is_dragging_target(&id_cap_up));
+                            let matches_this =
+                                shell.app.active_custom_workbench().is_some_and(|wb| {
+                                    wb.range.is_dragging_bar()
+                                        && wb.range.is_dragging_target(&id_cap_up)
+                                });
                             if matches_this {
                                 commit_bar_drag_release(
                                     shell,
@@ -1115,9 +1121,12 @@ fn render_canvas_bar_range_overlay(
                     return;
                 }
                 let (duration, seekable) = {
-                    let st = shell.playback_view().state();
-                    let seekable =
-                        st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+                    let view = shell.playback_view();
+                    let st = view.state();
+                    let seekable = view.is_loaded()
+                        && !st.is_live
+                        && st.duration.is_finite()
+                        && st.duration > 0.0;
                     (st.duration, seekable)
                 };
                 if !seekable {
@@ -1128,8 +1137,8 @@ fn render_canvas_bar_range_overlay(
                 let media_gen = shell.plugins().generation().media;
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb
-                        .bar_drag
-                        .press(&id_down, ratio, duration, seekable, media_gen)
+                        .range
+                        .press_bar(&id_down, ratio, duration, seekable, media_gen)
                 {
                     shell.notify_ui(cx);
                 }
@@ -1172,8 +1181,10 @@ fn commit_bar_drag_release(
     cx: &mut gpui::Context<WindowShell>,
 ) {
     let (duration, seekable, media_gen) = {
-        let st = shell.playback_view().state();
-        let seekable = st.loaded && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
+        let view = shell.playback_view();
+        let st = view.state();
+        let seekable =
+            view.is_loaded() && !st.is_live && st.duration.is_finite() && st.duration > 0.0;
         (st.duration, seekable, shell.plugins().generation().media)
     };
     let release_ratio = (bounds.size.width > px(0.)).then(|| {
@@ -1189,8 +1200,14 @@ fn commit_bar_drag_release(
         if wb.workbench_instance_id != wb_id {
             return;
         }
-        wb.bar_drag
-            .release(media_gen, target_id, release_ratio, can_accept, duration)
+        wb.range.release_bar(
+            media_gen,
+            target_id,
+            release_ratio,
+            can_accept,
+            duration,
+            Instant::now(),
+        )
     };
     match outcome {
         iris_app::DialReleaseOutcome::SeekAbsolute(target_secs) => {

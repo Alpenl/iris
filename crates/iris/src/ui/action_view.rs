@@ -193,7 +193,7 @@ impl WindowShell {
         let (kind, loaded, is_live, duration) = {
             let view = self.playback_view();
             let st = view.state();
-            (view.kind(), st.loaded, st.is_live, st.duration)
+            (view.kind(), view.is_loaded(), st.is_live, st.duration)
         };
         let loc = self.ui_locale();
         if !matches!(kind, Some(Kind::Video | Kind::Audio)) || !loaded {

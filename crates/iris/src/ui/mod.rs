@@ -744,9 +744,7 @@ impl WindowShell {
             let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.app.mark_startup_settled();
-                    if this.app.is_startup_settled() && !this.workbench_ui.startup_settled_notified
-                    {
+                    if !this.workbench_ui.startup_settled_notified {
                         this.workbench_ui.startup_settled_notified = true;
                         cx.defer(WindowManager::notify_first_window_settled);
                     }

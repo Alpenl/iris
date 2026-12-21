@@ -456,9 +456,9 @@ struct VisitFooterState {
 }
 
 fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFooterState> {
-    let show_load_more =
-        visit.should_show_load_more_prompt() || (!visit.exhausted && visit.next_cursor.is_some());
-    if !show_load_more && visit.error.is_none() {
+    let show_load_more = visit.should_show_load_more_prompt()
+        || (!visit.is_exhausted() && visit.next_cursor().is_some());
+    if !show_load_more && visit.error().is_none() {
         return None;
     }
     Some(VisitFooterState {
@@ -466,9 +466,9 @@ fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFoote
         plugin_id: visit.plugin_id.clone(),
         source_id: visit.source_id.clone(),
         folder_id: visit.folder_id.clone(),
-        next_cursor: visit.next_cursor.clone(),
+        next_cursor: visit.next_cursor().map(str::to_owned),
         show_load_more,
-        error: visit.error.clone(),
+        error: visit.error().cloned(),
     })
 }
 
