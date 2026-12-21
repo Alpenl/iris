@@ -126,13 +126,10 @@
   </defs>
 
   <g transform="translate(512 512) scale(1.1778879817) translate(-512 -506)">
-  <!-- Base Dark Graphite Chassis -->
-  <g>
-    <path d="M 914.82 452 A 108 108 0 0 1 914.82 560 L 760.18 827.86 A 108 108 0 0 1 666.65 881.86 L 357.35 881.86 A 108 108 0 0 1 263.82 827.86 L 109.18 560 A 108 108 0 0 1 109.18 452 L 263.82 184.14 A 108 108 0 0 1 357.35 130.14 L 666.65 130.14 A 108 108 0 0 1 760.18 184.14 Z" fill="url(#grad-chassis)"/>
-  </g>
-
-  <!-- Clipped Tri-Blade Optical Play Aperture -->
+  <!-- Clip the assembled blades and chassis once. Drawing the dark chassis
+       separately doubles coverage at the antialiased perimeter. -->
   <g clip-path="url(#clip-outer-hex)">
+    <rect width="1024" height="1024" fill="url(#grad-chassis)"/>
 
     <!-- 1. Left CNC Brushed Titanium Silver Blade -->
     <g clip-path="url(#clip-silver)">

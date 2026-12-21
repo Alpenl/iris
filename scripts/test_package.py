@@ -2201,6 +2201,19 @@ class GuestPolicyDriftTests(unittest.TestCase):
                     # Guard against excessive Windows icon padding (#241).
                     opaque_columns = [i % dim for i, alpha in enumerate(alphas) if alpha > 0]
                     self.assertGreaterEqual(max(opaque_columns) - min(opaque_columns) + 1, dim * 0.92)
+                # #241: check the silver blade against a light Start Menu background.
+                # On this straight edge the old double-painted chassis made the
+                # perimeter up to 46 levels darker than the adjacent interior.
+                for row in range(dim // 4, dim // 2):
+                    start = row * dim
+                    edge = start + next(i for i, a in enumerate(alphas[start:start + dim]) if a)
+                    brightness = []
+                    for pixel in range(edge, edge + 3):
+                        b, g, r, alpha = struct.unpack_from("4B", xor_data, pixel * 4)
+                        brightness.append(255 - alpha + (b + g + r) * alpha / (3 * 255))
+                    # Allow for the beveled rim of the detailed SVG above 32px.
+                    for outer, inner in zip(brightness, brightness[1:]):
+                        self.assertLessEqual(inner - outer, 12 if dim <= 32 else 24, (dim, row))
                 # Verify AND mask bit matches (alpha == 0) on every pixel and padding bits are zero.
                 for row in range(dim):
                     mask_row = and_data[row * and_stride:(row + 1) * and_stride]
