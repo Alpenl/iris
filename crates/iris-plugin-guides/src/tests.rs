@@ -311,3 +311,238 @@ fn media_and_seek_advances_keep_pending_write_serialized_until_context_reset() {
         Task::StateWrite { value: Some(ref v), .. } if v == "golden"
     ));
 }
+
+struct FlakyWriteHost {
+    inner: MockHost,
+    write_errors: std::collections::VecDeque<ErrorCode>,
+    write_attempts: usize,
+}
+
+impl Host for FlakyWriteHost {
+    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+        if matches!(task, Task::StateWrite { .. }) {
+            self.write_attempts += 1;
+            if let Some(err) = self.write_errors.pop_front() {
+                return Err(err);
+            }
+        }
+        self.inner.submit(task)
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+        self.inner.blob(bytes)
+    }
+
+    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.inner.take_blob(id)
+    }
+
+    fn close(&mut self, id: Id) {
+        self.inner.close(id);
+    }
+
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
+        self.inner.random(bytes)
+    }
+
+    fn clock(&mut self, monotonic: bool) -> Result<Id, ErrorCode> {
+        self.inner.clock(monotonic)
+    }
+}
+
+#[test]
+fn desired_write_survives_submit_backpressure_and_bounds_retries() {
+    use iris_plugin_sdk::testing::completed_err;
+
+    let mut plugin = Guides::default();
+    let mut host = FlakyWriteHost {
+        inner: MockHost::default(),
+        write_errors: std::collections::VecDeque::from([ErrorCode::Backpressure]),
+        write_attempts: 0,
+    };
+
+    // Open window and finish initial read.
+    plugin
+        .event(
+            scoped(1, 0, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .unwrap();
+    let (read_op, _) = host.inner.pop();
+    plugin
+        .event(scoped(1, 0, completion(read_op.0, "off")), &mut host)
+        .unwrap();
+
+    // 1. Immediate submit Backpressure retains `desired` without emitting failure toast.
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::Command {
+                    id: "thirds".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.write_attempts, 1);
+    assert!(host.inner.tasks.is_empty());
+    assert!(
+        !cmds.iter().any(
+            |c| matches!(c, HostCommand::ShowToast { message } if message.contains("尚未保存"))
+        ),
+        "transient Backpressure must retry before reporting save failure"
+    );
+
+    // Next event retries and persists `"thirds"`.
+    plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.write_attempts, 2);
+    let (write_op, task) = host.inner.pop();
+    assert!(matches!(
+        task,
+        Task::StateWrite { value: Some(ref v), .. } if v == "thirds"
+    ));
+
+    // 2. Async completion Backpressure whose retry submit ALSO hits Backpressure does NOT
+    //    double-submit in the same event and still succeeds on the following event.
+    host.write_errors.push_back(ErrorCode::Backpressure);
+    let attempts_before = host.write_attempts;
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                completed_err(write_op, ErrorCode::Backpressure, Some("busy")),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(
+        host.write_attempts,
+        attempts_before + 1,
+        "must attempt at most one retry submit per event"
+    );
+    assert!(host.inner.tasks.is_empty());
+    assert!(cmds.is_empty());
+
+    plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (retry_op, task) = host.inner.pop();
+    assert!(matches!(
+        task,
+        Task::StateWrite { value: Some(ref v), .. } if v == "thirds"
+    ));
+    plugin
+        .event(
+            scoped(
+                1,
+                0,
+                completed_ok(retry_op, json!({"stored": true, "revision": "2"})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+
+    // 3. Persistent Backpressure exhausts retry budget (tries 0..=3) and emits failure toast once.
+    host.write_errors.extend([
+        ErrorCode::Backpressure,
+        ErrorCode::Backpressure,
+        ErrorCode::Backpressure,
+        ErrorCode::Backpressure,
+    ]);
+    let cmds0 = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::Command {
+                    id: "cross".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        !cmds0.iter().any(
+            |c| matches!(c, HostCommand::ShowToast { message } if message.contains("尚未保存"))
+        )
+    );
+    for attempt in 1..=2 {
+        let cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    0,
+                    HostEvent::StateChanged {
+                        generation: Generation::default(),
+                        snapshot: Default::default(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            cmds.is_empty(),
+            "attempt {attempt} should still be within retry budget"
+        );
+    }
+    let exhausted = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        exhausted.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("尚未保存")
+    ));
+    // Subsequent events must not keep retrying or spamming toasts.
+    let after = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(after.is_empty());
+    assert!(host.inner.tasks.is_empty());
+}

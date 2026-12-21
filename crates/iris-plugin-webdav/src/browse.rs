@@ -543,6 +543,7 @@ pub(super) fn failure(request: Id, code: ErrorCode, auth: Option<&WebDavAuth>) -
         ErrorCode::AuthFailed => (SourceErrorKind::Auth, auth.and_then(auth_focus_field)),
         ErrorCode::QuotaExceeded => (SourceErrorKind::Config, Some("base_path".into())),
         ErrorCode::InvalidArgument => (SourceErrorKind::Config, Some("endpoint".into())),
+        ErrorCode::StaleHandle => (SourceErrorKind::NotFound, None),
         _ => (SourceErrorKind::Network, None),
     };
     error(

@@ -429,7 +429,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
         .unwrap();
     assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
 
-    // Window 2 removes `nas` and commits StateWrite.
+    // Window 2 removes `nas`; editing target stays intact until StateWrite commits.
     plugin
         .event(
             scoped(
@@ -442,7 +442,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(plugin.windows[&Id(1)].editing, None);
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
     let (rm_state_op, _) = host.pop();
     plugin
         .event(
@@ -453,6 +453,7 @@ fn removing_connection_clears_editing_target_across_all_open_windows() {
             &mut host,
         )
         .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing, None);
     let _ = host.pop(); // old secret cleanup
 
     // Window 2 adds a fresh connection whose slug is also `nas`.
@@ -799,4 +800,234 @@ fn bidi_controls_modal_title_cap_breadcrumbs_and_percent_decoded_names_stay_host
             .collect::<Vec<_>>(),
         vec![("/opaque123", "CleanTitle.mp4"), ("/ok.mp4", "ok.mp4"),]
     );
+}
+
+struct FailingSubmitHost {
+    inner: Mock,
+    fail_state_write: Option<ErrorCode>,
+}
+
+impl iris_plugin_sdk::client::Host for FailingSubmitHost {
+    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+        if matches!(task, Task::StateWrite { .. })
+            && let Some(err) = self.fail_state_write.take()
+        {
+            return Err(err);
+        }
+        self.inner.submit(task)
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+        self.inner.blob(bytes)
+    }
+
+    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.inner.take_blob(id)
+    }
+
+    fn close(&mut self, id: Id) {
+        self.inner.close(id);
+    }
+
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
+        self.inner.random(bytes)
+    }
+
+    fn clock(&mut self, monotonic: bool) -> Result<Id, ErrorCode> {
+        self.inner.clock(monotonic)
+    }
+}
+
+#[test]
+fn failed_remove_preserves_editing_target_and_reload_reconciles_deleted_targets() {
+    // 1. Immediate StateWrite submission failure must keep Window 1's Edit target intact.
+    let (mut plugin, host) = fixture("https://nas.example/dav/");
+    let mut host = FailingSubmitHost {
+        inner: host,
+        fail_state_write: Some(ErrorCode::Backpressure),
+    };
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    let failed_remove = plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        failed_remove.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("位置还没移除")
+    ));
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    assert!(!plugin.config.is_saving());
+
+    // 2. Async StateWrite failure in config_completed reloads from disk; if `nas` is still
+    //    present on disk, Window 1's Edit modal remains valid and submittable.
+    let mut host = host.inner;
+    let saved_json = serde_json::to_string(&plugin.servers).unwrap();
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (rm_op, _) = host.pop();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    let fail_cmds = plugin
+        .event(
+            scoped(
+                2,
+                done(rm_op, json!({"ok":{"stored":false,"revision":null}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        fail_cmds.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("重新读取设置")
+    ));
+    let (reload_op, task) = host.pop();
+    assert!(matches!(task, Task::StateRead { .. }));
+    plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    reload_op,
+                    json!({"ok":{"store_value":saved_json,"revision":"2"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+
+    // Window 1 can still submit its open Edit modal cleanly.
+    let edit_values = BTreeMap::from([
+        ("name".into(), "NAS Still Here".into()),
+        ("endpoint".into(), "https://nas.example/dav/".into()),
+        ("auth".into(), "basic".into()),
+        ("username".into(), "test".into()),
+        ("password".into(), String::new()),
+    ]);
+    let submit_cmds = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::ModalSubmit {
+                    id: modal::EDIT_MODAL_ID.into(),
+                    values: edit_values,
+                    action: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(submit_cmds.is_empty());
+    let probe_cmds = complete_probe(
+        &mut plugin,
+        &mut host,
+        1,
+        "https://nas.example",
+        "https://nas.example/dav/",
+        true,
+    );
+    assert!(probe_cmds.is_empty());
+    let (edit_write_op, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                1,
+                done(edit_write_op, json!({"ok":{"stored":true,"revision":"3"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.servers[0].name, "NAS Still Here");
+
+    // 3. Uncertain Remove whose disk write actually succeeded clears `editing` upon reload.
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (_rm_op2, _) = host.pop();
+    plugin
+        .event(HostEvent::WindowClosed { window: Id(2) }, &mut host)
+        .unwrap();
+    assert!(!plugin.config.is_loaded());
+
+    // Window 1 triggers reload; disk now has empty server list -> editing is cleared.
+    let _ = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::Command {
+                    id: "add_server".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (reload_op2, _) = host.pop();
+    plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    reload_op2,
+                    json!({"ok":{"store_value":"[]","revision":"4"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(plugin.servers.is_empty());
+    assert_eq!(plugin.windows[&Id(1)].editing, None);
 }

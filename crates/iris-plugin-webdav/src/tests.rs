@@ -444,7 +444,7 @@ fn credentials_are_versioned_before_config_commit_and_uncertain_writes_reload() 
     plugin
         .event(HostEvent::WindowClosed { window: Id(1) }, &mut host)
         .unwrap();
-    assert!(!plugin.loaded);
+    assert!(!plugin.config.is_loaded());
     plugin
         .event(
             scoped(
@@ -1051,7 +1051,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
     plugin
         .event(HostEvent::WindowClosed { window: Id(1) }, &mut host)
         .unwrap();
-    assert!(!plugin.loaded);
+    assert!(!plugin.config.is_loaded());
 
     // Window 2's probe finishes with Ready, but must NOT persist stale servers over disk.
     host.blobs.insert(
@@ -1071,7 +1071,7 @@ fn probe_save_after_blocks_commit_and_reloads_when_lost_scope_invalidates_loaded
         cmds.as_slice(),
         [HostCommand::ShowToast { message }] if message.contains("还在读取")
     ));
-    assert!(plugin.config_owner.is_none());
+    assert!(!plugin.config.is_saving());
     let (_, reload_task) = host.pop();
     assert!(
         matches!(reload_task, iris_plugin_sdk::api::v2::task::Task::StateRead { ref key } if key == "servers"),
@@ -1105,15 +1105,10 @@ fn stale_probe_seq_completion_preserves_active_probe() {
         )
         .unwrap();
     let (active_op, _) = host.pop();
-    assert!(plugin.windows.get(&Id(1)).unwrap().probe.is_some());
-    let active_seq = plugin
-        .windows
-        .get(&Id(1))
-        .unwrap()
-        .probe
-        .as_ref()
-        .unwrap()
-        .seq;
+    let ProbeState::Running(active_probe) = &plugin.windows.get(&Id(1)).unwrap().probe else {
+        panic!("expected running probe");
+    };
+    let active_seq = active_probe.seq;
 
     // Inject a stale WindowOp::Probe with an older seq and deliver its completion.
     let stale_op = Id(9999);
@@ -1135,13 +1130,10 @@ fn stale_probe_seq_completion_preserves_active_probe() {
         .unwrap();
     assert!(cmds.is_empty());
     assert!(
-        plugin
-            .windows
-            .get(&Id(1))
-            .unwrap()
-            .probe
-            .as_ref()
-            .is_some_and(|p| p.seq == active_seq),
+        matches!(
+            &plugin.windows.get(&Id(1)).unwrap().probe,
+            ProbeState::Running(p) if p.seq == active_seq
+        ),
         "stale probe completion must restore active probe instead of cancelling it"
     );
     assert!(
@@ -1541,6 +1533,45 @@ fn structured_source_errors_emit_kinds_and_exact_focus_fields() {
         cmds.as_slice(),
         [HostCommand::SourceError {
             request_id: Id(17),
+            kind: SourceErrorKind::NotFound,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // Stale browse cursor (evicted cache / mismatched cursor serial) -> NotFound + focus_field = None.
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceBrowse {
+                    request_id: Id(18),
+                    source_id: "anon-nas".into(),
+                    folder_id: None,
+                    page: Some("999:128".into()),
+                    query: None,
+                    filters: BTreeMap::new(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(18),
+            kind: SourceErrorKind::NotFound,
+            focus_field: None,
+            ..
+        }]
+    ));
+
+    // Direct `browse::failure` mapping for `ErrorCode::StaleHandle`.
+    let cmds = browse::failure(Id(19), ErrorCode::StaleHandle, None);
+    assert!(matches!(
+        cmds.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(19),
             kind: SourceErrorKind::NotFound,
             focus_field: None,
             ..
