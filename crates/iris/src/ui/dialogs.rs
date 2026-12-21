@@ -368,8 +368,7 @@ impl WindowShell {
                     return;
                 }
                 if label.chars().any(|c| {
-                    (c.is_control() && c != '\n' && c != '\t')
-                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                    (c.is_control() && c != '\n' && c != '\t') || iris_core::text::is_bidi_format(c)
                 }) {
                     self.overlays.dialog_error = Some(
                         loc.pick(
@@ -970,21 +969,7 @@ fn validate_preset_form(
     if desc.len() > 160 {
         return Some(p_str::desc_too_long_error(loc));
     }
-    let has_disallowed = |s: &str| {
-        s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                        | '\u{FEFF}'
-                )
-        })
-    };
-    if has_disallowed(name) || has_disallowed(desc) {
+    if iris_core::text::has_control_or_bidi(name) || iris_core::text::has_control_or_bidi(desc) {
         return Some(p_str::text_control_error(loc));
     }
     if let Some(sc) = scope

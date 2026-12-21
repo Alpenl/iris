@@ -1050,6 +1050,17 @@ _UNICODE_CHAR_ITEM_RE = re.compile(
     r"'\\u\{([0-9A-Fa-f]+)\}'(?:\s*(\.\.=?)\s*'\\u\{([0-9A-Fa-f]+)\}')?"
 )
 _BIDI_FN_DEF_RE = re.compile(r"\bfn\s+(is_bidi_format|is_bidi_control)\s*\(")
+_BIDI_UNICODE_CHAR_RE = re.compile(r"'\\u\{([0-9A-Fa-f]+)\}'")
+_BIDI_INLINE_RANGE_RE = re.compile(
+    r"__UNICODE_CHAR_(?:202[Aa]|2066)__\s*\.\.=?\s*__UNICODE_CHAR_(?:202[Ee]|2069)__"
+)
+
+
+def _prod_code_with_unicode_char_tokens(raw_src: str) -> str:
+    """Strip comments, strings, and `#[cfg(test)]` items while keeping `\\u{HEX}` char literals tokenized."""
+    no_comments = strip_comments(raw_src)
+    tokenized = _BIDI_UNICODE_CHAR_RE.sub(lambda m: f"__UNICODE_CHAR_{m.group(1).upper()}__", no_comments)
+    return strip_cfg_test_items(strip_comments_and_literals(tokenized))
 
 
 def _extract_fn_body_with_literals(src: str, fn_name: str, label: str) -> str:
@@ -1121,19 +1132,17 @@ def check_bidi_parity_sources(base_text_src: str, api_manifest_src: str):
         )
 
 
-def check_bidi_parity(root: Path, *, prod_code_reader=None):
+def check_bidi_parity(root: Path, *, prod_code_reader=None, raw_code_reader=None):
     """Verify Bidi codepoint parity and single-source ownership once `crates/iris-base/src/text.rs` exists."""
     base_text = root / "crates/iris-base/src/text.rs"
     if not base_text.is_file():
         return
     api_manifest = root / "crates/iris-api/src/manifest.rs"
     _require(api_manifest.is_file(), "crates/iris-api/src/manifest.rs missing for Bidi parity check")
-    check_bidi_parity_sources(
-        base_text.read_text(encoding="utf-8"),
-        api_manifest.read_text(encoding="utf-8"),
-    )
+    read_raw = raw_code_reader or (lambda p: p.read_text(encoding="utf-8"))
+    check_bidi_parity_sources(read_raw(base_text), read_raw(api_manifest))
 
-    read_prod = prod_code_reader or (lambda p: prod_code_only(p.read_text(encoding="utf-8")))
+    read_prod = prod_code_reader or (lambda p: prod_code_only(read_raw(p)))
     canonical = {"crates/iris-base/src/text.rs", "crates/iris-api/src/manifest.rs"}
     crates_dir = root / "crates"
     if not crates_dir.is_dir():
@@ -1147,6 +1156,10 @@ def check_bidi_parity(root: Path, *, prod_code_reader=None):
         match = _BIDI_FN_DEF_RE.search(read_prod(path))
         if match is not None:
             duplicates.append(f"{posix} (`fn {match.group(1)}`)")
+            continue
+        raw_src = read_raw(path)
+        if "\\u{" in raw_src and _BIDI_INLINE_RANGE_RE.search(_prod_code_with_unicode_char_tokens(raw_src)):
+            duplicates.append(f"{posix} (inline Bidi range literal)")
     _require(
         not duplicates,
         "Duplicate Bidi filter definitions found outside canonical `iris-base`/`iris-api` sources: "
@@ -1446,7 +1459,7 @@ def main():
             read_raw(ROOT / "crates/iris-plugin-sdk/src/json.rs"),
             read_raw(ROOT / "crates/iris-api/src/v2/mod.rs"),
         )
-        check_bidi_parity(ROOT, prod_code_reader=read_prod)
+        check_bidi_parity(ROOT, prod_code_reader=read_prod, raw_code_reader=read_raw)
 
         # 4. Bidirectional SVG icon registry & zero-reference check
         icons_on_disk = {p.name for p in (ROOT / "Resources/Icons").glob("*.svg")}

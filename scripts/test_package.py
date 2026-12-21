@@ -1770,12 +1770,22 @@ class CheckProjectHelperTests(unittest.TestCase):
             (root / "crates/iris-core/src").mkdir(parents=True)
             (root / "crates/iris-base/src/text.rs").write_text(canonical_base, encoding="utf-8")
             (root / "crates/iris-api/src/manifest.rs").write_text(canonical_api, encoding="utf-8")
-            # Test-only definitions under #[cfg(test)] are allowed; production duplicates are rejected.
+            # Test-only definitions and inline ranges under #[cfg(test)] are allowed; production duplicates are rejected.
             (root / "crates/iris-core/src/clean.rs").write_text(
-                "#[cfg(test)]\nmod tests { fn is_bidi_format(_: char) -> bool { false } }\n",
+                "#[cfg(test)]\nmod tests {\n"
+                "    fn is_bidi_format(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n"
+                "}\n",
                 encoding="utf-8",
             )
             check_project.check_bidi_parity(root)
+
+            (root / "crates/iris-core/src/inline_dup.rs").write_text(
+                "pub fn bad(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}') }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "inline Bidi range literal"):
+                check_project.check_bidi_parity(root)
+            (root / "crates/iris-core/src/inline_dup.rs").unlink()
 
             (root / "crates/iris-core/src/dup.rs").write_text(
                 "fn is_bidi_control(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n",

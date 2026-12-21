@@ -274,7 +274,7 @@ fn try_resolve_via_cdn(
     }
 
     if cancel.is_cancelled() {
-        return Err("请求已取消".into());
+        return Err("Request cancelled".into());
     }
     let manifest_url = format!("{dl_prefix}/latest.json");
     match fetch_small_bytes(&manifest_url, false, allow_loopback_http, cancel) {
@@ -323,7 +323,7 @@ fn try_resolve_via_cdn(
                 }
             }
         }
-        Err(_) if cancel.is_cancelled() => return Err("请求已取消".into()),
+        Err(_) if cancel.is_cancelled() => return Err("Request cancelled".into()),
         _ => {}
     }
 

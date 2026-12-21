@@ -82,7 +82,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
   "version": "0.1.0",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.1.0",
+  "api_version": "0.1.1",
   "entry": "plugin.wasm",
   "permissions": ["read_state", "ui_status"],
   "commands": [{"id":"reset","title":"重置计时","context_menu":true}]

@@ -25,7 +25,7 @@ Only a single boolean argument in `src/directx_renderer.rs` differs from upstrea
 +        // This orders the two visual trees inside one HWND, not on the desktop.
 +        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
          let comp_visual = unsafe { comp_device.CreateVisual() }?;
- 
+
          Ok(Self {
 ```
 
