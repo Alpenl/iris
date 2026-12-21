@@ -7,10 +7,7 @@ use crate::actor::{Operation, TaskContext};
 use crate::instance::{Blob, next_id};
 use crate::ledger::Resource;
 use iris_api::v2::{CHUNK_LIMIT, ErrorCode, Generation, Id, Role, task::Task};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) struct SocketHandle {
     pub instance: Id,
@@ -146,7 +143,9 @@ impl NetworkExecutor {
             ],
         )?;
         let this = self.clone();
+        let activity = self.0.activity.start();
         Ok(Operation::blocking(move || {
+            let _activity = activity;
             let socket = Socket::connect(
                 &url,
                 &headers,
@@ -157,9 +156,9 @@ impl NetworkExecutor {
             )?;
             let id = next_id()?;
             let mut handles = this.0.handles.lock().unwrap_or_else(|e| e.into_inner());
-            if this.0.stopped.load(Ordering::Acquire)
+            if handles.scope.is_stopped()
                 || context.cancel.is_cancelled()
-                || handles.generation.is_some_and(|g| {
+                || handles.scope.generation().is_some_and(|g| {
                     g.media != context.generation.media || g.seek != context.generation.seek
                 })
             {

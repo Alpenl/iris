@@ -71,15 +71,24 @@ impl Drop for Access {
     }
 }
 
+enum SessionBackend {
+    /// Direct or remote-manifest session without a guest `StreamStore`.
+    Direct { generation: Mutex<Generation> },
+    /// Guest `StreamStore`-backed session; `store` is the sole truth source for `Generation`.
+    Guest {
+        store: Arc<StreamStore>,
+        seek_cancel: Mutex<HttpCancel>,
+    },
+}
+
 pub(crate) struct StreamSession {
     pub id: Id,
-    generation: Mutex<(Generation, HttpCancel)>,
+    backend: SessionBackend,
     pub factory: RemoteFactory,
     authority: SocketAddr,
     authority_str: String,
     prefix: String,
     state: Mutex<Arc<Snapshot>>,
-    store: Option<Arc<StreamStore>>,
     cancel: HttpCancel,
     stamp: Id,
     activity: Activity,
@@ -105,9 +114,18 @@ impl StreamSession {
                 (Resource::HostBytes, 64 << 10),
             ],
         )?;
+        let backend = match store {
+            Some(store) => SessionBackend::Guest {
+                store,
+                seek_cancel: Mutex::new(HttpCancel::default()),
+            },
+            None => SessionBackend::Direct {
+                generation: Mutex::new(generation),
+            },
+        };
         Ok(Arc::new(Self {
             id,
-            generation: Mutex::new((generation, HttpCancel::default())),
+            backend,
             factory,
             authority,
             authority_str: authority.to_string(),
@@ -118,7 +136,6 @@ impl StreamSession {
                 resources: BTreeMap::new(),
                 tokens: BTreeMap::new(),
             })),
-            store,
             cancel: HttpCancel::default(),
             stamp: Id(next_id()?),
             activity: Activity::default(),
@@ -140,7 +157,7 @@ impl StreamSession {
     }
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
-        if let Some(store) = &self.store {
+        if let SessionBackend::Guest { store, .. } = &self.backend {
             store.stop();
         }
         // Free resident resources now; outstanding Access objects continue to
@@ -223,11 +240,10 @@ impl StreamSession {
             .cloned()
             .ok_or(ErrorCode::StaleHandle)?;
         let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
-        if self.store.is_some() {
-            self.generation
+        if let SessionBackend::Guest { seek_cancel, .. } = &self.backend {
+            seek_cancel
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .1
                 .link(&cancel)
                 .map_err(|_| ErrorCode::Cancelled)?;
         }
@@ -318,11 +334,12 @@ impl StreamSession {
                     ResourceSource::Remote { request } => {
                         self.factory.reader(request, size)? as Arc<dyn Reader>
                     }
-                    ResourceSource::Guest { resource_id } => self
-                        .store
-                        .as_ref()
-                        .ok_or(ErrorCode::Denied)?
-                        .reader(resource_id.clone(), size)?,
+                    ResourceSource::Guest { resource_id } => match &self.backend {
+                        SessionBackend::Guest { store, .. } => {
+                            store.reader(resource_id.clone(), size)?
+                        }
+                        SessionBackend::Direct { .. } => return Err(ErrorCode::Denied),
+                    },
                 };
                 let (token, extension) = tokens.borrow()[&id].clone();
                 self.entry(token, extension, definition, reader, None)?
@@ -538,7 +555,7 @@ impl StreamSession {
         if prepared.stamp != self.stamp {
             return Err(ErrorCode::Denied);
         }
-        let old = {
+        let (old, committed) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if self.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
@@ -548,14 +565,46 @@ impl StreamSession {
             {
                 return Err(ErrorCode::StaleHandle);
             }
-            std::mem::replace(&mut *state, prepared.snapshot.clone())
+            // Preserve attachments added or removed concurrently while this
+            // manifest revision was being compiled (mirroring `replace_attachments`).
+            let mut resources: BTreeMap<_, _> = prepared
+                .snapshot
+                .resources
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__iris_attachment_"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (k, v) in &state.resources {
+                if k.starts_with("__iris_attachment_") {
+                    resources.insert(k.clone(), v.clone());
+                }
+            }
+            if resources.len() > manifest::RESOURCE_LIMIT || !resources.contains_key(manifest::ROOT)
+            {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+            let tokens: BTreeMap<_, _> = resources
+                .values()
+                .map(|e| (format!("{}.{}", e.token, e.extension), e.clone()))
+                .collect();
+            if tokens.len() != resources.len() {
+                return Err(ErrorCode::Internal);
+            }
+            let committed = Arc::new(Snapshot {
+                revision: prepared.snapshot.revision,
+                profile: prepared.snapshot.profile,
+                resources,
+                tokens,
+            });
+            let old = std::mem::replace(&mut *state, committed.clone());
+            (old, committed)
         };
-        for (key, old) in &old.tokens {
-            if !prepared.snapshot.tokens.contains_key(key) {
-                old.cancel.cancel();
+        for (key, old_entry) in &old.tokens {
+            if !committed.tokens.contains_key(key) {
+                old_entry.cancel.cancel();
             }
         }
-        Ok(prepared.snapshot.revision)
+        Ok(committed.revision)
     }
     pub(crate) fn refresh_context(
         &self,
@@ -566,39 +615,48 @@ impl StreamSession {
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        self.store
-            .as_ref()
-            .ok_or(ErrorCode::BadState)?
-            .refresh(expected, context, blob)
+        match &self.backend {
+            SessionBackend::Guest { store, .. } => store.refresh(expected, context, blob),
+            SessionBackend::Direct { .. } => Err(ErrorCode::BadState),
+        }
     }
     pub(crate) fn generation(&self) -> Generation {
-        self.store.as_ref().map_or_else(
-            || self.generation.lock().unwrap_or_else(|e| e.into_inner()).0,
-            |s| s.generation(),
-        )
+        match &self.backend {
+            SessionBackend::Direct { generation } => {
+                *generation.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            SessionBackend::Guest { store, .. } => store.generation(),
+        }
     }
     pub(crate) fn advance_seek(&self) -> Result<Generation, ErrorCode> {
-        let cancel = {
-            let mut state = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-            let seek = Id(state
-                .0
-                .seek
-                .0
-                .checked_add(1)
-                .ok_or(ErrorCode::QuotaExceeded)?);
-            let cancel = if let Some(store) = &self.store {
-                store.advance_seek(seek)?;
-                Some(std::mem::take(&mut state.1))
-            } else {
-                None
-            };
-            state.0.seek = seek;
-            cancel
-        };
-        if let Some(cancel) = cancel {
-            cancel.cancel();
+        match &self.backend {
+            SessionBackend::Direct { generation } => {
+                let mut state = generation.lock().unwrap_or_else(|e| e.into_inner());
+                let seek = Id(state
+                    .seek
+                    .0
+                    .checked_add(1)
+                    .ok_or(ErrorCode::QuotaExceeded)?);
+                state.seek = seek;
+                Ok(*state)
+            }
+            SessionBackend::Guest { store, seek_cancel } => {
+                let (old_cancel, updated) = {
+                    let mut cancel_slot = seek_cancel.lock().unwrap_or_else(|e| e.into_inner());
+                    let current = store.generation();
+                    let seek = Id(current
+                        .seek
+                        .0
+                        .checked_add(1)
+                        .ok_or(ErrorCode::QuotaExceeded)?);
+                    store.advance_seek(seek)?;
+                    let old_cancel = std::mem::take(&mut *cancel_slot);
+                    (old_cancel, store.generation())
+                };
+                old_cancel.cancel();
+                Ok(updated)
+            }
         }
-        Ok(self.generation())
     }
 }
 impl Drop for StreamSession {
@@ -642,9 +700,11 @@ mod tests {
 
     impl StreamSession {
         pub(crate) fn is_quiescent(&self) -> bool {
-            self.activity.is_idle()
-                && self.factory.is_quiescent()
-                && self.store.as_ref().is_none_or(|s| s.is_quiescent())
+            let store_quiescent = match &self.backend {
+                super::SessionBackend::Guest { store, .. } => store.is_quiescent(),
+                super::SessionBackend::Direct { .. } => true,
+            };
+            self.activity.is_idle() && self.factory.is_quiescent() && store_quiescent
         }
     }
 }

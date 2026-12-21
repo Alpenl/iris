@@ -4,6 +4,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::json_error;
+use crate::scope::{EventScope, GenerationExt};
 use iris_api::v2::{
     CHUNK_LIMIT, Capability, ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role,
     task::Task,
@@ -50,7 +51,7 @@ pub(super) enum Message {
         bytes: Vec<u8>,
         initialization: bool,
         user_initiated: bool,
-        seek_tolerant: bool,
+        scope: EventScope,
         request_cancel: Option<HttpCancel>,
         generation: Generation,
         window: Option<Id>,
@@ -88,29 +89,27 @@ impl Message {
             _ => None,
         }
     }
-    pub(crate) fn is_context_scoped(&self) -> bool {
-        matches!(
-            self,
+    pub(crate) fn delivery_scope(&self) -> EventScope {
+        match self {
+            Self::Event { scope, .. } => *scope,
             Self::Completed {
                 context_scoped: true,
                 ..
+            } => EventScope::ContextScoped,
+            Self::Completed {
+                context_scoped: false,
+                ..
             }
-        )
+            | Self::Sweep
+            | Self::Closed { .. }
+            | Self::Cancelled { .. } => EventScope::Exact,
+        }
     }
     pub(crate) fn is_user_initiated(&self) -> bool {
         matches!(
             self,
             Self::Event {
                 user_initiated: true,
-                ..
-            }
-        )
-    }
-    pub(crate) fn is_seek_tolerant(&self) -> bool {
-        matches!(
-            self,
-            Self::Event {
-                seek_tolerant: true,
                 ..
             }
         )
@@ -352,7 +351,7 @@ impl Mailbox {
             bytes,
             initialization,
             user_initiated: false,
-            seek_tolerant: false,
+            scope: EventScope::Exact,
             request_cancel: None,
             generation,
             window: None,
@@ -409,7 +408,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
-            seek_tolerant: false,
+            scope: EventScope::Exact,
             request_cancel: None,
             generation,
             window: None,
@@ -467,11 +466,7 @@ impl Mailbox {
                 return Err(ErrorCode::Cancelled);
             }
             let old = state.generation;
-            if generation.media.0 < old.media.0
-                || generation.seek.0 < old.seek.0
-                || generation.context.0 < old.context.0
-                || generation == old
-            {
+            if !old.can_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
             }
             state.generation = generation;
@@ -480,6 +475,7 @@ impl Mailbox {
                 // version. Explicit revocation must use stop/seek cancellation.
                 return Ok(());
             }
+            let media_changed = generation.media != old.media;
             let context_changed = generation.context != old.context;
             let context_cancel = if context_changed {
                 Some(std::mem::take(&mut state.context_io_cancel))
@@ -489,9 +485,11 @@ impl Mailbox {
             state
                 .events
                 .retain(|m| m.window().is_some() || matches!(m, Message::Event { read: None, .. }));
-            state
-                .completions
-                .retain(|m| m.window().is_some() || (!context_changed && m.is_context_scoped()));
+            state.completions.retain(|m| {
+                m.window().is_some()
+                    || m.delivery_scope()
+                        .survives_advance(media_changed, context_changed)
+            });
             state.sweep = true;
             (
                 std::mem::take(&mut state.io_cancel),
@@ -609,7 +607,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
-            seek_tolerant: false,
+            scope: EventScope::Exact,
             request_cancel: None,
             generation,
             read: Some(Id(request)),

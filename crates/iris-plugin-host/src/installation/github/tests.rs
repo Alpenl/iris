@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 
 struct Rig {
@@ -219,7 +220,7 @@ fn github_review_construction_cannot_pair_old_policy_with_new_previous() {
     )
     .unwrap();
     assert_eq!(review.previous(), Some(&changed));
-    review.bind_github_upgrade_previous(prior);
+    review.bind_upgrade_previous(prior);
     assert_eq!(
         review.approve_with_cleanup(
             &mut rig.installer,

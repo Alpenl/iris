@@ -7,7 +7,7 @@ use iris_base::rt::CancelToken;
 use super::{
     Notice,
     jobs::{DecisionResult, Work, guarded, guarded_detailed},
-    worker::{PendingUpgrade, Worker},
+    worker::{PendingUpgrade, UpgradeTarget, Worker},
 };
 use crate::{
     github::GithubSourceRecord,
@@ -80,8 +80,10 @@ impl Worker {
         self.upgrade_jobs.insert(
             job_id,
             PendingUpgrade {
-                plugin_id: None,
-                github_repo: Some(repo_key),
+                target: UpgradeTarget::GithubRepo {
+                    owner: repo_key.0,
+                    repo: repo_key.1,
+                },
                 cancel,
             },
         );
@@ -103,15 +105,13 @@ impl Worker {
             Ok((GithubUpgradeDecision::UpToDate, _)) => {}
             Ok((GithubUpgradeDecision::Applied { installed, version }, meta)) => {
                 let installed = *installed;
-                if self.shutdown
-                    || cancelled
-                    || self.uninstalling.contains_key(&installed.plugin_id)
-                {
+                if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                if !self.apply_updated_installation(&installed, meta, false) {
+                if !self.apply_installed_record(&installed, meta, false, false) {
                     return;
                 }
+                self.publish();
                 if let Some(win) = self.active_window(window)
                     && let Err(err) = win.inbox.push(Notice::GithubUpdated {
                         installed,
@@ -135,7 +135,7 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains_key(&plugin_id)
+                    || self.is_uninstalling(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;

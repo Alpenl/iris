@@ -5,6 +5,7 @@ use crate::{
     actor::{Completion, IoOutcome, Operation, TaskContext},
     instance::Blob,
     ledger::Reservation,
+    scope::AtomicBusy,
 };
 use iris_api::v2::{CHUNK_LIMIT, ErrorCode};
 use iris_base::net::http_client::HttpCancel;
@@ -12,10 +13,7 @@ use iris_base::rt::{Deadline, ThreadRole, spawn_thread};
 use mio::{Poll, Token, Waker};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use url::Url;
@@ -38,24 +36,10 @@ struct Inner {
     queue: Mutex<Queue>,
     wake: Arc<Waker>,
     cancel: HttpCancel,
-    read_busy: AtomicBool,
-    write_busy: AtomicBool,
+    read_busy: AtomicBusy,
+    write_busy: AtomicBusy,
     ws: bool,
     _reservation: Reservation,
-}
-struct Busy {
-    inner: Arc<Inner>,
-    write: bool,
-}
-impl Drop for Busy {
-    fn drop(&mut self) {
-        let slot = if self.write {
-            &self.inner.write_busy
-        } else {
-            &self.inner.read_busy
-        };
-        slot.store(false, Ordering::Release);
-    }
 }
 
 #[derive(Clone)]
@@ -97,8 +81,8 @@ impl Socket {
             }),
             wake,
             cancel: socket_cancel,
-            read_busy: AtomicBool::new(false),
-            write_busy: AtomicBool::new(false),
+            read_busy: AtomicBusy::default(),
+            write_busy: AtomicBusy::default(),
             ws,
             _reservation: reservation,
         });
@@ -147,12 +131,7 @@ impl Socket {
         } else {
             &self.0.read_busy
         };
-        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| ErrorCode::BadState)?;
-        let busy = Busy {
-            inner: self.0.clone(),
-            write,
-        };
+        let busy = slot.try_acquire()?;
         context
             .cancel
             .link(&self.0.cancel)

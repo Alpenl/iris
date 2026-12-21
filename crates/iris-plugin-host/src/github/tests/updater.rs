@@ -396,3 +396,70 @@ fn manual_update_check_upgrades_queued_background_check_and_merges_targets() {
     let _ = release_tx.send(());
     server.join().unwrap();
 }
+
+#[test]
+fn updater_deduplicates_active_registry_review_and_check_jobs() {
+    let disabled = PluginUpdaterHandle::disabled();
+    assert!(!disabled.is_enabled());
+    assert!(!disabled.start_registry_fetch());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        }
+    });
+
+    let handle = PluginUpdaterHandle::new(
+        PluginUpdaterConfig {
+            github_web_base: base.clone(),
+            github_api_base: base.clone(),
+            registry_url: format!("{base}/registry.json"),
+            allow_loopback_http: true,
+        },
+        None,
+    );
+
+    // First registry fetch starts and blocks on the mock server; a duplicate active fetch is coalesced.
+    assert!(handle.start_registry_fetch());
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!handle.start_registry_fetch());
+
+    // ReviewFetch deduplicates identical queued (plugin_id, version) while allowing distinct versions.
+    let src = GithubSourceRecord {
+        owner: "owner".into(),
+        repo: "repo".into(),
+        pinned_tag: None,
+        release_tag: Some("v2.0.0".into()),
+        archive_sha256: Some("a".repeat(64)),
+        auto_update: true,
+    };
+    handle
+        .start_review_fetch(
+            "p.demo".into(),
+            "2.0.0".into(),
+            format!("{base}/pkg.irisplugin"),
+            src.clone(),
+        )
+        .unwrap();
+    assert!(
+        handle
+            .start_review_fetch(
+                "p.demo".into(),
+                "2.0.0".into(),
+                format!("{base}/pkg.irisplugin"),
+                src,
+            )
+            .is_err()
+    );
+
+    handle.shutdown();
+    assert!(!handle.is_enabled());
+    let _ = release_tx.send(());
+    server.join().unwrap();
+}

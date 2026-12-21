@@ -4,30 +4,23 @@ use crate::{
     instance::Blob,
     ledger::{Activity, Resource},
     network::NetworkGrant,
+    scope::{EventScope, WindowChangeOutcome, WindowScopeTracker},
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, Id, Role,
     task::{CredentialBucket, Task},
 };
-use iris_base::net::http_client::HttpCancel;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
-
-struct BindingState {
-    instance: Option<Id>,
-    global_generation: Option<Generation>,
-    windows: BTreeMap<Id, (Generation, HttpCancel)>,
-}
 
 struct Inner {
     store: Arc<Storage>,
     network: NetworkGrant,
     capabilities: BTreeSet<Capability>,
     activity: Activity,
-    cancel: HttpCancel,
-    binding: Mutex<BindingState>,
+    scopes: Mutex<WindowScopeTracker<()>>,
 }
 #[derive(Clone)]
 pub(crate) struct StorageExecutor(Arc<Inner>);
@@ -45,12 +38,7 @@ impl StorageExecutor {
             network,
             capabilities,
             activity: Activity::default(),
-            cancel: HttpCancel::default(),
-            binding: Mutex::new(BindingState {
-                instance: None,
-                global_generation: None,
-                windows: BTreeMap::new(),
-            }),
+            scopes: Mutex::new(WindowScopeTracker::new()),
         })))
     }
     fn credential_key(&self, bucket: &CredentialBucket, key: &str) -> Result<String, ErrorCode> {
@@ -174,48 +162,18 @@ impl Executor for StorageExecutor {
             _ => return Err(ErrorCode::Unsupported),
         }
         check(&context.cancel)?;
-        self.0
-            .cancel
-            .link(&context.cancel)
-            .map_err(|_| ErrorCode::Cancelled)?;
-        let mut binding = self.0.binding.lock().unwrap_or_else(|e| e.into_inner());
-        if binding.instance.is_some_and(|id| id != context.instance_id) {
-            return Err(ErrorCode::Denied);
+        {
+            let mut scopes = self.0.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            scopes.bind_instance_and_scope(
+                context.instance_id,
+                context.window,
+                context.generation,
+                &context.cancel,
+                EventScope::ContextScoped,
+                true,
+                || Some(()),
+            )?;
         }
-        binding.instance = Some(context.instance_id);
-        match context.window {
-            None => {
-                if binding
-                    .global_generation
-                    .is_some_and(|g| g.context != context.generation.context)
-                {
-                    return Err(ErrorCode::StaleHandle);
-                }
-                binding.global_generation = Some(context.generation);
-            }
-            Some(win) => match binding.windows.get_mut(&win) {
-                Some((win_gen, cancel)) => {
-                    if win_gen.context != context.generation.context {
-                        return Err(ErrorCode::StaleHandle);
-                    }
-                    *win_gen = context.generation;
-                    cancel
-                        .link(&context.cancel)
-                        .map_err(|_| ErrorCode::Cancelled)?;
-                }
-                None => {
-                    if binding.windows.len() >= crate::MAX_PLUGIN_WINDOWS {
-                        return Err(ErrorCode::QuotaExceeded);
-                    }
-                    let cancel = HttpCancel::default();
-                    cancel
-                        .link(&context.cancel)
-                        .map_err(|_| ErrorCode::Cancelled)?;
-                    binding.windows.insert(win, (context.generation, cancel));
-                }
-            },
-        }
-        drop(binding);
         let ticket = self.0.store.serial.enter()?;
         let lease = self
             .0
@@ -235,42 +193,37 @@ impl Executor for StorageExecutor {
         Err(ErrorCode::StaleHandle)
     }
     fn stop(&self) {
-        self.0.cancel.cancel();
-        let windows = std::mem::take(
-            &mut self
-                .0
-                .binding
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .windows,
-        );
-        for (_, (_, cancel)) in windows {
-            cancel.cancel();
+        let stopped = self
+            .0
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop();
+        if let Some((global_cancel, windows)) = stopped {
+            global_cancel.cancel();
+            for (_, entry) in windows {
+                entry.cancel.cancel();
+            }
         }
     }
     fn generation_changed(&self, generation: Generation) {
-        self.0
-            .binding
+        let (_, old_cancel) = self
+            .0
+            .scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .global_generation = Some(generation);
+            .advance_global(generation);
+        if let Some(cancel) = old_cancel {
+            cancel.cancel();
+        }
     }
     fn window_changed(&self, window: Id, generation: Option<Generation>) {
         let cancel = {
-            let mut binding = self.0.binding.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(generation) = generation {
-                match binding.windows.get_mut(&window) {
-                    Some((old_gen, _)) if old_gen.context == generation.context => {
-                        *old_gen = generation;
-                        None
-                    }
-                    _ => binding
-                        .windows
-                        .insert(window, (generation, HttpCancel::default()))
-                        .map(|(_, c)| c),
-                }
-            } else {
-                binding.windows.remove(&window).map(|(_, c)| c)
+            let mut scopes = self.0.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            match scopes.advance_or_close_window(window, generation, || Some(())) {
+                WindowChangeOutcome::Noop => None,
+                WindowChangeOutcome::Advanced { old_cancel, .. } => old_cancel,
+                WindowChangeOutcome::Closed(entry) => Some(entry.cancel),
             }
         };
         if let Some(cancel) = cancel {

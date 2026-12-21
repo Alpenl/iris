@@ -86,34 +86,21 @@ pub(crate) fn parse_trusted_github_url(
     raw: &str,
     allow_loopback_http: bool,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw).map_err(|_| format!("Invalid GitHub download URL: {raw}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Download URL must not contain credentials".into());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Download URL is missing a host".to_owned())?;
-    if allow_loopback_http
-        && parsed.scheme() == "http"
-        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
-    {
-        return Ok(parsed);
-    }
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "Plugin downloads must use HTTPS (got: {})",
-            parsed.scheme()
-        ));
-    }
-    let trusted = ALLOWED_GITHUB_HOSTS
-        .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed));
-    if !trusted {
-        return Err(format!(
-            "Host is not in the trusted GitHub domain allowlist: {host}"
-        ));
-    }
-    Ok(parsed)
+    super::parse_trusted_https_url(raw, ALLOWED_GITHUB_HOSTS, allow_loopback_http).map_err(|err| {
+        match err {
+            super::TrustedUrlError::InvalidUrl => format!("Invalid GitHub download URL: {raw}"),
+            super::TrustedUrlError::HasCredentials => {
+                "Download URL must not contain credentials".into()
+            }
+            super::TrustedUrlError::MissingHost => "Download URL is missing a host".into(),
+            super::TrustedUrlError::InsecureScheme(scheme) => {
+                format!("Plugin downloads must use HTTPS (got: {scheme})")
+            }
+            super::TrustedUrlError::UntrustedHost(host) => {
+                format!("Host is not in the trusted GitHub domain allowlist: {host}")
+            }
+        }
+    })
 }
 
 pub(crate) fn resolve_github_plugin_release(

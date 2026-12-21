@@ -69,14 +69,18 @@ impl FileExecutor {
                 .writer(format.extension())?
                 .with_activity(this.0.activity.start());
             let id = Id(next_id()?);
-            let cancel = this.0.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
             let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.stopped || context.cancel.is_cancelled() {
+            if state.scope.is_stopped() || context.cancel.is_cancelled() {
                 return Err(ErrorCode::Cancelled);
             }
-            if state.generation != Some(context.generation) {
+            if state.scope.generation() != Some(context.generation) {
                 return Err(ErrorCode::StaleHandle);
             }
+            let cancel = state
+                .scope
+                .cancel_token()
+                .child()
+                .map_err(|_| ErrorCode::Cancelled)?;
             state.writers.insert(
                 id,
                 WriterEntry {
@@ -140,10 +144,10 @@ impl FileExecutor {
                     .ok_or(ErrorCode::Internal)?
                     .finish(&context.cancel)?;
                 let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.stopped || context.cancel.is_cancelled() {
+                if state.scope.is_stopped() || context.cancel.is_cancelled() {
                     return Err(ErrorCode::Cancelled);
                 }
-                if state.generation != Some(context.generation)
+                if state.scope.generation() != Some(context.generation)
                     || state.writers.remove(&id).is_none()
                 {
                     return Err(ErrorCode::StaleHandle);
@@ -158,10 +162,10 @@ impl FileExecutor {
                 this.publish(artifact, value, &context)
             } else {
                 let mut state = this.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.stopped || context.cancel.is_cancelled() {
+                if state.scope.is_stopped() || context.cancel.is_cancelled() {
                     return Err(ErrorCode::Cancelled);
                 }
-                if state.generation != Some(context.generation) {
+                if state.scope.generation() != Some(context.generation) {
                     return Err(ErrorCode::StaleHandle);
                 }
                 let entry = state.writers.get_mut(&id).ok_or(ErrorCode::StaleHandle)?;

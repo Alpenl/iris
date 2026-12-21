@@ -14,6 +14,7 @@ use crate::{
     lut::MonitorLut,
     overlay::{CueSubmission, OverlayBank, OverlayClock},
     runtime::{BackgroundResult, WindowAccess},
+    scope::EventScope,
     selection::{
         SelectionGrants, annotation_error_code, edit_to_store, error_code_to_annotation,
         page_to_api, transact_annotations,
@@ -104,16 +105,72 @@ impl QueuedReady {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PendingEnhancementJob {
+    pub(super) job_id: Id,
+    pub(super) seek_tolerant: bool,
+}
+
 pub(super) struct ReadyQueue {
     closed: bool,
     generation: Generation,
+    pub(super) pending: BTreeMap<(String, String), PendingEnhancementJob>,
     pub(super) items: VecDeque<QueuedReady>,
 }
 
 impl ReadyQueue {
     pub(super) fn shutdown(&mut self) {
         self.closed = true;
+        self.pending.clear();
         self.items.clear();
+    }
+
+    pub(super) fn finish_job(&mut self, key: &(String, String), id: Id) -> bool {
+        if self.pending.get(key).map(|entry| entry.job_id) != Some(id) {
+            return false;
+        }
+        self.pending.remove(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_pending_for_test(
+        &mut self,
+        key: (String, String),
+        job_id: Id,
+        seek_tolerant: bool,
+    ) {
+        self.pending.insert(
+            key,
+            PendingEnhancementJob {
+                job_id,
+                seek_tolerant,
+            },
+        );
+    }
+}
+
+/// Ensures any abandoned/panicked/dropped enhancement job completion always
+/// releases its `ReadyQueue::pending` key and never wedges future submissions.
+struct PendingJobGuard {
+    ready: Arc<Mutex<ReadyQueue>>,
+    key: (String, String),
+    job_id: Id,
+    armed: bool,
+}
+
+impl PendingJobGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingJobGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.finish_job(&self.key, self.job_id);
+        }
     }
 }
 
@@ -122,13 +179,13 @@ pub(super) struct EnhancementState {
     pub media_announced: Option<Id>,
     pub announced: BTreeMap<String, Generation>,
     pub bindings: BTreeMap<String, Arc<Binding>>,
-    pub pending: BTreeMap<(String, String), Id>,
     pub lut_owner: Option<String>,
     pub timeline: Option<TimelineLease>,
     pub bank: Option<Arc<Mutex<OverlayBank>>>,
     pub pending_overlay_revocations: BTreeSet<String>,
     pub clock: OverlayClock,
-    pub overlay_generation: Generation,
+    pub disconnected_generation: Generation,
+    overlay_seek_pending: bool,
     pub selections: BTreeMap<String, SelectionGrants>,
     pub pending_annotation_grants: BTreeMap<String, (Id, Vec<MediaUri>)>,
     pub ready: Arc<Mutex<ReadyQueue>>,
@@ -141,18 +198,19 @@ impl EnhancementState {
             media_announced: None,
             announced: BTreeMap::new(),
             bindings: BTreeMap::new(),
-            pending: BTreeMap::new(),
             lut_owner: None,
             timeline: None,
             bank: None,
             pending_overlay_revocations: BTreeSet::new(),
             clock: OverlayClock::default(),
-            overlay_generation: generation,
+            disconnected_generation: generation,
+            overlay_seek_pending: false,
             selections: BTreeMap::new(),
             pending_annotation_grants: BTreeMap::new(),
             ready: Arc::new(Mutex::new(ReadyQueue {
                 closed: false,
                 generation,
+                pending: BTreeMap::new(),
                 items: VecDeque::new(),
             })),
         }
@@ -161,16 +219,18 @@ impl EnhancementState {
     pub(super) fn cancel_lut(&mut self, owner: &str) -> bool {
         // A clear also supersedes preparation of a first LUT, or a replacement
         // while another plugin still owns the currently applied filter.
-        self.pending.remove(&(owner.into(), "lut".into()));
+        self.ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .remove(&(owner.into(), "lut".into()));
         self.lut_owner.as_deref() == Some(owner)
     }
 
-    pub(super) fn finish_job(&mut self, key: &(String, String), id: Id) -> bool {
-        if self.pending.get(key) != Some(&id) {
-            return false;
-        }
-        self.pending.remove(key);
-        true
+    pub(super) fn remove_pending_for_owner(&mut self, owner: &str) {
+        let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        ready.pending.retain(|(id, _), _| id != owner);
+        ready.items.retain(|item| item.owner() != owner);
     }
 
     pub(super) fn reset_overlays(&mut self) {
@@ -179,17 +239,32 @@ impl EnhancementState {
         self.announced.clear();
     }
 
+    pub(super) fn on_seek(&mut self, next_generation: Generation) {
+        self.disconnected_generation = next_generation;
+        self.overlay_seek_pending = true;
+        self.reset_overlays();
+        let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        ready.generation = next_generation;
+        ready.pending.retain(|_, job| job.seek_tolerant);
+        ready.items.retain(|item| item.seek_tolerant);
+    }
+
+    pub(super) fn consume_pending_overlay_seek(&mut self) -> bool {
+        std::mem::take(&mut self.overlay_seek_pending)
+    }
+
     pub(super) fn reset_for_media(&mut self, next_generation: Generation) {
         self.selections.clear();
         self.pending_annotation_grants.clear();
         self.media_announced = None;
-        self.overlay_generation = next_generation;
+        self.disconnected_generation = next_generation;
+        self.overlay_seek_pending = false;
         self.reset_overlays();
-        self.pending.clear();
         self.lut_owner = None;
         self.timeline = None;
         let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
         ready.generation = next_generation;
+        ready.pending.clear();
         ready.items.clear();
     }
 }
@@ -198,18 +273,24 @@ impl WindowSession {
     pub(super) fn drain_ready_effects(&mut self, current: Generation) -> Vec<ReadyEffect> {
         let mut out = Vec::new();
         let ready_arc = self.enhance.ready.clone();
+        let mut items = Vec::new();
         let has_more = {
             let mut ready = ready_arc.lock().unwrap_or_else(PoisonError::into_inner);
             ready.generation = current;
-            while out.len() < POLL_EFFECT_LIMIT
+            while items.len() < POLL_EFFECT_LIMIT
                 && let Some(item) = ready.items.pop_front()
             {
-                if let Some(effect) = self.resolve_ready_effect(item, current) {
-                    out.push(effect);
+                if ready.finish_job(&item.key, item.job_id) {
+                    items.push(item);
                 }
             }
             !ready.items.is_empty() && !ready.closed
         };
+        for item in items {
+            if let Some(effect) = self.resolve_ready_effect(item, current) {
+                out.push(effect);
+            }
+        }
         if has_more {
             self.client.notify_wake();
         }
@@ -221,15 +302,12 @@ impl WindowSession {
         item: QueuedReady,
         current: Generation,
     ) -> Option<ReadyEffect> {
-        if !self.enhance.finish_job(&item.key, item.job_id) {
-            return None;
-        }
-        let gen_ok = if item.seek_tolerant {
-            item.generation.media == current.media && item.generation.context == current.context
+        let scope = if item.seek_tolerant {
+            EventScope::MediaScoped
         } else {
-            item.generation == current
+            EventScope::Exact
         };
-        if !item.binding.is_live() || !gen_ok {
+        if !item.binding.is_live() || !scope.matches(item.generation, current) {
             return None;
         }
         if let Some(guard) = &item.subtitle_guard
@@ -285,7 +363,8 @@ impl WindowSession {
             })),
             WorkerPayload::Stream => {
                 let active_matches = self.live_active_stream().is_some_and(|active| {
-                    active.plugin_id == plugin_id && active.admitted_generation == current
+                    active.plugin_id == plugin_id
+                        && EventScope::MediaScoped.matches(active.admitted_generation, current)
                 });
                 active_matches.then_some(ReadyEffect::StreamUpdated(ReadyStreamUpdate {
                     plugin_id,
@@ -511,17 +590,17 @@ impl WindowSession {
         if !request.binding.is_live() || request.update.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        let is_translated_sub = matches!(
+        let scope = if matches!(
             request.command(),
             HostCommand::SubmitTranslatedSubtitle { .. }
-        );
-        let gen_ok = if is_translated_sub {
-            request.update.generation.media == current_gen.media
-                && request.update.generation.context == current_gen.context
+                | HostCommand::UpdateManifest { .. }
+                | HostCommand::UpdateStreamContext { .. }
+        ) {
+            EventScope::MediaScoped
         } else {
-            request.update.generation == current_gen
+            EventScope::Exact
         };
-        if !gen_ok {
+        if !scope.matches(request.update.generation, current_gen) {
             return Err((ErrorCode::StaleHandle, false));
         }
         let access = self
@@ -757,7 +836,7 @@ impl WindowSession {
         track: &str,
         update: Option<(Id, Id, bool)>,
     ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
-        if media != ctx.current_gen.media || generation != self.enhance.overlay_generation {
+        if media != ctx.current_gen.media || generation != self.overlay_generation() {
             return Err((ErrorCode::StaleHandle, false));
         }
         let bank = self.ensure_overlay_bank(&ctx.access, ctx.position_ms);
@@ -838,10 +917,12 @@ impl WindowSession {
                     .ok_or((ErrorCode::StaleHandle, false))?
                     .data
                     .clone();
-                self.submit_enhancement_job(
+                self.submit_enhancement_job_scoped(
                     ctx.request,
                     ctx.access,
                     "stream-manifest".into(),
+                    true,
+                    None,
                     move |_| {
                         current.commit(current.prepare_manifest(
                             expected_revision,
@@ -874,10 +955,12 @@ impl WindowSession {
                     .data
                     .clone();
                 let context = context.clone();
-                self.submit_enhancement_job(
+                self.submit_enhancement_job_scoped(
                     ctx.request,
                     ctx.access,
                     "stream-context".into(),
+                    true,
+                    None,
                     move |_| {
                         current.refresh_context(expected_version, &context, blob)?;
                         Ok(WorkerPayload::Stream)
@@ -923,30 +1006,18 @@ impl WindowSession {
             .ok_or((ErrorCode::Cancelled, false))?;
         let diagnostics = self.client.diagnostics_store();
         let grant_meta = registry.get_grant(*request_id);
-        let (track_id, workbench_alive) = match grant_meta {
-            Some(g) => (
-                g.track_id,
-                g.workbench_instance_id
-                    .is_none_or(|wb| self.alive_workbenches.contains(&wb)),
-            ),
-            None => (self.active_subtitle_track_id.unwrap_or(0), true),
-        };
-        let track_revision = self
-            .subtitle_track_revisions
-            .get(&track_id)
-            .copied()
-            .unwrap_or(0);
-        let binding_ctx = SubtitleBindingContext {
-            session_id: self.subtitle_session_id,
-            media_id: ctx.current_gen.media,
-            media_generation: ctx.current_gen.media,
-            track_id,
-            track_revision,
-            installation_id: ctx.request.binding.installed.installation_id.clone(),
-            content_digest: ctx.request.binding.installed.digest,
-            workbench_alive,
-        };
-        let (grant, grant_cancel) = registry
+        let binding_ctx = SubtitleBindingContext::for_window_grant(
+            grant_meta.as_ref(),
+            self.subtitle_session_id,
+            ctx.current_gen.media,
+            ctx.current_gen.media,
+            self.active_subtitle_track_id,
+            &self.subtitle_track_revisions,
+            &self.alive_workbenches,
+            ctx.request.binding.installed.installation_id.clone(),
+            ctx.request.binding.installed.digest,
+        );
+        let (grant, grant_cancel, prev_state) = registry
             .verify_and_consume_submission_with_cancel(
                 SubtitleSubmission {
                     plugin_id: &ctx.request.binding.installed.plugin_id,
@@ -969,7 +1040,7 @@ impl WindowSession {
         let (gen_val, fmt_val, blob_id, req_id) =
             (*generation, *format, *subtitle_blob, *request_id);
         let (label_owned, lang_owned) = (label.clone(), lang.clone());
-        self.submit_enhancement_job_scoped(
+        let submit_res = self.submit_enhancement_job_scoped(
             ctx.request,
             ctx.access,
             format!("translated-sub:{}", req_id.0),
@@ -992,9 +1063,12 @@ impl WindowSession {
                 )?;
                 Ok(WorkerPayload::Attachment(track))
             },
-        )
-        .map(|()| None)
-        .map_err(|e| (e, false))
+        );
+        if let Err(err) = submit_res {
+            registry.release_unstarted_submission(req_id, prev_state);
+            return Err((err, false));
+        }
+        Ok(None)
     }
 
     fn submit_plugin_annotation(
@@ -1096,41 +1170,66 @@ impl WindowSession {
         work: impl FnOnce(WindowAccess) -> Result<WorkerPayload, ErrorCode> + Send + 'static,
     ) -> Result<(), ErrorCode> {
         let key = (access.owner.clone(), key);
-        if self.enhance.pending.len() >= 32 && !self.enhance.pending.contains_key(&key) {
-            return Err(ErrorCode::Backpressure);
-        }
-        if (key.1.starts_with("overlay:") || key.1.starts_with("stream-") || key.1 == "annotations")
-            && self.enhance.pending.contains_key(&key)
-        {
-            return Err(ErrorCode::Backpressure);
-        }
         let serial = self
             .enhance
             .sequence
             .checked_add(1)
             .ok_or(ErrorCode::QuotaExceeded)?;
-        self.enhance.sequence = serial;
         let job_id = Id(serial);
+        let previous = {
+            let mut guard = self
+                .enhance
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.pending.len() >= 32 && !guard.pending.contains_key(&key) {
+                return Err(ErrorCode::Backpressure);
+            }
+            if (key.1.starts_with("overlay:")
+                || key.1.starts_with("stream-")
+                || key.1 == "annotations")
+                && guard.pending.contains_key(&key)
+            {
+                return Err(ErrorCode::Backpressure);
+            }
+            guard.pending.insert(
+                key.clone(),
+                PendingEnhancementJob {
+                    job_id,
+                    seek_tolerant,
+                },
+            )
+        };
+        self.enhance.sequence = serial;
         let binding = request.binding.clone();
         let generation = request.update.generation;
         let ready = self.enhance.ready.clone();
         let client_wake = ClientWake::from_client(&self.client);
         let job_key = key.clone();
-        access.background_with(work, move |outcome| {
+        let mut pending_guard = PendingJobGuard {
+            ready: ready.clone(),
+            key: job_key.clone(),
+            job_id,
+            armed: true,
+        };
+        let submit_res = access.background_with(work, move |outcome| {
             let should_wake = {
                 let mut guard = ready.lock().unwrap_or_else(PoisonError::into_inner);
-                let gen_ok = if seek_tolerant {
-                    guard.generation.media == generation.media
-                        && guard.generation.context == generation.context
+                let scope = if seek_tolerant {
+                    EventScope::MediaScoped
                 } else {
-                    guard.generation == generation
+                    EventScope::Exact
                 };
+                let gen_ok = scope.matches(generation, guard.generation);
                 let grant_cancelled = subtitle_guard
                     .as_ref()
                     .is_some_and(|g| g.grant_cancel.is_cancelled());
                 if guard.closed || !gen_ok || !binding.is_live() || grant_cancelled {
+                    guard.finish_job(&job_key, job_id);
+                    pending_guard.disarm();
                     false
                 } else {
+                    pending_guard.disarm();
                     guard.items.push_back(QueuedReady {
                         key: job_key,
                         job_id,
@@ -1146,8 +1245,20 @@ impl WindowSession {
             if should_wake {
                 client_wake.notify();
             }
-        })?;
-        self.enhance.pending.insert(key, job_id);
+        });
+        if let Err(err) = submit_res {
+            let mut guard = self
+                .enhance
+                .ready
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = previous {
+                guard.pending.insert(key, prev);
+            } else {
+                guard.finish_job(&key, job_id);
+            }
+            return Err(err);
+        }
         Ok(())
     }
 }

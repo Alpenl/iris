@@ -4,6 +4,7 @@ use crate::{
     instance::Blob,
     ledger::Ledger,
     requests::{BrowseTarget, RequestTarget, RequestTicket},
+    scope::GenerationExt,
     subtitle_transfer::SubtitleTransferRegistry,
 };
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -409,6 +410,9 @@ impl Client {
                                     && matches!(
                                         cmd,
                                         iris_api::v2::HostCommand::SubmitTranslatedSubtitle { .. }
+                                            | iris_api::v2::HostCommand::UpdateManifest { .. }
+                                            | iris_api::v2::HostCommand::UpdateStreamContext { .. }
+                                            | iris_api::v2::HostCommand::SetWorkbenchRegion { .. }
                                     ))
                         });
                         !batch.indices.is_empty()
@@ -606,10 +610,7 @@ impl Client {
                 return Err(ErrorCode::Cancelled);
             }
             let old = state.generation;
-            if generation.media < old.media
-                || (generation.media == old.media
-                    && (generation.seek < old.seek || generation.context < old.context))
-            {
+            if !old.can_stay_or_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
             }
             if generation == old {

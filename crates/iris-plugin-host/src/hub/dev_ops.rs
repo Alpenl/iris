@@ -11,7 +11,7 @@ use super::{
     Client, Command, Notice,
     client::ClientState,
     jobs::{DecisionResult, Work, guarded_detailed},
-    worker::{PendingUpgrade, Worker},
+    worker::{PendingUpgrade, UpgradeTarget, Worker},
 };
 use crate::{diagnostics::DiagnosticSource, installation::DevReloadDecision};
 
@@ -115,7 +115,7 @@ impl Worker {
         if self.config.installer.is_bundled(&plugin) {
             return Err(ErrorCode::Denied);
         }
-        if self.uninstalling.contains_key(&plugin) {
+        if self.is_uninstalling(&plugin) {
             return Err(ErrorCode::Backpressure);
         }
         let Some(target_path) = path.or_else(|| self.get_dev_source(&plugin)) else {
@@ -159,8 +159,7 @@ impl Worker {
         self.upgrade_jobs.insert(
             job_id,
             PendingUpgrade {
-                plugin_id: Some(plugin),
-                github_repo: None,
+                target: UpgradeTarget::DevPlugin(plugin),
                 cancel,
             },
         );
@@ -182,16 +181,14 @@ impl Worker {
         match result {
             Ok((DevReloadDecision::Applied { installed, version }, meta)) => {
                 let installed = *installed;
-                if self.shutdown
-                    || cancelled
-                    || self.uninstalling.contains_key(&installed.plugin_id)
-                {
+                if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                if !self.apply_updated_installation(&installed, meta, true) {
+                if !self.apply_installed_record(&installed, meta, false, true) {
                     return;
                 }
                 self.set_dev_source(&installed.plugin_id, Some(path));
+                self.publish();
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &installed.plugin_id,
                     &format!("Dev directory hot-reload completed (v{version})"),
@@ -216,7 +213,7 @@ impl Worker {
             )) => {
                 if self.shutdown
                     || cancelled
-                    || self.uninstalling.contains_key(&plugin_id)
+                    || self.is_uninstalling(&plugin_id)
                     || !self.plugins.contains_key(&plugin_id)
                 {
                     return;
@@ -629,8 +626,7 @@ mod tests {
         worker.upgrade_jobs.insert(
             late_job_id,
             super::PendingUpgrade {
-                plugin_id: Some("vendor.src".into()),
-                github_repo: None,
+                target: super::UpgradeTarget::DevPlugin("vendor.src".into()),
                 cancel: cancel_token.clone(),
             },
         );

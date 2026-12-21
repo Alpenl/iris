@@ -571,5 +571,23 @@ fn subtitle_transfer_approval_rollback_subset_and_fail_closed_disk_validation() 
         "fail-closed record read must preserve disk file untouched"
     );
 
+    // Fail-closed commit invariant: `(Confirmed, Some(previous_good))` must be rejected on read.
+    let mut illegal_commit = v2_confirmed;
+    illegal_commit.previous_good = Some(Box::new(PreviousGoodRecord {
+        digest: illegal_commit.digest,
+        object: illegal_commit.object.clone(),
+        grants: illegal_commit.grants.clone(),
+        network: illegal_commit.network.clone(),
+        subtitle_transfer: illegal_commit.subtitle_transfer.clone(),
+        github: None,
+    }));
+    let illegal_bytes = serde_json::to_vec(&illegal_commit).unwrap();
+    std::fs::write(&record_path, &illegal_bytes).unwrap();
+    assert_eq!(
+        installer.record("community.sub"),
+        Err(ErrorCode::InvalidArgument),
+        "Confirmed record carrying previous_good must be rejected fail-closed"
+    );
+
     std::fs::remove_dir_all(root).unwrap();
 }

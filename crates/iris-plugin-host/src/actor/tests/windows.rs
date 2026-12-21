@@ -28,9 +28,15 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
     let a = shared.io_context(None, Some(Id(1))).unwrap();
     let b_live = shared.io_context(None, Some(Id(2))).unwrap();
     let global = shared.io_context(None, None).unwrap();
-    let command = br#"{"event":"command","id":"test","snapshot":null}"#.to_vec();
-    shared.send_window(Id(1), first, command.clone()).unwrap();
-    shared.send_window(Id(2), first, command.clone()).unwrap();
+    let tick = serde_json::to_vec(&iris_api::v2::HostEvent::<serde_json::Value>::Tick {
+        generation: first,
+        position: 1.0,
+        duration: 10.0,
+        paused: false,
+    })
+    .unwrap();
+    shared.send_window(Id(1), first, tick.clone()).unwrap();
+    shared.send_window(Id(2), first, tick.clone()).unwrap();
     let next = Generation {
         media: Id(2),
         ..Generation::default()
@@ -39,9 +45,21 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
     assert!(a.cancel.is_cancelled());
     assert!(!b_live.cancel.is_cancelled());
     assert!(!global.cancel.is_cancelled());
-    assert!(!shared.is_current(Some(Id(1)), first));
-    assert!(shared.is_current(Some(Id(1)), next));
-    assert!(shared.is_current(Some(Id(2)), first));
+    assert!(
+        shared
+            .current_generation_for_scope(Some(Id(1)), first, crate::scope::EventScope::Exact)
+            .is_none()
+    );
+    assert!(
+        shared
+            .current_generation_for_scope(Some(Id(1)), next, crate::scope::EventScope::Exact)
+            .is_some()
+    );
+    assert!(
+        shared
+            .current_generation_for_scope(Some(Id(2)), first, crate::scope::EventScope::Exact)
+            .is_some()
+    );
     assert!(matches!(shared.next(), Some(Message::Sweep)));
     assert!(matches!(
         shared.next(),
@@ -51,7 +69,7 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
         })
     ));
     assert_eq!(
-        shared.send_window(Id(1), first, command.clone()),
+        shared.send_window(Id(1), first, tick.clone()),
         Err(ErrorCode::StaleHandle)
     );
     assert_eq!(
@@ -69,7 +87,7 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
         Some(Message::Closed { window: Id(1), .. })
     ));
     assert_eq!(
-        shared.send_window(Id(1), next, command.clone()),
+        shared.send_window(Id(1), next, tick.clone()),
         Err(ErrorCode::StaleHandle)
     );
 
@@ -77,7 +95,7 @@ fn multi_window_advance_close_and_reopen_enforce_isolation_and_cap() {
     let w5 = Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1);
     shared.open_window(w5, first).unwrap();
     let c = shared.io_context(None, Some(w5)).unwrap();
-    shared.send_window(w5, first, command).unwrap();
+    shared.send_window(w5, first, tick).unwrap();
     assert!(matches!(
         shared.next(),
         Some(Message::Event {
@@ -400,7 +418,11 @@ fn open_window_with_event_rolls_back_under_backpressure_without_queuing_window_c
             Err(ErrorCode::Backpressure)
         );
     }
-    assert!(!shared.is_current(Some(Id(9)), gen0));
+    assert!(
+        shared
+            .current_generation_for_scope(Some(Id(9)), gen0, crate::scope::EventScope::Exact)
+            .is_none()
+    );
 
     // Drain one event so space opens up; retry with the exact same Id(9) succeeds cleanly.
     assert!(matches!(
@@ -408,7 +430,11 @@ fn open_window_with_event_rolls_back_under_backpressure_without_queuing_window_c
         Some(Message::Event { window: None, .. })
     ));
     shared.open_window_with_event(Id(9), gen0, opened).unwrap();
-    assert!(shared.is_current(Some(Id(9)), gen0));
+    assert!(
+        shared
+            .current_generation_for_scope(Some(Id(9)), gen0, crate::scope::EventScope::Exact)
+            .is_some()
+    );
 
     // None of the queued messages may be a phantom Message::Closed for Id(9).
     for _ in 0..32 {
@@ -456,7 +482,11 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
     assert!(media_io.cancel.is_cancelled());
     assert!(!ctx_io.cancel.is_cancelled());
     assert_eq!(
-        shared.current_context_generation(Some(Id(1)), gen0),
+        shared.current_generation_for_scope(
+            Some(Id(1)),
+            gen0,
+            crate::scope::EventScope::ContextScoped
+        ),
         Some(gen_next_media)
     );
     // Context-deliverable slot commands (including SetPreset) survive media/seek advance.
@@ -466,7 +496,14 @@ fn context_scoped_io_survives_media_advance_and_clipboard_requires_user_initiate
     // Context advance cancels ctx_io and blocks stale SetPreset delivery.
     shared.advance_window(Id(1), gen_next_context).unwrap();
     assert!(ctx_io.cancel.is_cancelled());
-    assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
+    assert_eq!(
+        shared.current_generation_for_scope(
+            Some(Id(1)),
+            gen0,
+            crate::scope::EventScope::ContextScoped
+        ),
+        None
+    );
     assert!(!shared.is_update_deliverable(Some(Id(1)), gen0, &set_preset));
 
     // CopyToClipboard is allowed ONLY when user_initiated is true and within a window.
@@ -673,7 +710,11 @@ fn control_http_survives_media_advance_and_cancels_on_context_or_request_cancel(
     assert!(!sync_ctx.cancel.is_cancelled());
     sync_done(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
     assert_eq!(
-        shared.current_context_generation(Some(Id(1)), gen0),
+        shared.current_generation_for_scope(
+            Some(Id(1)),
+            gen0,
+            crate::scope::EventScope::ContextScoped
+        ),
         Some(gen_next_media)
     );
 
@@ -812,7 +853,14 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
 
     // Complete the surviving Control HTTP task while scope.ready == false.
     done(Ok(IoOutcome::new(serde_json::json!({"status":200}), None)));
-    assert_eq!(shared.current_context_generation(Some(Id(1)), gen0), None);
+    assert_eq!(
+        shared.current_generation_for_scope(
+            Some(Id(1)),
+            gen0,
+            crate::scope::EventScope::ContextScoped
+        ),
+        None
+    );
     // Sweep is delivered immediately, then actor must NOT dequeue the unready window's completion
     // until advance_window restores scope.ready == true.
     assert!(matches!(shared.next(), Some(Message::Sweep)));
@@ -820,7 +868,11 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
     let next_shared = shared.clone();
     let consumer = std::thread::spawn(move || {
         let msg = next_shared.next();
-        let ready_gen = next_shared.current_context_generation(Some(Id(1)), gen0);
+        let ready_gen = next_shared.current_generation_for_scope(
+            Some(Id(1)),
+            gen0,
+            crate::scope::EventScope::ContextScoped,
+        );
         (msg, ready_gen)
     });
 
@@ -839,5 +891,122 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
             ..
         }) if operation == op
     ));
+    shared.stop();
+}
+
+#[test]
+fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
+    use iris_api::v2::HostEvent;
+
+    let shared = Mailbox::new(
+        "event-scope".into(),
+        Role::Control,
+        Generation::default(),
+        BTreeSet::new(),
+        Ledger::default(),
+        Arc::new(Reject),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(1),
+        context: Id(1),
+    };
+    let gen_seek = Generation {
+        media: Id(1),
+        seek: Id(2),
+        context: Id(1),
+    };
+    let gen_media = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_ctx = Generation {
+        media: Id(2),
+        seek: Id(0),
+        context: Id(2),
+    };
+    shared.open_window(Id(1), gen0).unwrap();
+
+    let encode = |ev: &HostEvent<serde_json::Value>| serde_json::to_vec(ev).unwrap();
+    let browse = encode(&HostEvent::SourceBrowse {
+        request_id: Id(10),
+        source_id: "src".into(),
+        folder_id: None,
+        page: None,
+        query: None,
+        filters: Default::default(),
+    });
+    let origin = encode(&HostEvent::OriginGranted {
+        request_id: Id(11),
+        origin: "https://example.com".into(),
+        grant: Some(Id(99)),
+        insecure_auth: false,
+    });
+    let cancel = encode(&HostEvent::RequestCancelled { request_id: Id(12) });
+    let selection = encode(&HostEvent::SelectionGranted {
+        selection: Id(13),
+        media: Id(1),
+        count: 1,
+    });
+    let tick = encode(&HostEvent::Tick {
+        generation: gen0,
+        position: 0.0,
+        duration: 10.0,
+        paused: false,
+    });
+
+    for ev in [&browse, &origin, &cancel, &selection, &tick] {
+        shared.send_window(Id(1), gen0, ev.clone()).unwrap();
+    }
+
+    // Seek advance drops Tick (Exact) but keeps SelectionGranted (MediaScoped) and all ContextScoped events.
+    shared.advance_window(Id(1), gen_seek).unwrap();
+    assert!(matches!(shared.next(), Some(Message::Sweep)));
+    let mut after_seek = Vec::new();
+    for _ in 0..4 {
+        let Some(Message::Event { scope, .. }) = shared.next() else {
+            panic!("expected 4 surviving events after seek advance");
+        };
+        after_seek.push(scope);
+    }
+    assert_eq!(
+        after_seek,
+        vec![
+            crate::scope::EventScope::ContextScoped,
+            crate::scope::EventScope::ContextScoped,
+            crate::scope::EventScope::ContextScoped,
+            crate::scope::EventScope::MediaScoped,
+        ]
+    );
+
+    // Media advance drops SelectionGranted (MediaScoped) but keeps Browse/OriginGranted/RequestCancelled.
+    for ev in [&browse, &origin, &cancel, &selection] {
+        shared.send_window(Id(1), gen_seek, ev.clone()).unwrap();
+    }
+    shared.advance_window(Id(1), gen_media).unwrap();
+    assert!(matches!(shared.next(), Some(Message::Sweep)));
+    for _ in 0..3 {
+        let Some(Message::Event { scope, .. }) = shared.next() else {
+            panic!("expected 3 ContextScoped events to survive media advance");
+        };
+        assert_eq!(scope, crate::scope::EventScope::ContextScoped);
+    }
+
+    // Context advance drops ContextScoped events too.
+    shared.send_window(Id(1), gen_media, browse).unwrap();
+    shared.advance_window(Id(1), gen_ctx).unwrap();
+    assert!(matches!(shared.next(), Some(Message::Sweep)));
+    assert!(
+        shared
+            .current_generation_for_scope(
+                Some(Id(1)),
+                gen_media,
+                crate::scope::EventScope::ContextScoped
+            )
+            .is_none()
+    );
     shared.stop();
 }

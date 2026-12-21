@@ -2,7 +2,6 @@
 //! installation fetches and multi-plugin automatic update checks.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::package::{Package, Provenance};
@@ -107,19 +106,24 @@ enum PendingJob {
     FetchRegistry,
 }
 
+enum ActiveJob {
+    Install(GithubPluginSpec),
+    Check { manual: bool },
+    ReviewFetch { plugin_id: String, version: String },
+    FetchRegistry,
+}
+
 struct SharedUpdaterQueue {
     jobs: VecDeque<PendingJob>,
     events: VecDeque<PluginUpdaterEvent>,
     worker_running: bool,
-    active_install: Option<GithubPluginSpec>,
+    active_job: Option<ActiveJob>,
 }
 
 /// Handle to the background GitHub plugin installer & update checker.
 pub struct PluginUpdaterHandle {
-    enabled: bool,
     config: PluginUpdaterConfig,
     cancel: CancelToken,
-    shutdown: Arc<AtomicBool>,
     queue: Arc<Mutex<SharedUpdaterQueue>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -128,16 +132,16 @@ impl PluginUpdaterHandle {
     /// Creates an inert handle that never spawns threads or performs network I/O
     /// (used by deterministic offline unit tests unless explicitly configured).
     pub fn disabled() -> Self {
+        let cancel = CancelToken::new();
+        cancel.cancel();
         Self {
-            enabled: false,
             config: PluginUpdaterConfig::default(),
-            cancel: CancelToken::new(),
-            shutdown: Arc::new(AtomicBool::new(true)),
+            cancel,
             queue: Arc::new(Mutex::new(SharedUpdaterQueue {
                 jobs: VecDeque::new(),
                 events: VecDeque::new(),
                 worker_running: false,
-                active_install: None,
+                active_job: None,
             })),
             waker: None,
         }
@@ -146,35 +150,31 @@ impl PluginUpdaterHandle {
     /// Creates a live handle backed by `config` and an optional window wakeup callback.
     pub fn new(config: PluginUpdaterConfig, waker: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
-            enabled: true,
             config,
             cancel: CancelToken::new(),
-            shutdown: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(Mutex::new(SharedUpdaterQueue {
                 jobs: VecDeque::new(),
                 events: VecDeque::new(),
                 worker_running: false,
-                active_install: None,
+                active_job: None,
             })),
             waker,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled && !self.shutdown.load(Ordering::Acquire)
+        !self.cancel.is_cancelled()
     }
 
     pub fn is_busy(&self) -> bool {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.worker_running || !q.jobs.is_empty() || q.active_install.is_some()
+        q.worker_running || !q.jobs.is_empty() || q.active_job.is_some()
     }
 
     /// Returns `true` when an install job matching `spec` is currently executing or queued.
     pub fn is_install_in_flight(&self, spec: &GithubPluginSpec) -> bool {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.active_install
-            .as_ref()
-            .is_some_and(|active| active.matches_same_package(spec))
+        matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(spec))
             || q.jobs.iter().any(|job| {
                 matches!(job, PendingJob::Install(queued) if queued.matches_same_package(spec))
             })
@@ -200,10 +200,7 @@ impl PluginUpdaterHandle {
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            let already_in_flight = q
-                .active_install
-                .as_ref()
-                .is_some_and(|active| active.matches_same_package(&spec))
+            let already_in_flight = matches!(&q.active_job, Some(ActiveJob::Install(active)) if active.matches_same_package(&spec))
                 || q.jobs.iter().any(|job| {
                     matches!(job, PendingJob::Install(queued) if queued.matches_same_package(&spec))
                 });
@@ -252,6 +249,13 @@ impl PluginUpdaterHandle {
                 } else {
                     return false;
                 }
+            } else if matches!(
+                q.active_job,
+                Some(ActiveJob::Check {
+                    manual: active_manual
+                }) if !manual || active_manual
+            ) {
+                return false;
             } else {
                 if q.jobs.len() >= 8 {
                     return false;
@@ -281,6 +285,27 @@ impl PluginUpdaterHandle {
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let already_in_flight = matches!(
+                &q.active_job,
+                Some(ActiveJob::ReviewFetch {
+                    plugin_id: active_id,
+                    version: active_ver,
+                }) if *active_id == plugin_id && *active_ver == version
+            ) || q.jobs.iter().any(|job| {
+                matches!(
+                    job,
+                    PendingJob::ReviewFetch {
+                        plugin_id: queued_id,
+                        version: queued_ver,
+                        ..
+                    } if *queued_id == plugin_id && *queued_ver == version
+                )
+            });
+            if already_in_flight {
+                return Err(
+                    "This plugin update is already being downloaded; please wait...".into(),
+                );
+            }
             if q.jobs.len() >= 8 {
                 return Err(
                     "Background plugin download queue is busy; please try again later".into(),
@@ -297,16 +322,17 @@ impl PluginUpdaterHandle {
     }
 
     /// Enqueues a read-only community plugin & theme directory (`registry.json`) fetch on the
-    /// existing [`ThreadRole::PluginUpdater`] worker, coalescing duplicate queued fetches.
+    /// existing [`ThreadRole::PluginUpdater`] worker, coalescing duplicate active or queued fetches.
     pub fn start_registry_fetch(&self) -> bool {
         if !self.is_enabled() {
             return false;
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if q.jobs
-                .iter()
-                .any(|j| matches!(j, PendingJob::FetchRegistry))
+            if matches!(q.active_job, Some(ActiveJob::FetchRegistry))
+                || q.jobs
+                    .iter()
+                    .any(|j| matches!(j, PendingJob::FetchRegistry))
             {
                 return false;
             }
@@ -319,16 +345,19 @@ impl PluginUpdaterHandle {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
         self.cancel.cancel();
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.jobs.clear();
-        q.active_install = None;
+        q.active_job = None;
     }
 
     fn ensure_worker_spawned(&self) -> Result<(), String> {
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.cancel.is_cancelled() {
+                q.jobs.clear();
+                return Err("Plugin updater is currently disabled".into());
+            }
             if q.worker_running {
                 return Ok(());
             }
@@ -337,7 +366,6 @@ impl PluginUpdaterHandle {
         let worker = UpdaterWorker {
             config: self.config.clone(),
             cancel: self.cancel.clone(),
-            shutdown: self.shutdown.clone(),
             queue: self.queue.clone(),
             waker: self.waker.clone(),
         };
@@ -349,7 +377,7 @@ impl PluginUpdaterHandle {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             q.worker_running = false;
             q.jobs.clear();
-            q.active_install = None;
+            q.active_job = None;
             return Err(format!(
                 "Failed to start plugin updater background thread: {err}"
             ));
@@ -364,17 +392,26 @@ impl Drop for PluginUpdaterHandle {
     }
 }
 
+struct WorkerRunningGuard<'a>(&'a Mutex<SharedUpdaterQueue>);
+
+impl Drop for WorkerRunningGuard<'_> {
+    fn drop(&mut self) {
+        let mut q = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        q.active_job = None;
+        q.worker_running = false;
+    }
+}
+
 struct UpdaterWorker {
     config: PluginUpdaterConfig,
     cancel: CancelToken,
-    shutdown: Arc<AtomicBool>,
     queue: Arc<Mutex<SharedUpdaterQueue>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl UpdaterWorker {
     fn is_stopped(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire) || self.cancel.is_cancelled()
+        self.cancel.is_cancelled()
     }
 
     fn push_event(&self, event: PluginUpdaterEvent) {
@@ -393,37 +430,60 @@ impl UpdaterWorker {
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_stopped() {
             q.jobs.clear();
-            q.active_install = None;
+            q.active_job = None;
             q.worker_running = false;
             return None;
         }
         match q.jobs.pop_front() {
             Some(job) => {
-                if let PendingJob::Install(ref spec) = job {
-                    q.active_install = Some(spec.clone());
-                }
+                q.active_job = Some(match &job {
+                    PendingJob::Install(spec) => ActiveJob::Install(spec.clone()),
+                    PendingJob::Check { manual, .. } => ActiveJob::Check { manual: *manual },
+                    PendingJob::ReviewFetch {
+                        plugin_id, version, ..
+                    } => ActiveJob::ReviewFetch {
+                        plugin_id: plugin_id.clone(),
+                        version: version.clone(),
+                    },
+                    PendingJob::FetchRegistry => ActiveJob::FetchRegistry,
+                });
                 Some(job)
             }
             None => {
-                q.active_install = None;
+                q.active_job = None;
                 q.worker_running = false;
                 None
             }
         }
     }
 
+    fn clear_active_job(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.active_job = None;
+    }
+
     fn run(self) {
+        let _guard = WorkerRunningGuard(&self.queue);
         while let Some(job) = self.pop_next_job() {
             match job {
                 PendingJob::Install(spec) => self.run_install(spec),
-                PendingJob::Check { manual, targets } => self.run_check_batch(manual, targets),
+                PendingJob::Check { manual, targets } => {
+                    self.run_check_batch(manual, targets);
+                    self.clear_active_job();
+                }
                 PendingJob::ReviewFetch {
                     plugin_id,
                     version,
                     download_url,
                     source,
-                } => self.run_review_fetch(plugin_id, version, download_url, source),
-                PendingJob::FetchRegistry => self.run_registry_fetch(),
+                } => {
+                    self.run_review_fetch(plugin_id, version, download_url, source);
+                    self.clear_active_job();
+                }
+                PendingJob::FetchRegistry => {
+                    self.run_registry_fetch();
+                    self.clear_active_job();
+                }
             }
         }
     }
@@ -437,7 +497,7 @@ impl UpdaterWorker {
         let should_emit = !self.is_stopped();
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.active_install = None;
+            q.active_job = None;
             if should_emit && q.events.len() < 128 {
                 q.events
                     .push_back(PluginUpdaterEvent::InstallFetched { spec_label, result });

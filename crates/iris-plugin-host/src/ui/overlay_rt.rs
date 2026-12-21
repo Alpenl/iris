@@ -34,7 +34,7 @@ impl WindowSession {
         access: &WindowAccess,
         position_ms: u64,
     ) -> Arc<Mutex<OverlayBank>> {
-        let overlay_gen = self.enhance.overlay_generation;
+        let overlay_gen = self.overlay_generation();
         self.enhance
             .bank
             .get_or_insert_with(|| {
@@ -117,7 +117,7 @@ impl WindowSession {
                 self.enhance.lut_owner = None;
                 out.clear_lut = true;
             }
-            self.enhance.pending.retain(|(id, _), _| *id != owner);
+            self.enhance.remove_pending_for_owner(&owner);
             if let Some(bank) = &self.enhance.bank {
                 if let Ok(mut guard) = bank.try_lock() {
                     guard.revoke(&owner);
@@ -170,6 +170,7 @@ impl WindowSession {
             return Vec::new();
         };
         let position = self.enhance.clock.position_ms(now);
+        let overlay_gen = self.overlay_generation();
         let (changed, window) = {
             let Ok(mut guard) = bank.try_lock() else {
                 return Vec::new();
@@ -178,11 +179,7 @@ impl WindowSession {
                 guard.revoke(&owner);
             }
             let changed = guard
-                .advance(
-                    self.generation().media,
-                    self.enhance.overlay_generation,
-                    position,
-                )
+                .advance(self.generation().media, overlay_gen, position)
                 .unwrap_or(false);
             (changed, guard.window().clone())
         };
@@ -202,7 +199,7 @@ impl WindowSession {
             clock.effectively_paused(now),
             clock.speed(),
         );
-        let generation = self.enhance.overlay_generation;
+        let generation = self.overlay_generation();
         let has_unannounced = self.enhance.bindings.values().any(|b| {
             b.is_live()
                 && b.installed.grants.contains(&Capability::UiOverlay)
@@ -256,7 +253,7 @@ impl WindowSession {
         changed: bool,
         window: OverlayWindow,
     ) -> Vec<PollReport> {
-        let generation = self.enhance.overlay_generation;
+        let generation = self.overlay_generation();
         let media = self.generation().media;
         let recipients: Vec<_> = self
             .enhance

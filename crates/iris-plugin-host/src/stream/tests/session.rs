@@ -158,3 +158,61 @@ fn advance_seek_advances_generation_without_cancelling_direct_streams() {
     drop(grant);
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
 }
+
+#[test]
+fn commit_preserves_concurrent_attachments_without_cancelling_their_tokens() {
+    let (factory, grant, ledger) = factory();
+    let session = session(factory, "127.0.0.1:45005".parse().unwrap());
+    let res1 = resource(&grant, "http://127.0.0.1:46011/a");
+    let res2 = resource(&grant, "http://127.0.0.1:46012/b");
+    let res3 = resource(&grant, "http://127.0.0.1:46013/c");
+
+    // Commit initial revision 1.
+    let rev1 = session
+        .commit(
+            session
+                .prepare_manifest(Id(0), ManifestFormat::VirtualHls, &manifest(&res1))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(rev1, Id(1));
+
+    // Prepare revision 2 BEFORE concurrent attachment is added.
+    let p2 = session
+        .prepare_manifest(rev1, ManifestFormat::VirtualHls, &manifest(&res2))
+        .unwrap();
+
+    // Concurrently add an attachment while revision 2 is prepared but uncommitted.
+    let att_reader = Arc::new(
+        MemoryReader::new(
+            b"WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n".to_vec(),
+            "stream-tests",
+            &ledger,
+        )
+        .unwrap(),
+    );
+    let att_url = session.add_attachment("sub-en", "vtt", att_reader).unwrap();
+    let att_path = path(&att_url);
+
+    // Committing revision 2 must keep the concurrently added attachment alive and resolvable.
+    let rev2 = session.commit(p2).unwrap();
+    assert_eq!(rev2, Id(2));
+    let access = session
+        .open(&att_path, &HttpCancel::default())
+        .expect("concurrent attachment must survive manifest commit");
+    assert!(!access.cancel.is_cancelled());
+    drop(access);
+
+    // Concurrently removing the attachment before revision 3 commits must stay removed.
+    let p3 = session
+        .prepare_manifest(rev2, ManifestFormat::VirtualHls, &manifest(&res3))
+        .unwrap();
+    session.remove_attachment("sub-en").unwrap();
+    let rev3 = session.commit(p3).unwrap();
+    assert_eq!(rev3, Id(3));
+    assert!(session.open(&att_path, &HttpCancel::default()).is_err());
+
+    drop(session);
+    drop(grant);
+    assert_eq!(ledger.used(None, Resource::HostBytes), 0);
+}

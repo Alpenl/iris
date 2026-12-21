@@ -1,6 +1,7 @@
 use super::{DetachedBlob, Mailbox, Message, WindowContext};
 use crate::instance::Blob;
 use crate::ledger::Resource;
+use crate::scope::{EventScope, GenerationExt};
 use iris_api::v2::{ErrorCode, Generation, HostCommand, Id, MESSAGE_LIMIT, Role};
 use iris_base::net::http_client::HttpCancel;
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ fn same(a: Generation, b: Generation) -> bool {
 pub(crate) struct WindowSendOpts {
     pub request_cancel: Option<HttpCancel>,
     pub user_initiated: bool,
-    pub seek_tolerant: bool,
+    pub scope: EventScope,
 }
 
 impl Mailbox {
@@ -28,23 +29,11 @@ impl Mailbox {
                 .collect(),
         )
     }
-    pub(crate) fn is_current(&self, window: Option<Id>, generation: Generation) -> bool {
-        let state = self.lock();
-        if self.cancel.is_cancelled() {
-            return false;
-        }
-        match window {
-            Some(id) => state
-                .windows
-                .get(&id)
-                .is_some_and(|scope| scope.ready && scope.generation == generation),
-            None => same(state.generation, generation),
-        }
-    }
-    pub(crate) fn current_context_generation(
+    pub(crate) fn current_generation_for_scope(
         &self,
         window: Option<Id>,
         generation: Generation,
+        scope: EventScope,
     ) -> Option<Generation> {
         let state = self.lock();
         if self.cancel.is_cancelled() {
@@ -54,9 +43,14 @@ impl Mailbox {
             Some(id) => state
                 .windows
                 .get(&id)
-                .filter(|scope| scope.ready && scope.generation.context == generation.context)
-                .map(|scope| scope.generation),
-            None => (state.generation.context == generation.context).then_some(state.generation),
+                .filter(|win| win.ready && scope.matches(generation, win.generation))
+                .map(|win| win.generation),
+            None => match scope {
+                EventScope::Exact => same(state.generation, generation).then_some(generation),
+                EventScope::MediaScoped | EventScope::ContextScoped => scope
+                    .matches(generation, state.generation)
+                    .then_some(state.generation),
+            },
         }
     }
     pub(crate) fn is_update_deliverable(
@@ -65,13 +59,24 @@ impl Mailbox {
         generation: Generation,
         commands: &[HostCommand],
     ) -> bool {
-        if self.is_current(window, generation) {
+        if self
+            .current_generation_for_scope(window, generation, EventScope::Exact)
+            .is_some()
+        {
             return true;
         }
-        window.is_some()
-            && self
-                .current_context_generation(window, generation)
-                .is_some()
+        if window.is_none() {
+            return false;
+        }
+        if self
+            .current_generation_for_scope(window, generation, EventScope::MediaScoped)
+            .is_some()
+            && commands.iter().any(is_media_deliverable_command)
+        {
+            return true;
+        }
+        self.current_generation_for_scope(window, generation, EventScope::ContextScoped)
+            .is_some()
             && commands.iter().any(is_context_deliverable_command)
     }
     pub(crate) fn is_session_current(&self, generation: Generation) -> Option<Generation> {
@@ -189,7 +194,7 @@ impl Mailbox {
             bytes,
             initialization: false,
             user_initiated: false,
-            seek_tolerant: false,
+            scope: EventScope::Exact,
             request_cancel: None,
             generation,
             window: Some(window),
@@ -218,13 +223,7 @@ impl Mailbox {
                 return Err(ErrorCode::Backpressure);
             }
             let old = scope.generation;
-            // A new medium starts its own seek/context counters. Within one
-            // medium both counters remain monotonic.
-            if generation.media < old.media
-                || generation == old
-                || (generation.media == old.media
-                    && (generation.seek < old.seek || generation.context < old.context))
-            {
+            if !old.can_advance_to(generation) {
                 return Err(ErrorCode::StaleHandle);
             }
             let media_changed = generation.media != old.media;
@@ -239,10 +238,13 @@ impl Mailbox {
             };
             state.events.retain(|m| {
                 m.window() != Some(window)
-                    || (!media_changed && !context_changed && m.is_seek_tolerant())
+                    || m.delivery_scope()
+                        .survives_advance(media_changed, context_changed)
             });
             state.completions.retain(|m| {
-                m.window() != Some(window) || (!context_changed && m.is_context_scoped())
+                m.window() != Some(window)
+                    || m.delivery_scope()
+                        .survives_advance(media_changed, context_changed)
             });
             state.sweep = true;
             (cancel, context_cancel)
@@ -343,20 +345,7 @@ impl Mailbox {
                     | iris_api::v2::HostEvent::ModalSubmit { .. }
                     | iris_api::v2::HostEvent::SourceEntryAction { .. }
             );
-        self.send_window_trusted(window, generation, bytes, request_cancel, user_initiated)
-    }
-
-    /// Trusted internal path for host callers (`runtime::Control`) that already
-    /// filtered and serialized a typed `HostEvent` and computed `user_initiated`.
-    #[cfg(test)]
-    pub(crate) fn send_window_trusted(
-        &self,
-        window: Id,
-        generation: Generation,
-        bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
-        user_initiated: bool,
-    ) -> Result<(), ErrorCode> {
+        let scope = crate::scope::event_scope(&body);
         self.send_window_trusted_with_attachment(
             window,
             generation,
@@ -364,7 +353,7 @@ impl Mailbox {
             WindowSendOpts {
                 request_cancel,
                 user_initiated,
-                seek_tolerant: false,
+                scope,
             },
             None,
         )
@@ -381,7 +370,7 @@ impl Mailbox {
         let WindowSendOpts {
             request_cancel,
             user_initiated,
-            seek_tolerant,
+            scope,
         } = opts;
         if request_cancel
             .as_ref()
@@ -400,24 +389,18 @@ impl Mailbox {
         if self.cancel.is_cancelled() {
             return Err(ErrorCode::Cancelled);
         }
-        let scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
-        let gen_ok = if seek_tolerant {
-            scope.generation.media == generation.media
-                && scope.generation.context == generation.context
-        } else {
-            scope.generation == generation
-        };
-        if !gen_ok {
+        let win_scope = state.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
+        if !scope.matches(generation, win_scope.generation) {
             return Err(ErrorCode::StaleHandle);
         }
-        if !scope.ready || state.events.len() >= 32 {
+        if !win_scope.ready || state.events.len() >= 32 {
             return Err(ErrorCode::Backpressure);
         }
         state.events.push_back(Message::Event {
             bytes,
             initialization: false,
             user_initiated,
-            seek_tolerant,
+            scope,
             request_cancel,
             generation,
             window: Some(window),
@@ -438,6 +421,17 @@ impl Mailbox {
             + self.outstanding.load(Ordering::Acquire)
             + usize::from(self.in_callback.load(Ordering::Acquire))
     }
+}
+
+fn is_media_deliverable_command(command: &HostCommand) -> bool {
+    matches!(
+        command,
+        HostCommand::UpdateManifest { .. }
+            | HostCommand::UpdateStreamContext { .. }
+            | HostCommand::SubmitTranslatedSubtitle { .. }
+            | HostCommand::SetWorkbenchRegion { .. }
+            | HostCommand::ExecuteScopedSubtitleTransfer { .. }
+    )
 }
 
 fn is_context_deliverable_command(command: &HostCommand) -> bool {

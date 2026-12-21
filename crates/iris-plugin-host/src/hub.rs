@@ -7,6 +7,7 @@ mod github_ops;
 mod jobs;
 mod origin;
 mod plugin_state;
+mod review_slots;
 mod worker;
 use super::{
     actor::Update,

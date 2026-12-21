@@ -23,6 +23,7 @@ mod pool;
 mod product;
 mod requests;
 mod runtime;
+mod scope;
 mod selection;
 mod services;
 mod storage;
@@ -65,7 +66,7 @@ pub use package::{
 pub use product::{PluginHost, plugins_dir};
 pub use subtitle_transfer::{
     BeginSubtitleTranslationParams, SUBTITLE_GRANT_TTL, SUBTITLE_TRANSFER_MAX_BYTES,
-    SubtitleTransferGrant,
+    SubtitleTransferGrant, SubtitleTransferGrantState,
 };
 
 /// Maximum number of concurrent host windows attached to a shared [`PluginHost`],

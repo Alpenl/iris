@@ -2,12 +2,12 @@
 //! escalation gating. Release builds reach it only through the user-enabled
 //! developer mode (`Settings::plugin_developer_mode`, checked in `iris-app`).
 
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 use iris_api::v2::{Capability, ErrorCode};
 use iris_base::rt::CancelToken;
 
-use super::{Approval, Installed, Installer, Review};
+use super::{Installed, Installer, Review};
 use crate::{
     instance::next_id,
     ledger::{Ledger, Reservation, Resource},
@@ -159,84 +159,30 @@ impl Installer {
             .map_err(|err| (err, None))?
             .ok_or((ErrorCode::StaleHandle, None))?;
         let prior_manifest = self.read_manifest(&prior);
-        let new_permissions: Vec<Capability> = package
-            .manifest
-            .permissions
-            .iter()
-            .copied()
-            .filter(|cap| !prior.grants.contains(cap))
-            .collect();
-        let network_changed = prior.network != package.manifest.network;
-        let manifest_subtitle_transfer =
-            crate::url_resolver::canonicalize_optional_subtitle_transfer(
-                package.manifest.subtitle_transfer.as_ref(),
-            )
-            .map_err(|err| (err, None))?;
-        let subtitle_transfer_changed = prior.subtitle_transfer != manifest_subtitle_transfer;
-        let prior_manifest_unavailable = prior_manifest.is_none();
+        let escalation =
+            Self::evaluate_upgrade_escalation(&prior, prior_manifest.as_ref(), &package.manifest)
+                .map_err(|err| (err, None))?;
 
-        if prior_manifest_unavailable
-            || !new_permissions.is_empty()
-            || network_changed
-            || subtitle_transfer_changed
-        {
+        if escalation.requires_review() {
             let version = package.manifest.version.clone();
             drop(package);
             let mut review =
                 Review::from_bytes_detailed(bytes, None, self, resources, cancel, false)?;
-            review.bind_github_upgrade_previous(prior);
+            review.bind_upgrade_previous(prior);
             return Ok(DevReloadDecision::Escalated {
                 plugin_id,
                 version,
-                new_permissions,
-                network_changed,
-                subtitle_transfer_changed,
-                prior_manifest_unavailable,
+                new_permissions: escalation.new_permissions,
+                network_changed: escalation.network_changed,
+                subtitle_transfer_changed: escalation.subtitle_transfer_changed,
+                prior_manifest_unavailable: escalation.prior_manifest_unavailable,
                 review: Box::new(review),
             });
         }
 
-        // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
-        if let Some(wasm) = package.wasm() {
-            let _ = resources
-                .engine
-                .compile(wasm, cancel)
-                .map_err(|err| (err, None))?;
-        }
-        if cancel.is_cancelled() {
-            return Err((ErrorCode::Cancelled, None));
-        }
-
-        let grants: BTreeSet<Capability> = prior
-            .grants
-            .iter()
-            .copied()
-            .filter(|cap| package.manifest.permissions.contains(cap))
-            .collect();
         let version = package.manifest.version.clone();
-        let digest = package.digest;
-        let network = prior.network.clone();
-        let subtitle_transfer = prior.subtitle_transfer.clone();
-        let prev_pin = Some((prior.installation_id.clone(), prior.digest));
-
         let installed = self
-            .install_package(
-                &bytes,
-                package,
-                super::InstallPackageOptions {
-                    approval: Approval {
-                        digest,
-                        grants,
-                        network,
-                        subtitle_transfer,
-                        previous: prev_pin,
-                    },
-                    provenance: Provenance::User,
-                    github: None,
-                    expected: Some(super::InstallationState::active(prior)),
-                },
-                |_| Err(ErrorCode::StaleHandle),
-            )
+            .commit_in_place_upgrade(&bytes, package, prior, None, resources, cancel)
             .map_err(|err| (err, None))?;
         Ok(DevReloadDecision::Applied {
             installed: Box::new(installed),
@@ -250,7 +196,7 @@ mod tests {
     use super::super::random_identity;
     use super::*;
     use iris_api::v2::{HostRule, MESSAGE_LIMIT, NetworkDeclaration};
-    use std::path::PathBuf;
+    use std::{collections::BTreeSet, path::PathBuf};
 
     struct DevRig {
         installer: Installer,

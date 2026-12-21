@@ -3,6 +3,7 @@ mod clock;
 use super::{
     instance::Blob,
     ledger::{Ledger, Reservation, Resource},
+    scope::GenerationExt,
     validation,
 };
 pub(crate) use clock::OverlayClock;
@@ -104,11 +105,7 @@ impl OverlayBank {
         generation: Generation,
         position_ms: u64,
     ) -> Result<bool, ErrorCode> {
-        if generation.media < self.generation.media
-            || (generation.media == self.generation.media
-                && (generation.seek < self.generation.seek
-                    || generation.context < self.generation.context))
-        {
+        if !self.generation.can_stay_or_advance_to(generation) {
             return Err(ErrorCode::StaleHandle);
         }
         let reset = media != self.media

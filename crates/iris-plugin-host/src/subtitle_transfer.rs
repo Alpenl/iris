@@ -50,6 +50,21 @@ pub const SUBTITLE_GRANT_TTL: Duration = Duration::from_secs(120);
 const SUBTITLE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ACTIVE_SUBTITLE_GRANTS: usize = 16;
 
+/// Lifecycle phase of a single-use [`SubtitleTransferGrant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleTransferGrantState {
+    Issued,
+    TransferExecuted,
+    Completed,
+    Revoked,
+}
+
+impl SubtitleTransferGrantState {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Issued | Self::TransferExecuted)
+    }
+}
+
 /// Live single-use authorization grant for a subtitle translation request.
 #[derive(Clone, Debug)]
 pub struct SubtitleTransferGrant {
@@ -66,9 +81,7 @@ pub struct SubtitleTransferGrant {
     pub mode: SubtitleTransferMode,
     pub approved_destination: Option<String>,
     pub expires_at: Instant,
-    pub transfer_executed: bool,
-    pub completed: bool,
-    pub revoked: bool,
+    pub state: SubtitleTransferGrantState,
 }
 
 /// Caller parameters for starting a host-mediated or local-only subtitle
@@ -100,6 +113,42 @@ pub(crate) struct SubtitleBindingContext {
     pub installation_id: String,
     pub content_digest: [u8; 32],
     pub workbench_alive: bool,
+}
+
+impl SubtitleBindingContext {
+    /// Assembles a live binding context for `grant` against window subtitle state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_window_grant(
+        grant: Option<&SubtitleTransferGrant>,
+        session_id: Id,
+        media_id: Id,
+        media_generation: Id,
+        active_track_id: Option<i64>,
+        track_revisions: &BTreeMap<i64, u64>,
+        alive_workbenches: &BTreeSet<Id>,
+        installation_id: String,
+        content_digest: [u8; 32],
+    ) -> Self {
+        let (track_id, workbench_alive) = match grant {
+            Some(g) => (
+                g.track_id,
+                g.workbench_instance_id
+                    .is_none_or(|wb| alive_workbenches.contains(&wb)),
+            ),
+            None => (active_track_id.unwrap_or(0), true),
+        };
+        let track_revision = track_revisions.get(&track_id).copied().unwrap_or(0);
+        Self {
+            session_id,
+            media_id,
+            media_generation,
+            track_id,
+            track_revision,
+            installation_id,
+            content_digest,
+            workbench_alive,
+        }
+    }
 }
 
 /// Plugin installation identity and capability metadata for issuing a grant.
@@ -163,7 +212,7 @@ struct GrantEntry {
     grant: SubtitleTransferGrant,
     media_id: Id,
     max_payload_bytes: usize,
-    source_text: Arc<str>,
+    source_text: Option<Arc<str>>,
     cancel: HttpCancel,
     ledger: Ledger,
 }
@@ -322,9 +371,7 @@ impl SubtitleTransferRegistry {
             mode: spec.mode,
             approved_destination,
             expires_at: now + SUBTITLE_GRANT_TTL,
-            transfer_executed: false,
-            completed: false,
-            revoked: false,
+            state: SubtitleTransferGrantState::Issued,
         };
 
         {
@@ -333,7 +380,7 @@ impl SubtitleTransferRegistry {
             let active_count = inner
                 .grants
                 .values()
-                .filter(|e| !e.grant.completed && !e.grant.revoked && now <= e.grant.expires_at)
+                .filter(|e| e.grant.state.is_active() && now <= e.grant.expires_at)
                 .count();
             if active_count >= MAX_ACTIVE_SUBTITLE_GRANTS {
                 return Err(reject(
@@ -341,13 +388,17 @@ impl SubtitleTransferRegistry {
                     "subtitle_transfer_active_grant_limit",
                 ));
             }
+            let source_text = match spec.mode {
+                SubtitleTransferMode::HostMediated => Some(Arc::from(params.source_text)),
+                SubtitleTransferMode::LocalOnly => None,
+            };
             inner.grants.insert(
                 request_id,
                 GrantEntry {
                     grant: grant.clone(),
                     media_id: params.media_id,
                     max_payload_bytes,
-                    source_text: Arc::from(params.source_text),
+                    source_text,
                     cancel: HttpCancel::default(),
                     ledger: ledger.clone(),
                 },
@@ -431,7 +482,7 @@ impl SubtitleTransferRegistry {
         if entry.grant.transfer_ref != Some(transfer_id) {
             return Err(reject(ErrorCode::Denied, "subtitle_transfer_ref_mismatch"));
         }
-        if entry.grant.transfer_executed {
+        if entry.grant.state == SubtitleTransferGrantState::TransferExecuted {
             return Err(reject(ErrorCode::Denied, "subtitle_transfer_replay_denied"));
         }
         let Some(approved_raw) = entry.grant.approved_destination.as_deref() else {
@@ -446,9 +497,12 @@ impl SubtitleTransferRegistry {
         let effective_content_type = resolve_content_type(content_type, headers)
             .map_err(|code| reject(code, "subtitle_transfer_invalid_content_type"))?;
 
+        let Some(source_text) = entry.source_text.as_deref() else {
+            return Err(reject(ErrorCode::Denied, "subtitle_transfer_replay_denied"));
+        };
         let body = render_transfer_body(
             template_str,
-            &entry.source_text,
+            source_text,
             effective_content_type.as_deref(),
             entry.max_payload_bytes,
         )
@@ -467,7 +521,7 @@ impl SubtitleTransferRegistry {
 
         // Single-use lock-in before releasing mutex and starting network I/O.
         let cancel = entry.cancel.child().map_err(|_| ErrorCode::Cancelled)?;
-        entry.grant.transfer_executed = true;
+        entry.grant.state = SubtitleTransferGrantState::TransferExecuted;
         #[cfg(test)]
         let test_loopback_port = pinned_url.host_str().and_then(|host| {
             let port = pinned_url.port_or_known_default()?;
@@ -489,16 +543,32 @@ impl SubtitleTransferRegistry {
         })
     }
 
-    /// Rolls back `transfer_executed` when background submission fails (e.g. `IoPool`
-    /// backpressure) before any network I/O has started.
+    /// Rolls back `TransferExecuted` to `Issued` when background submission fails
+    /// (e.g. `IoPool` backpressure) before any network I/O has started.
     pub(crate) fn release_unstarted_transfer(&self, request_id: Id, transfer_id: Id) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = inner.grants.get_mut(&request_id)
             && entry.grant.transfer_ref == Some(transfer_id)
-            && !entry.grant.completed
-            && !entry.grant.revoked
+            && entry.grant.state == SubtitleTransferGrantState::TransferExecuted
         {
-            entry.grant.transfer_executed = false;
+            entry.grant.state = SubtitleTransferGrantState::Issued;
+        }
+    }
+
+    /// Rolls back `Completed` to its prior active state when submitting the
+    /// background attachment job fails (e.g. `Backpressure`/`QuotaExceeded`).
+    pub(crate) fn release_unstarted_submission(
+        &self,
+        request_id: Id,
+        previous_state: SubtitleTransferGrantState,
+    ) {
+        debug_assert!(previous_state.is_active());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.grants.get_mut(&request_id)
+            && entry.grant.state == SubtitleTransferGrantState::Completed
+            && previous_state.is_active()
+        {
+            entry.grant.state = previous_state;
         }
     }
 
@@ -514,7 +584,7 @@ impl SubtitleTransferRegistry {
         diagnostics: Option<&DiagnosticsStore>,
     ) -> Result<SubtitleTransferGrant, ErrorCode> {
         self.verify_and_consume_submission_with_cancel(submission, ctx, diagnostics)
-            .map(|(grant, _)| grant)
+            .map(|(grant, _, _)| grant)
     }
 
     pub(crate) fn verify_and_consume_submission_with_cancel(
@@ -522,7 +592,14 @@ impl SubtitleTransferRegistry {
         submission: SubtitleSubmission<'_>,
         ctx: &SubtitleBindingContext,
         diagnostics: Option<&DiagnosticsStore>,
-    ) -> Result<(SubtitleTransferGrant, HttpCancel), ErrorCode> {
+    ) -> Result<
+        (
+            SubtitleTransferGrant,
+            HttpCancel,
+            SubtitleTransferGrantState,
+        ),
+        ErrorCode,
+    > {
         let SubtitleSubmission {
             plugin_id,
             request_id,
@@ -556,8 +633,10 @@ impl SubtitleTransferRegistry {
         verify_live_binding(&entry.grant, ctx, now)
             .map_err(|(code, reason)| reject(code, reason))?;
 
-        entry.grant.completed = true;
-        Ok((entry.grant.clone(), entry.cancel.clone()))
+        let prev_state = entry.grant.state;
+        entry.grant.state = SubtitleTransferGrantState::Completed;
+        entry.source_text = None;
+        Ok((entry.grant.clone(), entry.cancel.clone(), prev_state))
     }
 
     pub(crate) fn get_grant(&self, request_id: Id) -> Option<SubtitleTransferGrant> {
@@ -569,116 +648,52 @@ impl SubtitleTransferRegistry {
             .map(|e| e.grant.clone())
     }
 
-    pub(crate) fn revoke_grant(&self, grant_id: Id) -> bool {
-        let cancel = {
+    fn revoke_where(&self, mut predicate: impl FnMut(&SubtitleTransferGrant) -> bool) -> usize {
+        let cancels: Vec<HttpCancel> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut found = None;
+            let mut out = Vec::new();
             for entry in inner.grants.values_mut() {
-                if entry.grant.grant_id == grant_id {
-                    entry.grant.revoked = true;
-                    found = Some(entry.cancel.clone());
-                    break;
+                if entry.grant.state != SubtitleTransferGrantState::Revoked
+                    && predicate(&entry.grant)
+                {
+                    entry.grant.state = SubtitleTransferGrantState::Revoked;
+                    entry.source_text = None;
+                    out.push(entry.cancel.clone());
                 }
             }
-            found
+            out
         };
-        if let Some(c) = cancel {
-            c.cancel();
-            true
-        } else {
-            false
+        let count = cancels.len();
+        for cancel in cancels {
+            cancel.cancel();
         }
+        count
+    }
+
+    pub(crate) fn revoke_grant(&self, grant_id: Id) -> bool {
+        self.revoke_where(|g| g.grant_id == grant_id) > 0
     }
 
     pub(crate) fn revoke_request(&self, request_id: Id) -> bool {
-        let cancel = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = inner.grants.get_mut(&request_id) {
-                entry.grant.revoked = true;
-                Some(entry.cancel.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(c) = cancel {
-            c.cancel();
-            true
-        } else {
-            false
-        }
+        self.revoke_where(|g| g.request_id == request_id) > 0
     }
 
     pub(crate) fn revoke_installation(&self, installation_id: &str) {
-        let cancels: Vec<HttpCancel> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in inner.grants.values_mut() {
-                if entry.grant.installation_id == installation_id && !entry.grant.revoked {
-                    entry.grant.revoked = true;
-                    out.push(entry.cancel.clone());
-                }
-            }
-            out
-        };
-        for cancel in cancels {
-            cancel.cancel();
-        }
+        self.revoke_where(|g| g.installation_id == installation_id);
     }
 
     pub(crate) fn revoke_session(&self, session_id: Id) {
-        let cancels: Vec<HttpCancel> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in inner.grants.values_mut() {
-                if entry.grant.session_id == session_id && !entry.grant.revoked {
-                    entry.grant.revoked = true;
-                    out.push(entry.cancel.clone());
-                }
-            }
-            out
-        };
-        for cancel in cancels {
-            cancel.cancel();
-        }
+        self.revoke_where(|g| g.session_id == session_id);
     }
 
     pub(crate) fn revoke_workbench(&self, workbench_instance_id: Id) {
-        let cancels: Vec<HttpCancel> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in inner.grants.values_mut() {
-                if entry.grant.workbench_instance_id == Some(workbench_instance_id)
-                    && !entry.grant.revoked
-                {
-                    entry.grant.revoked = true;
-                    out.push(entry.cancel.clone());
-                }
-            }
-            out
-        };
-        for cancel in cancels {
-            cancel.cancel();
-        }
+        self.revoke_where(|g| g.workbench_instance_id == Some(workbench_instance_id));
     }
 
     pub(crate) fn on_media_changed(&self, session_id: Id, new_media_generation: Id) {
-        let cancels: Vec<HttpCancel> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in inner.grants.values_mut() {
-                if entry.grant.session_id == session_id
-                    && entry.grant.media_generation != new_media_generation
-                    && !entry.grant.revoked
-                {
-                    entry.grant.revoked = true;
-                    out.push(entry.cancel.clone());
-                }
-            }
-            out
-        };
-        for cancel in cancels {
-            cancel.cancel();
-        }
+        self.revoke_where(|g| {
+            g.session_id == session_id && g.media_generation != new_media_generation
+        });
     }
 
     pub(crate) fn on_track_revision_changed(
@@ -687,24 +702,9 @@ impl SubtitleTransferRegistry {
         track_id: i64,
         new_revision: u64,
     ) {
-        let cancels: Vec<HttpCancel> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in inner.grants.values_mut() {
-                if entry.grant.session_id == session_id
-                    && entry.grant.track_id == track_id
-                    && entry.grant.track_revision != new_revision
-                    && !entry.grant.revoked
-                {
-                    entry.grant.revoked = true;
-                    out.push(entry.cancel.clone());
-                }
-            }
-            out
-        };
-        for cancel in cancels {
-            cancel.cancel();
-        }
+        self.revoke_where(|g| {
+            g.session_id == session_id && g.track_id == track_id && g.track_revision != new_revision
+        });
     }
 
     pub(crate) fn active_grant_count_for(&self, installation_id: &str) -> usize {
@@ -715,8 +715,7 @@ impl SubtitleTransferRegistry {
             .values()
             .filter(|e| {
                 e.grant.installation_id == installation_id
-                    && !e.grant.revoked
-                    && !e.grant.completed
+                    && e.grant.state.is_active()
                     && now <= e.grant.expires_at
             })
             .count()
@@ -1085,11 +1084,14 @@ fn verify_live_binding(
     ctx: &SubtitleBindingContext,
     now: Instant,
 ) -> Result<(), (ErrorCode, &'static str)> {
-    if grant.revoked {
-        return Err((ErrorCode::Denied, "subtitle_grant_revoked"));
-    }
-    if grant.completed {
-        return Err((ErrorCode::Denied, "subtitle_grant_already_completed"));
+    match grant.state {
+        SubtitleTransferGrantState::Revoked => {
+            return Err((ErrorCode::Denied, "subtitle_grant_revoked"));
+        }
+        SubtitleTransferGrantState::Completed => {
+            return Err((ErrorCode::Denied, "subtitle_grant_already_completed"));
+        }
+        SubtitleTransferGrantState::Issued | SubtitleTransferGrantState::TransferExecuted => {}
     }
     if now > grant.expires_at {
         return Err((ErrorCode::Timeout, "subtitle_grant_expired"));
@@ -1317,7 +1319,9 @@ fn render_transfer_body(
 }
 
 fn sweep_expired(grants: &mut BTreeMap<Id, GrantEntry>, now: Instant) {
-    grants.retain(|_, entry| !entry.grant.revoked && now <= entry.grant.expires_at);
+    grants.retain(|_, entry| {
+        entry.grant.state != SubtitleTransferGrantState::Revoked && now <= entry.grant.expires_at
+    });
     // Keep recently-completed grants (bounded) so post-consumption revocation or
     // track revision bumps can still cancel in-flight attachment preparation.
     const MAX_RETAINED_GRANTS: usize = MAX_ACTIVE_SUBTITLE_GRANTS * 4;
@@ -1325,7 +1329,7 @@ fn sweep_expired(grants: &mut BTreeMap<Id, GrantEntry>, now: Instant) {
         let excess = grants.len() - MAX_RETAINED_GRANTS;
         let removable: Vec<Id> = grants
             .iter()
-            .filter(|(_, e)| e.grant.completed)
+            .filter(|(_, e)| e.grant.state == SubtitleTransferGrantState::Completed)
             .take(excess)
             .map(|(id, _)| *id)
             .collect();
@@ -1555,7 +1559,7 @@ mod tests {
         );
 
         // Case 4: revoke_session cancels grants and post-consumption revocation cancels grant_cancel!
-        let (grant, cancel) = reg
+        let (grant, cancel, _prev_state) = reg
             .verify_and_consume_submission_with_cancel(
                 SubtitleSubmission {
                     plugin_id: "vendor.tr",
@@ -1729,5 +1733,44 @@ mod tests {
         // Rolling back an unstarted transfer (e.g. io.submit failure) re-enables the single-use grant.
         reg.release_unstarted_transfer(issued.grant.request_id, transfer_ref);
         assert!(reg.prepare_scoped_transfer(make_req(), &ctx, None).is_ok());
+
+        // Rolling back an unstarted submission restores pre-completion state so the user can retry.
+        let sub = || SubtitleSubmission {
+            plugin_id: "vendor.tr",
+            request_id: issued.grant.request_id,
+            media: Id(1),
+            generation: Generation {
+                media: Id(1),
+                seek: Id(0),
+                context: Id(0),
+            },
+            format: SubtitleFormat::WebVtt,
+            subtitle_bytes: b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
+        };
+        let (grant, _cancel, prev_state) = reg
+            .verify_and_consume_submission_with_cancel(sub(), &ctx, None)
+            .unwrap();
+        assert_eq!(grant.state, SubtitleTransferGrantState::Completed);
+        assert_eq!(prev_state, SubtitleTransferGrantState::TransferExecuted);
+        // Immediate duplicate submission is rejected while Completed.
+        assert_eq!(
+            reg.verify_and_consume_submission_with_cancel(sub(), &ctx, None)
+                .err(),
+            Some(ErrorCode::Denied)
+        );
+        // Rollback restores TransferExecuted so retry succeeds.
+        reg.release_unstarted_submission(issued.grant.request_id, prev_state);
+        let (grant_retry, _, _) = reg
+            .verify_and_consume_submission_with_cancel(sub(), &ctx, None)
+            .unwrap();
+        assert_eq!(grant_retry.state, SubtitleTransferGrantState::Completed);
+        // Completed grant immediately drops cached source_text from memory.
+        let inner = reg.inner.lock().unwrap();
+        assert!(
+            inner
+                .grants
+                .get(&issued.grant.request_id)
+                .is_some_and(|e| e.source_text.is_none())
+        );
     }
 }

@@ -532,3 +532,79 @@ fn linked_state_is_never_read_or_replaced_as_missing() {
     assert!(candidate.staged_path.is_symlink());
     assert!(!candidate.path.exists());
 }
+
+#[test]
+fn storage_executor_enforces_window_cap_stopped_and_global_context_cancel() {
+    let f = Fixture::new(BTreeSet::new());
+    f.run(Task::StateWrite {
+        key: "k".into(),
+        value: Some("v".into()),
+    })
+    .unwrap();
+
+    // Global task cancels on global context advance.
+    let gen0 = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(1),
+    };
+    let gen_next_ctx = Generation {
+        media: Id(1),
+        seek: Id(0),
+        context: Id(2),
+    };
+    f.executor.generation_changed(gen0);
+    let mut global_ctx = f.context();
+    global_ctx.window = None;
+    global_ctx.generation = gen0;
+    let Operation::Blocking(work_global) = f
+        .executor
+        .prepare(
+            Task::StateRead { key: "k".into() },
+            &BTreeMap::new(),
+            global_ctx,
+        )
+        .unwrap()
+    else {
+        panic!("expected blocking storage task");
+    };
+    f.executor.generation_changed(gen_next_ctx);
+    assert!(matches!(work_global(), Err(ErrorCode::Cancelled)));
+
+    // Enforces MAX_PLUGIN_WINDOWS cap via window_changed.
+    for i in 1..=crate::MAX_PLUGIN_WINDOWS as u64 {
+        f.executor.window_changed(Id(i), Some(gen0));
+    }
+    let overflow_win = Id(crate::MAX_PLUGIN_WINDOWS as u64 + 1);
+    f.executor.window_changed(overflow_win, Some(gen0));
+    let mut over_ctx = f.context();
+    over_ctx.window = Some(overflow_win);
+    over_ctx.generation = gen0;
+    assert_eq!(
+        f.executor
+            .prepare(
+                Task::StateRead { key: "k".into() },
+                &BTreeMap::new(),
+                over_ctx
+            )
+            .err(),
+        Some(ErrorCode::QuotaExceeded)
+    );
+
+    // After stop(), window_changed is a no-op and prepare fails with Cancelled.
+    f.executor.stop();
+    f.executor.window_changed(Id(99), Some(gen0));
+    let mut post_stop_ctx = f.context();
+    post_stop_ctx.window = Some(Id(99));
+    post_stop_ctx.generation = gen0;
+    assert_eq!(
+        f.executor
+            .prepare(
+                Task::StateRead { key: "k".into() },
+                &BTreeMap::new(),
+                post_stop_ctx
+            )
+            .err(),
+        Some(ErrorCode::Cancelled)
+    );
+}

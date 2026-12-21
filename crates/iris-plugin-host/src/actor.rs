@@ -465,8 +465,7 @@ fn run(
         let window = message.window();
         let request_cancel = message.request_cancel();
         let user_initiated = message.is_user_initiated();
-        let seek_tolerant = message.is_seek_tolerant();
-        let context_completed = message.is_context_scoped();
+        let delivery_scope = message.delivery_scope();
         let is_closed = matches!(&message, Message::Closed { .. });
         let session_event =
             window.is_none() && matches!(&message, Message::Event { read: None, .. });
@@ -481,24 +480,13 @@ fn run(
                 continue;
             };
             current
-        } else if context_completed {
-            let Some(current) = shared.current_context_generation(window, generation) else {
-                continue;
-            };
-            current
-        } else if seek_tolerant {
-            let Some(current) = shared.current_context_generation(window, generation) else {
-                continue;
-            };
-            if current.media != generation.media {
-                continue;
-            }
-            current
         } else {
-            if !shared.is_current(window, generation) {
+            let Some(current) =
+                shared.current_generation_for_scope(window, generation, delivery_scope)
+            else {
                 continue;
-            }
-            generation
+            };
+            current
         };
         if read.is_some_and(|id| !shared.has_read(id))
             || request_cancel

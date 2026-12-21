@@ -404,48 +404,33 @@ fn parse_trusted_registry_url_for(
     allow_loopback_http: bool,
     locale: UiLocale,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw).map_err(|_| match locale {
-        UiLocale::ZhHans => format!("无效的插件目录地址：{raw}"),
-        UiLocale::En => format!("invalid registry URL: {raw}"),
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(locale
-            .pick(
-                "插件目录地址不允许包含凭据信息",
-                "registry URL must not contain credentials",
-            )
-            .into());
-    }
-    let host = parsed.host_str().ok_or_else(|| {
-        locale
-            .pick("插件目录地址缺少主机名", "registry URL is missing a host")
-            .to_owned()
-    })?;
-    if allow_loopback_http
-        && parsed.scheme() == "http"
-        && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
-    {
-        return Ok(parsed);
-    }
-    if parsed.scheme() != "https" {
-        return Err(match locale {
-            UiLocale::ZhHans => format!(
-                "插件目录地址必须使用 HTTPS（当前协议：`{}`）",
-                parsed.scheme()
-            ),
-            UiLocale::En => format!("registry URL must use HTTPS (got `{}`)", parsed.scheme()),
-        });
-    }
-    let trusted = ALLOWED_REGISTRY_HOSTS
-        .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed));
-    if !trusted {
-        return Err(match locale {
-            UiLocale::ZhHans => format!("不受信任的插件目录域名：{host}"),
-            UiLocale::En => format!("untrusted registry host: {host}"),
-        });
-    }
-    Ok(parsed)
+    super::parse_trusted_https_url(raw, ALLOWED_REGISTRY_HOSTS, allow_loopback_http).map_err(
+        |err| match err {
+            super::TrustedUrlError::InvalidUrl => match locale {
+                UiLocale::ZhHans => format!("无效的插件目录地址：{raw}"),
+                UiLocale::En => format!("invalid registry URL: {raw}"),
+            },
+            super::TrustedUrlError::HasCredentials => locale
+                .pick(
+                    "插件目录地址不允许包含凭据信息",
+                    "registry URL must not contain credentials",
+                )
+                .into(),
+            super::TrustedUrlError::MissingHost => locale
+                .pick("插件目录地址缺少主机名", "registry URL is missing a host")
+                .into(),
+            super::TrustedUrlError::InsecureScheme(scheme) => match locale {
+                UiLocale::ZhHans => {
+                    format!("插件目录地址必须使用 HTTPS（当前协议：`{scheme}`）")
+                }
+                UiLocale::En => format!("registry URL must use HTTPS (got `{scheme}`)"),
+            },
+            super::TrustedUrlError::UntrustedHost(host) => match locale {
+                UiLocale::ZhHans => format!("不受信任的插件目录域名：{host}"),
+                UiLocale::En => format!("untrusted registry host: {host}"),
+            },
+        },
+    )
 }
 
 /// Fetches and validates a read-only community [`PluginRegistry`] over HTTPS from trusted

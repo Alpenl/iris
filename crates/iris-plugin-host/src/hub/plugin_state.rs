@@ -93,28 +93,28 @@ impl FaultState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum StandbyState {
     #[default]
     Active,
     Standby {
         since: Instant,
         since_ms: u64,
-        missed_snapshot: bool,
+        missed_windows: BTreeSet<Id>,
     },
 }
 
 impl StandbyState {
-    pub(super) fn is_standby(self) -> bool {
+    pub(super) fn is_standby(&self) -> bool {
         matches!(self, Self::Standby { .. })
     }
 
-    pub(super) fn since(self) -> Option<(Instant, u64)> {
+    pub(super) fn since(&self) -> Option<(Instant, u64)> {
         match self {
             Self::Active => None,
             Self::Standby {
                 since, since_ms, ..
-            } => Some((since, since_ms)),
+            } => Some((*since, *since_ms)),
         }
     }
 
@@ -125,34 +125,42 @@ impl StandbyState {
         *self = Self::Standby {
             since: Instant::now(),
             since_ms: now_ms(),
-            missed_snapshot: false,
+            missed_windows: BTreeSet::new(),
         };
         telemetry.inc_standby_instances();
         true
     }
 
-    pub(super) fn mark_missed_snapshot(&mut self) {
-        if let Self::Standby {
-            missed_snapshot, ..
-        } = self
-        {
-            *missed_snapshot = true;
+    pub(super) fn mark_missed_snapshot(&mut self, window: Id) {
+        if let Self::Standby { missed_windows, .. } = self {
+            missed_windows.insert(window);
+        }
+    }
+
+    pub(super) fn remove_window(&mut self, window: Id) {
+        if let Self::Standby { missed_windows, .. } = self {
+            missed_windows.remove(&window);
         }
     }
 
     /// Transitions to `Active`, decrementing telemetry when leaving standby.
-    /// Returns `(was_standby, had_missed_snapshot)`.
-    pub(super) fn leave(&mut self, telemetry: &PluginLifecycleTelemetry) -> (bool, bool) {
+    /// Returns `(was_standby, missed_windows)`.
+    pub(super) fn leave(&mut self, telemetry: &PluginLifecycleTelemetry) -> (bool, BTreeSet<Id>) {
         match std::mem::replace(self, Self::Active) {
-            Self::Active => (false, false),
-            Self::Standby {
-                missed_snapshot, ..
-            } => {
+            Self::Active => (false, BTreeSet::new()),
+            Self::Standby { missed_windows, .. } => {
                 telemetry.dec_standby_instances();
-                (true, missed_snapshot)
+                (true, missed_windows)
             }
         }
     }
+}
+
+pub(super) struct PendingUninstall {
+    pub window: Id,
+    pub keep_data: bool,
+    // Transferred to the disk job only after every writer has stopped.
+    pub record: Option<Installed>,
 }
 
 pub(super) struct RunningRuntime {
@@ -191,9 +199,8 @@ pub(super) struct Plugin {
     pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
     pub enabled: bool,
     pub restart: bool,
-    pub status: PluginStatus,
-    pub runtime_state: RuntimeState,
     pub fault: FaultState,
+    pub uninstalling: Option<PendingUninstall>,
     pub runtime: RuntimeSlot,
     pub windows: PluginWindows,
 }
@@ -208,7 +215,6 @@ impl Plugin {
         fault: FaultState,
     ) -> Self {
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
-        let (status, runtime_state) = derive_idle_states(enabled, fault);
         Self {
             record,
             manifest,
@@ -216,12 +222,15 @@ impl Plugin {
             source_summaries,
             enabled,
             restart: enabled && is_declarative && !fault.blocks_auto_start(),
-            status,
-            runtime_state,
             fault,
+            uninstalling: None,
             runtime: RuntimeSlot::Idle,
             windows: PluginWindows::default(),
         }
+    }
+
+    pub(super) fn is_uninstalling(&self) -> bool {
+        self.uninstalling.is_some()
     }
 
     pub(crate) fn is_declarative(&self) -> bool {
@@ -274,9 +283,12 @@ impl Plugin {
         self.running().and_then(|r| r.standby.since())
     }
 
-    pub(crate) fn clear_standby(&mut self, telemetry: &PluginLifecycleTelemetry) -> (bool, bool) {
+    pub(crate) fn clear_standby(
+        &mut self,
+        telemetry: &PluginLifecycleTelemetry,
+    ) -> (bool, BTreeSet<Id>) {
         self.running_mut()
-            .map_or((false, false), |r| r.standby.leave(telemetry))
+            .map_or((false, BTreeSet::new()), |r| r.standby.leave(telemetry))
     }
 
     pub(crate) fn stop_with_telemetry(&mut self, telemetry: &PluginLifecycleTelemetry) {
@@ -308,12 +320,13 @@ impl Plugin {
         retiring: &mut Vec<Control>,
     ) {
         self.stop_with_telemetry(telemetry);
-        if matches!(self.runtime, RuntimeSlot::Running(_))
-            && let RuntimeSlot::Running(running) =
-                std::mem::replace(&mut self.runtime, RuntimeSlot::Idle)
-            && !running.control.is_quiescent()
-        {
-            retiring.push(running.control);
+        match std::mem::replace(&mut self.runtime, RuntimeSlot::Idle) {
+            RuntimeSlot::Idle | RuntimeSlot::Loading { .. } => {}
+            RuntimeSlot::Running(running) => {
+                if !running.control.is_quiescent() {
+                    retiring.push(running.control);
+                }
+            }
         }
     }
 
@@ -325,7 +338,7 @@ impl Plugin {
         !matches!(status, Status::Ready | Status::Initializing)
             && (matches!(status, Status::Stopping | Status::Stopped)
                 || running.binding.as_ref().is_none_or(|b| !b.is_live())
-                || !matches!(self.status, PluginStatus::Failed(_))
+                || self.is_uninstalling()
                 || self.restart
                 || !self.enabled
                 || !has_window)
@@ -333,10 +346,9 @@ impl Plugin {
 
     pub(super) fn derive_states(
         &self,
-        uninstalling: bool,
         dependency: RuntimeDependency,
     ) -> (PluginStatus, RuntimeState) {
-        if uninstalling {
+        if self.is_uninstalling() {
             return (PluginStatus::Stopping, RuntimeState::Disabled);
         }
         if !self.enabled {
@@ -378,10 +390,11 @@ fn derive_running_states(
     dependency: RuntimeDependency,
 ) -> (PluginStatus, RuntimeState) {
     let control = &running.control;
+    let control_status = control.status();
     let awaiting_first_use = control.has_wasm()
         && control.installed().commit_state == UpdateCommitState::PendingFirstUse
         && !running.init_confirmed;
-    let status = match control.status() {
+    let status = match control_status {
         Status::Initializing => PluginStatus::Loading,
         Status::Ready if awaiting_first_use => PluginStatus::Loading,
         Status::Ready => PluginStatus::Ready,
@@ -390,12 +403,17 @@ fn derive_running_states(
         Status::Failed(error) => PluginStatus::Failed(error),
     };
     let runtime_state = if !control.has_wasm() {
-        RuntimeState::DeclarativeApplied
+        match control_status {
+            Status::Initializing => RuntimeState::Loading,
+            Status::Ready => RuntimeState::DeclarativeApplied,
+            Status::Stopping | Status::Stopped => RuntimeState::Dormant,
+            Status::Failed(code) => RuntimeState::SecurityBlocked { code },
+        }
     } else {
         derive_wasm_runtime_state(
-            control.status(),
+            control_status,
             awaiting_first_use,
-            running.standby,
+            &running.standby,
             dependency,
         )
     };
@@ -405,7 +423,7 @@ fn derive_running_states(
 fn derive_wasm_runtime_state(
     control_status: Status,
     awaiting_first_use: bool,
-    standby: StandbyState,
+    standby: &StandbyState,
     dependency: RuntimeDependency,
 ) -> RuntimeState {
     match control_status {
@@ -420,13 +438,6 @@ fn derive_wasm_runtime_state(
         Status::Stopping | Status::Stopped => RuntimeState::Dormant,
         Status::Failed(code) => RuntimeState::SecurityBlocked { code },
     }
-}
-
-fn derive_idle_states(enabled: bool, fault: FaultState) -> (PluginStatus, RuntimeState) {
-    if !enabled {
-        return (PluginStatus::Disabled, RuntimeState::Disabled);
-    }
-    derive_fault_states(fault).unwrap_or((PluginStatus::Dormant, RuntimeState::Dormant))
 }
 
 fn now_ms() -> u64 {

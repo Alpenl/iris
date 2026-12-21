@@ -232,19 +232,22 @@ impl WindowSession {
     }
 
     /// Advances only the seek counter for the current media generation.
-    /// Does NOT invalidate active subtitle translation grants.
+    /// Does NOT invalidate active subtitle translation grants or active streams,
+    /// and synchronizes overlay/enhancement seek epochs cleanly.
     pub fn advance_seek(&mut self) -> Result<(), ErrorCode> {
-        if !self.is_connected() {
-            return Ok(());
-        }
-        let old = self.generation();
+        let old = self.overlay_generation();
         let next_seek = old.seek.0.checked_add(1).ok_or(ErrorCode::QuotaExceeded)?;
         let next = Generation {
             media: old.media,
             seek: Id(next_seek),
             context: old.context,
         };
-        self.client.advance(next)
+        if self.is_connected() {
+            self.client.advance(next)?;
+        }
+        self.enhance.on_seek(next);
+        self.sync_retained_dependencies();
+        Ok(())
     }
 
     /// Explicitly activates a dormant or standby plugin on demand for this window
@@ -786,15 +789,15 @@ impl WindowSession {
                 owners.extend(self.enhance.pending_overlay_revocations.iter().cloned());
             }
         }
-        for (owner, _) in self.enhance.pending.keys() {
-            owners.insert(owner.clone());
-        }
         {
             let ready = self
                 .enhance
                 .ready
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            for (owner, _) in ready.pending.keys() {
+                owners.insert(owner.clone());
+            }
             for item in &ready.items {
                 owners.insert(item.owner().to_owned());
             }

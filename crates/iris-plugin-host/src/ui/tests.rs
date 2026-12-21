@@ -143,19 +143,22 @@ fn clearing_lut_rejects_late_preparation_with_or_without_an_applied_filter() {
         let key = ("plugin".into(), "lut".into());
         let other = ("other".into(), "lut".into());
         let track = ("plugin".into(), "track:subtitle".into());
-        state.pending.insert(key.clone(), Id(1));
-        state.pending.insert(other.clone(), Id(2));
-        state.pending.insert(track.clone(), Id(3));
+        {
+            let mut ready = state.ready.lock().unwrap();
+            ready.insert_pending_for_test(key.clone(), Id(1), false);
+            ready.insert_pending_for_test(other.clone(), Id(2), false);
+            ready.insert_pending_for_test(track.clone(), Id(3), false);
+        }
 
         assert_eq!(state.cancel_lut("plugin"), applied_owner == Some("plugin"));
         assert!(
-            !state.finish_job(&key, Id(1)),
+            !state.ready.lock().unwrap().finish_job(&key, Id(1)),
             "cleared LUT must never apply"
         );
         // Keep native ownership until the caller successfully clears the filter.
         assert_eq!(state.lut_owner.as_deref(), applied_owner);
-        assert!(state.finish_job(&other, Id(2)));
-        assert!(state.finish_job(&track, Id(3)));
+        assert!(state.ready.lock().unwrap().finish_job(&other, Id(2)));
+        assert!(state.ready.lock().unwrap().finish_job(&track, Id(3)));
     }
 }
 
@@ -163,12 +166,20 @@ fn clearing_lut_rejects_late_preparation_with_or_without_an_applied_filter() {
 fn a_late_cleared_lut_cannot_consume_a_newer_preparation() {
     let mut state = EnhancementState::new(Generation::default());
     let key = ("plugin".into(), "lut".into());
-    state.pending.insert(key.clone(), Id(1));
+    state
+        .ready
+        .lock()
+        .unwrap()
+        .insert_pending_for_test(key.clone(), Id(1), false);
     assert!(!state.cancel_lut("plugin"));
-    state.pending.insert(key.clone(), Id(2));
-    assert!(!state.finish_job(&key, Id(1)));
-    assert!(state.finish_job(&key, Id(2)));
-    assert!(!state.finish_job(&key, Id(2)));
+    state
+        .ready
+        .lock()
+        .unwrap()
+        .insert_pending_for_test(key.clone(), Id(2), false);
+    assert!(!state.ready.lock().unwrap().finish_job(&key, Id(1)));
+    assert!(state.ready.lock().unwrap().finish_job(&key, Id(2)));
+    assert!(!state.ready.lock().unwrap().finish_job(&key, Id(2)));
 }
 
 #[test]
@@ -2579,5 +2590,134 @@ fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
     drop(old_binding);
     ws.shutdown();
     drop((ws, hub));
+    wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
+}
+
+#[test]
+fn advance_seek_preserves_active_stream_syncs_overlay_generation_and_cleans_pending_jobs() {
+    let dir = TestDir::new("seek-active-stream");
+    let resources = Resources::new().unwrap();
+    let mut installer = Installer::new(
+        dir.0.join("plugins"),
+        dir.0.join("state"),
+        resources.ledger.clone(),
+    );
+    let empty_ok = r#"{"ok":[]}"#;
+    install_approved(
+        &mut installer,
+        &build_plugin_zip(
+            "test.seek_stream",
+            &[Capability::MediaSource, Capability::MediaEnhance],
+            &single_reply_wat(empty_ok),
+        ),
+    );
+    let hub = Hub::new(Config {
+        installer,
+        bootstrap: None,
+        disabled: BTreeSet::new(),
+        runtime: Setup {
+            resources: resources.clone(),
+            state_directory: dir.0.join("state"),
+            temporary_directory: dir.0.join("temp"),
+            vault: CredentialVault::in_memory(),
+            wake: Arc::new(|| {}),
+        },
+    })
+    .unwrap();
+    let (client, _rx) = hub.open_window(Generation::default(), None).unwrap();
+    let mut ws = WindowSession::new(client, None);
+    activate_ws(&mut ws, "test.seek_stream");
+    wait(|| {
+        ws.poll();
+        ws.is_ready("test.seek_stream")
+    });
+    let binding = ws.binding("test.seek_stream").unwrap().clone();
+    let owner = binding.installed.installation_id.clone();
+
+    // Register a live ActiveStream at the current generation.
+    let grant = crate::network::NetworkGrant::new(
+        owner.clone(),
+        BTreeSet::from([Capability::MediaSource]),
+        iris_api::v2::NetworkDeclaration::default(),
+        &resources.ledger,
+    )
+    .unwrap();
+    let factory =
+        crate::stream::remote::RemoteFactory::new(grant, resources.ledger.clone()).unwrap();
+    let session = crate::stream::session::StreamSession::new(
+        Id(77),
+        ws.generation(),
+        "127.0.0.1:43211".parse().unwrap(),
+        factory,
+        None,
+    )
+    .unwrap();
+    {
+        let mut slot = ws.active_stream.lock().unwrap();
+        *slot = Some(super::stream_gate::ActiveStream {
+            plugin_id: "test.seek_stream".into(),
+            owner: owner.clone(),
+            admitted_generation: ws.generation(),
+            binding: binding.clone(),
+            session: session.clone(),
+        });
+    }
+
+    // Seed both a non-seek-tolerant pending job (`overlay:main`) and a seek-tolerant job (`stream-manifest`).
+    {
+        let mut ready = ws.enhance.ready.lock().unwrap();
+        ready.insert_pending_for_test((owner.clone(), "overlay:main".into()), Id(10), false);
+        ready.insert_pending_for_test((owner.clone(), "stream-manifest".into()), Id(11), true);
+    }
+
+    let before = ws.generation();
+    assert_eq!(ws.overlay_generation(), before);
+
+    // 1. advance_seek() must preserve ActiveStream, advance overlay_generation in lockstep,
+    //    evict non-seek-tolerant pending jobs, and retain seek-tolerant jobs.
+    ws.advance_seek().unwrap();
+    let after_seek = ws.generation();
+    assert_eq!(after_seek.seek.0, before.seek.0 + 1);
+    assert_eq!(ws.overlay_generation(), after_seek);
+    assert!(
+        ws.has_active_stream_for(Some("test.seek_stream")),
+        "ActiveStream must survive seek advances within the same media"
+    );
+    assert!(!session.cancellation().is_cancelled());
+    {
+        let ready = ws.enhance.ready.lock().unwrap();
+        assert!(
+            !ready
+                .pending
+                .contains_key(&(owner.clone(), "overlay:main".into())),
+            "non-seek-tolerant pending key must be released on seek to avoid permanent Backpressure"
+        );
+        assert!(
+            ready
+                .pending
+                .contains_key(&(owner.clone(), "stream-manifest".into())),
+            "seek-tolerant pending key must survive seek"
+        );
+    }
+
+    // 2. Calling advance_overlay_seek() immediately after advance_seek() must NOT double-increment.
+    let _ = ws.advance_overlay_seek();
+    assert_eq!(ws.overlay_generation(), after_seek);
+    assert_eq!(ws.generation(), after_seek);
+
+    // 3. Calling advance_overlay_seek() standalone advances the unified seek counter by +1.
+    let _ = ws.advance_overlay_seek();
+    let standalone = ws.generation();
+    assert_eq!(standalone.seek.0, after_seek.seek.0 + 1);
+    assert_eq!(ws.overlay_generation(), standalone);
+    assert!(ws.has_active_stream_for(Some("test.seek_stream")));
+
+    // 4. Advancing media DOES evict and cancel ActiveStream.
+    ws.advance_media().unwrap();
+    assert!(!ws.has_active_stream_for(Some("test.seek_stream")));
+    assert!(session.cancellation().is_cancelled());
+
+    ws.shutdown();
+    drop((binding, session, ws, hub));
     wait(|| resources.ledger.used(None, Resource::HostBytes) == 0);
 }

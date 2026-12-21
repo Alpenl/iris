@@ -1,8 +1,9 @@
 use super::{
-    Binding, Notice, PluginStatus, ReviewSummary, RuntimeState,
+    Binding, Notice, ReviewSummary,
+    review_slots::ReviewPhase,
     worker::{
-        FailureKind, FaultState, PendingReview, Plugin, RunningRuntime, RuntimeSlot, StandbyState,
-        Worker,
+        FailureKind, FaultState, PackageReviewMeta, Plugin, RunningRuntime, RuntimeSlot,
+        StandbyState, Worker,
     },
 };
 use crate::{
@@ -18,13 +19,15 @@ use crate::{
     subtitle_transfer::ExecutedSubtitleTransfer,
 };
 use iris_api::v2::{Capability, ErrorCode, HostEvent, Id};
-use iris_base::rt::{CancelToken, Deadline};
+use iris_base::rt::CancelToken;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
+
+const PACKAGE_REVIEW_TTL: Duration = Duration::from_secs(300);
 
 pub(super) type DetailedError = (ErrorCode, Option<String>);
 pub(super) type DecisionResult<T> = Result<(T, Option<PackageMetadata>), DetailedError>;
@@ -160,7 +163,6 @@ impl Worker {
         {
             plugin.runtime = RuntimeSlot::Loading { ticket, cancel };
             plugin.restart = false;
-            plugin.status = PluginStatus::Loading;
             self.dirty = true;
         }
     }
@@ -234,17 +236,17 @@ impl Worker {
     pub(super) fn pump_uninstalls(&mut self) {
         // A scan started before an uninstall must not later resurrect its
         // snapshot. Outstanding load and retiring control jobs can still write.
-        if self.scanning || self.uninstalling.is_empty() {
+        if self.scan_state.is_running() || !self.has_uninstalling() {
             return;
         }
         let mut ready = Vec::new();
-        for (id, pending) in &mut self.uninstalling {
-            if self.plugins.get(id).is_some_and(|p| !p.is_idle())
-                || self.retiring.iter().any(|c| c.installed().plugin_id == *id)
-            {
+        for (id, plugin) in &mut self.plugins {
+            if !plugin.is_idle() || self.retiring.iter().any(|c| c.installed().plugin_id == *id) {
                 continue;
             }
-            if let Some(record) = pending.record.take() {
+            if let Some(pending) = plugin.uninstalling.as_mut()
+                && let Some(record) = pending.record.take()
+            {
                 ready.push((record, pending.keep_data));
             }
         }
@@ -281,13 +283,14 @@ impl Worker {
                 result,
             } => self.loaded(&plugin, ticket, result.map(|control| *control)),
             Work::Reviewed { id, result } => {
-                let Some(pending) = self.reviews.get_mut(&id) else {
-                    self.review_slots.remove(&id);
-                    self.dev_review_sources.remove(&id);
+                let pending_window = self.reviews.get(&id).map(|slot| slot.window);
+                let active_inbox = pending_window
+                    .and_then(|win_id| self.windows.get(&win_id))
+                    .map(|w| w.inbox.clone());
+                let Some(slot) = self.reviews.finish_preparing(id) else {
                     return;
                 };
-                let window = pending.window;
-                let active_inbox = self.windows.get(&window).map(|w| w.inbox.clone());
+                let window = slot.window;
                 match result {
                     Ok(review) => {
                         let summary = self
@@ -305,25 +308,18 @@ impl Worker {
                                     _lease: lease,
                                 })
                             });
-                        pending.review = Some(*review);
-                        match summary.and_then(|summary| {
+                        slot.phase = ReviewPhase::AwaitingConfirm(*review);
+                        if let Err(error) = summary.and_then(|summary| {
                             active_inbox
                                 .ok_or(ErrorCode::Cancelled)?
                                 .push(Notice::Review(summary))
                         }) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                self.reviews.remove(&id);
-                                self.review_slots.remove(&id);
-                                self.dev_review_sources.remove(&id);
-                                self.error(window, None, Some(id), error, None);
-                            }
+                            self.reviews.remove(id);
+                            self.error(window, None, Some(id), error, None);
                         }
                     }
                     Err((error, message)) => {
-                        self.reviews.remove(&id);
-                        self.review_slots.remove(&id);
-                        self.dev_review_sources.remove(&id);
+                        self.reviews.remove(id);
                         self.error(window, None, Some(id), error, message);
                     }
                 }
@@ -334,85 +330,11 @@ impl Worker {
                 dev_source,
                 result,
             } => {
-                self.review_slots.remove(&id);
-                let telemetry = self.config.runtime.resources.telemetry.clone();
+                self.reviews.remove(id);
                 match result {
                     Ok((record, meta)) => {
                         self.set_dev_source(&record.plugin_id, dev_source);
-                        let manifest = meta.as_ref().map(|m| m.manifest.clone());
-                        let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
-                        if let Some(m) = &meta {
-                            self.shared.assets.insert(
-                                &record.installation_id,
-                                record.digest,
-                                m.assets.clone(),
-                            );
-                        }
-                        let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
-                        let summaries = if !record.grants.contains(&Capability::MediaSource) {
-                            let _ = SourceSummaryStore::invalidate(
-                                &self.config.runtime.state_directory,
-                                &record.installation_id,
-                            );
-                            BTreeMap::new()
-                        } else if record.commit_state == UpdateCommitState::PendingFirstUse {
-                            // Keep `previous_good`'s digest-pinned summary file intact on disk
-                            // until the update is confirmed or rolled back.
-                            BTreeMap::new()
-                        } else {
-                            self.summary_store
-                                .load_for_version(&record.installation_id, record.digest)
-                        };
-                        let mut old_identity = None;
-                        if let Some(state) = self.plugins.get_mut(&record.plugin_id) {
-                            old_identity = state
-                                .record
-                                .as_ref()
-                                .ok()
-                                .map(|r| (r.installation_id.clone(), r.digest));
-                            let prev_ui = state.windows.ui.clone();
-                            state.stop_and_retire(&telemetry, &mut self.retiring);
-                            state.record = Ok(record.clone());
-                            state.manifest = manifest;
-                            state.workbench = workbench;
-                            state.source_summaries = summaries;
-                            state.enabled = true;
-                            state.fault = FaultState::Clear;
-                            state.status = PluginStatus::Dormant;
-                            state.runtime_state = RuntimeState::Dormant;
-                            state.restart = is_declarative;
-                            if !is_declarative && !prev_ui.is_empty() {
-                                state.windows.want = prev_ui.clone();
-                                state.windows.ui = prev_ui;
-                            }
-                        } else {
-                            self.plugins.insert(
-                                record.plugin_id.clone(),
-                                Plugin::new(
-                                    Ok(record.clone()),
-                                    manifest,
-                                    workbench,
-                                    summaries,
-                                    true,
-                                    FaultState::Clear,
-                                ),
-                            );
-                        }
-                        if let Some((old_id, old_digest)) = old_identity {
-                            if old_id != record.installation_id {
-                                self.shared.assets.invalidate_installation(&old_id);
-                            } else if old_digest != record.digest {
-                                self.shared.assets.invalidate_version(&old_id, old_digest);
-                            }
-                            self.shared.subtitle_transfers.revoke_installation(&old_id);
-                            self.fail_plugin_requests(
-                                &record.plugin_id,
-                                &old_id,
-                                ErrorCode::Cancelled,
-                            );
-                        }
-                        self.config.disabled.remove(&record.plugin_id);
-                        self.dirty = true;
+                        self.apply_installed_record(&record, meta, true, true);
                         self.publish();
                         if let Some(window) = self.active_window(window)
                             && let Err(err) = window.inbox.push(Notice::Installed(record))
@@ -424,7 +346,11 @@ impl Worker {
                 }
             }
             Work::Uninstalled { plugin, result } => {
-                let Some(pending) = self.uninstalling.remove(&plugin) else {
+                let Some(pending) = self
+                    .plugins
+                    .get_mut(&plugin)
+                    .and_then(|state| state.uninstalling.take())
+                else {
                     return;
                 };
                 let notice = match result {
@@ -447,7 +373,8 @@ impl Worker {
                         Notice::Uninstalled(plugin)
                     }
                     Err(code) => {
-                        self.rescan = true;
+                        self.scan_state.request_rescan();
+                        self.dirty = true;
                         Notice::UninstallFailed {
                             plugin,
                             keep_data: pending.keep_data,
@@ -534,7 +461,7 @@ impl Worker {
         }
     }
     fn scanned(&mut self, result: Result<super::super::official::BootstrapScan, ErrorCode>) {
-        self.scanning = false;
+        self.scan_state.mark_finished();
         let scan = match result {
             Ok(scan) => scan,
             Err(error) => {
@@ -554,9 +481,9 @@ impl Worker {
         let seen: BTreeSet<_> = entries.iter().map(|e| e.plugin_id.clone()).collect();
         let removed_ids: Vec<_> = self
             .plugins
-            .keys()
-            .filter(|id| !seen.contains(*id) && !self.uninstalling.contains_key(*id))
-            .cloned()
+            .iter()
+            .filter(|(id, plugin)| !seen.contains(*id) && !plugin.is_uninstalling())
+            .map(|(id, _)| id.clone())
             .collect();
         for id in removed_ids {
             self.set_dev_source(&id, None);
@@ -569,11 +496,12 @@ impl Worker {
                     self.shared
                         .subtitle_transfers
                         .revoke_installation(&rec.installation_id);
+                    self.fail_plugin_requests(&id, &rec.installation_id, ErrorCode::Cancelled);
                 }
             }
         }
         for entry in entries {
-            if self.uninstalling.contains_key(&entry.plugin_id) {
+            if self.is_uninstalling(&entry.plugin_id) {
                 continue;
             }
             let enabled = !self.config.disabled.contains(&entry.plugin_id);
@@ -672,13 +600,6 @@ impl Worker {
                 // Static discovery NEVER starts Wasm plugins unconditionally.
                 // Pure declarative packages apply immediately with 0 Wasm.
                 plugin.restart = enabled && is_declarative && !plugin.fault.blocks_auto_start();
-                if fault_suspended && enabled {
-                    plugin.status = PluginStatus::FaultSuspended;
-                    plugin.runtime_state = RuntimeState::FaultSuspended {
-                        consecutive_init_failures,
-                        last_error: last_fault_error,
-                    };
-                }
                 if let Some(old_inst) = stopped_inst {
                     let plugin_id = entry.plugin_id.clone();
                     if plugin.manifest.is_none() || !enabled {
@@ -704,11 +625,8 @@ impl Worker {
             }
         }
         for upgrade in scan.pending_reviews {
-            let active = self.reviews.values().any(|pending| {
-                pending
-                    .review
-                    .as_ref()
-                    .is_some_and(|r| r.manifest().id == upgrade.plugin_id)
+            let active = self.reviews.active_values().any(|slot| {
+                matches!(&slot.phase, ReviewPhase::AwaitingConfirm(r) if r.manifest().id == upgrade.plugin_id)
             });
             if !active {
                 self.official_reviews
@@ -724,7 +642,7 @@ impl Worker {
         };
         let keys: Vec<String> = self.official_reviews.keys().cloned().collect();
         for plugin_id in keys {
-            if self.review_slots.len() >= 2 {
+            if self.reviews.is_full() {
                 break;
             }
             let Some(review) = self.official_reviews.remove(&plugin_id) else {
@@ -740,13 +658,21 @@ impl Worker {
         let has_window = !self.windows.is_empty();
         let cancel = {
             let Some(state) = self.plugins.get_mut(id) else {
+                if let Ok(control) = result {
+                    retire_control(&mut self.retiring, control);
+                }
                 return;
             };
             match &state.runtime {
                 RuntimeSlot::Loading {
                     ticket: current, ..
                 } if *current == ticket => {}
-                _ => return,
+                _ => {
+                    if let Ok(control) = result {
+                        retire_control(&mut self.retiring, control);
+                    }
+                    return;
+                }
             }
             let RuntimeSlot::Loading { cancel, .. } =
                 std::mem::replace(&mut state.runtime, RuntimeSlot::Idle)
@@ -756,24 +682,17 @@ impl Worker {
             cancel
         };
         match result {
-            Ok(mut control) => {
+            Ok(control) => {
                 let valid = self.plugins.get(id).is_some_and(|state| {
                     !cancel.is_cancelled()
                         && state.enabled
+                        && !state.is_uninstalling()
                         && has_window
                         && state.record.as_ref().ok() == Some(control.installed())
                 });
                 if !valid {
-                    control.stop();
-                    if let Some(state) = self.plugins.get_mut(id) {
-                        state.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
-                            control,
-                            binding: None,
-                            sources: None,
-                            init_confirmed: false,
-                            standby: StandbyState::Active,
-                        }));
-                    }
+                    retire_control(&mut self.retiring, control);
+                    self.dirty = true;
                     return;
                 }
                 let lease = self.shared.ledger.reserve(
@@ -785,10 +704,7 @@ impl Worker {
                 let assets = control.assets();
                 self.shared.assets.insert(&inst_id, digest, assets);
                 let Some(state) = self.plugins.get_mut(id) else {
-                    control.stop();
-                    if !control.is_quiescent() {
-                        self.retiring.push(control);
-                    }
+                    retire_control(&mut self.retiring, control);
                     return;
                 };
                 match lease {
@@ -812,23 +728,10 @@ impl Worker {
                             init_confirmed: is_declarative,
                             standby: StandbyState::Active,
                         }));
-                        state.status = if is_declarative {
-                            PluginStatus::Ready
-                        } else {
-                            PluginStatus::Loading
-                        };
-                        state.runtime_state = if is_declarative {
-                            RuntimeState::DeclarativeApplied
-                        } else {
-                            RuntimeState::Loading
-                        };
                         state.fault = FaultState::Clear;
                     }
                     Err(error) => {
-                        control.stop();
-                        if !control.is_quiescent() {
-                            self.retiring.push(control);
-                        }
+                        retire_control(&mut self.retiring, control);
                         self.config.runtime.resources.diagnostics.record_error(
                             id,
                             DiagnosticSource::HostError,
@@ -889,7 +792,7 @@ impl Worker {
         + Send
         + 'static,
     ) -> Result<(), ErrorCode> {
-        if self.review_slots.len() >= 2 {
+        if self.reviews.is_full() {
             return Err(ErrorCode::Backpressure);
         }
         if self.active_window(window).is_none() {
@@ -903,19 +806,12 @@ impl Worker {
             id,
             result: guarded_detailed(|| build(installer, resources, worker_cancel)).map(Box::new),
         })?;
-        self.reviews.insert(
+        self.reviews.insert_preparing(
             id,
-            PendingReview {
-                window,
-                cancel,
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: None,
-            },
+            window,
+            PACKAGE_REVIEW_TTL,
+            PackageReviewMeta { cancel, dev_source },
         );
-        self.review_slots.insert(id);
-        if let Some(path) = dev_source {
-            self.dev_review_sources.insert(id, path);
-        }
         Ok(())
     }
 
@@ -935,7 +831,7 @@ impl Worker {
         mut review: Review,
         dev_source: Option<PathBuf>,
     ) -> Result<(), (Box<Review>, ErrorCode)> {
-        if self.review_slots.len() >= 2 {
+        if self.reviews.is_full() {
             return Err((Box::new(review), ErrorCode::Backpressure));
         }
         let Some(win) = self.active_window(window) else {
@@ -967,32 +863,37 @@ impl Worker {
             return Err((Box::new(review), err));
         }
         review.refresh_expiry();
-        self.reviews.insert(
+        self.reviews.insert_ready(
             id,
-            PendingReview {
-                window,
+            window,
+            PACKAGE_REVIEW_TTL,
+            PackageReviewMeta {
                 cancel: CancelToken::new(),
-                expires: Deadline::after(Duration::from_secs(300)),
-                review: Some(review),
+                dev_source,
             },
+            review,
         );
-        self.review_slots.insert(id);
-        if let Some(path) = dev_source {
-            self.dev_review_sources.insert(id, path);
-        }
         Ok(())
     }
 
-    /// Applies an in-place upgraded/reloaded [`Installed`] record onto an existing
-    /// coordinator slot, tearing down the prior runtime, updating assets/summaries,
-    /// and revoking prior subtitle transfers & requests. Returns `false` if the
-    /// plugin slot no longer exists.
-    pub(super) fn apply_updated_installation(
+    /// Unified installation/upgrade application onto a coordinator plugin slot.
+    /// Tears down the prior runtime, refreshes assets & digest-pinned summaries,
+    /// and revokes prior subtitle transfers & in-flight requests.
+    /// Returns `false` if `create_if_missing` is `false` and the slot no longer
+    /// exists or is currently uninstalling.
+    pub(super) fn apply_installed_record(
         &mut self,
         installed: &Installed,
         meta: Option<PackageMetadata>,
+        create_if_missing: bool,
         force_enable: bool,
     ) -> bool {
+        if self.is_uninstalling(&installed.plugin_id) {
+            return false;
+        }
+        if !create_if_missing && !self.plugins.contains_key(&installed.plugin_id) {
+            return false;
+        }
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let manifest = meta.as_ref().map(|m| m.manifest.clone());
         let workbench = meta.as_ref().and_then(|m| m.workbench.clone());
@@ -1004,51 +905,61 @@ impl Worker {
             );
         }
         let is_declarative = manifest.as_ref().is_some_and(|m| m.entry.is_none());
-        let Some(state) = self.plugins.get_mut(&installed.plugin_id) else {
-            return false;
-        };
         if force_enable {
             self.config.disabled.remove(&installed.plugin_id);
         }
         let enabled = force_enable || !self.config.disabled.contains(&installed.plugin_id);
-        let old_identity = state
-            .record
-            .as_ref()
-            .ok()
-            .map(|r| (r.installation_id.clone(), r.digest));
-        let prev_ui = state.windows.ui.clone();
-        state.stop_and_retire(&telemetry, &mut self.retiring);
-        state.record = Ok(installed.clone());
-        state.manifest = manifest;
-        state.workbench = workbench;
-        state.source_summaries = BTreeMap::new();
-        if installed.commit_state != UpdateCommitState::PendingFirstUse
-            || !installed.grants.contains(&Capability::MediaSource)
-        {
+        let summaries = if !installed.grants.contains(&Capability::MediaSource) {
             let _ = SourceSummaryStore::invalidate(
                 &self.config.runtime.state_directory,
                 &installed.installation_id,
             );
-        }
-        state.enabled = enabled;
-        state.fault = FaultState::Clear;
-        state.status = if enabled {
-            PluginStatus::Dormant
+            BTreeMap::new()
+        } else if installed.commit_state == UpdateCommitState::PendingFirstUse {
+            // Keep `previous_good`'s digest-pinned summary file intact on disk
+            // until the update is confirmed or rolled back.
+            BTreeMap::new()
         } else {
-            PluginStatus::Disabled
+            self.summary_store
+                .load_for_version(&installed.installation_id, installed.digest)
         };
-        state.runtime_state = if enabled {
-            RuntimeState::Dormant
+        let mut old_identity = None;
+        if let Some(state) = self.plugins.get_mut(&installed.plugin_id) {
+            old_identity = state
+                .record
+                .as_ref()
+                .ok()
+                .map(|r| (r.installation_id.clone(), r.digest));
+            let prev_ui = state.windows.ui.clone();
+            state.stop_and_retire(&telemetry, &mut self.retiring);
+            state.record = Ok(installed.clone());
+            state.manifest = manifest;
+            state.workbench = workbench;
+            state.source_summaries = summaries;
+            state.enabled = enabled;
+            state.fault = FaultState::Clear;
+            state.restart = enabled && is_declarative;
+            if enabled && !is_declarative && !prev_ui.is_empty() {
+                state.windows.want = prev_ui.clone();
+                state.windows.ui = prev_ui;
+            }
         } else {
-            RuntimeState::Disabled
-        };
-        state.restart = enabled && is_declarative;
-        if enabled && !is_declarative && !prev_ui.is_empty() {
-            state.windows.want = prev_ui.clone();
-            state.windows.ui = prev_ui;
+            self.plugins.insert(
+                installed.plugin_id.clone(),
+                Plugin::new(
+                    Ok(installed.clone()),
+                    manifest,
+                    workbench,
+                    summaries,
+                    enabled,
+                    FaultState::Clear,
+                ),
+            );
         }
         if let Some((old_id, old_digest)) = old_identity {
-            if old_digest != installed.digest {
+            if old_id != installed.installation_id {
+                self.shared.assets.invalidate_installation(&old_id);
+            } else if old_digest != installed.digest {
                 self.shared.assets.invalidate_version(&old_id, old_digest);
             }
             self.shared.subtitle_transfers.revoke_installation(&old_id);
@@ -1056,6 +967,12 @@ impl Worker {
         }
         self.dirty = true;
         true
+    }
+}
+fn retire_control(retiring: &mut Vec<Control>, mut control: Control) {
+    control.stop();
+    if !control.is_quiescent() {
+        retiring.push(control);
     }
 }
 pub(super) fn remove_installation_data(

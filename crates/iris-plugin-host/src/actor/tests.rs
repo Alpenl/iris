@@ -374,3 +374,133 @@ fn cancelled_submission_rolls_back_task_slot_and_operation_handle() {
     assert_eq!(shared.ledger.used(None, Resource::Task), 0);
     shared.stop();
 }
+
+#[test]
+fn cancelled_during_prepare_and_failed_dispatch_never_underflow_outstanding() {
+    struct CancelDuringPrepare;
+    impl Executor for CancelDuringPrepare {
+        fn prepare(
+            &self,
+            _: Task,
+            _: &BTreeMap<u64, Arc<Blob>>,
+            context: TaskContext,
+        ) -> Result<Operation, ErrorCode> {
+            context.cancel.cancel();
+            Ok(Operation::blocking(|| {
+                Ok(IoOutcome::new(serde_json::json!({"ok": true}), None))
+            }))
+        }
+        fn close(&self, _: u64) -> Result<(), ErrorCode> {
+            Err(ErrorCode::StaleHandle)
+        }
+        fn stop(&self) {}
+    }
+
+    struct FailingDispatch;
+    impl Executor for FailingDispatch {
+        fn prepare(
+            &self,
+            _: Task,
+            _: &BTreeMap<u64, Arc<Blob>>,
+            _: TaskContext,
+        ) -> Result<Operation, ErrorCode> {
+            Ok(Operation::deferred(|_done| Err(ErrorCode::Backpressure)))
+        }
+        fn close(&self, _: u64) -> Result<(), ErrorCode> {
+            Err(ErrorCode::StaleHandle)
+        }
+        fn stop(&self) {}
+    }
+
+    // Path 1: cancel fires during prepare() after TaskLease is constructed.
+    let shared1 = Arc::new(
+        Mailbox::new(
+            "cancel-mid-prepare".into(),
+            Role::Control,
+            Generation::default(),
+            BTreeSet::new(),
+            Ledger::default(),
+            Arc::new(CancelDuringPrepare),
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let mut bridge1 = Bridge {
+        shared: shared1.clone(),
+        io: IoPool::new().unwrap(),
+        generation: Generation::default(),
+        read: None,
+        window: None,
+        request_cancel: None,
+    };
+    assert_eq!(
+        bridge1.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
+        Err(ErrorCode::Cancelled)
+    );
+    assert_eq!(shared1.outstanding.load(Ordering::Acquire), 0);
+    assert_eq!(shared1.pending_work_count(), 0);
+    assert!(shared1.operations.lock().unwrap().is_empty());
+    assert_eq!(shared1.ledger.used(None, Resource::Task), 0);
+    shared1.stop();
+
+    // Path 2: Operation::dispatch returns Err after owning/dropping TaskLease.
+    let shared2 = Arc::new(
+        Mailbox::new(
+            "dispatch-fail".into(),
+            Role::Control,
+            Generation::default(),
+            BTreeSet::new(),
+            Ledger::default(),
+            Arc::new(FailingDispatch),
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let mut bridge2 = Bridge {
+        shared: shared2.clone(),
+        io: IoPool::new().unwrap(),
+        generation: Generation::default(),
+        read: None,
+        window: None,
+        request_cancel: None,
+    };
+    assert_eq!(
+        bridge2.submit(Task::StateRead { key: "k".into() }, &BTreeMap::new()),
+        Err(ErrorCode::Backpressure)
+    );
+    assert_eq!(shared2.outstanding.load(Ordering::Acquire), 0);
+    assert_eq!(shared2.pending_work_count(), 0);
+    assert!(shared2.operations.lock().unwrap().is_empty());
+    assert_eq!(shared2.ledger.used(None, Resource::Task), 0);
+    shared2.stop();
+}
+
+#[test]
+fn mailbox_advance_allows_seek_reset_on_media_bump_and_rejects_context_rollback() {
+    let shared = mailbox();
+    shared
+        .advance(Generation {
+            media: Id(1),
+            seek: Id(7),
+            context: Id(2),
+        })
+        .unwrap();
+    // Advancing media resets seek to 0; Mailbox::advance must allow this.
+    shared
+        .advance(Generation {
+            media: Id(2),
+            seek: Id(0),
+            context: Id(2),
+        })
+        .unwrap();
+    // Decreasing context even on a media bump must be rejected.
+    assert_eq!(
+        shared.advance(Generation {
+            media: Id(3),
+            seek: Id(0),
+            context: Id(1),
+        }),
+        Err(ErrorCode::StaleHandle)
+    );
+    shared.stop();
+}

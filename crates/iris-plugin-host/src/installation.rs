@@ -145,6 +145,30 @@ impl Installed {
             && self.network == other.network
             && self.subtitle_transfer == other.subtitle_transfer
     }
+
+    /// Transitions a `PendingFirstUse` installation record to `Confirmed` and
+    /// detaches any `previous_good` rollback snapshot atomically so the illegal
+    /// `(Confirmed, Some(previous_good))` state is never constructed.
+    pub(crate) fn mark_confirmed(&mut self) -> Option<Box<PreviousGoodRecord>> {
+        self.commit_state = UpdateCommitState::Confirmed;
+        self.previous_good.take()
+    }
+}
+
+pub(super) struct UpgradeEscalation {
+    pub new_permissions: Vec<Capability>,
+    pub network_changed: bool,
+    pub subtitle_transfer_changed: bool,
+    pub prior_manifest_unavailable: bool,
+}
+
+impl UpgradeEscalation {
+    pub(super) fn requires_review(&self) -> bool {
+        self.prior_manifest_unavailable
+            || !self.new_permissions.is_empty()
+            || self.network_changed
+            || self.subtitle_transfer_changed
+    }
 }
 
 /// Optional identity preserved when a user uninstalls a plugin with credential/state
@@ -654,8 +678,7 @@ impl Installer {
         if current.commit_state == UpdateCommitState::Confirmed {
             return Ok(current);
         }
-        let retired = current.previous_good.take();
-        current.commit_state = UpdateCommitState::Confirmed;
+        let retired = current.mark_confirmed();
         let json = serde_json::to_vec(&current).map_err(|_| ErrorCode::Internal)?;
         if json.len() > MESSAGE_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
@@ -835,6 +858,8 @@ impl Installer {
         let record: Installed = decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
         if record.plugin_id != id
             || !valid_identity(&record.installation_id)
+            || (record.commit_state == UpdateCommitState::Confirmed
+                && record.previous_good.is_some())
             || record.object
                 != format!(
                     "{}-{}.irisplugin",
@@ -1053,6 +1078,85 @@ impl Installer {
     pub(crate) fn read_candidate(path: &Path) -> Result<Vec<u8>, ErrorCode> {
         let file = open_regular_nofollow(path)?;
         super::package::read_bounded(file, PACKAGE_LIMIT)
+    }
+
+    /// Evaluates whether upgrading `prior` to `next` requires interactive user
+    /// review (permission expansion beyond already-declared/granted capabilities,
+    /// static network/subtitle-transfer rule changes, or unreadable prior manifest).
+    pub(super) fn evaluate_upgrade_escalation(
+        prior: &Installed,
+        prior_manifest: Option<&Manifest>,
+        next: &Manifest,
+    ) -> Result<UpgradeEscalation, ErrorCode> {
+        let prior_declared: BTreeSet<Capability> = prior_manifest
+            .map(|m| m.permissions.iter().copied().collect())
+            .unwrap_or_else(|| prior.grants.clone());
+        let new_permissions: Vec<Capability> = next
+            .permissions
+            .iter()
+            .copied()
+            .filter(|cap| !prior.grants.contains(cap) && !prior_declared.contains(cap))
+            .collect();
+        let network_changed = prior.network != next.network;
+        let manifest_subtitle_transfer =
+            crate::url_resolver::canonicalize_optional_subtitle_transfer(
+                next.subtitle_transfer.as_ref(),
+            )?;
+        let subtitle_transfer_changed = prior.subtitle_transfer != manifest_subtitle_transfer;
+        Ok(UpgradeEscalation {
+            new_permissions,
+            network_changed,
+            subtitle_transfer_changed,
+            prior_manifest_unavailable: prior_manifest.is_none(),
+        })
+    }
+
+    /// Compiles and commits an in-place upgrade that did not escalate capabilities
+    /// or static network/subtitle-transfer declarations, intersecting `prior.grants`
+    /// with the new manifest's permissions and pinning `expected` to `prior`.
+    pub(super) fn commit_in_place_upgrade(
+        &self,
+        bytes: &[u8],
+        package: Package,
+        prior: Installed,
+        github: Option<GithubSourceRecord>,
+        resources: &crate::services::Resources,
+        cancel: &iris_base::rt::CancelToken,
+    ) -> Result<Installed, ErrorCode> {
+        // Compile and verify Wasm bytecode BEFORE modifying installation state on disk.
+        if let Some(wasm) = package.wasm() {
+            let _ = resources.engine.compile(wasm, cancel)?;
+        }
+        if cancel.is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
+        let grants: BTreeSet<Capability> = prior
+            .grants
+            .iter()
+            .copied()
+            .filter(|cap| package.manifest.permissions.contains(cap))
+            .collect();
+        let digest = package.digest;
+        let network = prior.network.clone();
+        let subtitle_transfer = prior.subtitle_transfer.clone();
+        let prev_pin = Some((prior.installation_id.clone(), prior.digest));
+        self.install_package(
+            bytes,
+            package,
+            InstallPackageOptions {
+                approval: Approval {
+                    digest,
+                    grants,
+                    network,
+                    subtitle_transfer,
+                    previous: prev_pin,
+                },
+                provenance: Provenance::User,
+                github,
+                expected: Some(InstallationState::active(prior)),
+            },
+            |_| Err(ErrorCode::StaleHandle),
+        )
     }
 }
 

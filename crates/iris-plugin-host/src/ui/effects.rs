@@ -382,6 +382,8 @@ pub(super) fn classify_command(
     let seek_tolerant = matches!(
         &update.commands[index],
         HostCommand::SubmitTranslatedSubtitle { .. }
+            | HostCommand::UpdateManifest { .. }
+            | HostCommand::UpdateStreamContext { .. }
     );
     Some(WindowAction {
         plugin_id: binding.installed.plugin_id.clone(),

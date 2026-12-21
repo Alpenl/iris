@@ -5,6 +5,7 @@ use crate::{
     enhancement::AttachmentRegistry,
     instance::Blob,
     json_error,
+    scope::{GenerationExt, event_scope},
 };
 use iris_api::v2::{ErrorCode, Generation, HostCommand, HostEvent, Id, LogLevel};
 use iris_base::net::http_client::HttpCancel;
@@ -25,10 +26,7 @@ impl Control {
         if generation == old {
             return Ok(());
         }
-        if generation.media < old.media
-            || (generation.media == old.media
-                && (generation.seek < old.seek || generation.context < old.context))
-        {
+        if !old.can_advance_to(generation) {
             return Err(ErrorCode::StaleHandle);
         }
         if let Some(actor) = &self.actor {
@@ -102,21 +100,7 @@ impl Control {
                     | HostEvent::ModalSubmit { .. }
                     | HostEvent::SourceEntryAction { .. }
             );
-        let seek_tolerant = matches!(
-            event,
-            HostEvent::SubtitleTranslateRequest { .. }
-                | HostEvent::SubtitleTransferCompleted { .. }
-                | HostEvent::WorkbenchRegionRequest { .. }
-                | HostEvent::SourceBrowse { .. }
-                | HostEvent::SourceEntryAction { .. }
-                | HostEvent::Command { .. }
-                | HostEvent::Action { .. }
-                | HostEvent::ModalSubmit { .. }
-                | HostEvent::ModalCancel { .. }
-                | HostEvent::SourceManage { .. }
-                | HostEvent::PresetActivated
-                | HostEvent::PresetDeactivated
-        );
+        let scope = event_scope(&event);
         let bytes = iris_core::bounded_json::encode(&event, iris_api::v2::MESSAGE_LIMIT - 512)
             .map_err(json_error)?;
         actor.send_window_trusted_with_blob(
@@ -126,7 +110,7 @@ impl Control {
             WindowSendOpts {
                 request_cancel: cancel,
                 user_initiated,
-                seek_tolerant,
+                scope,
             },
             attachment,
         )

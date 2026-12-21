@@ -3,6 +3,7 @@
 use super::{PollReport, WindowSession};
 use crate::{
     hub::Binding,
+    scope::EventScope,
     stream::{prepare::Playback, session::StreamSession},
 };
 use iris_api::v2::{ErrorCode, Generation, HostEvent, Id};
@@ -21,20 +22,26 @@ pub(super) struct ActiveStream {
 impl WindowSession {
     pub(super) fn live_active_stream(&self) -> Option<ActiveStream> {
         let current = self.generation();
-        let mut slot = self
-            .active_stream
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let valid = slot.as_ref().is_some_and(|active| {
-            active.admitted_generation == current
-                && active.binding.is_live()
-                && !active.session.cancellation().is_cancelled()
-        });
-        if !valid {
-            *slot = None;
-            return None;
+        let (live, stale) = {
+            let mut slot = self
+                .active_stream
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let valid = slot.as_ref().is_some_and(|active| {
+                EventScope::MediaScoped.matches(active.admitted_generation, current)
+                    && active.binding.is_live()
+                    && !active.session.cancellation().is_cancelled()
+            });
+            if valid {
+                (slot.clone(), None)
+            } else {
+                (None, slot.take())
+            }
+        };
+        if let Some(stale) = stale {
+            stale.session.cancel();
         }
-        slot.clone()
+        live
     }
 
     /// Atomically registers `playback`'s [`StreamSession`] + `generation` while running
@@ -162,19 +169,25 @@ impl WindowSession {
         )
     }
 
-    /// Advances the inner timed-overlay seek epoch and notifies the active stream owner of seek status.
+    /// Synchronizes timed-overlay seek state and notifies the active stream owner of seek status.
+    /// When preceded by [`WindowSession::advance_seek`] in the same seek cycle, reuses that single
+    /// seek advance instead of double-incrementing; when called standalone, advances seek first.
     pub fn advance_overlay_seek(&mut self) -> Option<PollReport> {
-        let seek = self.enhance.overlay_generation.seek.0.checked_add(1)?;
-        self.enhance.overlay_generation.seek = Id(seek);
-        self.enhance.reset_overlays();
-        self.enhance
-            .pending
-            .retain(|(_, key), _| !key.starts_with("overlay:"));
+        if !self.enhance.consume_pending_overlay_seek() {
+            self.advance_seek().ok()?;
+            self.enhance.consume_pending_overlay_seek();
+        } else {
+            self.enhance.reset_overlays();
+        }
         let active = self.live_active_stream()?;
         Some(self.notify_stream_status(&active.plugin_id, None))
     }
 
     pub fn overlay_generation(&self) -> Generation {
-        self.enhance.overlay_generation
+        if self.is_connected() {
+            self.generation()
+        } else {
+            self.enhance.disconnected_generation
+        }
     }
 }

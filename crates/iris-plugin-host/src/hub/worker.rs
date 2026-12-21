@@ -1,27 +1,32 @@
 pub(super) use super::plugin_state::{
-    FailureKind, FaultState, PendingSend, Plugin, RunningRuntime, RuntimeSlot, StandbyState,
+    FailureKind, FaultState, PendingSend, PendingUninstall, Plugin, RunningRuntime, RuntimeSlot,
+    StandbyState,
 };
 use super::{
-    Catalog, Config, Inbox, Notice, PluginInfo, PluginStatus, RuntimeDependency, RuntimeState,
-    STANDBY_TTL, Shared, SourceError, SourceSnapshot,
+    Catalog, Config, Inbox, Notice, PluginInfo, PluginStatus, RuntimeDependency, STANDBY_TTL,
+    Shared, SourceError, SourceSnapshot,
     jobs::{Completed, Work},
+    origin::OriginReviewMeta,
+    review_slots::{ReviewPhase, ReviewTable},
 };
 use crate::{
     actor::Status,
     diagnostics::DiagnosticSource,
     installation::{
-        FaultStore, InitFailureCause, Installed, NORMAL_INIT_FAILURE_THRESHOLD, Review,
-        SourceSummaryStore, UPDATE_CANDIDATE_FAILURE_THRESHOLD, UpdateCommitState,
+        FaultStore, InitFailureCause, NORMAL_INIT_FAILURE_THRESHOLD, Review, SourceSummaryStore,
+        UPDATE_CANDIDATE_FAILURE_THRESHOLD, UpdateCommitState,
     },
     ledger::Resource,
+    network::consent::OriginReview,
     pool::WorkPool,
+    requests::RequestTicket,
     runtime::Control,
 };
 use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
-use iris_base::rt::{CancelToken, Deadline};
-use std::path::PathBuf;
+use iris_base::rt::CancelToken;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,22 +35,59 @@ pub(super) struct Window {
     pub snapshot: Option<PlaybackSnapshot>,
     pub generation: Generation,
 }
-pub(super) struct PendingReview {
-    pub window: Id,
+pub(super) struct PackageReviewMeta {
     pub cancel: CancelToken,
-    pub expires: Deadline,
-    pub review: Option<Review>,
+    pub dev_source: Option<PathBuf>,
+}
+pub(super) enum UpgradeTarget {
+    DevPlugin(String),
+    GithubRepo { owner: String, repo: String },
 }
 pub(super) struct PendingUpgrade {
-    pub plugin_id: Option<String>,
-    pub github_repo: Option<(String, String)>,
+    pub target: UpgradeTarget,
     pub cancel: CancelToken,
 }
-pub(super) struct PendingUninstall {
-    pub window: Id,
-    pub keep_data: bool,
-    // Transferred to the disk job only after every writer has stopped.
-    pub record: Option<Installed>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScanState {
+    Idle,
+    Pending,
+    Running { rescan_queued: bool },
+}
+impl ScanState {
+    pub(super) fn is_running(self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    pub(super) fn should_start(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub(super) fn request_rescan(&mut self) {
+        match self {
+            Self::Idle => *self = Self::Pending,
+            Self::Pending => {}
+            Self::Running { rescan_queued } => *rescan_queued = true,
+        }
+    }
+
+    pub(super) fn mark_started(&mut self) {
+        *self = Self::Running {
+            rescan_queued: false,
+        };
+    }
+
+    pub(super) fn mark_finished(&mut self) {
+        *self = match *self {
+            Self::Running {
+                rescan_queued: true,
+            } => Self::Pending,
+            Self::Idle
+            | Self::Pending
+            | Self::Running {
+                rescan_queued: false,
+            } => Self::Idle,
+        };
+    }
 }
 pub(super) struct Worker {
     pub shared: Arc<Shared>,
@@ -57,17 +99,13 @@ pub(super) struct Worker {
     pub disk_pool: WorkPool,
     pub plugins: BTreeMap<String, Plugin>,
     pub windows: BTreeMap<Id, Window>,
-    pub reviews: BTreeMap<Id, PendingReview>,
-    pub review_slots: BTreeSet<Id>,
-    pub dev_review_sources: BTreeMap<Id, PathBuf>,
+    pub reviews: ReviewTable<PackageReviewMeta, Review>,
     pub official_reviews: BTreeMap<String, Review>,
     pub upgrade_jobs: BTreeMap<Id, PendingUpgrade>,
-    pub origins: BTreeMap<Id, super::origin::PendingOrigin>,
-    pub origin_slots: BTreeSet<Id>,
+    pub origins: ReviewTable<OriginReviewMeta, OriginReview>,
     pub retiring: Vec<Control>,
-    pub uninstalling: BTreeMap<String, PendingUninstall>,
-    pub scanning: bool,
-    pub rescan: bool,
+    pub scan_state: ScanState,
+    pub last_published: Arc<Catalog>,
     pub revision: u64,
     pub dirty: bool,
     pub shutdown: bool,
@@ -77,6 +115,11 @@ impl Worker {
     pub(crate) fn new(shared: Arc<Shared>, config: Config) -> Result<Self, ErrorCode> {
         let fault_store = FaultStore::new(config.installer.root());
         let summary_store = SourceSummaryStore::new(config.runtime.state_directory.clone());
+        let last_published = shared
+            .catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Ok(Self {
             shared,
             config,
@@ -91,22 +134,26 @@ impl Worker {
             disk_pool: WorkPool::new("setup", iris_base::rt::budget::PLUGIN_SETUP_IO_WORKERS, 8)?,
             plugins: BTreeMap::new(),
             windows: BTreeMap::new(),
-            reviews: BTreeMap::new(),
-            review_slots: BTreeSet::new(),
-            dev_review_sources: BTreeMap::new(),
+            reviews: ReviewTable::new(2),
             official_reviews: BTreeMap::new(),
             upgrade_jobs: BTreeMap::new(),
-            origins: BTreeMap::new(),
-            origin_slots: BTreeSet::new(),
+            origins: ReviewTable::new(2),
             retiring: Vec::new(),
-            uninstalling: BTreeMap::new(),
-            scanning: false,
-            rescan: true,
+            scan_state: ScanState::Pending,
+            last_published,
             revision: 0,
             dirty: false,
             shutdown: false,
             jobs: 0,
         })
+    }
+
+    pub(super) fn has_uninstalling(&self) -> bool {
+        self.plugins.values().any(Plugin::is_uninstalling)
+    }
+
+    pub(super) fn is_uninstalling(&self, id: &str) -> bool {
+        self.plugins.get(id).is_some_and(Plugin::is_uninstalling)
     }
 
     pub(crate) fn active_window(&self, id: Id) -> Option<&Window> {
@@ -206,17 +253,9 @@ impl Worker {
                 Some(Duration::from_millis(50))
             } else {
                 self.reviews
-                    .values()
-                    .map(|r| {
-                        r.expires
-                            .instant()
-                            .saturating_duration_since(Instant::now())
-                    })
-                    .chain(
-                        self.origins
-                            .values()
-                            .map(|r| r.expires.saturating_duration_since(Instant::now())),
-                    )
+                    .next_deadline()
+                    .into_iter()
+                    .chain(self.origins.next_deadline())
                     .chain(standby_timeout)
                     .chain(lease_poll_timeout)
                     .min()
@@ -268,6 +307,9 @@ impl Worker {
                     .windows
                     .pending_sends
                     .retain(|send| send.window != id);
+                if let Some(running) = plugin.running_mut() {
+                    running.standby.remove_window(id);
+                }
                 if plugin.windows.attached.remove(&id)
                     && let Some(control) = plugin.control_mut()
                 {
@@ -303,32 +345,23 @@ impl Worker {
     }
 
     fn expire_reviews(&mut self) {
-        let stale: Vec<_> = self
+        let windows = &self.windows;
+        let stale = self
             .reviews
-            .iter()
-            .filter_map(|(id, r)| {
-                (r.expires.is_expired() || !self.windows.contains_key(&r.window)).then_some(*id)
-            })
-            .collect();
-        for id in stale {
-            if let Some(review) = self.reviews.remove(&id) {
-                self.dev_review_sources.remove(&id);
-                let expired = review.expires.is_expired();
-                let window_gone = !self.windows.contains_key(&review.window);
-                if review.review.is_some() {
-                    self.review_slots.remove(&id);
-                }
-                review.cancel.cancel();
-                if window_gone
-                    && !expired
-                    && let Some(inner) = review.review
-                    && inner.is_bundled()
-                {
-                    self.official_reviews
-                        .insert(inner.manifest().id.clone(), inner);
-                } else {
-                    self.error(review.window, None, Some(id), ErrorCode::StaleHandle, None);
-                }
+            .drain_expired(|slot| slot.expires.is_expired() || !windows.contains_key(&slot.window));
+        for (id, slot) in stale {
+            let expired = slot.expires.is_expired();
+            let window_gone = !self.windows.contains_key(&slot.window);
+            slot.meta.cancel.cancel();
+            if window_gone
+                && !expired
+                && let ReviewPhase::AwaitingConfirm(inner) = slot.phase
+                && inner.is_bundled()
+            {
+                self.official_reviews
+                    .insert(inner.manifest().id.clone(), inner);
+            } else {
+                self.error(slot.window, None, Some(id), ErrorCode::StaleHandle, None);
             }
         }
     }
@@ -411,25 +444,41 @@ impl Worker {
         }
     }
 
-    fn sync_plugin_status(&mut self, id: &str) {
-        let uninstalling = self.uninstalling.contains_key(id);
+    fn reap_quiescent_control(&mut self, id: &str) -> bool {
         let has_window = !self.windows.is_empty();
-        let dependency = self.compute_dependency(id);
         let Some(plugin) = self.plugins.get_mut(id) else {
-            return;
+            return false;
         };
-        let (status, runtime_state) = plugin.derive_states(uninstalling, dependency);
-        if status != plugin.status || runtime_state != plugin.runtime_state {
-            plugin.status = status;
-            plugin.runtime_state = runtime_state;
-            self.dirty = true;
-        }
         // An ordinary control trap may leave authorized independent
         // media alive. Keep that Control until an explicit stop/reload.
         if plugin.wants_control_reap(has_window)
             && plugin.control().is_some_and(Control::is_quiescent)
         {
             plugin.runtime = RuntimeSlot::Idle;
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_plugin_status(&mut self, id: &str) {
+        self.reap_quiescent_control(id);
+        if self.dirty {
+            return;
+        }
+        let dependency = self.compute_dependency(id);
+        let Some(plugin) = self.plugins.get(id) else {
+            return;
+        };
+        let (status, runtime_state) = plugin.derive_states(dependency);
+        let unchanged = self
+            .last_published
+            .plugins
+            .iter()
+            .find(|info| info.id == id)
+            .is_some_and(|info| info.status == status && info.runtime_state == runtime_state);
+        if !unchanged {
             self.dirty = true;
         }
     }
@@ -464,8 +513,8 @@ impl Worker {
         let auth_txs = control.active_auth_count();
         let pending_origins = self
             .origins
-            .values()
-            .filter(|o| o.installation_id() == inst_id)
+            .active_values()
+            .filter(|slot| slot.meta.installation_id() == inst_id)
             .count();
         let active_tasks = control.active_tasks_count();
         RuntimeDependency {
@@ -572,11 +621,68 @@ impl Worker {
         self.dirty = true;
     }
 
+    /// Leaves standby for `id` and replays the latest `StateChanged` snapshot to
+    /// every attached window that missed a media/state update while in standby.
+    /// Returns `true` if the plugin was in standby.
+    pub(super) fn leave_standby_and_replay(&mut self, id: &str) -> bool {
+        let telemetry = self.config.runtime.resources.telemetry.clone();
+        let (was_standby, missed_windows) = match self.plugins.get_mut(id) {
+            Some(plugin) => plugin.clear_standby(&telemetry),
+            None => return false,
+        };
+        if !was_standby {
+            return false;
+        }
+        self.dirty = true;
+        if missed_windows.is_empty() {
+            return true;
+        }
+        let Some(plugin) = self.plugins.get(id) else {
+            return true;
+        };
+        let Some(control) = plugin.control() else {
+            return true;
+        };
+        if control.status() != Status::Ready {
+            return true;
+        }
+        let can_read_state = control.installed().grants.contains(&Capability::ReadState)
+            || control
+                .installed()
+                .grants
+                .contains(&Capability::ReadChapters);
+        if !can_read_state {
+            return true;
+        }
+        for window_id in missed_windows {
+            if !plugin.windows.attached.contains(&window_id) {
+                continue;
+            }
+            let Some(win) = self.windows.get(&window_id) else {
+                continue;
+            };
+            let snapshot = win.snapshot.clone().unwrap_or_default();
+            let _ = control.send(
+                window_id,
+                HostEvent::StateChanged {
+                    generation: win.generation,
+                    snapshot,
+                },
+            );
+        }
+        true
+    }
+
     pub(super) fn evaluate_standby(&mut self, id: &str) {
         let dep = self.compute_dependency(id);
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let standby_ttl = self.standby_ttl;
-        let eviction_gate = {
+        enum StandbyAction {
+            None,
+            Leave,
+            Evict(Arc<crate::runtime::StandbyGate>),
+        }
+        let action = {
             let Some(plugin) = self.plugins.get_mut(id) else {
                 return;
             };
@@ -597,34 +703,78 @@ impl Worker {
                     && Instant::now().duration_since(since) >= standby_ttl
                     && running.control.active_streams_count() == 0
                 {
-                    Some(running.control.standby_gate().clone())
+                    StandbyAction::Evict(running.control.standby_gate().clone())
                 } else {
-                    None
+                    StandbyAction::None
                 }
+            } else if running.standby.is_standby() {
+                StandbyAction::Leave
             } else {
-                if running.standby.leave(&telemetry).0 {
-                    self.dirty = true;
-                }
-                None
+                StandbyAction::None
             }
         };
-        let Some(gate) = eviction_gate else {
-            return;
+        let gate = match action {
+            StandbyAction::None => return,
+            StandbyAction::Leave => {
+                self.leave_standby_and_replay(id);
+                return;
+            }
+            StandbyAction::Evict(gate) => gate,
         };
         if !gate.try_evict(|| self.compute_dependency(id).is_idle()) {
-            if let Some(plugin) = self.plugins.get_mut(id)
-                && plugin.clear_standby(&telemetry).0
-            {
-                self.dirty = true;
-            }
+            self.leave_standby_and_replay(id);
             return;
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
             // Safely reclaim ControlStore while preserving compiled Module in RuntimeEngine.
             plugin.stop_and_retire(&telemetry, &mut self.retiring);
-            plugin.status = PluginStatus::Dormant;
-            plugin.runtime_state = RuntimeState::Dormant;
             self.dirty = true;
+        }
+    }
+
+    pub(super) fn fail_pending_request(
+        &self,
+        window: Id,
+        plugin: &str,
+        request: Option<Arc<RequestTicket>>,
+        error: ErrorCode,
+        suppress_stale_or_cancelled: bool,
+    ) {
+        let req_id = request.as_ref().map(|r| r.id);
+        let was_cancelled = request.as_ref().is_some_and(|r| r.cancel.is_cancelled());
+        if let Some(req) = request {
+            req.cancel.cancel();
+            if let Some(win) = self.active_window(window) {
+                let _ = win
+                    .inbox
+                    .lock()
+                    .requests
+                    .fail(&req.owner, req.id, req.generation);
+            }
+        }
+        if !suppress_stale_or_cancelled
+            || !(matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
+                && (req_id.is_none() || was_cancelled))
+        {
+            self.error(window, Some(plugin.to_owned()), req_id, error, None);
+        }
+    }
+
+    pub(super) fn is_waiting_for_source(
+        control: &Control,
+        event: &HostEvent<serde_json::Value>,
+        request: Option<&Arc<RequestTicket>>,
+    ) -> bool {
+        match event {
+            HostEvent::SourceBrowse { source_id, .. }
+            | HostEvent::SourceResolve { source_id, .. }
+            | HostEvent::SourceEntryAction { source_id, .. } => {
+                let cancelled = request.is_some_and(|r| r.cancel.is_cancelled());
+                !cancelled
+                    && !control.sources().iter().any(|s| s.id == *source_id)
+                    && control.pending_actor_work() > 0
+            }
+            _ => false,
         }
     }
 
@@ -644,18 +794,7 @@ impl Worker {
         };
 
         for send in pending_sends {
-            let req_id = send.request.as_ref().map(|r| r.id);
-            if let Some(req) = send.request {
-                req.cancel.cancel();
-                if let Some(win) = self.active_window(send.window) {
-                    let _ = win
-                        .inbox
-                        .lock()
-                        .requests
-                        .fail(&req.owner, req.id, req.generation);
-                }
-            }
-            self.error(send.window, Some(id.to_owned()), req_id, error, None);
+            self.fail_pending_request(send.window, id, send.request, error, false);
         }
 
         if let Some(record) = record_opt {
@@ -720,8 +859,6 @@ impl Worker {
                         plugin.workbench = restored_meta.and_then(|m| m.workbench);
                         plugin.source_summaries = summaries;
                         plugin.fault = FaultState::Clear;
-                        plugin.status = PluginStatus::Dormant;
-                        plugin.runtime_state = RuntimeState::Dormant;
                     }
                     self.config.runtime.resources.diagnostics.record_lifecycle(
                         id,
@@ -745,18 +882,11 @@ impl Worker {
                         consecutive_init_failures: failures,
                         last_error: Some(error as i32),
                     };
-                    plugin.status = PluginStatus::FaultSuspended;
-                    plugin.runtime_state = RuntimeState::FaultSuspended {
-                        consecutive_init_failures: failures,
-                        last_error: Some(error as i32),
-                    };
                 } else {
                     plugin.fault = FaultState::Failed {
                         code: error,
                         kind: FailureKind::InitRetryable,
                     };
-                    plugin.status = PluginStatus::Failed(error);
-                    plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
                 }
             }
             self.fail_plugin_requests(id, &record.installation_id, error);
@@ -765,8 +895,6 @@ impl Worker {
                 code: error,
                 kind: FailureKind::Hard,
             };
-            plugin.status = PluginStatus::Failed(error);
-            plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
         }
         self.config
             .runtime
@@ -803,18 +931,7 @@ impl Worker {
             (inst_id, pending)
         };
         for send in pending_sends {
-            let req_id = send.request.as_ref().map(|r| r.id);
-            if let Some(req) = send.request {
-                req.cancel.cancel();
-                if let Some(win) = self.active_window(send.window) {
-                    let _ = win
-                        .inbox
-                        .lock()
-                        .requests
-                        .fail(&req.owner, req.id, req.generation);
-                }
-            }
-            self.error(send.window, Some(id.to_owned()), req_id, error, None);
+            self.fail_pending_request(send.window, id, send.request, error, false);
         }
         if let Some(inst_id) = &inst_id {
             self.shared.subtitle_transfers.revoke_installation(inst_id);
@@ -866,31 +983,18 @@ impl Worker {
             // and emitting `SetSources`) before failing source-targeted wake events
             // with `StaleHandle`. Once async init work settles without registering
             // `source_id`, dispatch proceeds and fails cleanly with `StaleHandle`.
-            let waiting_for_source =
-                match &send.event {
-                    HostEvent::SourceBrowse { source_id, .. }
-                    | HostEvent::SourceResolve { source_id, .. }
-                    | HostEvent::SourceEntryAction { source_id, .. } => {
-                        let cancelled = send
-                            .request
-                            .as_ref()
-                            .is_some_and(|r| r.cancel.is_cancelled());
-                        !cancelled
-                            && self.windows.contains_key(&send.window)
-                            && self.plugins.get(id).and_then(Plugin::control).is_some_and(
-                                |control| {
-                                    !control.sources().iter().any(|s| s.id == *source_id)
-                                        && control.pending_actor_work() > 0
-                                },
-                            )
-                    }
-                    _ => false,
-                };
+            let waiting_for_source = self.windows.contains_key(&send.window)
+                && self
+                    .plugins
+                    .get(id)
+                    .and_then(Plugin::control)
+                    .is_some_and(|control| {
+                        Self::is_waiting_for_source(control, &send.event, send.request.as_ref())
+                    });
             if waiting_for_source {
                 remaining.push_back(send);
                 continue;
             }
-            let req_id = send.request.as_ref().map(|r| r.id);
             let result = self.send_attached(
                 id,
                 super::dispatch::AttachedSend {
@@ -903,25 +1007,7 @@ impl Worker {
                 },
             );
             if let Err(error) = result {
-                let was_cancelled = send
-                    .request
-                    .as_ref()
-                    .is_some_and(|r| r.cancel.is_cancelled());
-                if let Some(req) = send.request {
-                    req.cancel.cancel();
-                    if let Some(win) = self.active_window(send.window) {
-                        let _ = win
-                            .inbox
-                            .lock()
-                            .requests
-                            .fail(&req.owner, req.id, req.generation);
-                    }
-                }
-                if !(matches!(error, ErrorCode::StaleHandle | ErrorCode::Cancelled)
-                    && (req_id.is_none() || was_cancelled))
-                {
-                    self.error(send.window, Some(id.to_owned()), req_id, error, None);
-                }
+                self.fail_pending_request(send.window, id, send.request, error, true);
             }
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
@@ -931,7 +1017,7 @@ impl Worker {
     }
 
     fn pump(&mut self) {
-        if self.rescan && !self.scanning && self.uninstalling.is_empty() {
+        if self.scan_state.should_start() && !self.has_uninstalling() {
             let installer = self.config.installer.clone();
             let bootstrap = self.config.bootstrap.clone();
             let setup = self.config.runtime.clone();
@@ -952,8 +1038,7 @@ impl Worker {
                 })
                 .is_ok()
             {
-                self.scanning = true;
-                self.rescan = false;
+                self.scan_state.mark_started();
             }
         }
         if !self.official_reviews.is_empty() {
@@ -966,10 +1051,7 @@ impl Worker {
         let ids: Vec<_> = self.plugins.keys().cloned().collect();
         for id in ids {
             let plugin = &self.plugins[&id];
-            if !plugin.enabled
-                || self.uninstalling.contains_key(&id)
-                || plugin.fault.blocks_auto_start()
-            {
+            if !plugin.enabled || plugin.is_uninstalling() || plugin.fault.blocks_auto_start() {
                 continue;
             }
             let has_retiring = plugin.record.as_ref().ok().is_some_and(|rec| {
@@ -1004,65 +1086,83 @@ impl Worker {
             return;
         }
         self.dirty = false;
+        // Reap any quiescent controls BEFORE deriving published states so a stopped
+        // quiescent control is never published as `Stopping` for an already-`Idle` slot.
+        let has_window = !self.windows.is_empty();
+        for plugin in self.plugins.values_mut() {
+            if plugin.wants_control_reap(has_window)
+                && plugin.control().is_some_and(Control::is_quiescent)
+            {
+                plugin.runtime = RuntimeSlot::Idle;
+            }
+        }
         self.revision = self.revision.saturating_add(1);
+        let plugins: Vec<PluginInfo> = self
+            .plugins
+            .iter()
+            .map(|(id, plugin)| {
+                let dependency = self.compute_dependency(id);
+                let (status, runtime_state) = plugin.derive_states(dependency);
+                let summaries = if plugin.enabled
+                    && plugin
+                        .record
+                        .as_ref()
+                        .is_ok_and(|r| r.grants.contains(&Capability::MediaSource))
+                {
+                    plugin.source_summaries.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                let live_binding = plugin.binding().filter(|b| b.is_live());
+                PluginInfo {
+                    id: id.clone(),
+                    enabled: plugin.enabled,
+                    status,
+                    runtime_state,
+                    runtime_auto_paused: plugin.fault.is_runtime_auto_paused(),
+                    installed: plugin.record.as_ref().ok().cloned(),
+                    manifest: live_binding
+                        .map(|b| b.manifest.clone())
+                        .or_else(|| plugin.manifest.clone()),
+                    workbench: live_binding
+                        .and_then(|b| b.workbench.clone())
+                        .or_else(|| plugin.workbench.clone()),
+                    binding: live_binding.cloned(),
+                    sources: plugin.sources().cloned(),
+                    source_summaries: summaries,
+                }
+            })
+            .collect();
         let catalog = Arc::new(Catalog {
             revision: self.revision,
-            plugins: self
-                .plugins
-                .iter()
-                .map(|(id, plugin)| {
-                    let summaries = if plugin.enabled
-                        && plugin
-                            .record
-                            .as_ref()
-                            .is_ok_and(|r| r.grants.contains(&Capability::MediaSource))
-                    {
-                        plugin.source_summaries.clone()
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let live_binding = plugin.binding().filter(|b| b.is_live());
-                    PluginInfo {
-                        id: id.clone(),
-                        enabled: plugin.enabled,
-                        status: plugin.status,
-                        runtime_state: plugin.runtime_state.clone(),
-                        runtime_auto_paused: plugin.fault.is_runtime_auto_paused(),
-                        installed: plugin.record.as_ref().ok().cloned(),
-                        manifest: live_binding
-                            .map(|b| b.manifest.clone())
-                            .or_else(|| plugin.manifest.clone()),
-                        workbench: live_binding
-                            .and_then(|b| b.workbench.clone())
-                            .or_else(|| plugin.workbench.clone()),
-                        binding: live_binding.cloned(),
-                        sources: plugin.sources().cloned(),
-                        source_summaries: summaries,
-                    }
-                })
-                .collect(),
+            plugins,
         });
+        self.last_published = catalog.clone();
         *self
             .shared
             .catalog
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = catalog.clone();
         for (&win_id, window) in &self.windows {
-            let allowed: BTreeSet<_> = self
+            let allowed: BTreeSet<&str> = catalog
                 .plugins
-                .values()
-                .filter(|p| {
-                    p.enabled
+                .iter()
+                .filter(|info| {
+                    info.enabled
                         && !matches!(
-                            p.status,
+                            info.status,
                             PluginStatus::Failed(_)
                                 | PluginStatus::Stopping
                                 | PluginStatus::Disabled
                         )
-                        && p.windows.attached.contains(&win_id)
+                        && self
+                            .plugins
+                            .get(&info.id)
+                            .is_some_and(|p| p.windows.attached.contains(&win_id))
                 })
-                .filter_map(|p| {
-                    p.binding()
+                .filter_map(|info| {
+                    info.binding
+                        .as_ref()
                         .filter(|b| b.is_live())
                         .map(|b| b.installed.installation_id.as_str())
                 })
@@ -1143,8 +1243,6 @@ impl Worker {
         if let Some(plugin) = self.plugins.get_mut(id) {
             plugin.stop_with_telemetry(&telemetry);
             plugin.restart = false;
-            plugin.status = PluginStatus::Failed(error);
-            plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
             plugin.fault = FaultState::Failed { code: error, kind };
             self.dirty = true;
             if let Ok(record) = &plugin.record {
@@ -1181,8 +1279,6 @@ impl Worker {
                 );
             plugin.clear_standby(&telemetry);
             plugin.restart = false;
-            plugin.status = PluginStatus::Failed(error);
-            plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
             plugin.fault = FaultState::Failed { code: error, kind };
             if let Some(running) = plugin.running_mut() {
                 running.sources = None;
@@ -1205,9 +1301,13 @@ impl Worker {
             .and_then(|r| r.github.as_ref())
             .map(|gh| (gh.owner.to_ascii_lowercase(), gh.repo.to_ascii_lowercase()));
         for job in self.upgrade_jobs.values() {
-            if job.plugin_id.as_deref() == Some(plugin)
-                || (repo.is_some() && job.github_repo == repo)
-            {
+            let matches = match &job.target {
+                UpgradeTarget::DevPlugin(id) => id == plugin,
+                UpgradeTarget::GithubRepo { owner, repo: r } => repo
+                    .as_ref()
+                    .is_some_and(|(o, name)| o == owner && name == r),
+            };
+            if matches {
                 job.cancel.cancel();
             }
         }
@@ -1291,4 +1391,600 @@ fn estimate_sources_bytes(
         }
     }
     Ok(total as u64)
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::super::{
+        Binding, Catalog, Command, Config, Gate, Inbox, InboxState, Notice, PluginStatus,
+        RuntimeState, Shared, SubtitleWindowState, origin::OriginReviewMeta,
+        review_slots::ReviewPhase,
+    };
+    use super::*;
+    use crate::{
+        installation::{Approval, Installed, Installer},
+        network::{NetworkGrant, consent::OriginStore},
+        package::{AssetStore, Package},
+        requests::{BrowseTarget, SourceRequests},
+        runtime::{Control, Resources, Setup},
+        subtitle_transfer::SubtitleTransferRegistry,
+    };
+    use futures::channel::mpsc::unbounded;
+    use iris_api::v2::{NetworkDeclaration, SourceEntrySummary};
+    use iris_core::vault::CredentialVault;
+    use std::io::{Cursor, Write};
+    use std::sync::atomic::AtomicBool;
+
+    struct HubRig {
+        root: PathBuf,
+        resources: Resources,
+        worker: Worker,
+        inboxes: Vec<Arc<Inbox>>,
+    }
+
+    impl HubRig {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "iris-hub-sm-{label}-{}-{}",
+                std::process::id(),
+                crate::instance::next_id().unwrap()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let resources = Resources::new().unwrap();
+            let installer = Installer::new(
+                root.join("plugins"),
+                root.join("state"),
+                resources.ledger.clone(),
+            );
+            let setup = Setup {
+                resources: resources.clone(),
+                state_directory: root.join("state"),
+                temporary_directory: root.join("temp"),
+                vault: CredentialVault::in_memory(),
+                wake: Arc::new(|| {}),
+            };
+            let lease = resources
+                .ledger
+                .reserve("host-coordinator", &[(Resource::HostBytes, 32 << 20)])
+                .unwrap();
+            let shared = Arc::new(Shared {
+                gate: std::sync::Mutex::new(Gate {
+                    diagnostics: resources.diagnostics.clone(),
+                    ..Gate::default()
+                }),
+                changed: std::sync::Condvar::new(),
+                catalog: std::sync::Mutex::new(Arc::new(Catalog {
+                    revision: 0,
+                    plugins: Vec::new(),
+                })),
+                ledger: resources.ledger.clone(),
+                assets: AssetStore::default(),
+                subtitle_transfers: SubtitleTransferRegistry::default(),
+                _lease: lease,
+            });
+            let worker = Worker::new(
+                shared,
+                Config {
+                    bootstrap: None,
+                    installer,
+                    runtime: setup,
+                    disabled: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+            Self {
+                root,
+                resources,
+                worker,
+                inboxes: Vec::new(),
+            }
+        }
+
+        fn open_window(&mut self, id: Id, generation: Generation) -> Arc<Inbox> {
+            let (wake, _rx) = unbounded();
+            let lease = self
+                .resources
+                .ledger
+                .reserve("host-coordinator", &[(Resource::HostBytes, 4 << 20)])
+                .unwrap();
+            let inbox = Arc::new(Inbox {
+                id,
+                state: std::sync::Mutex::new(InboxState {
+                    media_triggers: BTreeMap::new(),
+                    generation,
+                    subtitle: SubtitleWindowState {
+                        session_id: id,
+                        media_id: generation.media,
+                        track_id: None,
+                        track_revisions: BTreeMap::new(),
+                        alive_workbenches: BTreeSet::new(),
+                    },
+                    ready: BTreeSet::new(),
+                    retained_session_owners: BTreeSet::new(),
+                    access: BTreeMap::new(),
+                    requests: SourceRequests::new(self.resources.ledger.clone()),
+                    cancelled: BTreeMap::new(),
+                    faults: BTreeMap::new(),
+                    notices: VecDeque::new(),
+                    lifecycle_overflow: false,
+                    closed: false,
+                    wake_pending: false,
+                }),
+                wake,
+                _lease: lease,
+            });
+            self.worker.command(Command::Open {
+                inbox: inbox.clone(),
+                snapshot: Some(PlaybackSnapshot::default()),
+            });
+            self.inboxes.push(inbox.clone());
+            inbox
+        }
+
+        fn install_plugin(
+            &mut self,
+            plugin_id: &str,
+            wasm: Option<&[u8]>,
+            perms: &[Capability],
+        ) -> Installed {
+            let perm_names: Vec<serde_json::Value> = perms
+                .iter()
+                .map(|c| serde_json::to_value(c).unwrap())
+                .collect();
+            let manifest = serde_json::json!({
+                "id": plugin_id,
+                "name": plugin_id,
+                "version": "1.0.0",
+                "api_version": iris_api::PLUGIN_API_VERSION,
+                "protocol": 2,
+                "abi": 2,
+                "entry": wasm.map(|_| "plugin.wasm"),
+                "permissions": perm_names,
+                "theme": if wasm.is_none() { Some(serde_json::json!({"name": "T", "accent": "#112233"})) } else { None },
+            });
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("plugin.json", opts).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            if let Some(wasm) = wasm {
+                zip.start_file("plugin.wasm", opts).unwrap();
+                zip.write_all(wasm).unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+            let pkg = Package::from_zip(&bytes, crate::package::Provenance::User).unwrap();
+            let installed = self
+                .worker
+                .config
+                .installer
+                .install(
+                    &bytes,
+                    Approval {
+                        digest: pkg.digest,
+                        grants: perms.iter().copied().collect(),
+                        network: NetworkDeclaration::default(),
+                        subtitle_transfer: None,
+                        previous: None,
+                    },
+                )
+                .unwrap();
+            let meta = self
+                .worker
+                .config
+                .installer
+                .read_package_meta(&installed, None);
+            self.worker
+                .apply_installed_record(&installed, meta, true, true);
+            installed
+        }
+
+        fn load_control_sync(&self, installed: &Installed) -> Control {
+            Control::load(
+                &self.worker.config.installer,
+                installed.clone(),
+                self.worker.config.runtime.clone(),
+                &CancelToken::new(),
+            )
+            .unwrap()
+        }
+
+        fn make_binding(&self, control: &Control) -> Arc<Binding> {
+            let lease = self
+                .resources
+                .ledger
+                .reserve(
+                    &control.installed().installation_id,
+                    &[(Resource::HostBytes, 2 << 20)],
+                )
+                .unwrap();
+            Arc::new(Binding {
+                installed: control.installed().clone(),
+                manifest: control.shared_manifest(),
+                workbench: control.shared_workbench(),
+                alive: AtomicBool::new(true),
+                _lease: lease,
+            })
+        }
+    }
+
+    impl Drop for HubRig {
+        fn drop(&mut self) {
+            for plugin in self.worker.plugins.values_mut() {
+                plugin.stop_and_retire(&self.resources.telemetry, &mut self.worker.retiring);
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !self.worker.retiring.is_empty() && Instant::now() < deadline {
+                self.worker.retiring.retain(|c| !c.is_quiescent());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn minimal_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1 4)
+                (func (export "iris_abi_version") (result i32) i32.const 2)
+                (func (export "iris_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "iris_dealloc") (param i32 i32))
+                (func (export "iris_on_event") (param i32 i32) (result i64) i64.const 0)
+            )"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn catalog_publish_derives_loading_declarative_and_reaped_states_without_drift() {
+        let mut rig = HubRig::new("a2-drift");
+        rig.open_window(Id(1), Generation::default());
+        let wasm = minimal_wasm();
+        let _w = rig.install_plugin("vendor.wasm", Some(&wasm), &[]);
+        let decl = rig.install_plugin("vendor.decl", None, &[]);
+
+        // 1. start_load must publish (Loading, Loading) immediately (never Loading + Dormant).
+        rig.worker.start_load("vendor.wasm");
+        rig.worker.publish();
+        let cat = rig.worker.last_published.clone();
+        let w_info = cat.plugins.iter().find(|p| p.id == "vendor.wasm").unwrap();
+        assert_eq!(w_info.status, PluginStatus::Loading);
+        assert_eq!(w_info.runtime_state, RuntimeState::Loading);
+
+        // 2. Declarative plugin with stopped Control must NOT report DeclarativeApplied,
+        //    and publish() must reap a quiescent stopped control before deriving states.
+        let mut decl_control = rig.load_control_sync(&decl);
+        let decl_binding = rig.make_binding(&decl_control);
+        decl_control.stop();
+        assert!(decl_control.is_quiescent());
+        {
+            let p = rig.worker.plugins.get_mut("vendor.decl").unwrap();
+            p.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
+                control: decl_control,
+                binding: Some(decl_binding),
+                sources: None,
+                init_confirmed: true,
+                standby: StandbyState::Active,
+            }));
+            // Directly verify derive_states on a stopped declarative control before reap.
+            let (_st, rt) = p.derive_states(RuntimeDependency::default());
+            assert_ne!(rt, RuntimeState::DeclarativeApplied);
+            assert_eq!(rt, RuntimeState::Dormant);
+        }
+        rig.worker.dirty = true;
+        rig.worker.publish();
+        assert!(
+            rig.worker.plugins["vendor.decl"].is_idle(),
+            "publish() must reap quiescent stopped control before deriving states"
+        );
+        let decl_info = rig
+            .worker
+            .last_published
+            .plugins
+            .iter()
+            .find(|p| p.id == "vendor.decl")
+            .unwrap();
+        assert_eq!(decl_info.status, PluginStatus::Dormant);
+        assert_eq!(decl_info.runtime_state, RuntimeState::Dormant);
+    }
+
+    #[test]
+    fn worker_send_queues_until_init_confirmed_and_reload_preserves_retryable_faults() {
+        let mut rig = HubRig::new("a5-a6");
+        let win = rig.open_window(Id(1), Generation::default());
+        let wasm = minimal_wasm();
+        let rec = rig.install_plugin("vendor.gate", Some(&wasm), &[Capability::ReadState]);
+
+        // Put a Running control with init_confirmed == false and window attached (simulating PendingFirstUse init).
+        let control = rig.load_control_sync(&rec);
+        let binding = rig.make_binding(&control);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while control.status() != Status::Ready && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(control.status(), Status::Ready);
+        {
+            let p = rig.worker.plugins.get_mut("vendor.gate").unwrap();
+            p.runtime = RuntimeSlot::Running(Box::new(RunningRuntime {
+                control,
+                binding: Some(binding),
+                sources: None,
+                init_confirmed: false,
+                standby: StandbyState::Active,
+            }));
+            p.windows.attached.insert(Id(1));
+        }
+
+        // A.5: Command::Send with wake_if_dormant while init_confirmed == false MUST queue in pending_sends.
+        rig.worker.command(Command::Send {
+            window: Id(1),
+            plugin: "vendor.gate".into(),
+            event: HostEvent::Command {
+                id: "run".into(),
+                snapshot: None,
+            },
+            generation: Generation::default(),
+            request: None,
+            user_initiated: true,
+            wake_if_dormant: true,
+            attachment: None,
+        });
+        assert_eq!(
+            rig.worker.plugins["vendor.gate"]
+                .windows
+                .pending_sends
+                .len(),
+            1,
+            "Worker::send must queue events in pending_sends while init_confirmed is false"
+        );
+
+        // A.13d: RetrySuspended on a healthy plugin (not suspended/auto-paused) emits BadState.
+        rig.worker.command(Command::RetrySuspended {
+            window: Id(1),
+            plugin: "vendor.gate".into(),
+        });
+        let saw_bad_state = win.lock().notices.iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    plugin: Some(p),
+                    code: ErrorCode::BadState,
+                    ..
+                } if p == "vendor.gate"
+            )
+        });
+        assert!(saw_bad_state);
+
+        // A.6: Command::Reload must preserve InitRetryable and RuntimeAutoPaused (never brick to Hard).
+        rig.worker.plugins.get_mut("vendor.gate").unwrap().fault = FaultState::Failed {
+            code: ErrorCode::Internal,
+            kind: FailureKind::RuntimeAutoPaused,
+        };
+        rig.worker.command(Command::Reload { disabled: None });
+        assert_eq!(
+            rig.worker.plugins["vendor.gate"].fault,
+            FaultState::Failed {
+                code: ErrorCode::Internal,
+                kind: FailureKind::RuntimeAutoPaused,
+            }
+        );
+        rig.worker.plugins.get_mut("vendor.gate").unwrap().fault = FaultState::Failed {
+            code: ErrorCode::IoError,
+            kind: FailureKind::InitRetryable,
+        };
+        rig.worker.command(Command::Reload { disabled: None });
+        assert_eq!(
+            rig.worker.plugins["vendor.gate"].fault,
+            FaultState::Failed {
+                code: ErrorCode::IoError,
+                kind: FailureKind::InitRetryable,
+            }
+        );
+    }
+
+    #[test]
+    fn standby_missed_windows_replays_to_all_attached_windows_and_stop_retire_clears_loading() {
+        let mut rig = HubRig::new("a7-a8");
+        let _w1 = rig.open_window(Id(1), Generation::default());
+        let _w2 = rig.open_window(Id(2), Generation::default());
+        let wasm = minimal_wasm();
+        let rec = rig.install_plugin("vendor.sb", Some(&wasm), &[Capability::ReadState]);
+
+        // A.7: Standby tracks per-window missed_windows and replays to all attached windows on wake.
+        let mut sb = StandbyState::Active;
+        assert!(sb.enter(&rig.resources.telemetry));
+        sb.mark_missed_snapshot(Id(1));
+        sb.mark_missed_snapshot(Id(2));
+        sb.remove_window(Id(2));
+        sb.mark_missed_snapshot(Id(2));
+        let (was_standby, missed) = sb.leave(&rig.resources.telemetry);
+        assert!(was_standby);
+        assert_eq!(missed, BTreeSet::from([Id(1), Id(2)]));
+
+        // A.8: stop_and_retire transitions RuntimeSlot::Loading -> Idle, and late Work::Loaded
+        //      retires Control without installing into Running and marks dirty.
+        let cancel = CancelToken::new();
+        {
+            let p = rig.worker.plugins.get_mut("vendor.sb").unwrap();
+            p.runtime = RuntimeSlot::Loading {
+                ticket: Id(42),
+                cancel: cancel.clone(),
+            };
+            p.stop_and_retire(&rig.resources.telemetry, &mut rig.worker.retiring);
+            assert!(p.is_idle());
+            assert!(cancel.is_cancelled());
+        }
+        // Late loaded result for a cancelled Loading ticket must retire control & mark dirty.
+        let late_cancel = CancelToken::new();
+        late_cancel.cancel();
+        rig.worker.plugins.get_mut("vendor.sb").unwrap().runtime = RuntimeSlot::Loading {
+            ticket: Id(43),
+            cancel: late_cancel,
+        };
+        rig.worker.dirty = false;
+        let control = rig.load_control_sync(&rec);
+        rig.worker.completed(Work::Loaded {
+            plugin: "vendor.sb".into(),
+            ticket: Id(43),
+            result: Ok(Box::new(control)),
+        });
+        assert!(
+            rig.worker.plugins["vendor.sb"].is_idle(),
+            "cancelled Work::Loaded must never install stopped Control into Running"
+        );
+        assert!(rig.worker.dirty);
+    }
+
+    #[test]
+    fn expire_origins_never_aborts_applying_and_uninstall_guards_enabled_and_pending_summaries() {
+        let mut rig = HubRig::new("a12-a13");
+        let win = rig.open_window(Id(1), Generation::default());
+        let wasm = minimal_wasm();
+        let mut rec = rig.install_plugin(
+            "vendor.org",
+            Some(&wasm),
+            &[Capability::MediaSource, Capability::NetHttp],
+        );
+
+        // A.12: An OriginReview in ReviewPhase::Applying with an expired deadline must NOT be expired.
+        let control = rig.load_control_sync(&rec);
+        let binding = rig.make_binding(&control);
+        let grant = NetworkGrant::new(
+            rec.installation_id.clone(),
+            BTreeSet::from([Capability::NetHttp]),
+            NetworkDeclaration::default(),
+            &rig.resources.ledger,
+        )
+        .unwrap();
+        let store = OriginStore::new(
+            rig.root.join("state"),
+            rec.installation_id.clone(),
+            rig.resources.ledger.clone(),
+        )
+        .unwrap();
+        let cancel = iris_base::net::http_client::HttpCancel::default();
+        let origin_review = store
+            .review(&grant, "http://127.0.0.1:8080", &cancel)
+            .unwrap();
+        rig.worker.origins.insert_ready(
+            Id(900),
+            Id(1),
+            Duration::from_secs(0),
+            OriginReviewMeta {
+                binding: binding.clone(),
+                generation: Generation::default(),
+                request: Id(901),
+                origin: "http://127.0.0.1:8080".into(),
+                network: grant,
+                store,
+                cancel: cancel.clone(),
+            },
+            origin_review,
+        );
+        let _ = rig.worker.origins.begin_applying(Id(900)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        rig.worker.expire_origins();
+        assert!(
+            matches!(
+                rig.worker.origins.get(&Id(900)).map(|s| &s.phase),
+                Some(ReviewPhase::Applying)
+            ),
+            "expire_origins must never expire a slot in ReviewPhase::Applying"
+        );
+        assert!(!cancel.is_cancelled());
+        rig.worker.origins.remove(Id(900));
+        let mut ctrl = control;
+        ctrl.stop();
+        if !ctrl.is_quiescent() {
+            rig.worker.retiring.push(ctrl);
+        }
+
+        // A.13a: PendingFirstUse plugin must not write SourceSummaryStore on disk.
+        rec.commit_state = UpdateCommitState::PendingFirstUse;
+        rig.worker.plugins.get_mut("vendor.org").unwrap().record = Ok(rec.clone());
+        let pending_binding = Arc::new(Binding {
+            installed: rec.clone(),
+            manifest: rig.worker.plugins["vendor.org"].manifest.clone().unwrap(),
+            workbench: None,
+            alive: AtomicBool::new(true),
+            _lease: rig
+                .resources
+                .ledger
+                .reserve(&rec.installation_id, &[(Resource::HostBytes, 4096)])
+                .unwrap(),
+        });
+        let sample_entry = SourceEntrySummary {
+            entry_id: "e1".into(),
+            display_name: "Entry".into(),
+            icon: None,
+        };
+        rig.worker
+            .publish_source_summaries("vendor.org", &pending_binding, "src", &[sample_entry])
+            .unwrap();
+        assert!(
+            rig.worker
+                .summary_store
+                .load_for_version(&rec.installation_id, rec.digest)
+                .is_empty(),
+            "PendingFirstUse plugin must not overwrite disk SourceSummaryStore"
+        );
+
+        // A.13c: Work::Scanned removing a plugin must fail pending InboxState.requests.
+        let (_view, ticket) = win
+            .lock()
+            .requests
+            .open_view(
+                &rec.installation_id,
+                Id(0),
+                BrowseTarget {
+                    source: "src".into(),
+                    folder: None,
+                    query: None,
+                    filters: Default::default(),
+                },
+            )
+            .unwrap();
+        let req_id = ticket.id;
+        rig.worker.scan_state.mark_started();
+        rig.worker
+            .completed(Work::Scanned(Ok(crate::official::BootstrapScan {
+                entries: Vec::new(),
+                pending_reviews: Vec::new(),
+            })));
+        assert!(ticket.cancel.is_cancelled());
+        let saw_cancelled = win.lock().notices.iter().any(|n| {
+            matches!(
+                n,
+                Notice::Error {
+                    plugin: Some(p),
+                    request: Some(r),
+                    code: ErrorCode::Cancelled,
+                    ..
+                } if p == "vendor.org" && *r == req_id
+            )
+        });
+        assert!(saw_cancelled);
+
+        // A.13e: Command::Enabled(true) must ignore a mid-uninstall plugin.
+        let rec2 = rig.install_plugin("vendor.uninst", Some(&wasm), &[]);
+        rig.worker.command(Command::Uninstall {
+            window: Id(1),
+            plugin: "vendor.uninst".into(),
+            installation_id: rec2.installation_id.clone(),
+            keep_data: false,
+        });
+        assert!(rig.worker.is_uninstalling("vendor.uninst"));
+        rig.worker.command(Command::Enabled {
+            plugin: "vendor.uninst".into(),
+            enabled: false,
+        });
+        rig.worker.command(Command::Enabled {
+            plugin: "vendor.uninst".into(),
+            enabled: true,
+        });
+        assert!(rig.worker.is_uninstalling("vendor.uninst"));
+        assert_eq!(
+            rig.worker.plugins["vendor.uninst"].derive_states(RuntimeDependency::default()),
+            (PluginStatus::Stopping, RuntimeState::Disabled)
+        );
+    }
 }

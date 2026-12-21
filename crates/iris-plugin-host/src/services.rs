@@ -10,6 +10,7 @@ use super::{
     ledger::{Ledger, Reservation, Resource},
     network::{NetworkExecutor, NetworkGrant},
     pool::IoPool,
+    scope::{EventScope, WindowChangeOutcome, WindowScopeTracker},
     storage::{Storage, StorageExecutor},
 };
 use iris_api::v2::{Capability, ErrorCode, Generation, Id, Role, task::Task};
@@ -66,15 +67,13 @@ pub(crate) struct Setup {
 }
 
 struct WindowScope {
-    generation: Generation,
     network: NetworkExecutor,
     files: FileExecutor,
     _lease: Reservation,
 }
 
 struct State {
-    stopped: bool,
-    active: BTreeMap<Id, WindowScope>,
+    scopes: WindowScopeTracker<WindowScope>,
     retired: Vec<WindowScope>,
 }
 
@@ -125,8 +124,7 @@ impl ControlServices {
             auth,
             storage,
             state: Mutex::new(State {
-                stopped: false,
-                active: BTreeMap::new(),
+                scopes: WindowScopeTracker::new(),
                 retired: Vec::new(),
             }),
         })
@@ -153,28 +151,22 @@ impl ControlServices {
         let files = self.global_files.for_window();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::reap(&mut state);
-        if state.stopped {
+        if state.scopes.is_stopped() {
             return Err(ErrorCode::Cancelled);
-        }
-        if state.active.contains_key(&window) {
-            return Err(ErrorCode::BadState);
-        }
-        if state.active.len() >= crate::MAX_PLUGIN_WINDOWS {
-            return Err(ErrorCode::QuotaExceeded);
         }
         // Retired scopes continue to occupy capacity until all I/O exits.
         if state.retired.len() >= crate::MAX_PLUGIN_WINDOWS {
             return Err(ErrorCode::Backpressure);
         }
-        state.active.insert(
+        state.scopes.open_window(
             window,
+            generation,
             WindowScope {
-                generation,
                 network,
                 files: files.clone(),
                 _lease: lease,
             },
-        );
+        )?;
         drop(state);
         self.auth.open_window(window, generation, browser);
         self.storage.window_changed(window, Some(generation));
@@ -193,15 +185,9 @@ impl ControlServices {
         generation: Generation,
     ) -> Result<(), ErrorCode> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped {
-            return Err(ErrorCode::Cancelled);
-        }
-        if let Some(id) = window {
-            let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
-            if scope.generation.context != generation.context {
-                return Err(ErrorCode::StaleHandle);
-            }
-        }
+        state
+            .scopes
+            .check_window_scope(window, Some(generation), EventScope::ContextScoped)?;
         Ok(())
     }
 
@@ -211,18 +197,13 @@ impl ControlServices {
         generation: Generation,
     ) -> Result<NetworkExecutor, ErrorCode> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped {
-            return Err(ErrorCode::Cancelled);
-        }
-        match window {
+        match state.scopes.check_window_scope(
+            window,
+            Some(generation),
+            EventScope::ContextScoped,
+        )? {
             None => Ok(self.global_network.clone()),
-            Some(id) => {
-                let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
-                if scope.generation.context != generation.context {
-                    return Err(ErrorCode::StaleHandle);
-                }
-                Ok(scope.network.clone())
-            }
+            Some(scope) => Ok(scope.network.clone()),
         }
     }
 
@@ -232,18 +213,12 @@ impl ControlServices {
         generation: Option<Generation>,
     ) -> Result<(NetworkExecutor, FileExecutor), ErrorCode> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped {
-            return Err(ErrorCode::Cancelled);
-        }
-        match window {
+        match state
+            .scopes
+            .check_window_scope(window, generation, EventScope::Exact)?
+        {
             None => Ok((self.global_network.clone(), self.global_files.clone())),
-            Some(id) => {
-                let scope = state.active.get(&id).ok_or(ErrorCode::StaleHandle)?;
-                if generation.is_some_and(|g| g != scope.generation) {
-                    return Err(ErrorCode::StaleHandle);
-                }
-                Ok((scope.network.clone(), scope.files.clone()))
-            }
+            Some(scope) => Ok((scope.network.clone(), scope.files.clone())),
         }
     }
 }
@@ -316,26 +291,33 @@ impl Executor for ControlServices {
     }
 
     fn window_changed(&self, window: Id, generation: Option<Generation>) {
-        let target = {
+        let (old_cancel, target) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.stopped {
-                return;
-            }
-            if let Some(generation) = generation {
-                let Some(scope) = state.active.get_mut(&window) else {
-                    return;
-                };
-                scope.generation = generation;
-                (scope.network.clone(), scope.files.clone())
-            } else {
-                let Some(scope) = state.active.remove(&window) else {
-                    return;
-                };
-                let target = (scope.network.clone(), scope.files.clone());
-                state.retired.push(scope);
-                target
+            match state
+                .scopes
+                .advance_or_close_window(window, generation, || None)
+            {
+                WindowChangeOutcome::Noop => return,
+                WindowChangeOutcome::Advanced { old_cancel, .. } => {
+                    let Some(entry) = state.scopes.get(window) else {
+                        return;
+                    };
+                    (
+                        old_cancel,
+                        (entry.data.network.clone(), entry.data.files.clone()),
+                    )
+                }
+                WindowChangeOutcome::Closed(entry) => {
+                    let target = (entry.data.network.clone(), entry.data.files.clone());
+                    let cancel = entry.cancel;
+                    state.retired.push(entry.data);
+                    (Some(cancel), target)
+                }
             }
         };
+        if let Some(cancel) = old_cancel {
+            cancel.cancel();
+        }
         // Never run cancellation callbacks while holding the router lock.
         if let Some(generation) = generation {
             target.0.generation_changed(generation);
@@ -356,21 +338,27 @@ impl Executor for ControlServices {
     }
 
     fn stop(&self) {
-        let scopes: Vec<_> = {
+        let (global_cancel, scope_cancels, scopes): (_, Vec<_>, Vec<_>) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.stopped {
+            let Some((global_cancel, active)) = state.scopes.stop() else {
                 return;
+            };
+            let mut cancels = Vec::with_capacity(active.len());
+            for (_, entry) in active {
+                cancels.push(entry.cancel);
+                state.retired.push(entry.data);
             }
-            state.stopped = true;
-            for (_, active) in std::mem::take(&mut state.active) {
-                state.retired.push(active);
-            }
-            state
+            let scopes = state
                 .retired
                 .iter()
                 .map(|s| (s.network.clone(), s.files.clone()))
-                .collect()
+                .collect();
+            (global_cancel, cancels, scopes)
         };
+        global_cancel.cancel();
+        for cancel in scope_cancels {
+            cancel.cancel();
+        }
         self.global_network.stop();
         self.global_files.stop();
         self.auth.stop();
@@ -390,9 +378,9 @@ impl Executor for ControlServices {
             && self.auth.is_quiescent()
             && self.storage.is_quiescent()
             && state
-                .active
+                .scopes
                 .values()
-                .all(|s| s.network.is_quiescent() && s.files.is_quiescent())
+                .all(|s| s.data.network.is_quiescent() && s.data.files.is_quiescent())
             && state
                 .retired
                 .iter()

@@ -111,15 +111,11 @@ impl Bridge {
         let window = self.window;
         let request_cancel = self.request_cancel.clone();
         if cancel.is_cancelled() {
-            shared
-                .operations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+            // `TaskLease::drop` owns removing `id` from `operations`, releasing
+            // reservations, and decrementing `shared.outstanding` exactly once.
             return Err(ErrorCode::Cancelled);
         }
-        let dispatch = operation.dispatch(
+        operation.dispatch(
             &self.io,
             shared.role,
             &shared.owner,
@@ -145,19 +141,7 @@ impl Bridge {
                     });
                 }
             }),
-        );
-        if let Err(error) = dispatch {
-            // IoPool admission can fail after the task slot and operation map
-            // entry were committed. Roll both back so cancellation/backpressure
-            // cannot strand quota or make the actor appear permanently busy.
-            shared
-                .operations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            shared.outstanding.fetch_sub(1, Ordering::AcqRel);
-            return Err(error);
-        }
+        )?;
         Ok(id)
     }
 
