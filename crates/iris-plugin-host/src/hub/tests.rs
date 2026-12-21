@@ -605,7 +605,21 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
         .join("origins")
         .join(format!("{}.json", record.installation_id));
     std::fs::create_dir_all(origin_file.parent().unwrap()).unwrap();
-    std::fs::write(&state_file, b"{}").unwrap();
+    // A restored Wasm validates its prior revision before running init.
+    crate::storage::Storage::new(
+        f.setup.state_directory.clone(),
+        record.installation_id.clone(),
+        f.setup.vault.clone(),
+        f.resources.ledger.clone(),
+    )
+    .unwrap()
+    .write_state(
+        "key",
+        Some("preserved"),
+        &iris_base::net::http_client::HttpCancel::default(),
+    )
+    .unwrap();
+    let original = std::fs::read(&state_file).unwrap();
     std::fs::write(&origin_file, b"{}").unwrap();
 
     let hub = f.hub();
@@ -677,6 +691,11 @@ fn uninstall_supports_full_wipe_and_optional_credential_retention_with_opt_in_re
     wait(|| ready(&client, "test.uninstall"));
     let restored = f.installer.record("test.uninstall").unwrap().unwrap();
     assert_eq!(restored.installation_id, record.installation_id);
+    assert_eq!(
+        restored.commit_state,
+        crate::installation::UpdateCommitState::Confirmed
+    );
+    assert_eq!(std::fs::read(&state_file).unwrap(), original);
     assert_eq!(
         f.setup.vault.get_secret(&scope, "bili.session").as_deref(),
         Some("sess=1")

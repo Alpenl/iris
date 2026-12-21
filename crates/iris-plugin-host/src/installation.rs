@@ -451,6 +451,7 @@ impl Installer {
         if expected.is_some_and(|prior| prior != state) {
             return Err(ErrorCode::StaleHandle);
         }
+        let keep_identity = approval.previous.is_some();
         let (installation_id, obsolete) = match (approval.previous, state.identity()) {
             (Some((identity, digest)), Some((id, prior_digest)))
                 if identity == id && digest == prior_digest =>
@@ -494,15 +495,18 @@ impl Installer {
                 return Err(ErrorCode::IoError);
             }
         }
-        let has_wasm = package.wasm().is_some();
-        let (commit_state, previous_good) = match &state.current {
-            Some(prior)
-                if has_wasm
-                    && prior.installation_id == installation_id
-                    && (prior.digest != package.digest
-                        || prior.commit_state == UpdateCommitState::PendingFirstUse) =>
-            {
-                let retained = if prior.commit_state == UpdateCommitState::Confirmed {
+        // Reusing an identity also reuses its confirmed data. After uninstall
+        // there is no executable to roll back to, but the restored Wasm must
+        // still stage its first writes, even when its digest matches the archive.
+        let needs_first_use = keep_identity
+            && package.wasm().is_some()
+            && state.current.as_ref().is_none_or(|prior| {
+                prior.digest != package.digest
+                    || prior.commit_state == UpdateCommitState::PendingFirstUse
+            });
+        let (commit_state, previous_good) = if needs_first_use {
+            let retained = state.current.as_ref().and_then(|prior| {
+                if prior.commit_state == UpdateCommitState::Confirmed {
                     Some(Box::new(PreviousGoodRecord {
                         digest: prior.digest,
                         object: prior.object.clone(),
@@ -513,10 +517,11 @@ impl Installer {
                     }))
                 } else {
                     prior.previous_good.clone()
-                };
-                (UpdateCommitState::PendingFirstUse, retained)
-            }
-            _ => (UpdateCommitState::Confirmed, None),
+                }
+            });
+            (UpdateCommitState::PendingFirstUse, retained)
+        } else {
+            (UpdateCommitState::Confirmed, None)
         };
         let record = Installed {
             plugin_id: package.manifest.id,

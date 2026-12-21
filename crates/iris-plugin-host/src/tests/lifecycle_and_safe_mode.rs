@@ -723,6 +723,133 @@ fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_d
 }
 
 #[test]
+fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failure() {
+    let dir = TestDir::new("restored-init");
+    let mut installer = dir.installer();
+    let id = "vendor.restored";
+    let package = |version, wasm: &[u8]| {
+        declarative_workbench_archive(
+            id,
+            version,
+            "safe",
+            Some(wasm),
+            &[Capability::Notifications],
+        )
+    };
+    let first = install_user_archive(&mut installer, &package("1.0.0", &noop_wasm()), None, None);
+    let cancel = HttpCancel::default();
+    let original_revision = installation_storage(&dir, &first)
+        .write_state("key", Some("stable"), &cancel)
+        .unwrap();
+    let state_dir = dir.0.join("plugin-v2-state");
+    let state = state_dir.join(format!("{}.json", first.installation_id));
+    let baseline = std::fs::read(&state).unwrap();
+    let safe = PluginHost::open_safe_mode(Some(dir.0.clone()));
+    safe.safe_mode_uninstall(id, false).unwrap();
+    let archived = installer.archived(id).unwrap().unwrap();
+    let broken = package("2.0.0", &state_write_on_init_wasm("key", "dirty", true));
+    // A failed install cannot consume the recovery identity before there is
+    // an installed record to take its place.
+    let objects = dir.0.join("plugins-v2/objects");
+    std::fs::remove_dir(&objects).unwrap();
+    std::fs::write(&objects, b"blocked").unwrap();
+    assert_eq!(
+        try_install_user_archive(
+            &mut installer,
+            &broken,
+            None,
+            Some((archived.installation_id.clone(), archived.digest)),
+        ),
+        Err(ErrorCode::IoError)
+    );
+    assert_eq!(installer.archived(id).unwrap().as_ref(), Some(&archived));
+    assert!(installer.record(id).unwrap().is_none());
+    assert_eq!(std::fs::read(&state).unwrap(), baseline);
+    std::fs::remove_file(objects).unwrap();
+    let restored = install_user_archive(
+        &mut installer,
+        &broken,
+        None,
+        Some((archived.installation_id, archived.digest)),
+    );
+    assert_eq!(restored.installation_id, first.installation_id);
+    assert_eq!(restored.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(restored.previous_good.is_none());
+
+    // An uninstall removes the old executable. Without a rollback target the
+    // failed package must remain installed for explicit retry, even on restart.
+    for retry in [false, true] {
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut ws, _) = host.open_window(&[], "dark");
+        wait(|| {
+            ws.poll();
+            ws.list().len() == 1
+        });
+        if retry {
+            assert_eq!(ws.list()[0].status, PluginStatus::FaultSuspended);
+            ws.retry_suspended_plugin(id).unwrap();
+        } else {
+            ws.activate_plugin(id).unwrap();
+        }
+        wait(|| {
+            ws.poll();
+            host.telemetry().guest_entry_calls >= 2
+                && ws.list()[0].status == PluginStatus::FaultSuspended
+                && !has_any_staged_state_file(&state_dir, &restored.installation_id)
+        });
+        assert_eq!(host.telemetry().wasm_instantiations, 1);
+        assert_eq!(std::fs::read(&state).unwrap(), baseline);
+        assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
+        assert!(installer.load(&restored).is_ok());
+        ws.shutdown();
+        drop(ws);
+        host.shutdown();
+        wait(|| host.is_ledger_empty());
+    }
+
+    // Re-archiving the failed package preserves the original identity. A
+    // working replacement commits just once on its first successful activation.
+    safe.safe_mode_uninstall(id, false).unwrap();
+    let archived = installer.archived(id).unwrap().unwrap();
+    assert_eq!(archived.installation_id, first.installation_id);
+    let fixed = install_user_archive(
+        &mut installer,
+        &package("3.0.0", &state_write_on_init_wasm("key", "fixed", false)),
+        None,
+        Some((archived.installation_id, archived.digest)),
+    );
+    assert_eq!(fixed.commit_state, UpdateCommitState::PendingFirstUse);
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut ws, _) = host.open_window(&[], "dark");
+    wait(|| {
+        ws.poll();
+        ws.list().len() == 1
+    });
+    ws.activate_plugin(id).unwrap();
+    wait(|| {
+        ws.poll();
+        ws.is_ready(id)
+    });
+    let confirmed = installer.record(id).unwrap().unwrap();
+    assert_eq!(confirmed.commit_state, UpdateCommitState::Confirmed);
+    assert_eq!(confirmed.installation_id, first.installation_id);
+    assert!(!has_any_staged_state_file(
+        &state_dir,
+        &confirmed.installation_id
+    ));
+    assert_eq!(
+        installation_storage(&dir, &confirmed)
+            .read_state("key", &cancel)
+            .unwrap(),
+        (Some("fixed".into()), Id(original_revision.0 + 1))
+    );
+    ws.shutdown();
+    drop(ws);
+    host.shutdown();
+    wait(|| host.is_ledger_empty());
+}
+
+#[test]
 fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes() {
     let dir = TestDir::new("safe-uninstall");
     let root = dir.0.join("plugins-v2");
@@ -773,6 +900,8 @@ fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes
         Some((archived.installation_id, archived.digest)),
     );
     assert_eq!(restored.installation_id, installed.installation_id);
+    assert_eq!(restored.commit_state, UpdateCommitState::PendingFirstUse);
+    assert!(restored.previous_good.is_none());
     assert_eq!(
         installation_storage(&dir, &restored)
             .read_state("key", &cancel)
