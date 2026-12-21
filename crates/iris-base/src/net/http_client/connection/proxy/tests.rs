@@ -791,6 +791,53 @@ fn scutil_ipv6_literal_proxy_is_bracketed_and_parsed() {
 }
 
 #[test]
+fn socks5_only_exposes_transport_replies_as_io_failures() {
+    use crate::net::http_client::HttpPhase;
+    use std::io::{Error, ErrorKind};
+
+    for (reply, expected) in [
+        (0x02, None), // Request denied by proxy rules.
+        (0x03, Some(ErrorKind::NetworkUnreachable)),
+        (0x04, Some(ErrorKind::HostUnreachable)),
+        (0x05, Some(ErrorKind::ConnectionRefused)),
+        (0x06, Some(ErrorKind::TimedOut)),
+        (0x07, None), // Unsupported command.
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ep =
+            parse_proxy_endpoint(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+        let timeout = Duration::from_secs(5);
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(timeout)).unwrap();
+            sock.read_exact(&mut [0; 3]).unwrap();
+            sock.write_all(&[5, 0]).unwrap();
+            sock.read_exact(&mut [0; 10]).unwrap();
+            sock.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let deadline = Some(Instant::now() + timeout);
+        let error = connect_via_proxy(
+            &ep,
+            "93.184.216.34",
+            443,
+            timeout,
+            &HttpCancel::default(),
+            deadline,
+            deadline,
+            &NetworkScope::new(Url::parse("https://93.184.216.34/").unwrap()),
+        )
+        .err()
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<HttpPhase>(),
+            Some(&HttpPhase::ProxyConnect)
+        );
+        assert_eq!(error.downcast_ref::<Error>().map(Error::kind), expected);
+    }
+}
+
+#[test]
 fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let proxy_addr = listener.local_addr().unwrap();

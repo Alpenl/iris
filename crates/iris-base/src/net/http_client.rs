@@ -33,6 +33,7 @@ const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 pub enum HttpPhase {
     Request,
     DnsLookup,
+    ProxyConnect,
     TlsHandshake,
     ResponseHeaders,
     ResponseBody,
@@ -43,6 +44,7 @@ impl std::fmt::Display for HttpPhase {
         f.write_str(match self {
             Self::Request => "HTTP request",
             Self::DnsLookup => "system DNS lookup",
+            Self::ProxyConnect => "system proxy connection",
             Self::TlsHandshake => "TLS handshake",
             Self::ResponseHeaders => "HTTP response headers",
             Self::ResponseBody => "HTTP response body",

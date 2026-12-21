@@ -8,6 +8,7 @@ use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use iris_base::net::http_client::proxy::HttpConnectRejected;
 use iris_base::net::http_client::{
     HttpCancel, HttpClientError, HttpPhase, NetworkScope, Request, open_stream, read_bounded,
 };
@@ -497,6 +498,7 @@ pub fn select_delta_for_target(
 #[derive(Debug)]
 enum ManifestRequestError {
     Status(u16),
+    Proxy(HttpConnectRejected),
     Client(HttpClientError),
     Io(HttpPhase, ErrorKind),
     Rejected(HttpPhase),
@@ -507,6 +509,9 @@ impl ManifestRequestError {
         if let Some(client) = err.downcast_ref::<HttpClientError>() {
             return Self::Client(*client);
         }
+        if let Some(proxy) = err.downcast_ref::<HttpConnectRejected>() {
+            return Self::Proxy(*proxy);
+        }
         let phase = err.downcast_ref::<HttpPhase>().copied().unwrap_or(phase);
         match err.downcast_ref::<io::Error>() {
             Some(io) => Self::Io(phase, io.kind()),
@@ -515,6 +520,9 @@ impl ManifestRequestError {
     }
 
     fn retryable(&self) -> bool {
+        if let Self::Status(code) | Self::Proxy(HttpConnectRejected { status: code }) = self {
+            return matches!(code, 408 | 429 | 500..=599);
+        }
         // ToSocketAddrs can report a temporary getaddrinfo failure without a
         // specific portable ErrorKind. Keep those retries local to DNS. Quotas,
         // address limits, cancellation and policy denials are never DNS I/O.
@@ -531,20 +539,19 @@ impl ManifestRequestError {
         }
         matches!(
             self,
-            Self::Status(408 | 429 | 500..=599)
-                | Self::Io(
-                    _,
-                    ErrorKind::UnexpectedEof
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionRefused
-                        | ErrorKind::BrokenPipe
-                        | ErrorKind::TimedOut
-                        | ErrorKind::WouldBlock
-                        | ErrorKind::Interrupted
-                        | ErrorKind::HostUnreachable
-                        | ErrorKind::NetworkUnreachable
-                )
+            Self::Io(
+                _,
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+            )
         )
     }
 }
@@ -553,6 +560,7 @@ impl std::fmt::Display for ManifestRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(code) => write!(f, "HTTP {code}"),
+            Self::Proxy(err) => write!(f, "{err}"),
             Self::Client(err) => write!(f, "{err}"),
             Self::Io(phase, kind) => write!(f, "{phase}: {kind}"),
             Self::Rejected(phase) => write!(f, "{phase} rejected"),
@@ -663,16 +671,108 @@ mod tests {
 
     fn accept_request(listener: &TcpListener, path: &str) -> TcpStream {
         let (stream, _) = listener.accept().unwrap();
+        read_request(&stream, path);
+        stream
+    }
+
+    fn read_request(stream: &TcpStream, path: &str) {
         stream
             .set_read_timeout(Some(super::MANIFEST_TIMEOUT))
             .unwrap();
-        let mut reader = BufReader::new(&stream);
+        let mut reader = BufReader::new(stream);
         let mut request = String::new();
         while !request.ends_with("\r\n\r\n") {
             assert_ne!(reader.read_line(&mut request).unwrap(), 0);
         }
         assert_eq!(request.split_whitespace().nth(1), Some(path));
-        stream
+    }
+
+    #[test]
+    fn signature_download_retries_proxy_outage_but_not_auth_failure() {
+        use crate::tests::{public_key, sign_manifest};
+        use ring::signature::Ed25519KeyPair;
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "IRIS_TEST_UPDATE_PROXY";
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
+        let manifest = b"{\"schema\":1}";
+        if std::env::var_os(CHILD).is_some() {
+            let mut config = config("http://cdn.invalid");
+            config.manifest_keys = vec![public_key(&key)];
+            let url = Url::parse("http://cdn.invalid/latest.json.sig?sig=private").unwrap();
+            let verify = || {
+                super::verify_latest_json_at_url(&config, manifest, &url, &HttpCancel::default())
+            };
+            verify().expect("503 must retry through the proxy and verify the signature");
+            let err = verify().unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "latest.json.sig: HTTP CONNECT proxy rejected tunnel with status 407 (attempt 1)"
+            );
+            return;
+        }
+
+        // Isolate proxy environment variables from concurrently running tests.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "manifest::tests::signature_download_retries_proxy_outage_but_not_auth_failure",
+                "--nocapture",
+            ])
+            .stdout(std::process::Stdio::null())
+            .env(CHILD, "1")
+            .env(
+                "HTTP_PROXY",
+                format!("http://user:secret@{}", listener.local_addr().unwrap()),
+            )
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut attempts = 0;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out waiting for the signature client");
+            }
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("accept proxy connection: {e}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            read_request(&stream, "cdn.invalid:80");
+            attempts += 1;
+            match attempts {
+                1 => stream
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n")
+                    .unwrap(),
+                2 => {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                    read_request(&stream, "/latest.json.sig?sig=private");
+                    let sig = sign_manifest(&key, manifest);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        sig.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&sig).unwrap();
+                }
+                _ => stream
+                    .write_all(b"HTTP/1.1 407 private.proxy.example\r\n\r\n")
+                    .unwrap(),
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(attempts, 3);
     }
 
     #[test]
@@ -740,6 +840,14 @@ mod tests {
     #[test]
     fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
         use ManifestRequestError::{Client, Io, Rejected, Status};
+        for status in [403, 407, 408, 429, 502, 503, 504, 600] {
+            let proxy = super::HttpConnectRejected { status };
+            let error = ManifestRequestError::from_http(
+                anyhow::Error::new(proxy).context(HttpPhase::ProxyConnect),
+                HttpPhase::Request,
+            );
+            assert_eq!(error.retryable(), Status(status).retryable(), "{error}");
+        }
         for error in [
             Status(403),
             Status(404),
@@ -762,6 +870,7 @@ mod tests {
             Status(429),
             Status(503),
             Io(HttpPhase::DnsLookup, ErrorKind::TimedOut),
+            Io(HttpPhase::ProxyConnect, ErrorKind::ConnectionRefused),
             Io(HttpPhase::ResponseBody, ErrorKind::UnexpectedEof),
             Io(HttpPhase::Request, ErrorKind::ConnectionReset),
         ] {

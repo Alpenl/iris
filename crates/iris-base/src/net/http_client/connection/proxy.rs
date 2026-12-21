@@ -24,19 +24,20 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
-use super::super::CONNECT_TIMEOUT;
 use super::super::address::{AddressKind, address_kind};
+use super::super::{CONNECT_TIMEOUT, HttpPhase};
 use super::{
     HttpCancel, NetworkScope, SocketRegistration, TimedSocket, connect_tcp, remaining_timeout,
 };
 
+/// CONNECT response status without the proxy address, credentials, or reason phrase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct HttpConnectRejected {
+pub struct HttpConnectRejected {
     pub status: u16,
 }
 
@@ -562,6 +563,7 @@ fn connect_proxy_socket(
     let proxy_addrs = resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)?;
     let mut connected = None;
     let mut all_refused = true;
+    let mut last_error = None;
     for addr in proxy_addrs {
         match connect_tcp(addr, cancel, connect_deadline) {
             Ok(tcp) => {
@@ -583,6 +585,7 @@ fn connect_proxy_socket(
                 if !refused {
                     all_refused = false;
                 }
+                last_error = Some(err);
             }
         }
     }
@@ -594,10 +597,8 @@ fn connect_proxy_socket(
             );
             return Ok(None);
         }
-        bail!(
-            "failed to connect to system proxy {}",
-            proxy.redacted_string()
-        );
+        return Err(last_error.unwrap_or_else(|| anyhow!("no usable proxy addresses")))
+            .context(HttpPhase::ProxyConnect);
     };
     let registration = cancel.register(&tcp)?;
     let handshake_end =
@@ -629,12 +630,11 @@ pub(crate) fn connect_via_proxy(
 
     match proxy.proto {
         ProxyProto::HttpConnect => {
-            handshake_http_connect(&mut timed, proxy, target_host, target_port, cancel)?;
+            handshake_http_connect(&mut timed, proxy, target_host, target_port, cancel)
         }
-        ProxyProto::Socks5 => {
-            handshake_socks5(&mut timed, proxy, target_host, target_port, cancel)?;
-        }
+        ProxyProto::Socks5 => handshake_socks5(&mut timed, proxy, target_host, target_port, cancel),
     }
+    .context(HttpPhase::ProxyConnect)?;
     timed.restore_deadline(cancel, body_deadline)?;
     Ok(Some((timed, registration)))
 }
@@ -751,7 +751,10 @@ fn handshake_http_connect(
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("malformed HTTP CONNECT status line"))?;
-    if !proto.starts_with("HTTP/1.") || !(200..300).contains(&code) {
+    if !proto.starts_with("HTTP/1.") {
+        bail!("malformed HTTP CONNECT status line");
+    }
+    if !(200..300).contains(&code) {
         return Err(anyhow::Error::new(HttpConnectRejected { status: code }));
     }
     Ok(())
@@ -832,8 +835,19 @@ fn handshake_socks5(
 
     let mut head = [0u8; 4];
     stream.read_exact(&mut head)?;
-    if head[0] != 0x05 || head[1] != 0x00 {
-        bail!("SOCKS5 CONNECT failed with reply code 0x{:02x}", head[1]);
+    if head[0] != 0x05 {
+        bail!("invalid SOCKS5 CONNECT reply version");
+    }
+    if head[1] != 0x00 {
+        // RFC 1928 §6 exposes transport failures as reply codes, not socket errors.
+        let kind = match head[1] {
+            0x03 => io::ErrorKind::NetworkUnreachable,
+            0x04 => io::ErrorKind::HostUnreachable,
+            0x05 => io::ErrorKind::ConnectionRefused,
+            0x06 => io::ErrorKind::TimedOut,
+            code => bail!("SOCKS5 CONNECT failed with reply code 0x{code:02x}"),
+        };
+        return Err(io::Error::from(kind).into());
     }
     match head[3] {
         0x01 => {

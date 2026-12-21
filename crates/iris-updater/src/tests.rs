@@ -396,11 +396,11 @@ fn test_signing_key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
 }
 
-fn public_key(key: &Ed25519KeyPair) -> [u8; 32] {
+pub(super) fn public_key(key: &Ed25519KeyPair) -> [u8; 32] {
     key.public_key().as_ref().try_into().unwrap()
 }
 
-fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
+pub(super) fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
     let mut message = MANIFEST_SIGNATURE_CONTEXT.to_vec();
     message.extend_from_slice(manifest);
     STANDARD.encode(key.sign(&message).as_ref()).into_bytes()
