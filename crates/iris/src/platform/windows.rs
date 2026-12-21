@@ -5,7 +5,7 @@ mod photo;
 pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
-use std::cell::{LazyCell, OnceCell};
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -642,13 +642,6 @@ static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
 const UNDERLAY_SYNC_INTERVAL_MS: u32 = 100;
 static NEXT_UNDERLAY_SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0x4952_0000);
 
-// `IVirtualDesktopManager` is apartment-bound, so keep one instance per UI
-// thread. `OnceCell` intentionally retries after a failed COM activation in
-// case the host has not initialized its apartment yet on the first sync.
-thread_local! {
-    static VIRTUAL_DESKTOP_MANAGER: OnceCell<IVirtualDesktopManager> = const { OnceCell::new() };
-}
-
 fn registered_underlay_hwnd(top_key: isize) -> Option<HWND> {
     WIN_WINDOW_STATES
         .lock()
@@ -697,48 +690,44 @@ fn is_window_cloaked(hwnd: HWND) -> Option<bool> {
 /// message, and an unowned popup otherwise remains a stale click-through
 /// surface on the newly selected desktop.
 fn sync_virtual_desktop(top_hwnd: HWND, video_hwnd: HWND) -> Option<bool> {
-    VIRTUAL_DESKTOP_MANAGER.with(|cell| {
-        if cell.get().is_none()
-            && let Ok(manager) =
-                unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
-        {
-            let _ = cell.set(manager);
-        }
-        let manager = cell.get()?;
-        let top_current = unsafe {
-            manager
-                .IsWindowOnCurrentVirtualDesktop(top_hwnd)
-                .ok()?
-                .as_bool()
-        };
-        if !top_current {
-            return Some(false);
-        }
+    // GPUI tears down the UI thread's COM apartment before Rust runs TLS
+    // destructors. A cached interface can then call Release through an
+    // unloaded vtable. Keep this apartment-bound reference inside the query.
+    let manager: IVirtualDesktopManager =
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()? };
+    let top_current = unsafe {
+        manager
+            .IsWindowOnCurrentVirtualDesktop(top_hwnd)
+            .ok()?
+            .as_bool()
+    };
+    if !top_current {
+        return Some(false);
+    }
 
-        let desktop_id = unsafe { manager.GetWindowDesktopId(top_hwnd).ok()? };
-        let video_current = unsafe {
-            manager
-                .IsWindowOnCurrentVirtualDesktop(video_hwnd)
-                .ok()?
-                .as_bool()
-        };
-        if !video_current {
-            // The underlay is an implementation detail and must follow its
-            // host. Move it to the host's desktop, then verify the assignment
-            // before allowing any reveal. The shell can report the move as
-            // successful before the popup has actually switched desktops.
-            unsafe {
-                manager.MoveWindowToDesktop(video_hwnd, &desktop_id).ok()?;
-                return Some(
-                    manager
-                        .IsWindowOnCurrentVirtualDesktop(video_hwnd)
-                        .ok()?
-                        .as_bool(),
-                );
-            }
+    let desktop_id = unsafe { manager.GetWindowDesktopId(top_hwnd).ok()? };
+    let video_current = unsafe {
+        manager
+            .IsWindowOnCurrentVirtualDesktop(video_hwnd)
+            .ok()?
+            .as_bool()
+    };
+    if !video_current {
+        // The underlay is an implementation detail and must follow its
+        // host. Move it to the host's desktop, then verify the assignment
+        // before allowing any reveal. The shell can report the move as
+        // successful before the popup has actually switched desktops.
+        unsafe {
+            manager.MoveWindowToDesktop(video_hwnd, &desktop_id).ok()?;
+            return Some(
+                manager
+                    .IsWindowOnCurrentVirtualDesktop(video_hwnd)
+                    .ok()?
+                    .as_bool(),
+            );
         }
-        Some(true)
-    })
+    }
+    Some(true)
 }
 
 fn hide_underlay_hwnd(video_hwnd: HWND) {

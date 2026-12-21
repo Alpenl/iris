@@ -56,6 +56,18 @@ def reply(session, command):
     return session.wait_for(prefix)[1][len(prefix):]
 
 
+def close_last_window(session, case, *, timeout=12, shortcut=None):
+    if shortcut:
+        key(session, shortcut)
+    else:
+        check(reply(session, "close-window") == "ok", f"{case} close-window failed")
+    try:
+        code = session.proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{case} shutdown timed out after {timeout}s") from None
+    check(code == 0, f"{case} shutdown failed: exit code {code} (0x{code & 0xffffffff:08X})")
+
+
 def interaction(session):
     return json.loads(reply(session, "interaction"))
 
@@ -1288,8 +1300,7 @@ def check_startup_recovery(binary):
                         after[k] for k in ("compiles", "instances", "calls", "active", "standby")
                     ), after)
                 results[mode] = dict(counters=after, second_launch_exit_codes=codes)
-                reply(session, "close-window")
-                check(session.proc.wait(timeout=12) == 0, "recovery shutdown failed")
+                close_last_window(session, f"recovery/{mode}")
             if mode == "damaged":
                 check(health.read_bytes() == damaged, "startup overwrote damaged health data")
     return results
@@ -1388,8 +1399,7 @@ def check_workbench_windows(session, examples, movie):
     focus_window(session, primary)
     workbench("-", 1)
     advancing()
-    reply(session, "close-window")
-    check(session.proc.wait(timeout=12) == 0, "last window did not exit cleanly")
+    close_last_window(session, "workbench/windows")
     return dict(first_paused_s=at_pause, second_paused_s=other_pause, photo_kept_playback=True,
                 fullscreen_roundtrip=True, lyrics_closed=True, last_window_exit=True)
 
@@ -1463,11 +1473,8 @@ def main():
                 if sys.platform == "darwin":
                     report["surviving_window"] = check_rapid_window_turnover(session)
                 report["inline_focus"] = check_inline_focus(session)
-                if sys.platform == "darwin":
-                    key(session, "cmd-w")
-                else:
-                    reply(session, "close-window")
-                check(session.proc.wait(timeout=8) == 0, "last window did not exit cleanly")
+                close_last_window(session, "inline-focus", timeout=8,
+                                  shortcut="cmd-w" if sys.platform == "darwin" else None)
                 report["last_window_exit"] = True
         return write_report(report, args.output_report)
 
