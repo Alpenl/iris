@@ -5,12 +5,13 @@ mod photo;
 pub(super) mod photo_transfer;
 pub(crate) use photo::{PhotoPixels, decode_photo};
 
-use std::cell::LazyCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -685,16 +686,31 @@ fn is_window_cloaked(hwnd: HWND) -> Option<bool> {
     .map(|()| cloaked != 0)
 }
 
+// The window procedure has no GPUI context. Keep only a weak lookup on
+// its thread: GPUI uninitializes OLE before Rust runs thread destructors.
+// Live underlays own the COM reference and release it when the last closes.
+thread_local! {
+    static DESKTOP_MANAGER: RefCell<Weak<IVirtualDesktopManager>> = const { RefCell::new(Weak::new()) };
+}
+
+fn desktop_manager() -> Option<Rc<IVirtualDesktopManager>> {
+    if let Some(manager) = DESKTOP_MANAGER.with_borrow(Weak::upgrade) {
+        return Some(manager);
+    }
+    // Activation can pump messages. Never hold a borrow across the call.
+    let manager = Rc::new(unsafe {
+        CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()?
+    });
+    DESKTOP_MANAGER.set(Rc::downgrade(&manager));
+    Some(manager)
+}
+
 /// Keep the independent video HWND on the same Windows virtual desktop as its
 /// GPUI host. Windows can cloak the host without sending a geometry or show
 /// message, and an unowned popup otherwise remains a stale click-through
 /// surface on the newly selected desktop.
 fn sync_virtual_desktop(top_hwnd: HWND, video_hwnd: HWND) -> Option<bool> {
-    // GPUI tears down the UI thread's COM apartment before Rust runs TLS
-    // destructors. A cached interface can then call Release through an
-    // unloaded vtable. Keep this apartment-bound reference inside the query.
-    let manager: IVirtualDesktopManager =
-        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()? };
+    let manager = desktop_manager()?;
     let top_current = unsafe {
         manager
             .IsWindowOnCurrentVirtualDesktop(top_hwnd)
@@ -1361,6 +1377,7 @@ fn register_underlay_class(hinst: HINSTANCE) -> anyhow::Result<()> {
 /// Created and dropped on the UI thread; drop strictly AFTER the video worker exits and
 /// releases its `IDCompositionTarget`.
 pub(crate) struct WinVideoUnderlay {
+    _desktop: Option<Rc<IVirtualDesktopManager>>,
     top_hwnd: HWND,
     video_hwnd: HWND,
 }
@@ -1417,6 +1434,7 @@ impl WinVideoUnderlay {
             return Err(error);
         }
         let underlay = Self {
+            _desktop: desktop_manager(),
             top_hwnd,
             video_hwnd,
         };

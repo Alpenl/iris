@@ -63,6 +63,7 @@ struct Layout {
     rect: [f64; 4],
     scale: f64,
     video_size: Option<(f32, f32)>,
+    client_size: Option<(u32, u32)>,
     monitor_check: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     force_reset: bool,
@@ -71,27 +72,57 @@ struct Layout {
 
 impl Layout {
     fn same_frame(self, other: &Self) -> bool {
-        self.rect == other.rect && self.scale == other.scale && self.video_size == other.video_size
+        self.rect == other.rect
+            && self.scale == other.scale
+            && self.video_size == other.video_size
+            && self.client_size == other.client_size
     }
 
-    fn can_refit(self, committed: Option<Self>, latest: &Self) -> bool {
+    fn can_refit(self, committed: PresentedFrame, latest: &Self) -> bool {
         // A frame drained by mpv while a native photo is on screen is not
         // necessarily attached to the visual. Only refit published content.
         !latest.stopped
             && self.same_frame(latest)
             && self.video_size.is_some()
-            && committed.is_some_and(|old| old.video_size == self.video_size)
+            && committed.video_size() == self.video_size
     }
 
-    fn discard_if_superseded(self, latest: &Self, committed: &mut Option<Self>) -> bool {
+    fn discard_if_superseded(self, latest: &Self, committed: &mut PresentedFrame) -> bool {
         if !latest.stopped && self.same_frame(latest) {
             return false;
         }
         // The discarded chain may hold mpv's only new frame. Even if the
         // requested size returned to the previously committed A (A→B→A),
         // the next wake must redraw mpv's retained frame, not confirm A.
-        *committed = None;
+        // The bound buffer itself is still a valid scaling source for C.
+        *committed = match committed.video_size() {
+            Some(size) => PresentedFrame::Retained(size),
+            None => PresentedFrame::Empty,
+        };
         true
+    }
+}
+
+/// Only an exact frame can skip drawing. During a burst of resizes, the
+/// retained source stays bound even if several replacements become obsolete.
+#[derive(Clone, Copy)]
+enum PresentedFrame {
+    Empty,
+    Retained((f32, f32)),
+    Exact(Layout),
+}
+
+impl PresentedFrame {
+    fn video_size(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Empty => None,
+            Self::Retained(size) => Some(size),
+            Self::Exact(layout) => layout.video_size,
+        }
+    }
+
+    fn matches(self, layout: &Layout) -> bool {
+        matches!(self, Self::Exact(previous) if previous.same_frame(layout))
     }
 }
 
@@ -133,6 +164,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             rect: [0., 0., 1., 1.],
             scale,
             video_size: None,
+            client_size: None,
             monitor_check: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             force_reset: false,
@@ -313,7 +345,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     }
                                     consecutive_frame_errors =
                                         consecutive_frame_errors.saturating_add(1);
-                                    renderer.layout = None;
+                                    renderer.presented = PresentedFrame::Empty;
                                     retry_frame = true;
                                 }
                             }
@@ -405,10 +437,16 @@ impl VideoSurfaceBackend for WinVideoSurface {
     }
 
     fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>) {
-        // A monitor transition may change both dimensions and DPI. The worker
-        // can wake from mpv independently, so publish both under the same lock.
+        // A render callback may run between the native resize and GPUI layout.
+        // Clamping the previous layout to the new HWND would shrink the video
+        // one frame early on restore. Capture the clip with the UI measurement.
+        let client_size = self
+            .underlay
+            .as_ref()
+            .and_then(|underlay| client_pixel_size(HWND(underlay.top_hwnd() as *mut _)));
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         layout.rect = rect;
+        layout.client_size = client_size;
         layout.video_size = video_size;
         if let Some(scale) = scale
             && scale.is_finite()
@@ -614,9 +652,6 @@ fn monitor_of(hwnd: HWND) -> isize {
 }
 
 struct Renderer {
-    // Clip to the actual DComp target. The host may already have received
-    // a new size while this window still has its previous screen bounds.
-    hwnd: HWND,
     render: RenderContext,
     swap: IDXGISwapChain1,
     factory: IDXGIFactory2,
@@ -630,7 +665,7 @@ struct Renderer {
     // Keeping both objects is intentional: this is not GPUI's device/context.
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
-    layout: Option<Layout>,
+    presented: PresentedFrame,
     photos: Option<photo::Scene>,
     size: (u32, u32),
     has_frame: bool,
@@ -720,7 +755,6 @@ impl Renderer {
             &[("backend", "d3d11")],
         );
         Ok(Self {
-            hwnd: video_hwnd,
             render,
             swap,
             factory,
@@ -733,7 +767,7 @@ impl Renderer {
             visual,
             _device: device,
             _context: context,
-            layout: None,
+            presented: PresentedFrame::Empty,
             photos: None,
             size: (1, 1),
             has_frame: false,
@@ -792,7 +826,7 @@ impl Renderer {
             }
             // Keep the latest image in mpv's current frame and redraw it with
             // the restored geometry even if no new frame arrives.
-            self.layout = None;
+            self.presented = PresentedFrame::Empty;
             self.has_frame |= skip_render_update(&self.render)?;
             return Ok(());
         }
@@ -801,12 +835,12 @@ impl Renderer {
             photo::Draw::Video => None,
             photo::Draw::Handoff(request) => Some(request),
         };
-        let geometry_changed = self.layout.is_none_or(|prev| !prev.same_frame(&layout));
+        let geometry_changed = !self.presented.matches(&layout);
         let needs_attach = !self.visual_attached;
         // SAFETY: This is D3D11 and runs on the sole render worker.
         let update = unsafe { self.render.update() };
         let new_frame = update & RenderContext::UPDATE_FRAME != 0;
-        let (ox, oy, size) = physical_rect(layout.rect, layout.scale, client_pixel_size(self.hwnd));
+        let (ox, oy, size) = physical_rect(layout.rect, layout.scale, layout.client_size);
         let size_changed = size != self.size;
         let immediate_present = geometry_changed || size_changed || needs_attach;
         use super::SwapAction;
@@ -829,7 +863,7 @@ impl Renderer {
             && let Some(video) = layout.video_size
             && let Some((scale, dx, dy)) = retained_frame_fit(self.size, size, video)
             && layout.can_refit(
-                self.layout,
+                self.presented,
                 &latest.lock().unwrap_or_else(PoisonError::into_inner),
             )
         {
@@ -904,7 +938,7 @@ impl Renderer {
             // rendered for obsolete geometry during a burst of resize events.
             {
                 let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                if layout.discard_if_superseded(&current, &mut self.layout) {
+                if layout.discard_if_superseded(&current, &mut self.presented) {
                     return Ok(());
                 }
             }
@@ -925,7 +959,7 @@ impl Renderer {
                 self.swap = new_swap;
                 self.size = size;
             }
-            self.layout = Some(layout);
+            self.presented = PresentedFrame::Exact(layout);
         }
         self.confirm_photo_present(handoff, pending)
     }
@@ -1133,6 +1167,7 @@ fn monitor_profile(monitor: isize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::PresentedFrame::{Empty, Exact};
     use super::{
         DisplayProfile, Layout, MONITOR_POLL_INTERVAL, WinVideoSurface, physical_rect,
         render_timeout,
@@ -1164,6 +1199,7 @@ mod tests {
             rect: [0., 0., 1280., 720.],
             scale: 1.,
             video_size: None,
+            client_size: None,
             monitor_check: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             force_reset: false,
@@ -1181,12 +1217,12 @@ mod tests {
             scale: 1.5,
             ..video
         };
-        assert!(target.can_refit(Some(video), &target));
-        assert!(!target.can_refit(None, &target));
-        assert!(!target.can_refit(Some(initial_layout()), &target));
-        assert!(!target.can_refit(Some(video), &video));
+        assert!(target.can_refit(Exact(video), &target));
+        assert!(!target.can_refit(Empty, &target));
+        assert!(!target.can_refit(Exact(initial_layout()), &target));
+        assert!(!target.can_refit(Exact(video), &video));
         assert!(!target.can_refit(
-            Some(video),
+            Exact(video),
             &Layout {
                 stopped: true,
                 ..target
@@ -1196,8 +1232,24 @@ mod tests {
             video_size: Some((1080., 1920.)),
             ..target
         };
-        assert!(!rotated.can_refit(Some(video), &rotated));
-        assert!(!target.can_refit(Some(video), &rotated));
+        assert!(!rotated.can_refit(Exact(video), &rotated));
+        assert!(!target.can_refit(Exact(video), &rotated));
+    }
+
+    #[test]
+    fn superseded_resizes_keep_refitting_the_bound_video_until_a_new_frame_commits() {
+        let a = Layout {
+            video_size: Some((3840., 2160.)),
+            ..initial_layout()
+        };
+        let b = Layout { scale: 1.5, ..a };
+        let c = Layout { scale: 2., ..a };
+        let mut committed = Exact(a);
+        for (stale, latest) in [(b, c), (c, b), (b, a)] {
+            assert!(stale.discard_if_superseded(&latest, &mut committed));
+            assert!(latest.can_refit(committed, &latest));
+            assert!(!committed.matches(&latest));
+        }
     }
 
     #[test]
@@ -1209,17 +1261,21 @@ mod tests {
                 ..a
             },
             Layout { scale: 1.5, ..a },
+            Layout {
+                client_size: Some((900, 600)),
+                ..a
+            },
         ] {
-            let mut committed = Some(a);
+            let mut committed = Exact(a);
             assert!(b.discard_if_superseded(&a, &mut committed));
             for handoff in [false, true] {
                 assert_eq!(
-                    SwapAction::for_update(false, true, committed.is_none(), handoff),
+                    SwapAction::for_update(false, true, !committed.matches(&a), handoff),
                     SwapAction::Render,
                 );
             }
         }
-        let mut committed = Some(a);
+        let mut committed = Exact(a);
         assert!(!a.discard_if_superseded(
             &Layout {
                 monitor_check: 1,
@@ -1227,7 +1283,7 @@ mod tests {
             },
             &mut committed
         ));
-        assert!(committed.is_some());
+        assert!(committed.matches(&a));
         assert!(a.discard_if_superseded(&Layout { stopped: true, ..a }, &mut committed));
     }
 
