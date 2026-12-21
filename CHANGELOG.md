@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.52] — 2026-12-21
+
+### Updates
+
+- Accept complete fixed-length HTTPS responses when a CDN closes without a TLS `close_notify`.
+- Keep genuinely truncated update manifests fail-closed.
+
 ## [v0.0.51] — 2026-12-21
 
 ### Windows playback
