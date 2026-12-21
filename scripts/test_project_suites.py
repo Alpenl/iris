@@ -34,7 +34,7 @@ class ProjectSuiteTests(unittest.TestCase):
     def project(self, *args):
         return subprocess.run(
             [sys.executable, "-B", "scripts/check-project.py", *args],
-            cwd=self.root, capture_output=True, text=True,
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
     def test_only_immediate_unit_modules_are_discovered_and_selectable(self):

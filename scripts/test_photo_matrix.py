@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 if __package__:
     from . import photo_matrix as matrix
+    from ._script_loader import load_script
 else:
     import photo_matrix as matrix
+    from _script_loader import load_script
 
 
 def swatches(layout):
@@ -80,10 +82,7 @@ class Recipe(unittest.TestCase):
 class RenderMatrix(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import runpy
-        scripts = Path(__file__).resolve().parent
-        with patch.object(sys, "path", [str(scripts), *sys.path]):
-            cls.ui = runpy.run_path(str(scripts / "test-photo-matrix.py"))
+        cls.ui = load_script("test-photo-matrix.py")
 
     @staticmethod
     def view(item, layout):

@@ -1475,6 +1475,7 @@ class EndToEndMockIpcTests(unittest.TestCase):
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if not report_path.is_file():

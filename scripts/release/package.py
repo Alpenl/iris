@@ -496,7 +496,7 @@ def rust_notices(destination, env, checkpoint, state):
     if not state.get("vendor"):
         vendored = subprocess.run(["cargo", "vendor", "--locked", "--versioned-dirs", str(vendor)],
                                   cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
-                                  text=True, encoding="utf-8")
+                                  text=True, encoding="utf-8", errors="replace")
         config = vendored.stdout.replace(str(vendor).replace("\\", "\\\\"), "rust-vendor")
         (destination / "cargo-vendor-config.toml").write_text(config, encoding="utf-8", newline="\n")
         state["vendor"] = True
@@ -506,7 +506,7 @@ def rust_notices(destination, env, checkpoint, state):
     # Cargo diagnostics belong on stderr; only stdout is a JSON document.
     metadata_result = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
                                      cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE,
-                                     text=True, encoding="utf-8")
+                                     text=True, encoding="utf-8", errors="replace")
     metadata = json.loads(metadata_result.stdout)
     notices = destination / "rust-licenses"
     notices.mkdir(exist_ok=True)
@@ -952,13 +952,13 @@ def check_plugin_runtime(payload, windows, output):
         launch = subprocess.run(
             [str(executable), "--version"], cwd=run_dir, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", timeout=30, check=True,
+            text=True, encoding="utf-8", errors="replace", timeout=30, check=True,
         )
         if not launch.stdout.strip():
             raise RuntimeError("staged Iris host returned an empty --version response")
         smoke = subprocess.run([str(executable), "--check-plugin-runtime"], cwd=run_dir, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, encoding="utf-8", timeout=180, check=True)
+                               text=True, encoding="utf-8", errors="replace", timeout=180, check=True)
     receipt = json.loads(smoke.stdout)
     verify_runtime_receipt(receipt)
     record.write_text(

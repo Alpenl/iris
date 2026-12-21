@@ -67,6 +67,7 @@ def resolve_workspace_test_executables(env: dict[str, str], required=PLUGIN_TARG
         env=env,
         stdout=subprocess.PIPE,
         encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return parse_workspace_test_executables(result.stdout, required)

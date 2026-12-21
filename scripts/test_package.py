@@ -789,6 +789,8 @@ class WindowsSigningTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(rejected.returncode, 0)
             self.assertFalse(out_lines.exists(), "Rogue relative-PATH signtool.exe must never be invoked")
@@ -1159,6 +1161,8 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                     check=True,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 ).stdout
             )
             names = {pkg["name"] for pkg in metadata["packages"]}
@@ -1679,6 +1683,174 @@ class CheckProjectHelperTests(unittest.TestCase):
         self.assertEqual(len(check_project.KNOWN_MODULE_CYCLE_EDGES["iris-core"]), 0)
         self.assertEqual(len(check_project.KNOWN_MODULE_CYCLE_EDGES["iris-app"]), 0)
 
+    def test_ui_submodule_cycle_ratchet_enforces_one_way_shrink_and_tracks_nested_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ui_dir = Path(directory) / "crates/iris/src/ui"
+            (ui_dir / "kit/sub").mkdir(parents=True)
+            (ui_dir / "mod.rs").write_text(
+                "mod alpha;\nmod beta;\nmod kit;\n#[cfg(test)]\nmod contract_tests;\n",
+                encoding="utf-8",
+            )
+            # `alpha` imports `beta` via `super::` and ignores #[cfg(test)] references to `kit`.
+            (ui_dir / "alpha.rs").write_text(
+                "use super::beta::helper;\n"
+                "#[cfg(test)]\nmod tests { use crate::ui::kit; }\n",
+                encoding="utf-8",
+            )
+            # `beta` imports `kit` via `crate::ui::kit`.
+            (ui_dir / "beta.rs").write_text(
+                "pub fn helper() { crate::ui::kit::render(); }\n",
+                encoding="utf-8",
+            )
+            # `kit/sub/leaf.rs` has mod_chain [ui, kit, sub, leaf]; `super::super::super::alpha` reaches `alpha`.
+            (ui_dir / "kit/mod.rs").write_text("pub mod sub;\npub fn render() {}\n", encoding="utf-8")
+            (ui_dir / "kit/sub/mod.rs").write_text("pub mod leaf;\n", encoding="utf-8")
+            (ui_dir / "kit/sub/leaf.rs").write_text("pub fn ping() {}\n", encoding="utf-8")
+            (ui_dir / "tests.rs").write_text("use crate::ui::alpha;\n", encoding="utf-8")
+
+            nodes, edges = check_project.extract_ui_submodule_edges(ui_dir)
+            self.assertEqual(nodes, {"alpha", "beta", "kit"})
+            self.assertEqual(edges, {("alpha", "beta"), ("beta", "kit")})
+            check_project.check_ui_submodule_cycles(ui_dir, baseline=frozenset())
+
+            # Introduce cycle edge `kit -> alpha` from nested submodule; ratchet must reject immediately.
+            (ui_dir / "kit/sub/leaf.rs").write_text(
+                "use super::super::super::alpha;\npub fn ping() { let _ = alpha::helper; }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError) as ctx_new:
+                check_project.check_ui_submodule_cycles(ui_dir, baseline=frozenset())
+            self.assertIn("[alpha, beta, kit]", str(ctx_new.exception))
+            self.assertIn("New UI cycle edges", str(ctx_new.exception))
+            self.assertIn("kit -> alpha", str(ctx_new.exception))
+
+            exact_baseline = frozenset({("alpha", "beta"), ("beta", "kit"), ("kit", "alpha")})
+            check_project.check_ui_submodule_cycles(ui_dir, baseline=exact_baseline)
+
+            # Resolve `kit -> alpha` without shrinking baseline; one-way ratchet must prompt removal.
+            (ui_dir / "kit/sub/leaf.rs").write_text("pub fn ping() {}\n", encoding="utf-8")
+            with self.assertRaises(AssertionError) as ctx_resolved:
+                check_project.check_ui_submodule_cycles(ui_dir, baseline=exact_baseline)
+            self.assertIn("Resolved UI cycle edges", str(ctx_resolved.exception))
+            self.assertIn("KNOWN_UI_CYCLE_EDGES", str(ctx_resolved.exception))
+
+        # Live workspace `crates/iris/src/ui/` must match KNOWN_UI_CYCLE_EDGES exactly.
+        check_project.check_ui_submodule_cycles(RELEASE_DIR.parents[1] / "crates/iris/src/ui")
+
+    def test_bidi_parity_guard_checks_exact_codepoints_and_rejects_duplicates(self):
+        canonical_base = (
+            "pub const fn is_bidi_format(ch: char) -> bool {\n"
+            "    matches!(ch, '\\u{061C}' | '\\u{200E}'..='\\u{200F}' | "
+            "'\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}' | '\\u{FEFF}')\n"
+            "}\n"
+        )
+        canonical_api = (
+            "pub const fn is_bidi_control(c: char) -> bool {\n"
+            "    matches!(c, '\\u{061C}' | '\\u{200E}' | '\\u{200F}' | "
+            "'\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}' | '\\u{FEFF}')\n"
+            "}\n"
+        )
+        check_project.check_bidi_parity_sources(canonical_base, canonical_api)
+
+        drifted_api = (
+            "pub const fn is_bidi_control(c: char) -> bool {\n"
+            "    matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}')\n"
+            "}\n"
+        )
+        with self.assertRaisesRegex(AssertionError, r"U\+061C.*U\+FEFF"):
+            check_project.check_bidi_parity_sources(canonical_base, drifted_api)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Before `crates/iris-base/src/text.rs` exists, check_bidi_parity skips cleanly.
+            check_project.check_bidi_parity(root)
+
+            (root / "crates/iris-base/src").mkdir(parents=True)
+            (root / "crates/iris-api/src").mkdir(parents=True)
+            (root / "crates/iris-core/src").mkdir(parents=True)
+            (root / "crates/iris-base/src/text.rs").write_text(canonical_base, encoding="utf-8")
+            (root / "crates/iris-api/src/manifest.rs").write_text(canonical_api, encoding="utf-8")
+            # Test-only definitions under #[cfg(test)] are allowed; production duplicates are rejected.
+            (root / "crates/iris-core/src/clean.rs").write_text(
+                "#[cfg(test)]\nmod tests { fn is_bidi_format(_: char) -> bool { false } }\n",
+                encoding="utf-8",
+            )
+            check_project.check_bidi_parity(root)
+
+            (root / "crates/iris-core/src/dup.rs").write_text(
+                "fn is_bidi_control(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "Duplicate Bidi filter"):
+                check_project.check_bidi_parity(root)
+
+    def test_vendored_d3d11_patch_guard_tracks_pinned_gpui_version(self):
+        # Live workspace must pass.
+        check_project.check_vendored_d3d11_patch(RELEASE_DIR.parents[1])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(
+                '[workspace.dependencies]\ngpui = { version = "=0.4.0", default-features = false }\n',
+                encoding="utf-8",
+            )
+            # Clean exit path: neither patch entry nor vendored directory exists.
+            check_project.check_vendored_d3d11_patch(root)
+
+            vendored_dir = root / "third_party/gpui_renderer_d3d11"
+            vendored_dir.mkdir(parents=True)
+            vendored_toml = vendored_dir / "Cargo.toml"
+            vendored_toml.write_text(
+                '[package]\nname = "gpui_renderer_d3d11"\nversion = "0.4.0"\n'
+                '[target.\'cfg(target_os = "windows")\'.dependencies.gpui]\nversion = "=0.4.0"\n'
+                '[target.\'cfg(target_os = "windows")\'.dependencies.gpui_util]\nversion = "=0.4.0"\n',
+                encoding="utf-8",
+            )
+            # Orphaned vendored directory without [patch.crates-io] fails.
+            with self.assertRaisesRegex(AssertionError, "Orphaned"):
+                check_project.check_vendored_d3d11_patch(root)
+
+            # Matching [patch.crates-io] and versions pass.
+            (root / "Cargo.toml").write_text(
+                '[workspace.dependencies]\ngpui = { version = "=0.4.0", default-features = false }\n'
+                '[patch.crates-io]\ngpui_renderer_d3d11 = { path = "third_party/gpui_renderer_d3d11" }\n',
+                encoding="utf-8",
+            )
+            check_project.check_vendored_d3d11_patch(root)
+
+            # Bumping root gpui without rebasing vendored package version fails.
+            (root / "Cargo.toml").write_text(
+                '[workspace.dependencies]\ngpui = { version = "=0.5.0", default-features = false }\n'
+                '[patch.crates-io]\ngpui_renderer_d3d11 = { path = "third_party/gpui_renderer_d3d11" }\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, r"0\.4\.0.*0\.5\.0"):
+                check_project.check_vendored_d3d11_patch(root)
+
+            # Package version matches, but nested gpui_util dependency drifted.
+            vendored_toml.write_text(
+                '[package]\nname = "gpui_renderer_d3d11"\nversion = "0.5.0"\n'
+                '[target.\'cfg(target_os = "windows")\'.dependencies.gpui]\nversion = "=0.5.0"\n'
+                '[target.\'cfg(target_os = "windows")\'.dependencies.gpui_util]\nversion = "=0.4.0"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "gpui_util"):
+                check_project.check_vendored_d3d11_patch(root)
+
+    def test_subprocess_readers_tolerate_non_utf8_gbk_bytes_without_readerthread_errors(self):
+        # Simulate Chinese Windows GBK stderr (e.g. `所在位置` starts with byte 0xCB) under UTF-8 mode.
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.stderr.buffer.write(bytes([0xcb, 0xf9, 0x0a]))"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        self.assertIsNotNone(proc.stderr)
+        self.assertIn("\ufffd", proc.stderr)
+
     def test_clippy_and_docs_sync_gates_enforce_exact_exemptions_and_crate_lists(self):
         # 1. Disallowed lint suppression scan (R-08 temporary `player_scoped_plugin` exemption removed in R-09).
         check_project.check_disallowed_lint_suppressions(
@@ -1960,6 +2132,7 @@ class CheckProjectHelperTests(unittest.TestCase):
             tree = subprocess.run(
                 ["cargo", "tree", "--offline", *check_project.IRIS_APP_TREE_ARGS],
                 cwd=root / "iris-app", check=True, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
             ).stdout
             with self.assertRaises(AssertionError) as ctx:
                 check_project.check_no_transitive_gpui(tree)
@@ -2673,7 +2846,10 @@ def _openssl_with_ed25519_rawin():
     for candidate in candidates:
         if not candidate or not Path(candidate).exists():
             continue
-        probe = subprocess.run([candidate, "version"], capture_output=True, text=True, check=False)
+        probe = subprocess.run(
+            [candidate, "version"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False,
+        )
         if probe.returncode == 0 and probe.stdout.startswith("OpenSSL 3"):
             return candidate
     return None
@@ -4689,6 +4865,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual({p.name for p in receipts.iterdir()},

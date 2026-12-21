@@ -1,5 +1,8 @@
 # GPUI 发布构建对照
 
+> [!NOTE]
+> **历史性能基线归档**：本文为 2026-12-15 针对 `GPUI 0.2.2` → `GPUI 0.3.0` 迁移的同机对照测量记录，仅供回溯性能演进。现行性能测量方法请见 [PERFORMANCE.md](../PERFORMANCE.md)，现行架构请见 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+
 2026-12-15 · macOS · [#269 验收清单](12-acceptance.md)
 
 [后续排查和优化复测](14-performance-followup.md)沿用这里的素材和测量边界，并加入窗口可见性检查及连续按键对照。下表保留首次测量结果。

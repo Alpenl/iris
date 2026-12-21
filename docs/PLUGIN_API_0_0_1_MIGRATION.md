@@ -41,11 +41,11 @@
 | 单插件单预设 | `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }` / `HostEvent::{PresetActivated, PresetDeactivated}` | 延续奇异化契约，规范 ID 固定为 `plugin:<plugin_id>` |
 | 表单与数据源扩展（`0.0.2` 新增） | 无条件显隐/副操作/纯文本源错误 | 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`） |
 
-#### 预设布局写法示例（`0.0.2` 正交壳层）
+#### 预设布局写法示例（现行 `0.1.0` 正交壳层；兼容 v0.0.43 时将 `api_version` 设为 `"0.0.3"`）
 
 ```json
 {
-  "api_version": "0.0.3",
+  "api_version": "0.1.0",
   "preset": {
     "name": "沉浸观影模式",
     "description": "无边框窗口搭配悬浮控制栏与右侧专属插件面板",

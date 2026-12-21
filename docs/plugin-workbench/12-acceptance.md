@@ -1,5 +1,8 @@
 # 插件工作台与宿主验收记录
 
+> [!NOTE]
+> **历史验收归档**：本文记录 2026-12-15 `gpui-0.3.0` 候选分支期间针对 Issue #269 的阶段性验收状态与结论；该分支与 `API 0.1.0` 已合入 `main`。现行架构、插件契约与日常测试基线请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[PLUGINS.md](../PLUGINS.md) 与 [TESTING.md](../TESTING.md) 为准。
+
 2026-12-15 · `gpui-0.3.0` · [#269 原始关闭条件](https://github.com/Alpenl/iris/issues/269) · [当前插件规范](../PLUGINS.md)
 
 **后续验证**　[双平台实测与剩余项目](15-platform-verification.md)更新了下文的待验收项，包含 Windows 桌面、同机对照、原生进度调节、双源视频和字幕验证。下文保留各轮验证当时的状态。

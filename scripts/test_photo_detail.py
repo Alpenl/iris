@@ -2,16 +2,17 @@
 
 import copy
 from pathlib import Path
-import runpy
-import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-SCRIPTS = Path(__file__).resolve().parent
-with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
-    DETAIL = runpy.run_path(str(SCRIPTS / "test-photo-detail.py"))
+if __package__:
+    from ._script_loader import load_script
+else:
+    from _script_loader import load_script
+
+DETAIL = load_script("test-photo-detail.py")
 UI = DETAIL["UI"]
 RECT = (0, 0, 128, 112)
 

@@ -1,17 +1,18 @@
 """Offline receiver and receipt regressions. These tests open no window or pasteboard."""
 import hashlib
-from pathlib import Path
-import runpy
 import struct
-import sys
 import unittest
 from unittest.mock import patch
 import zlib
 
-SCRIPTS = Path(__file__).resolve().parent
-with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
-    SCRIPT = runpy.run_path(str(SCRIPTS / "test-photo-transfer.py"))
+if __package__:
+    from ._script_loader import load_script
+    from .photo_transfer_receivers import EXPECTED, SIGNATURE, authorized_desktop, verify_dib, verify_png
+else:
+    from _script_loader import load_script
     from photo_transfer_receivers import EXPECTED, SIGNATURE, authorized_desktop, verify_dib, verify_png
+
+SCRIPT = load_script("test-photo-transfer.py")
 
 
 def png(pixels=EXPECTED, mode=0, extra=b""):

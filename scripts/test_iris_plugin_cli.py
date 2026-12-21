@@ -261,7 +261,7 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertIn(key, err)
                 self.assertFalse((project / "dist").exists())
         result = subprocess.run([sys.executable, "-B", packer, "pack", ".", "--release"], cwd=project,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("api_version", result.stderr)
         self.assertFalse((project / "dist").exists())
@@ -508,7 +508,8 @@ class IrisPluginCliTests(unittest.TestCase):
         for mode in ("oled_future", "light"):
             path.write_text(json.dumps(base | {"theme": {"mode": mode}}), encoding="utf-8")
             result = subprocess.run([sys.executable, "-B", ".github/iris-plugin.py", "pack", ".", "--release"],
-                                    cwd=project, env={**os.environ, "PATH": ""}, capture_output=True, text=True)
+                                    cwd=project, env={**os.environ, "PATH": ""}, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace")
             if mode == "light":
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((project / "dist/SHA256SUMS").is_file())

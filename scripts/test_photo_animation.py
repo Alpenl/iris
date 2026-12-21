@@ -1,17 +1,18 @@
 """Offline checks of the synthetic inputs and animation evidence verifier."""
 
 from copy import deepcopy
-from pathlib import Path
-import runpy
 import struct
-import sys
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parent
-with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
-    CHECKS = runpy.run_path(str(SCRIPTS / "test-photo-animation.py"))
+if __package__:
+    from ._script_loader import load_script
+    from .photo_animation import fixtures
+else:
+    from _script_loader import load_script
     from photo_animation import fixtures
+
+CHECKS = load_script("test-photo-animation.py")
 
 
 def observations():

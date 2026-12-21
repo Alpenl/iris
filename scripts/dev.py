@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Local Iris development checks. Run from any directory with Python 3.11+."""
+"""Local Iris development checks. Run from any directory with Python 3.11+.
+
+On Windows, `check` and `test` automatically prepend `MPV_LIB_DIR` (defaulting to
+`target/deps/mpv`) to `PATH` so test binaries linking `libmpv` do not fail with
+`STATUS_DLL_NOT_FOUND` (0xc0000135) when `target/deps/mpv` is not in the shell PATH.
+"""
 import argparse
 import os
 from pathlib import Path
@@ -121,7 +126,9 @@ def _show(command: list[str]):
 def _platform_checks(scope: list[str]) -> bool:
     cmd = [*PYTHON, "scripts/ci-changes.py", *scope]
     _show(cmd)
-    selection = subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8")
+    selection = subprocess.run(
+        cmd, cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8", errors="replace"
+    )
     print(selection.stdout, end="")
     flags = re.findall(r"^(docs_only|scripts_only|official_plugins_changed)=(true|false)$", selection.stdout, re.M)
     if len(flags) != 3 or len(dict(flags)) != 3 or sum(value == "true" for _, value in flags) > 1:

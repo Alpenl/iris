@@ -1,16 +1,15 @@
 """Offline checks for fixture derivation and the RAW/JPEG XL receipt."""
 
 from copy import deepcopy
-from pathlib import Path
-import runpy
 import struct
-import sys
 import unittest
-from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parent
-with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
-    SUITE = runpy.run_path(str(SCRIPTS / "test-photo-previews.py"))
+if __package__:
+    from ._script_loader import load_script
+else:
+    from _script_loader import load_script
+
+SUITE = load_script("test-photo-previews.py")
 
 
 def observations(platform):

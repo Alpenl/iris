@@ -1,5 +1,8 @@
 # GPUI 启动、输入与体积复测
 
+> [!NOTE]
+> **历史性能复测归档**：本文为 2026-12-15 `gpui-0.3.0` 迁移优化阶段的同机复测记录（对照历史 `GPUI 0.2.2` 基线），仅供回溯参考；现行架构与测量入口请见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [PERFORMANCE.md](../PERFORMANCE.md)。
+
 2026-12-15 · Apple M4 · macOS 27.2.1 · [验收清单](12-acceptance.md) · [上一轮对照](13-gpui-performance.md)
 
 A 为迁移前 [34172aa1](https://github.com/Alpenl/iris/commit/34172aa1)，P 为优化前 [fc17161b](https://github.com/Alpenl/iris/commit/fc17161b)，N 为基于 P 的本次工作区构建。三个版本都使用 `cargo build --locked --release -p iris --features devtools -j6`。运行时对照统一使用未精简、未插入计时点的可执行文件。打包精简的效果另测。

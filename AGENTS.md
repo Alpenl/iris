@@ -89,6 +89,9 @@ python3 -B scripts/check-project.py
 cargo fmt --all -- --check
 
 # 3. 单元测试与严格 Clippy（全平台环境直接跑 --workspace）
+# Windows 直接运行 `cargo test` 需将 `target/deps/mpv`（或 `MPV_LIB_DIR`）前置加入 `PATH`，
+# 否则链接 `libmpv` 的测试可执行文件会报 `0xc0000135` (`STATUS_DLL_NOT_FOUND`)；
+# 也可直接运行 `python -B scripts/dev.py check` 或 `python -B scripts/dev.py test ...` 自动注入 `PATH`。
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings
 
@@ -107,7 +110,7 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 5. **Tag 选择已绿提交**：tag 不必打在 prepare 提交上；任何已在 `main` 上、`Cargo.toml` 版本正确且 push `Checks` 全绿的后续提交都可以。
 6. **发版期间暂停合并**：暂停合并其他 PR，避免 `main` 前移导致 `Checks` 被取消重跑。
 7. **媒体配方与预编译包同步**：改动 `build-media.py` 或 `sources.lock.json` 的 PR，必须从该分支通过 `media-sdk-release.yml` 的 `workflow_dispatch` 构建预编译包，再用 `fetch-media-sdk.py write-lock` 在同一 PR 刷新 lock；PR 离线校验会拒绝过期 lock。
-8. **每次本体或接口发版都验收社区包**。按[兼容矩阵](docs/PLUGIN_API_0_0_1_MIGRATION.md)检查最低宿主、候选宿主和已安装插件的原地升级。普通本体升级保持接口版本，新增可选操作须检查版本和已授权能力。发版前用 `scripts/release/community_plugins.py` 驱动候选宿主验证线上目录全部真实包。发现不兼容时先完成 SDK、官方包、社区包与主题、模板、目录和文档的协同交付，禁止删条目或跳过失败包放行。
+8. **每次本体或接口发版都验收社区包**。按[兼容矩阵](docs/PLUGIN_API_0_0_1_MIGRATION.md)（现行插件接口 `0.1.0`，兼容已冻结的 `0.0.3`）检查最低宿主、候选宿主和已安装插件的原地升级。普通本体升级保持接口版本，新增可选操作须检查版本和已授权能力。发版前用 `scripts/release/community_plugins.py` 驱动候选宿主验证线上目录全部真实包。发现不兼容时先完成 SDK、官方包、社区包与主题、模板、目录和文档的协同交付，禁止删条目或跳过失败包放行。
 
 ---
 
