@@ -313,7 +313,7 @@ def imports_pe(path):
     return names
 
 
-def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False):
+def windows_dependencies(executable, prefix, manifest, destination, *, debug_executable=False, standalone_executables=()):
     available = {p.name.lower(): p for p in prefix.rglob("*.dll")}
     # OS components only. Third party runtimes must come from our checksum manifest.
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
@@ -346,6 +346,25 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
                 continue
             elif key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
                 raise RuntimeError(f"Unapproved external DLL {dep} imported by {binary}; refusing host fallback")
+    for standalone in standalone_executables:
+        standalone = Path(standalone)
+        if standalone.name.lower() in seen:
+            continue
+        seen.add(standalone.name.lower())
+        deps = imports_pe(standalone)
+        graph[standalone.name] = deps
+        for dep in deps:
+            key = dep.lower()
+            if key in available:
+                raise RuntimeError(
+                    f"Standalone helper {standalone} must not import media SDK DLL {dep}"
+                )
+            if debug_executable and key == "vcruntime140.dll":
+                continue
+            if key.removesuffix(".dll") not in system and not key.startswith(("api-ms-win-", "ext-ms-win-")):
+                raise RuntimeError(
+                    f"Unapproved external DLL {dep} imported by {standalone}; refusing host fallback"
+                )
     return graph
 
 
@@ -739,11 +758,14 @@ MEDIA_EXTENSIONS = (
 )
 
 
-def stage_payload(payload, built, windows, version):
+def stage_payload(payload, built, windows, version, updater=None):
     if windows:
+        if updater is None or not Path(updater).is_file():
+            raise RuntimeError(f"Windows swap helper binary missing: {updater}")
         payload.mkdir(parents=True)
         executable = payload / "iris.exe"
         frameworks = payload
+        shutil.copy2(updater, payload / "iris-updater.exe")
     else:
         icon = ROOT / "Resources/AppIcon.icns"
         if not icon.is_file():
@@ -982,7 +1004,9 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
               "target": target, "version": version, "native_dependencies": graph}
     if windows and release:
         signer = _windows_signer()
-        for file in [executable, *sorted(frameworks.glob("*.dll"))]:
+        exe_key = executable.resolve()
+        extra_exes = [p for p in sorted(frameworks.glob("*.exe")) if p.resolve() != exe_key]
+        for file in [executable, *extra_exes, *sorted(frameworks.glob("*.dll"))]:
             run([*signer, file])
         record["signing"] = "authenticode-verified"
     if not windows:
@@ -1212,7 +1236,10 @@ def main():
             env["RUSTFLAGS"] = "-C link-arg=-Wl,-headerpad_max_install_names"
         cargo_target = Path(env.get("CARGO_TARGET_DIR", str(output / "cargo-target"))).resolve()
         env["CARGO_TARGET_DIR"] = str(cargo_target)
-        run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
+        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+        if windows:
+            build_cmd += ["-p", "iris-updater", "--bins"]
+        run(build_cmd, ROOT, env)
         return
     checkpoint = output / "package-checkpoint.json"
     identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
@@ -1262,10 +1289,13 @@ def main():
         if manifest["mpv"].get(key) != value:
             raise RuntimeError("mpv manifest license gate rejected")
     built = output / "unsigned" / ("iris.exe" if windows else "iris")
+    built_updater = (output / "unsigned" / "iris-updater.exe") if windows else None
     prepared = output / "unsigned"
     if args.verify_media_only or args.finalize_unsigned:
         if not built.is_file() or sha(built) != state["build"]:
             raise RuntimeError("Completed unsigned application changed or disappeared")
+        if built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
+            raise RuntimeError("Completed unsigned updater helper changed or disappeared")
         if tree_hashes(prepared) != state["prepared"]:
             raise RuntimeError("Completed unsigned package inputs changed or disappeared")
     output.mkdir(parents=True, exist_ok=args.resume)
@@ -1341,13 +1371,21 @@ def main():
         else:
             verify_official_plugins(env, output)
             state.pop("official_plugins_deferred", None)
-        run(["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"], ROOT, env)
+        build_cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris"]
+        if windows:
+            build_cmd += ["-p", "iris-updater", "--bins"]
+        run(build_cmd, ROOT, env)
         built.parent.mkdir(exist_ok=True)
         shutil.copy2(cargo_target / target / "release" / built.name, built)
         state["build"] = sha(built)
+        if built_updater is not None:
+            shutil.copy2(cargo_target / target / "release" / built_updater.name, built_updater)
+            state["updater_build"] = sha(built_updater)
         save_checkpoint(checkpoint, state)
     elif not built.is_file() or sha(built) != state["build"]:
         raise RuntimeError("Completed unsigned application changed or disappeared")
+    elif built_updater is not None and (not built_updater.is_file() or sha(built_updater) != state.get("updater_build")):
+        raise RuntimeError("Completed unsigned updater helper changed or disappeared")
     notices = prepared / "compliance"
     archive_dir = prepared / "source"
     if not state.get("prepared"):
@@ -1440,7 +1478,7 @@ def main():
     else:
         if stage.exists():
             shutil.rmtree(stage)
-        executable, frameworks = stage_payload(payload, built, windows, args.version)
+        executable, frameworks = stage_payload(payload, built, windows, args.version, updater=built_updater)
         shutil.copytree(notices, packaged_notices)
         (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
             "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
@@ -1451,7 +1489,10 @@ def main():
             encoding="utf-8",
             newline="\n",
         )
-        graph = windows_dependencies(executable, prefix, manifest, frameworks) if windows else mac_dependencies(
+        graph = windows_dependencies(
+            executable, prefix, manifest, frameworks,
+            standalone_executables=(payload / "iris-updater.exe",),
+        ) if windows else mac_dependencies(
             executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
         package = sign_payload(payload, executable, frameworks, packaged_notices, graph,
                                target, args.mode, args.version, windows, output, continuity=continuity)

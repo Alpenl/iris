@@ -20,6 +20,9 @@ use super::delta::{
     reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
 };
 use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
+#[cfg(target_os = "windows")]
+use super::windows_swap::{WINDOWS_HELPER_STAGE_PREFIX, WINDOWS_SWAP_HELPER_EXE, random_nonce_hex};
+use super::windows_swap::{WINDOWS_SWAP_APPLY_ARG, is_staged_helper_filename};
 use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_SYMLINK_TARGET_BYTES,
     MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, ReplacementCapability,
@@ -180,497 +183,6 @@ else
   echo "Update replacement failed at: $TARGET_APP" >&2
   rollback
 fi
-"#;
-
-#[cfg(any(target_os = "windows", test))]
-pub(super) const WINDOWS_SWAP_PS1: &str = r#"
-$ErrorActionPreference = 'Stop'
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-try {
-  $targetPid = [int]$env:IRIS_UPD_PID
-  $waitTicks = [int]$env:IRIS_UPD_WAIT_TICKS
-  [Console]::Out.WriteLine(('Starting Windows update swap (mode={0}, pid={1}, dst={2})' -f $env:IRIS_UPD_MODE, $targetPid, $env:IRIS_UPD_DST))
-  $waitMs = $waitTicks * 100
-  $stillAlive = $false
-  try {
-    $oldProc = [System.Diagnostics.Process]::GetProcessById($targetPid)
-    try {
-      if (-not $oldProc.WaitForExit($waitMs)) { $stillAlive = $true }
-    } finally {
-      $oldProc.Dispose()
-    }
-  } catch [System.ArgumentException] {
-  } catch {
-    $maxSteps = $waitTicks * 2
-    for ($i = 0; $i -lt $maxSteps; $i++) {
-      if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
-      Start-Sleep -Milliseconds 50
-    }
-    if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { $stillAlive = $true }
-  }
-  if ($stillAlive) {
-    [Console]::Error.WriteLine(('Update aborted: PID {0} still running after {1} seconds; installation directory unchanged; staging directory: {2}' -f $targetPid, ($waitTicks / 10.0), $env:IRIS_UPD_STAGE))
-    exit 2
-  }
-  [Console]::Out.WriteLine(('Old process exited ({0} ms)' -f $sw.ElapsedMilliseconds))
-  $backupRoot = Split-Path -Parent $env:IRIS_UPD_STAGE
-  if (-not $backupRoot) { $backupRoot = $env:IRIS_UPD_STAGE }
-  $swapNonce = [Guid]::NewGuid().ToString('N')
-  $backupDir = $null
-  $cleanupStage = $null
-  function Clear-UpdateCache([string]$cacheRoot) {
-    if ([string]::IsNullOrWhiteSpace($cacheRoot)) { return }
-    $fullRoot = [System.IO.Path]::GetFullPath($cacheRoot).TrimEnd('\', '/')
-    $volumeRoot = [System.IO.Path]::GetPathRoot($fullRoot).TrimEnd('\', '/')
-    if ([string]::IsNullOrWhiteSpace($fullRoot) -or $fullRoot -eq $volumeRoot) {
-      [Console]::Error.WriteLine(('Update cache cleanup skipped for unsafe root: {0}' -f $fullRoot))
-      return
-    }
-    if (-not [System.IO.Directory]::Exists($fullRoot)) { return }
-    foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($fullRoot)) {
-      if ([System.IO.Path]::GetFileName($entry).Equals('swap.log', [System.StringComparison]::OrdinalIgnoreCase)) {
-        continue
-      }
-      $removed = $false
-      for ($attempt = 0; $attempt -lt 5; $attempt++) {
-        try {
-          if ([System.IO.Directory]::Exists($entry)) {
-            [System.IO.Directory]::Delete($entry, $true)
-          } elseif ([System.IO.File]::Exists($entry)) {
-            [System.IO.File]::SetAttributes($entry, [System.IO.FileAttributes]::Normal)
-            [System.IO.File]::Delete($entry)
-          }
-          $removed = $true
-          break
-        } catch {
-          if ($attempt -lt 4) { Start-Sleep -Milliseconds 100 }
-        }
-      }
-      if (-not $removed -and ([System.IO.Directory]::Exists($entry) -or [System.IO.File]::Exists($entry))) {
-        [Console]::Error.WriteLine(('Update cache entry preserved after cleanup retries: {0}' -f $entry))
-      }
-    }
-  }
-  if ($env:IRIS_UPD_MODE -eq 'inno') {
-    $installerPsi = New-Object System.Diagnostics.ProcessStartInfo
-    $installerPsi.FileName = $env:IRIS_UPD_SRC
-    $installerPsi.Arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=' + [char]34 + $env:IRIS_UPD_DST + [char]34
-    $installerPsi.UseShellExecute = $true
-    $installerPsi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-    [Console]::Out.WriteLine(('Running Inno installer: {0}' -f $env:IRIS_UPD_SRC))
-    $installer = [System.Diagnostics.Process]::Start($installerPsi)
-    if ($null -eq $installer) {
-      [Console]::Error.WriteLine(('Inno installer failed to start (no process handle); staging directory preserved: {0}' -f $env:IRIS_UPD_STAGE))
-      exit 3
-    }
-    $null = $installer.Handle
-    $installer.WaitForExit()
-    $installerExitCode = $installer.ExitCode
-    [Console]::Out.WriteLine(('Inno installer exited with code: {0}' -f $installerExitCode))
-    if ($null -eq $installerExitCode -or $installerExitCode -ne 0) {
-      $codeText = if ($null -eq $installerExitCode) { 'null' } else { [string]$installerExitCode }
-      [Console]::Error.WriteLine(('Inno installer failed with exit code {0}; staging directory preserved: {1}' -f $codeText, $env:IRIS_UPD_STAGE))
-      exit 3
-    }
-  } else {
-    function Move-OrCopyFile([string]$srcFile, [string]$dstFile, [bool]$useMove) {
-      $parent = [System.IO.Path]::GetDirectoryName($dstFile)
-      if ($parent -and -not [System.IO.Directory]::Exists($parent)) {
-        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
-      }
-      for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        try {
-          if ([System.IO.File]::Exists($dstFile)) {
-            [System.IO.File]::SetAttributes($dstFile, [System.IO.FileAttributes]::Normal)
-            if ($useMove) { [System.IO.File]::Delete($dstFile) }
-          }
-          if ($useMove) {
-            try {
-              [System.IO.File]::Move($srcFile, $dstFile)
-            } catch [System.IO.IOException] {
-              if (($_.Exception.HResult -band 0xFFFF) -eq 17) {
-                [System.IO.File]::Copy($srcFile, $dstFile, $true)
-                [System.IO.File]::SetAttributes($srcFile, [System.IO.FileAttributes]::Normal)
-                [System.IO.File]::Delete($srcFile)
-              } else {
-                throw
-              }
-            }
-          } else {
-            [System.IO.File]::Copy($srcFile, $dstFile, $true)
-          }
-          return
-        } catch {
-          if ($attempt -eq 19) { throw }
-          Start-Sleep -Milliseconds 25
-        }
-      }
-    }
-    function Move-DirWithRetry([string]$srcDir, [string]$dstDir) {
-      for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        try {
-          [System.IO.Directory]::Move($srcDir, $dstDir)
-          return
-        } catch {
-          if ($attempt -eq 19) { throw }
-          Start-Sleep -Milliseconds 25
-        }
-      }
-    }
-    function Remove-EmptyDirs([string]$dirPath) {
-      if (-not [System.IO.Directory]::Exists($dirPath)) { return }
-      foreach ($sub in [System.IO.Directory]::GetDirectories($dirPath)) {
-        Remove-EmptyDirs $sub
-      }
-      if ([System.IO.Directory]::GetFileSystemEntries($dirPath).Length -eq 0) {
-        [System.IO.Directory]::Delete($dirPath, $false)
-      }
-    }
-    function Restore-TreeLiteral([string]$src, [string]$dst, [bool]$useMove, [ref]$okRef) {
-      if (-not [System.IO.Directory]::Exists($src)) { return }
-      try {
-        if (-not [System.IO.Directory]::Exists($dst)) {
-          [System.IO.Directory]::CreateDirectory($dst) | Out-Null
-        }
-      } catch {
-        $okRef.Value = $false
-        [Console]::Error.WriteLine(('Rollback failed to create directory {0}: {1}' -f $dst, $_.Exception.Message))
-        return
-      }
-      foreach ($dir in [System.IO.Directory]::EnumerateDirectories($src)) {
-        $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($dir))
-        Restore-TreeLiteral $dir $target $useMove $okRef
-      }
-      foreach ($file in [System.IO.Directory]::EnumerateFiles($src)) {
-        $target = [System.IO.Path]::Combine($dst, [System.IO.Path]::GetFileName($file))
-        try {
-          Move-OrCopyFile $file $target $useMove
-        } catch {
-          $okRef.Value = $false
-          [Console]::Error.WriteLine(('Rollback failed to restore file {0}: {1}' -f $target, $_.Exception.Message))
-        }
-      }
-    }
-    function Apply-TreeFast([string]$src, [string]$dst, [string]$bak, [bool]$useMove, [System.Collections.ArrayList]$swappedList, [string]$dirBakRoot) {
-      if (-not [System.IO.Directory]::Exists($dst)) {
-        [System.IO.Directory]::CreateDirectory($dst) | Out-Null
-      }
-      foreach ($dir in [System.IO.Directory]::EnumerateDirectories($src)) {
-        $name = [System.IO.Path]::GetFileName($dir)
-        $target = [System.IO.Path]::Combine($dst, $name)
-        $bakTarget = [System.IO.Path]::Combine($bak, $name)
-        $movedDir = $false
-        if ($useMove) {
-          try {
-            if ([System.IO.Directory]::Exists($target)) {
-              $dirBak = [System.IO.Path]::Combine($dirBakRoot, ([string]$swappedList.Count))
-              [System.IO.Directory]::Move($target, $dirBak)
-              $null = $swappedList.Add(@('dir_bak', $dirBak, $target))
-            }
-            [System.IO.Directory]::Move($dir, $target)
-            $null = $swappedList.Add(@('dir_new', $dir, $target))
-            $movedDir = $true
-          } catch {
-            if ($swappedList.Count -gt 0) {
-              $last = $swappedList[$swappedList.Count - 1]
-              if ($last[0] -eq 'dir_bak' -and $last[2] -eq $target -and [System.IO.Directory]::Exists($last[1]) -and -not [System.IO.Directory]::Exists($target)) {
-                try {
-                  [System.IO.Directory]::Move($last[1], $target)
-                  $swappedList.RemoveAt($swappedList.Count - 1)
-                } catch { }
-              }
-            }
-          }
-        }
-        if (-not $movedDir) {
-          Apply-TreeFast $dir $target $bakTarget $useMove $swappedList $dirBakRoot
-        }
-      }
-      foreach ($file in [System.IO.Directory]::EnumerateFiles($src)) {
-        $name = [System.IO.Path]::GetFileName($file)
-        $target = [System.IO.Path]::Combine($dst, $name)
-        $bakTarget = [System.IO.Path]::Combine($bak, $name)
-        if ([System.IO.File]::Exists($target)) {
-          if (-not [System.IO.File]::Exists($bakTarget)) {
-            Move-OrCopyFile $target $bakTarget $useMove
-          }
-        }
-        Move-OrCopyFile $file $target $useMove
-        $null = $swappedList.Add(@('file', $file, $target))
-      }
-    }
-    $backupDir = [System.IO.Path]::Combine($backupRoot, ('.iris-backup-' + $PID + '-' + $swapNonce))
-    if (Test-Path -LiteralPath $backupDir) {
-      throw ('Update aborted: backup directory already exists: ' + $backupDir)
-    }
-    $fileBackupDir = [System.IO.Path]::Combine($backupDir, 'f')
-    $dirBackupDir = [System.IO.Path]::Combine($backupDir, 'd')
-    [System.IO.Directory]::CreateDirectory($fileBackupDir) | Out-Null
-    [System.IO.Directory]::CreateDirectory($dirBackupDir) | Out-Null
-    $dstFull = [System.IO.Path]::GetFullPath($env:IRIS_UPD_DST).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-    $bakFull = [System.IO.Path]::GetFullPath($backupDir)
-    $sameVol = [System.IO.Path]::GetPathRoot($dstFull).Equals([System.IO.Path]::GetPathRoot($bakFull), [System.StringComparison]::OrdinalIgnoreCase)
-    if ($sameVol -and [System.IO.Directory]::Exists($env:IRIS_UPD_DST)) {
-      $probeSrc = [System.IO.Path]::Combine($backupDir, ('.iris-vol-probe-' + $PID + '-' + $swapNonce))
-      $probeDst = [System.IO.Path]::Combine($env:IRIS_UPD_DST, ('.iris-vol-probe-' + $PID + '-' + $swapNonce))
-      try {
-        [System.IO.File]::WriteAllText($probeSrc, '1')
-        [System.IO.File]::Move($probeSrc, $probeDst)
-        [System.IO.File]::Delete($probeDst)
-      } catch {
-        $sameVol = $false
-      } finally {
-        try { if ([System.IO.File]::Exists($probeSrc)) { [System.IO.File]::Delete($probeSrc) } } catch { }
-        try { if ([System.IO.File]::Exists($probeDst)) { [System.IO.File]::Delete($probeDst) } } catch { }
-      }
-    }
-    $swapped = New-Object System.Collections.ArrayList
-    try {
-      if (-not [System.IO.Directory]::Exists($env:IRIS_UPD_SRC)) {
-        throw ('Staged payload directory missing: ' + $env:IRIS_UPD_SRC)
-      }
-      if ($env:IRIS_UPD_MODE -eq 'dir_delta') {
-        # The helper waits for Iris to exit. Verify and consume one bounded
-        # snapshot against the expected bytes passed by the launching process.
-        $expectedBytes = [int]$env:IRIS_UPD_DELETE_BYTES
-        if ($expectedBytes -gt 0) {
-          $listPath = [System.IO.Path]::Combine($env:IRIS_UPD_STAGE, 'delete-list.txt')
-          $stream = [System.IO.File]::OpenRead($listPath)
-          try {
-            if ($stream.Length -ne $expectedBytes) { throw 'Delta delete list size changed' }
-            $bytes = [System.IO.BinaryReader]::new($stream).ReadBytes($expectedBytes)
-          } finally { $stream.Dispose() }
-          $sha = [System.Security.Cryptography.SHA256]::Create()
-          try {
-            $actual = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-          } finally { $sha.Dispose() }
-          if ($actual -ne $env:IRIS_UPD_DELETE_SHA256) { throw 'Delta delete list changed' }
-          [System.Text.Encoding]::UTF8.GetString($bytes).Split([char]10) | ForEach-Object {
-            $rel = $_
-            if (-not $rel) { return }
-            $norm = $rel.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
-            $lc = $norm.ToLowerInvariant()
-            if ($lc -eq 'unins000.exe' -or $lc -eq 'unins000.dat' -or $lc -eq 'unins001.exe' -or $lc -eq 'unins001.dat') { return }
-            $cand = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($env:IRIS_UPD_DST, $norm))
-            $candName = [System.IO.Path]::GetFileName($cand).ToLowerInvariant()
-            if ($candName -eq 'unins000.exe' -or $candName -eq 'unins000.dat' -or $candName -eq 'unins001.exe' -or $candName -eq 'unins001.dat') { return }
-            if ($cand.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase) -and [System.IO.File]::Exists($cand)) {
-              $bakPath = [System.IO.Path]::Combine($fileBackupDir, $norm)
-              Move-OrCopyFile $cand $bakPath $sameVol
-              if (-not $sameVol) {
-                [System.IO.File]::SetAttributes($cand, [System.IO.FileAttributes]::Normal)
-                [System.IO.File]::Delete($cand)
-              }
-            }
-          }
-        }
-      } else {
-        Get-ChildItem -LiteralPath $env:IRIS_UPD_DST -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-          ForEach-Object {
-            $bakPath = [System.IO.Path]::Combine($fileBackupDir, $_.Name)
-            Move-OrCopyFile $_.FullName $bakPath $sameVol
-            if (-not $sameVol) {
-              [System.IO.File]::SetAttributes($_.FullName, [System.IO.FileAttributes]::Normal)
-              [System.IO.File]::Delete($_.FullName)
-            }
-          }
-      }
-      Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST $fileBackupDir $sameVol $swapped $dirBackupDir
-      [Console]::Out.WriteLine(('Payload swap completed ({0} ms, sameVol={1})' -f $sw.ElapsedMilliseconds, $sameVol))
-      $isInnoDir = [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins000.exe')) -or [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins001.exe'))
-      if ($env:IRIS_UPD_MODE -eq 'dir_delta' -and $env:IRIS_UPD_VERSION -and $isInnoDir) {
-        try {
-          $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1'
-          if (Test-Path -LiteralPath $uninstKey) {
-            $instLoc = (Get-ItemProperty -LiteralPath $uninstKey -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
-            $locMatches = $true
-            if ($instLoc) {
-              $instFull = [System.IO.Path]::GetFullPath($instLoc).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-              $locMatches = $instFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)
-            }
-            if ($locMatches) {
-              Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion' -Value $env:IRIS_UPD_VERSION
-              Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayName' -Value ('Iris version ' + $env:IRIS_UPD_VERSION)
-            }
-          }
-        } catch { }
-      }
-    } catch {
-      $rollbackOk = $true
-      try {
-        for ($k = $swapped.Count - 1; $k -ge 0; $k--) {
-          $entry = $swapped[$k]
-          $kind = $entry[0]
-          if ($kind -eq 'dir_new') {
-            if ([System.IO.Directory]::Exists($entry[2])) {
-              if (-not [System.IO.Directory]::Exists($entry[1])) {
-                try {
-                  Move-DirWithRetry $entry[2] $entry[1]
-                } catch {
-                  $rollbackOk = $false
-                  [Console]::Error.WriteLine(('Rollback failed to move staged directory back {0}: {1}' -f $entry[2], $_.Exception.Message))
-                }
-              } else {
-                $rollbackOk = $false
-                [Console]::Error.WriteLine(('Rollback skipped staged directory because source still exists: {0}' -f $entry[1]))
-              }
-            }
-          } elseif ($kind -eq 'dir_bak') {
-            if ([System.IO.Directory]::Exists($entry[1])) {
-              if ([System.IO.Directory]::Exists($entry[2])) {
-                try { Remove-EmptyDirs $entry[2] } catch { }
-              }
-              if (-not [System.IO.Directory]::Exists($entry[2])) {
-                try {
-                  Move-DirWithRetry $entry[1] $entry[2]
-                } catch {
-                  $rollbackOk = $false
-                  [Console]::Error.WriteLine(('Rollback failed to restore backup directory {0}: {1}' -f $entry[2], $_.Exception.Message))
-                }
-              } else {
-                $rollbackOk = $false
-                [Console]::Error.WriteLine(('Rollback could not restore backup directory because destination is non-empty: {0}' -f $entry[2]))
-              }
-            }
-          } elseif ($sameVol) {
-            if ([System.IO.File]::Exists($entry[2])) {
-              try {
-                Move-OrCopyFile $entry[2] $entry[1] $true
-              } catch {
-                $rollbackOk = $false
-                [Console]::Error.WriteLine(('Rollback failed to move staged file back {0}: {1}' -f $entry[2], $_.Exception.Message))
-              }
-            }
-          } else {
-            if ([System.IO.File]::Exists($entry[2])) {
-              try {
-                [System.IO.File]::SetAttributes($entry[2], [System.IO.FileAttributes]::Normal)
-                [System.IO.File]::Delete($entry[2])
-              } catch {
-                $rollbackOk = $false
-                [Console]::Error.WriteLine(('Rollback failed to remove copied file {0}: {1}' -f $entry[2], $_.Exception.Message))
-              }
-            }
-          }
-        }
-        Restore-TreeLiteral $fileBackupDir $env:IRIS_UPD_DST $sameVol ([ref]$rollbackOk)
-      } catch {
-        $rollbackOk = $false
-        [Console]::Error.WriteLine(('Rollback encountered unexpected error: {0}' -f $_.Exception.Message))
-      }
-      if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
-        if ($rollbackOk) {
-          Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-        } else {
-          [Console]::Error.WriteLine(('Rollback incomplete; original backup preserved at: {0}' -f $backupDir))
-        }
-      }
-      throw
-    }
-  }
-  if ($env:IRIS_UPD_STAGE -and [System.IO.Directory]::Exists($env:IRIS_UPD_STAGE)) {
-    $cleanupStage = [System.IO.Path]::Combine($backupRoot, ('.iris-stage-' + $PID + '-' + $swapNonce))
-    try {
-      [System.IO.Directory]::Move($env:IRIS_UPD_STAGE, $cleanupStage)
-    } catch {
-      $cleanupStage = $env:IRIS_UPD_STAGE
-    }
-  }
-  [Console]::Out.WriteLine(('Relaunching updated application: {0} ({1} ms)' -f $env:IRIS_UPD_EXE, $sw.ElapsedMilliseconds))
-  $relaunchPsi = New-Object System.Diagnostics.ProcessStartInfo
-  $relaunchPsi.FileName = $env:IRIS_UPD_EXE
-  $relaunchPsi.WorkingDirectory = $env:IRIS_UPD_DST
-  $relaunchPsi.UseShellExecute = $true
-  $null = [System.Diagnostics.Process]::Start($relaunchPsi)
-  if ($backupDir -and [System.IO.Directory]::Exists($backupDir)) {
-    try {
-      [System.IO.Directory]::Delete($backupDir, $true)
-    } catch {
-      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-  }
-  if ($cleanupStage) {
-    for ($c = 0; $c -lt 5; $c++) {
-      if (-not [System.IO.Directory]::Exists($cleanupStage)) { break }
-      try {
-        [System.IO.Directory]::Delete($cleanupStage, $true)
-      } catch {
-        Remove-Item -LiteralPath $cleanupStage -Recurse -Force -ErrorAction SilentlyContinue
-      }
-      if ([System.IO.Directory]::Exists($cleanupStage)) { Start-Sleep -Milliseconds 100 }
-    }
-  }
-  Clear-UpdateCache $backupRoot
-  if ($env:IRIS_UPD_MODE -ne 'inno') {
-    $existingLnks = @()
-    try {
-      $lnkCandidates = @()
-      $programsDir = [Environment]::GetFolderPath('Programs')
-      if ($programsDir) {
-        $lnkCandidates += [System.IO.Path]::Combine($programsDir, 'Iris\Iris.lnk')
-      }
-      $desktopDir = [Environment]::GetFolderPath('DesktopDirectory')
-      if ($desktopDir) {
-        $lnkCandidates += [System.IO.Path]::Combine($desktopDir, 'Iris.lnk')
-      }
-      $appDataDir = [Environment]::GetFolderPath('ApplicationData')
-      if ($appDataDir) {
-        $lnkCandidates += [System.IO.Path]::Combine($appDataDir, 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Iris.lnk')
-      }
-      $nowUtc = [DateTime]::UtcNow
-      foreach ($lnk in $lnkCandidates) {
-        if ($lnk -and [System.IO.File]::Exists($lnk)) {
-          $existingLnks += $lnk
-          try {
-            [System.IO.File]::SetLastWriteTimeUtc($lnk, $nowUtc)
-          } catch { }
-        }
-      }
-    } catch { }
-    try {
-      $q = [char]34
-      $memberDef = ('[System.Runtime.InteropServices.DllImport({0}shell32.dll{0}, CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, System.IntPtr dwItem2); [System.Runtime.InteropServices.DllImport({0}shell32.dll{0}, EntryPoint = {0}SHChangeNotify{0})] public static extern void SHChangeNotifyNull(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -f $q)
-      $shellType = Add-Type -Name 'IrisShellNotify' -Namespace 'IrisUpdater' -PassThru -MemberDefinition $memberDef
-      $shcneUpdateItem = 0x00002000
-      $shcneAssocChanged = 0x08000000
-      $shcnfPathWFlush = [uint32]0x1005
-      $shcnfIdListFlush = [uint32]0x1000
-      if ($env:IRIS_UPD_EXE -and [System.IO.File]::Exists($env:IRIS_UPD_EXE)) {
-        $shellType::SHChangeNotify($shcneUpdateItem, $shcnfPathWFlush, $env:IRIS_UPD_EXE, [System.IntPtr]::Zero)
-      }
-      foreach ($lnk in $existingLnks) {
-        $shellType::SHChangeNotify($shcneUpdateItem, $shcnfPathWFlush, $lnk, [System.IntPtr]::Zero)
-      }
-      $shellType::SHChangeNotifyNull($shcneAssocChanged, $shcnfIdListFlush, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
-    } catch { }
-    try {
-      $ie4 = if ($env:SystemRoot) { [System.IO.Path]::Combine($env:SystemRoot, 'System32\ie4uinit.exe') } else { $null }
-      if ($ie4 -and [System.IO.File]::Exists($ie4)) {
-        $iePsi = New-Object System.Diagnostics.ProcessStartInfo
-        $iePsi.FileName = $ie4
-        $iePsi.Arguments = '-show'
-        $iePsi.UseShellExecute = $false
-        $iePsi.CreateNoWindow = $true
-        $ieProc = [System.Diagnostics.Process]::Start($iePsi)
-        if ($null -ne $ieProc) {
-          try {
-            $null = $ieProc.WaitForExit(3000)
-          } finally {
-            $ieProc.Dispose()
-          }
-        }
-      }
-    } catch { }
-  }
-} catch {
-  if ($env:IRIS_UPD_MODE -eq 'portable') {
-    [Console]::Error.WriteLine(('Portable update failed: {0}; installation directory may be incomplete; staged package path: {1}; download the full package again from the release page.' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
-  } else {
-    [Console]::Error.WriteLine(('Update failed: {0}; staged package path: {1}' -f $_.Exception.Message, $env:IRIS_UPD_STAGE))
-  }
-  exit 1
-}
-exit 0
 "#;
 
 /// Structured error returned when spawning the detached in-place update swapper fails.
@@ -850,7 +362,8 @@ pub(super) fn find_enclosing_mac_app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
-/// (along with any partial downloads staged inside them).
+/// (along with any partial downloads staged inside them) and any unlocked staged
+/// Windows swap helper copies (`.iris-updater-*.exe`) left behind after a completed swap.
 pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
     let Some(cur_semver) = parse_semver(current_version) else {
         return;
@@ -868,6 +381,12 @@ pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
             && dir_ver <= cur_semver
         {
             let _ = fs::remove_dir_all(&path);
+        } else if is_staged_helper_filename(name)
+            && fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -1158,7 +677,7 @@ pub(super) fn download_and_stage_delta_update(
                         .into());
                     }
                     verify_pe_executable_magic(&exe)?;
-                    // Persist sanitized delete list for the detached PowerShell swapper.
+                    // Persist sanitized delete list for the detached native Windows swap helper.
                     write_delta_delete_list(stage_dir, &deleted_rel_paths)?;
                 }
                 _ => unreachable!(),
@@ -2124,6 +1643,72 @@ fn set_swap_stdio(cmd: &mut Command, stage_dir: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
+fn sweep_stale_staged_helpers(updates_root: &Path) {
+    let Ok(entries) = fs::read_dir(updates_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_staged_helper_filename(name)
+            && fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn stage_windows_swap_helper(app_dir: &Path, updates_root: &Path) -> Result<PathBuf> {
+    let source = app_dir.join(WINDOWS_SWAP_HELPER_EXE);
+    let mut src_file = open_regular_nofollow(&source)
+        .with_context(|| format!("missing or unsafe Windows swap helper {}", source.display()))?;
+    let mut magic = [0u8; 2];
+    src_file
+        .read_exact(&mut magic)
+        .map_err(|_| StageError::InvalidArchive("Windows swap helper is truncated".into()))?;
+    if &magic != b"MZ" {
+        return Err(StageError::InvalidArchive(
+            "Windows swap helper is not a valid PE executable".into(),
+        )
+        .into());
+    }
+    fs::create_dir_all(updates_root).with_context(|| {
+        format!(
+            "failed to prepare update helper directory {}",
+            updates_root.display()
+        )
+    })?;
+    sweep_stale_staged_helpers(updates_root);
+    let staged_name = format!(
+        "{WINDOWS_HELPER_STAGE_PREFIX}{}-{}.exe",
+        std::process::id(),
+        random_nonce_hex()
+    );
+    let dest = updates_root.join(staged_name);
+    let mut dst_file = create_new_regular_file(&dest).with_context(|| {
+        format!(
+            "failed to create staged Windows swap helper {}",
+            dest.display()
+        )
+    })?;
+    if let Err(err) = dst_file
+        .write_all(&magic)
+        .and_then(|()| io::copy(&mut src_file, &mut dst_file))
+        .and_then(|_| dst_file.flush())
+    {
+        drop(dst_file);
+        let _ = fs::remove_file(&dest);
+        return Err(err).context("failed to copy Windows swap helper into update cache");
+    }
+    Ok(dest)
+}
+
+#[cfg(target_os = "windows")]
 fn spawn_windows_swap_helper(
     mode: &str,
     app_dir: &Path,
@@ -2142,8 +1727,11 @@ fn spawn_windows_swap_helper(
     Ok(())
 }
 
+/// Copies `app_dir/iris-updater.exe` into the writable staging parent (unlocking the
+/// installed copy so in-place swaps and Inno upgrades can replace it) and launches it
+/// detached with `swap.log` redirected.
 #[cfg(target_os = "windows")]
-pub(super) fn spawn_windows_swap_helper_with_pid(
+pub fn spawn_windows_swap_helper_with_pid(
     mode: &str,
     app_dir: &Path,
     exe_path: &Path,
@@ -2152,36 +1740,47 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     wait_ticks: u32,
 ) -> Result<(PathBuf, std::process::Child)> {
     use std::os::windows::process::CommandExt;
-    // Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS: Win32 ignores CREATE_NO_WINDOW
-    // when DETACHED_PROCESS is set, and Windows PowerShell 5.1 exits silently with empty
-    // output when started without a console host under DETACHED_PROCESS.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    let mut cmd = windows_swap_command(mode, app_dir, exe_path, staged, wait_pid, wait_ticks)?;
+    let updates_root = staged
+        .staging_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&staged.staging_dir);
+    let staged_helper = stage_windows_swap_helper(app_dir, updates_root)
+        .map_err(|err| RelaunchError::SpawnWindowsHelperFailed(err.to_string()))?;
+    let mut cmd = match windows_swap_command(
+        &staged_helper,
+        mode,
+        app_dir,
+        exe_path,
+        staged,
+        wait_pid,
+        wait_ticks,
+    ) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let _ = fs::remove_file(&staged_helper);
+            return Err(err);
+        }
+    };
     let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
-    let child = cmd
+    let child = match cmd
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
-        .map_err(|err| RelaunchError::SpawnWindowsHelperFailed(err.to_string()))?;
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_file(&staged_helper);
+            return Err(RelaunchError::SpawnWindowsHelperFailed(err.to_string()).into());
+        }
+    };
     Ok((log_path, child))
 }
 
-#[cfg(any(target_os = "windows", test))]
-fn powershell_exe() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(|root| {
-            PathBuf::from(root)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe")
-        })
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
-}
-
-#[cfg(any(target_os = "windows", test))]
-pub(super) fn windows_swap_command(
+/// Builds the command invoking the native Rust `iris-updater.exe` swap helper.
+pub fn windows_swap_command(
+    helper_exe: &Path,
     mode: &str,
     app_dir: &Path,
     exe_path: &Path,
@@ -2190,28 +1789,18 @@ pub(super) fn windows_swap_command(
     wait_ticks: u32,
 ) -> Result<Command> {
     let list = delta_delete_list(&staged.deleted_rel_paths)?;
-    let mut cmd = Command::new(powershell_exe());
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        WINDOWS_SWAP_PS1,
-    ])
-    .env("IRIS_UPD_MODE", mode)
-    .env("IRIS_UPD_PID", wait_pid.to_string())
-    .env("IRIS_UPD_WAIT_TICKS", wait_ticks.to_string())
-    .env("IRIS_UPD_SRC", &staged.payload_path)
-    .env("IRIS_UPD_DST", app_dir)
-    .env("IRIS_UPD_EXE", exe_path)
-    .env("IRIS_UPD_STAGE", &staged.staging_dir)
-    .env("IRIS_UPD_VERSION", &staged.version)
-    .env("IRIS_UPD_DELETE_BYTES", list.len().to_string())
-    .env("IRIS_UPD_DELETE_SHA256", delete_list_sha256(&list));
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg(WINDOWS_SWAP_APPLY_ARG)
+        .env("IRIS_UPD_MODE", mode)
+        .env("IRIS_UPD_PID", wait_pid.to_string())
+        .env("IRIS_UPD_WAIT_TICKS", wait_ticks.to_string())
+        .env("IRIS_UPD_SRC", &staged.payload_path)
+        .env("IRIS_UPD_DST", app_dir)
+        .env("IRIS_UPD_EXE", exe_path)
+        .env("IRIS_UPD_STAGE", &staged.staging_dir)
+        .env("IRIS_UPD_VERSION", &staged.version)
+        .env("IRIS_UPD_DELETE_BYTES", list.len().to_string())
+        .env("IRIS_UPD_DELETE_SHA256", delete_list_sha256(&list));
     Ok(cmd)
 }
 
@@ -2227,7 +1816,6 @@ fn spawn_windows_swap_helper(
 
 #[cfg(test)]
 mod tests {
-    use super::WINDOWS_SWAP_PS1;
     use iris_base::rt::CancelToken;
     use ring::digest::{SHA256, digest};
     use std::io::{Read, Write};
@@ -2240,53 +1828,7 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn windows_portable_swap_script_uses_stage_parent_backup_and_literal_paths() {
-        assert!(
-            !WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_DST"),
-            "backup directory must not rely on install target's parent directory"
-        );
-        assert!(
-            WINDOWS_SWAP_PS1.contains("Split-Path -Parent $env:IRIS_UPD_STAGE"),
-            "backup directory must be placed under the writable staging parent"
-        );
-        assert!(
-            !WINDOWS_SWAP_PS1.contains("Copy-Item"),
-            "portable swap script must use literal .NET file copy rather than Copy-Item (-Path/-Destination)"
-        );
-        assert!(
-            !WINDOWS_SWAP_PS1.contains("New-Item -ItemType Directory -Path"),
-            "portable swap script must not pass wildcard-sensitive -Path to New-Item"
-        );
-        assert!(
-            !WINDOWS_SWAP_PS1.contains("Start-Process"),
-            "swap script must use literal .NET ProcessStartInfo rather than wildcard-sensitive Start-Process"
-        );
-        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.File]::Copy"));
-        assert!(WINDOWS_SWAP_PS1.contains("function Clear-UpdateCache"));
-        assert!(WINDOWS_SWAP_PS1.contains("Clear-UpdateCache $backupRoot"));
-        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::CreateDirectory"));
-        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::Move"));
-        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Directory]::EnumerateDirectories"));
-        assert!(WINDOWS_SWAP_PS1.contains("System.Diagnostics.ProcessStartInfo"));
-        assert!(WINDOWS_SWAP_PS1.contains("[System.Diagnostics.Process]::Start"));
-        assert!(WINDOWS_SWAP_PS1.contains("Get-ChildItem -LiteralPath"));
-        assert!(WINDOWS_SWAP_PS1.contains("Remove-Item -LiteralPath"));
-        assert!(WINDOWS_SWAP_PS1.contains("$env:IRIS_UPD_MODE -eq 'dir_delta'"));
-        assert!(WINDOWS_SWAP_PS1.contains("unins000.exe"));
-        assert!(WINDOWS_SWAP_PS1.contains("DisplayVersion"));
-        assert!(
-            !WINDOWS_SWAP_PS1.contains('"'),
-            "swap script passed via powershell.exe -Command must not contain literal double quotes"
-        );
-        assert!(WINDOWS_SWAP_PS1.contains("SHChangeNotify"));
-        assert!(WINDOWS_SWAP_PS1.contains("SetLastWriteTimeUtc"));
-        assert!(WINDOWS_SWAP_PS1.contains("ie4uinit.exe"));
-        assert!(WINDOWS_SWAP_PS1.contains("User Pinned\\TaskBar\\Iris.lnk"));
-        // [CORE-23]: unique nonce + abort-if-exists instead of deleting pre-existing backup on PID reuse.
-        assert!(WINDOWS_SWAP_PS1.contains("[Guid]::NewGuid().ToString('N')"));
-        assert!(WINDOWS_SWAP_PS1.contains("backup directory already exists"));
-        // [CORE-24]: re-check Inno uninstaller basename after GetFullPath.
-        assert!(WINDOWS_SWAP_PS1.contains("[System.IO.Path]::GetFileName($cand)"));
+    fn macos_swap_script_enforces_xattr_and_cache_cleanup() {
         // [CORE-6]: macOS swap script passes -crs to xattr (never follows symlinks).
         assert!(super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -crs "));
         assert!(!super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -cr "));

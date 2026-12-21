@@ -8,6 +8,7 @@ mod apply;
 mod delta;
 mod manifest;
 mod signature;
+mod windows_swap;
 
 use std::fs::OpenOptions;
 use std::io;
@@ -20,9 +21,11 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_base::rt::{CancelToken, CheckedIdCounter, ThreadRole, spawn_thread};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "windows")]
+pub use apply::spawn_windows_swap_helper_with_pid;
 pub use apply::{
     InstallTargetKind, RelaunchError, cleanup_stale_updates, inspect_current_install_target,
-    spawn_in_place_relaunch,
+    spawn_in_place_relaunch, windows_swap_command,
 };
 pub use delta::{
     DELTA_MANIFEST_SCHEMA, DeltaEntry, DeltaManifestDoc, apply_binary_patch,
@@ -37,6 +40,7 @@ pub use signature::{
     MANIFEST_SIGNATURE_CONTEXT, embedded_manifest_keys, parse_public_keys,
     verify_manifest_signature,
 };
+pub use windows_swap::{WINDOWS_SWAP_APPLY_ARG, WINDOWS_SWAP_HELPER_EXE, run_windows_swap_helper};
 
 /// Opens an existing regular file without following a final symlink or reparse
 /// point. Update archives and staged payloads are untrusted filesystem inputs,
