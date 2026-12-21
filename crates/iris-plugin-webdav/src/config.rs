@@ -154,7 +154,9 @@ impl WebDav {
             servers.push(validated.conn);
         }
         // Validate size before any credential mutation.
-        let encoded = serde_json::to_string(&servers).unwrap();
+        let Ok(encoded) = serde_json::to_string(&servers) else {
+            return modal::toast("WebDAV 设置序列化失败，设置没有改动。");
+        };
         if decode_servers(Some(&encoded)).is_err() {
             return modal::toast("WebDAV 设置太多，存不下了。先移除不用的位置再保存。");
         }

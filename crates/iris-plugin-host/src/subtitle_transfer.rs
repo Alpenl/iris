@@ -102,6 +102,35 @@ pub(crate) struct SubtitleBindingContext {
     pub workbench_alive: bool,
 }
 
+/// Plugin installation identity and capability metadata for issuing a grant.
+pub(crate) struct SubtitlePluginIdentity<'a> {
+    pub installation_id: String,
+    pub content_digest: [u8; 32],
+    pub grants: &'a BTreeSet<Capability>,
+    pub transfer_spec: Option<&'a SubtitleTransferSpec>,
+}
+
+/// Request arguments for preparing a host-mediated scoped HTTP subtitle transfer.
+pub(crate) struct ScopedTransferRequest<'a> {
+    pub plugin_id: &'a str,
+    pub request_id: Id,
+    pub transfer_id: Id,
+    pub endpoint: &'a str,
+    pub content_type: Option<&'a str>,
+    pub headers: &'a [(String, String)],
+    pub payload_template: &'a [u8],
+}
+
+/// Submission payload verified when consuming a single-use subtitle translation grant.
+pub(crate) struct SubtitleSubmission<'a> {
+    pub plugin_id: &'a str,
+    pub request_id: Id,
+    pub media: Id,
+    pub generation: Generation,
+    pub format: SubtitleFormat,
+    pub subtitle_bytes: &'a [u8],
+}
+
 pub(crate) struct IssuedSubtitleTranslation {
     pub grant: SubtitleTransferGrant,
     pub event: HostEvent<serde_json::Value>,
@@ -169,17 +198,19 @@ impl SubtitleTransferRegistry {
 
     /// Validates all preconditions and issues a single-use [`SubtitleTransferGrant`]
     /// plus the typed [`HostEvent::SubtitleTranslateRequest`] for dispatch.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         &self,
         params: BeginSubtitleTranslationParams,
-        installation_id: String,
-        content_digest: [u8; 32],
-        grants: &BTreeSet<Capability>,
-        transfer_spec: Option<&SubtitleTransferSpec>,
+        plugin: SubtitlePluginIdentity<'_>,
         ledger: &Ledger,
         diagnostics: Option<&DiagnosticsStore>,
     ) -> Result<IssuedSubtitleTranslation, ErrorCode> {
+        let SubtitlePluginIdentity {
+            installation_id,
+            content_digest,
+            grants,
+            transfer_spec,
+        } = plugin;
         let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
             record_transfer_diag(diagnostics, &params.plugin_id, code, reason);
             code
@@ -343,19 +374,21 @@ impl SubtitleTransferRegistry {
     /// Validates a `HostCommand::ExecuteScopedSubtitleTransfer`, marks the grant
     /// atomically consumed for transfer (single-use), substitutes `{{subtitle}}`
     /// in host memory, and returns a pinned HTTP transfer plan.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_scoped_transfer(
         &self,
-        plugin_id: &str,
-        request_id: Id,
-        transfer_id: Id,
-        endpoint: &str,
-        content_type: Option<&str>,
-        headers: &[(String, String)],
-        payload_template: &[u8],
+        request: ScopedTransferRequest<'_>,
         ctx: &SubtitleBindingContext,
         diagnostics: Option<&DiagnosticsStore>,
     ) -> Result<PreparedSubtitleTransfer, ErrorCode> {
+        let ScopedTransferRequest {
+            plugin_id,
+            request_id,
+            transfer_id,
+            endpoint,
+            content_type,
+            headers,
+            payload_template,
+        } = request;
         let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
             record_transfer_diag(diagnostics, plugin_id, code, reason);
             code
@@ -474,43 +507,30 @@ impl SubtitleTransferRegistry {
     /// Ordinary seek does NOT invalidate; media change, track revision bump,
     /// revocation, workbench closure, digest change, or replay all return `Err`.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_and_consume_submission(
         &self,
-        plugin_id: &str,
-        request_id: Id,
-        media: Id,
-        generation: Generation,
-        format: SubtitleFormat,
-        subtitle_bytes: &[u8],
+        submission: SubtitleSubmission<'_>,
         ctx: &SubtitleBindingContext,
         diagnostics: Option<&DiagnosticsStore>,
     ) -> Result<SubtitleTransferGrant, ErrorCode> {
-        self.verify_and_consume_submission_with_cancel(
+        self.verify_and_consume_submission_with_cancel(submission, ctx, diagnostics)
+            .map(|(grant, _)| grant)
+    }
+
+    pub(crate) fn verify_and_consume_submission_with_cancel(
+        &self,
+        submission: SubtitleSubmission<'_>,
+        ctx: &SubtitleBindingContext,
+        diagnostics: Option<&DiagnosticsStore>,
+    ) -> Result<(SubtitleTransferGrant, HttpCancel), ErrorCode> {
+        let SubtitleSubmission {
             plugin_id,
             request_id,
             media,
             generation,
             format,
             subtitle_bytes,
-            ctx,
-            diagnostics,
-        )
-        .map(|(grant, _)| grant)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn verify_and_consume_submission_with_cancel(
-        &self,
-        plugin_id: &str,
-        request_id: Id,
-        media: Id,
-        generation: Generation,
-        format: SubtitleFormat,
-        subtitle_bytes: &[u8],
-        ctx: &SubtitleBindingContext,
-        diagnostics: Option<&DiagnosticsStore>,
-    ) -> Result<(SubtitleTransferGrant, HttpCancel), ErrorCode> {
+        } = submission;
         let reject = |code: ErrorCode, reason: &'static str| -> ErrorCode {
             record_transfer_diag(diagnostics, plugin_id, code, reason);
             code
@@ -1423,6 +1443,7 @@ mod tests {
             disclosure: None,
         };
         let issue_one = || {
+            let grants = BTreeSet::from([Capability::SubtitleTranslate]);
             reg.begin(
                 BeginSubtitleTranslationParams {
                     plugin_id: "vendor.tr".into(),
@@ -1442,10 +1463,12 @@ mod tests {
                     approved_destination: Some(approved.into()),
                     workbench_instance_id: None,
                 },
-                "inst-ct".into(),
-                [7u8; 32],
-                &BTreeSet::from([Capability::SubtitleTranslate]),
-                Some(&spec),
+                SubtitlePluginIdentity {
+                    installation_id: "inst-ct".into(),
+                    content_digest: [7u8; 32],
+                    grants: &grants,
+                    transfer_spec: Some(&spec),
+                },
                 &ledger,
                 None,
             )
@@ -1464,18 +1487,21 @@ mod tests {
 
         // Case 1: content_type: None + Content-Type header application/json -> MUST JSON-escape!
         let issued1 = issue_one();
+        let headers_json = [(
+            "Content-Type".into(),
+            "application/json; charset=utf-8".into(),
+        )];
         let plan = reg
             .prepare_scoped_transfer(
-                "vendor.tr",
-                issued1.grant.request_id,
-                issued1.grant.transfer_ref.unwrap(),
-                approved,
-                None,
-                &[(
-                    "Content-Type".into(),
-                    "application/json; charset=utf-8".into(),
-                )],
-                br#"{"text":"{{subtitle}}"}"#,
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: issued1.grant.request_id,
+                    transfer_id: issued1.grant.transfer_ref.unwrap(),
+                    endpoint: approved,
+                    content_type: None,
+                    headers: &headers_json,
+                    payload_template: br#"{"text":"{{subtitle}}"}"#,
+                },
                 &ctx,
                 None,
             )
@@ -1486,15 +1512,18 @@ mod tests {
 
         // Case 2: conflicting content_type vs header -> InvalidArgument!
         let issued2 = issue_one();
+        let headers_conflict = [("Content-Type".into(), "application/json".into())];
         assert_eq!(
             reg.prepare_scoped_transfer(
-                "vendor.tr",
-                issued2.grant.request_id,
-                issued2.grant.transfer_ref.unwrap(),
-                approved,
-                Some("text/plain"),
-                &[("Content-Type".into(), "application/json".into())],
-                br#"{"text":"{{subtitle}}"}"#,
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: issued2.grant.request_id,
+                    transfer_id: issued2.grant.transfer_ref.unwrap(),
+                    endpoint: approved,
+                    content_type: Some("text/plain"),
+                    headers: &headers_conflict,
+                    payload_template: br#"{"text":"{{subtitle}}"}"#,
+                },
                 &ctx,
                 None,
             )
@@ -1503,18 +1532,21 @@ mod tests {
         );
 
         // Case 3: conflicting duplicate Content-Type headers -> InvalidArgument!
+        let headers_dup = [
+            ("Content-Type".into(), "text/plain".into()),
+            ("content-type".into(), "application/json".into()),
+        ];
         assert_eq!(
             reg.prepare_scoped_transfer(
-                "vendor.tr",
-                issued2.grant.request_id,
-                issued2.grant.transfer_ref.unwrap(),
-                approved,
-                None,
-                &[
-                    ("Content-Type".into(), "text/plain".into()),
-                    ("content-type".into(), "application/json".into()),
-                ],
-                br#"{"text":"{{subtitle}}"}"#,
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: issued2.grant.request_id,
+                    transfer_id: issued2.grant.transfer_ref.unwrap(),
+                    endpoint: approved,
+                    content_type: None,
+                    headers: &headers_dup,
+                    payload_template: br#"{"text":"{{subtitle}}"}"#,
+                },
                 &ctx,
                 None,
             )
@@ -1525,16 +1557,18 @@ mod tests {
         // Case 4: revoke_session cancels grants and post-consumption revocation cancels grant_cancel!
         let (grant, cancel) = reg
             .verify_and_consume_submission_with_cancel(
-                "vendor.tr",
-                issued2.grant.request_id,
-                Id(1),
-                Generation {
+                SubtitleSubmission {
+                    plugin_id: "vendor.tr",
+                    request_id: issued2.grant.request_id,
                     media: Id(1),
-                    seek: Id(0),
-                    context: Id(0),
+                    generation: Generation {
+                        media: Id(1),
+                        seek: Id(0),
+                        context: Id(0),
+                    },
+                    format: SubtitleFormat::WebVtt,
+                    subtitle_bytes: b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
                 },
-                SubtitleFormat::WebVtt,
-                b"WEBVTT\n\n00:00.000 --> 00:01.000\nTranslated\n",
                 &ctx,
                 None,
             )
@@ -1635,6 +1669,7 @@ mod tests {
             max_payload_bytes: None,
             disclosure: None,
         };
+        let grants = BTreeSet::from([Capability::SubtitleTranslate]);
         let issued = reg
             .begin(
                 BeginSubtitleTranslationParams {
@@ -1655,10 +1690,12 @@ mod tests {
                     approved_destination: Some(approved.into()),
                     workbench_instance_id: None,
                 },
-                "inst-rollback".into(),
-                [2u8; 32],
-                &BTreeSet::from([Capability::SubtitleTranslate]),
-                Some(&spec),
+                SubtitlePluginIdentity {
+                    installation_id: "inst-rollback".into(),
+                    content_digest: [2u8; 32],
+                    grants: &grants,
+                    transfer_spec: Some(&spec),
+                },
                 &ledger,
                 None,
             )
@@ -1674,50 +1711,23 @@ mod tests {
             workbench_alive: true,
         };
         let transfer_ref = issued.grant.transfer_ref.unwrap();
-        let _plan = reg
-            .prepare_scoped_transfer(
-                "vendor.tr",
-                issued.grant.request_id,
-                transfer_ref,
-                approved,
-                Some("text/plain"),
-                &[],
-                b"{{subtitle}}",
-                &ctx,
-                None,
-            )
-            .unwrap();
+        let make_req = || ScopedTransferRequest {
+            plugin_id: "vendor.tr",
+            request_id: issued.grant.request_id,
+            transfer_id: transfer_ref,
+            endpoint: approved,
+            content_type: Some("text/plain"),
+            headers: &[],
+            payload_template: b"{{subtitle}}",
+        };
+        let _plan = reg.prepare_scoped_transfer(make_req(), &ctx, None).unwrap();
         // Second prepare while in-flight is rejected (single-use).
         assert_eq!(
-            reg.prepare_scoped_transfer(
-                "vendor.tr",
-                issued.grant.request_id,
-                transfer_ref,
-                approved,
-                Some("text/plain"),
-                &[],
-                b"{{subtitle}}",
-                &ctx,
-                None,
-            )
-            .err(),
+            reg.prepare_scoped_transfer(make_req(), &ctx, None).err(),
             Some(ErrorCode::Denied)
         );
         // Rolling back an unstarted transfer (e.g. io.submit failure) re-enables the single-use grant.
         reg.release_unstarted_transfer(issued.grant.request_id, transfer_ref);
-        assert!(
-            reg.prepare_scoped_transfer(
-                "vendor.tr",
-                issued.grant.request_id,
-                transfer_ref,
-                approved,
-                Some("text/plain"),
-                &[],
-                b"{{subtitle}}",
-                &ctx,
-                None,
-            )
-            .is_ok()
-        );
+        assert!(reg.prepare_scoped_transfer(make_req(), &ctx, None).is_ok());
     }
 }

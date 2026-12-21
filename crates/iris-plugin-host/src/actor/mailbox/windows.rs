@@ -10,6 +10,12 @@ use std::sync::atomic::Ordering;
 fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
+pub(crate) struct WindowSendOpts {
+    pub request_cancel: Option<HttpCancel>,
+    pub user_initiated: bool,
+    pub seek_tolerant: bool,
+}
+
 impl Mailbox {
     pub(crate) fn contexts(&self) -> (Generation, BTreeMap<Id, Generation>) {
         let state = self.lock();
@@ -355,24 +361,28 @@ impl Mailbox {
             window,
             generation,
             bytes,
-            request_cancel,
-            user_initiated,
-            false,
+            WindowSendOpts {
+                request_cancel,
+                user_initiated,
+                seek_tolerant: false,
+            },
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_window_trusted_with_attachment(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
-        user_initiated: bool,
-        seek_tolerant: bool,
+        opts: WindowSendOpts,
         attachment: Option<(Id, DetachedBlob)>,
     ) -> Result<(), ErrorCode> {
+        let WindowSendOpts {
+            request_cancel,
+            user_initiated,
+            seek_tolerant,
+        } = opts;
         if request_cancel
             .as_ref()
             .is_some_and(HttpCancel::is_cancelled)
@@ -464,15 +474,12 @@ impl super::super::Actor {
             .open_window_with_trusted_event(window, generation, bytes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_window_trusted_with_blob(
         &self,
         window: Id,
         generation: Generation,
         bytes: Vec<u8>,
-        request_cancel: Option<HttpCancel>,
-        user_initiated: bool,
-        seek_tolerant: bool,
+        opts: WindowSendOpts,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
         let detached = match attachment {
@@ -482,15 +489,8 @@ impl super::super::Actor {
             )),
             None => None,
         };
-        self.shared.send_window_trusted_with_attachment(
-            window,
-            generation,
-            bytes,
-            request_cancel,
-            user_initiated,
-            seek_tolerant,
-            detached,
-        )
+        self.shared
+            .send_window_trusted_with_attachment(window, generation, bytes, opts, detached)
     }
 
     pub(crate) fn pending_work_count(&self) -> usize {

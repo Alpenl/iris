@@ -1713,15 +1713,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let cover_blob =
         Arc::new(Blob::new(&resources.ledger, &timed_cover_owner, cover_cues).unwrap());
-    bank.submit(
-        &timed_cover_owner,
-        generation.media,
+    bank.submit(crate::overlay::CueSubmission {
+        owner: &timed_cover_owner,
+        media: generation.media,
         generation,
-        "hijack",
-        rev,
-        &cover_blob,
-        false,
-    )
+        name: "hijack",
+        revision: rev,
+        blob: &cover_blob,
+        append: false,
+    })
     .unwrap();
 
     let benign_cues = serde_json::to_vec(&vec![TimedCue {
@@ -1741,15 +1741,15 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
     .unwrap();
     let benign_blob =
         Arc::new(Blob::new(&resources.ledger, &timed_benign_owner, benign_cues).unwrap());
-    bank.submit(
-        &timed_benign_owner,
-        generation.media,
+    bank.submit(crate::overlay::CueSubmission {
+        owner: &timed_benign_owner,
+        media: generation.media,
         generation,
-        "danmaku",
-        rev,
-        &benign_blob,
-        false,
-    )
+        name: "danmaku",
+        revision: rev,
+        blob: &benign_blob,
+        append: false,
+    })
     .unwrap();
     ws.enhance.bank = Some(Arc::new(Mutex::new(bank)));
 
@@ -2498,15 +2498,15 @@ fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
         let blob =
             Arc::new(crate::instance::Blob::new(&resources.ledger, &owner, blob_bytes).unwrap());
         guard
-            .submit(
-                &owner,
-                ws.generation().media,
-                ws.generation(),
-                "danmaku",
+            .submit(crate::overlay::CueSubmission {
+                owner: &owner,
+                media: ws.generation().media,
+                generation: ws.generation(),
+                name: "danmaku",
                 revision,
-                &blob,
-                false,
-            )
+                blob: &blob,
+                append: false,
+            })
             .unwrap();
     }
     assert!(

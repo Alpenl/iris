@@ -12,13 +12,13 @@ use crate::{
     enhancement::{Attachment, AttachmentSpec},
     hub::{Binding, Client},
     lut::MonitorLut,
-    overlay::{OverlayBank, OverlayClock},
+    overlay::{CueSubmission, OverlayBank, OverlayClock},
     runtime::{BackgroundResult, WindowAccess},
     selection::{
         SelectionGrants, annotation_error_code, edit_to_store, error_code_to_annotation,
         page_to_api, transact_annotations,
     },
-    subtitle_transfer::SubtitleBindingContext,
+    subtitle_transfer::{SubtitleBindingContext, SubtitleSubmission},
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, GuestError, HostCommand, HostEvent, Id, Reply,
@@ -41,6 +41,43 @@ enum WorkerPayload {
     Overlay,
     Stream,
     Annotations(Option<AnnotationSnapshot>, Box<Event>),
+}
+
+struct EnhancementCtx<'a> {
+    request: &'a EnhancementRequest,
+    access: WindowAccess,
+    current_gen: Generation,
+    media_loaded: bool,
+    position_ms: u64,
+}
+
+impl EnhancementCtx<'_> {
+    fn check_media(&self, media: Id, generation: Generation) -> Result<(), (ErrorCode, bool)> {
+        if media != self.current_gen.media || generation != self.current_gen {
+            return Err((ErrorCode::StaleHandle, false));
+        }
+        if !self.media_loaded {
+            return Err((ErrorCode::BadState, false));
+        }
+        Ok(())
+    }
+}
+
+struct TrackAttachArgs<'a> {
+    media: Id,
+    generation: Generation,
+    id: &'a str,
+    label: &'a str,
+    lang: &'a Option<String>,
+    subtitle: Option<iris_api::v2::enhance::SubtitleFormat>,
+    resource: &'a iris_api::v2::enhance::EnhancementResource,
+}
+
+struct AnnotationOp {
+    request_id: Id,
+    selection: Id,
+    edit: Option<iris_api::v2::enhance::AnnotationEdit>,
+    page: (u32, u32),
 }
 
 #[derive(Clone)]
@@ -167,83 +204,8 @@ impl WindowSession {
             while out.len() < POLL_EFFECT_LIMIT
                 && let Some(item) = ready.items.pop_front()
             {
-                if !self.enhance.finish_job(&item.key, item.job_id) {
-                    continue;
-                }
-                let gen_ok = if item.seek_tolerant {
-                    item.generation.media == current.media
-                        && item.generation.context == current.context
-                } else {
-                    item.generation == current
-                };
-                if !item.binding.is_live() || !gen_ok {
-                    continue;
-                }
-                if let Some(guard) = &item.subtitle_guard {
-                    let rev_ok = self
-                        .subtitle_track_revisions
-                        .get(&guard.track_id)
-                        .copied()
-                        .unwrap_or(0)
-                        == guard.track_revision;
-                    let wb_ok = guard
-                        .workbench_instance_id
-                        .is_none_or(|wb| self.alive_workbenches.contains(&wb));
-                    if guard.grant_cancel.is_cancelled() || !rev_ok || !wb_ok {
-                        continue;
-                    }
-                }
-                let plugin_id = item.binding.installed.plugin_id.clone();
-                let owner = item.key.0;
-                match item.outcome {
-                    Ok(bg) => {
-                        let (payload, lease) = bg.into_parts();
-                        let effect = match payload {
-                            WorkerPayload::Attachment(track) => {
-                                ReadyEffect::Attachment(ReadyAttachment {
-                                    track,
-                                    _worker_lease: lease,
-                                })
-                            }
-                            WorkerPayload::Lut(lut) => ReadyEffect::MonitorLut(ReadyMonitorLut {
-                                owner,
-                                lut,
-                                _worker_lease: lease,
-                            }),
-                            WorkerPayload::Overlay => {
-                                ReadyEffect::TimedOverlay(ReadyOverlayUpdate {
-                                    _worker_lease: lease,
-                                })
-                            }
-                            WorkerPayload::Stream => {
-                                if self.live_active_stream().is_none_or(|active| {
-                                    active.plugin_id != plugin_id
-                                        || active.admitted_generation != current
-                                }) {
-                                    continue;
-                                }
-                                ReadyEffect::StreamUpdated(ReadyStreamUpdate {
-                                    plugin_id,
-                                    _worker_lease: lease,
-                                })
-                            }
-                            WorkerPayload::Annotations(snapshot, event) => {
-                                ReadyEffect::Annotations(Box::new(ReadyAnnotations {
-                                    plugin_id,
-                                    snapshot,
-                                    event: *event,
-                                    _worker_lease: lease,
-                                }))
-                            }
-                        };
-                        out.push(effect);
-                    }
-                    Err(code) if is_superseded_error(code) => {
-                        log::debug!("ignoring superseded plugin enhancement job: {code:?}");
-                    }
-                    Err(code) => {
-                        out.push(ReadyEffect::Failed { plugin_id, code });
-                    }
+                if let Some(effect) = self.resolve_ready_effect(item, current) {
+                    out.push(effect);
                 }
             }
             !ready.items.is_empty() && !ready.closed
@@ -252,6 +214,93 @@ impl WindowSession {
             self.client.notify_wake();
         }
         out
+    }
+
+    fn resolve_ready_effect(
+        &mut self,
+        item: QueuedReady,
+        current: Generation,
+    ) -> Option<ReadyEffect> {
+        if !self.enhance.finish_job(&item.key, item.job_id) {
+            return None;
+        }
+        let gen_ok = if item.seek_tolerant {
+            item.generation.media == current.media && item.generation.context == current.context
+        } else {
+            item.generation == current
+        };
+        if !item.binding.is_live() || !gen_ok {
+            return None;
+        }
+        if let Some(guard) = &item.subtitle_guard
+            && !self.is_subtitle_guard_valid(guard)
+        {
+            return None;
+        }
+        let plugin_id = item.binding.installed.plugin_id.clone();
+        let owner = item.key.0;
+        match item.outcome {
+            Ok(bg) => self.materialize_worker_payload(plugin_id, owner, current, bg),
+            Err(code) if is_superseded_error(code) => {
+                log::debug!("ignoring superseded plugin enhancement job: {code:?}");
+                None
+            }
+            Err(code) => Some(ReadyEffect::Failed { plugin_id, code }),
+        }
+    }
+
+    fn is_subtitle_guard_valid(&self, guard: &SubtitleDeliveryGuard) -> bool {
+        let rev_ok = self
+            .subtitle_track_revisions
+            .get(&guard.track_id)
+            .copied()
+            .unwrap_or(0)
+            == guard.track_revision;
+        let wb_ok = guard
+            .workbench_instance_id
+            .is_none_or(|wb| self.alive_workbenches.contains(&wb));
+        !guard.grant_cancel.is_cancelled() && rev_ok && wb_ok
+    }
+
+    fn materialize_worker_payload(
+        &self,
+        plugin_id: String,
+        owner: String,
+        current: Generation,
+        bg: BackgroundResult<WorkerPayload>,
+    ) -> Option<ReadyEffect> {
+        let (payload, lease) = bg.into_parts();
+        match payload {
+            WorkerPayload::Attachment(track) => Some(ReadyEffect::Attachment(ReadyAttachment {
+                track,
+                _worker_lease: lease,
+            })),
+            WorkerPayload::Lut(lut) => Some(ReadyEffect::MonitorLut(ReadyMonitorLut {
+                owner,
+                lut,
+                _worker_lease: lease,
+            })),
+            WorkerPayload::Overlay => Some(ReadyEffect::TimedOverlay(ReadyOverlayUpdate {
+                _worker_lease: lease,
+            })),
+            WorkerPayload::Stream => {
+                let active_matches = self.live_active_stream().is_some_and(|active| {
+                    active.plugin_id == plugin_id && active.admitted_generation == current
+                });
+                active_matches.then_some(ReadyEffect::StreamUpdated(ReadyStreamUpdate {
+                    plugin_id,
+                    _worker_lease: lease,
+                }))
+            }
+            WorkerPayload::Annotations(snapshot, event) => {
+                Some(ReadyEffect::Annotations(Box::new(ReadyAnnotations {
+                    plugin_id,
+                    snapshot,
+                    event: *event,
+                    _worker_lease: lease,
+                })))
+            }
+        }
     }
 
     pub fn commit_timeline(&mut self, lease: TimelineLease) {
@@ -479,32 +528,22 @@ impl WindowSession {
             .client
             .access(&request.binding.installed.plugin_id)
             .map_err(|e| (e, false))?;
-        let owner = access.owner.clone();
         self.enhance
             .bindings
-            .insert(owner.clone(), request.binding.clone());
-
-        let check_media = |media: Id, generation: Generation| -> Result<(), (ErrorCode, bool)> {
-            if media != current_gen.media || generation != current_gen {
-                return Err((ErrorCode::StaleHandle, false));
-            }
-            if !media_loaded {
-                return Err((ErrorCode::BadState, false));
-            }
-            Ok(())
-        };
-        let check_overlay = |media: Id, generation: Generation| -> Result<(), (ErrorCode, bool)> {
-            if media != current_gen.media || generation != self.enhance.overlay_generation {
-                return Err((ErrorCode::StaleHandle, false));
-            }
-            Ok(())
+            .insert(access.owner.clone(), request.binding.clone());
+        let ctx = EnhancementCtx {
+            request,
+            access,
+            current_gen,
+            media_loaded,
+            position_ms,
         };
 
         match request.command() {
             &HostCommand::SetTimelineMeta {
                 media, generation, ..
             } => {
-                check_media(media, generation)?;
+                ctx.check_media(media, generation)?;
                 Ok(Some(ReadyEffect::Timeline(TimelineLease {
                     binding: request.binding.clone(),
                     update: request.update.clone(),
@@ -515,30 +554,7 @@ impl WindowSession {
                 media,
                 generation,
                 artifact,
-            } => {
-                check_media(media, generation)?;
-                if let Some(id) = artifact {
-                    self.submit_enhancement_job(request, access, "lut".into(), move |access| {
-                        access.check(generation, Capability::MediaEnhance)?;
-                        let artifact =
-                            access
-                                .files
-                                .approved_artifact(&access.owner, id, generation)?;
-                        let lut = MonitorLut::prepare(
-                            artifact,
-                            &access.resources.ledger,
-                            &access.cancel,
-                        )?;
-                        Ok(WorkerPayload::Lut(lut))
-                    })
-                    .map(|()| None)
-                    .map_err(|e| (e, false))
-                } else if self.enhance.cancel_lut(&owner) {
-                    Ok(Some(ReadyEffect::ClearMonitorLut { owner }))
-                } else {
-                    Err((ErrorCode::Cancelled, true))
-                }
-            }
+            } => self.exec_monitor_lut(ctx, media, generation, artifact),
             HostCommand::AttachSubtitle {
                 media,
                 generation,
@@ -547,40 +563,18 @@ impl WindowSession {
                 lang,
                 format,
                 resource,
-            } => {
-                let (media, generation, format) = (*media, *generation, *format);
-                check_media(media, generation)?;
-                let inline_blob = match resource {
-                    iris_api::v2::enhance::EnhancementResource::Blob { blob } => Some(
-                        request
-                            .update
-                            .blobs
-                            .get(blob)
-                            .ok_or((ErrorCode::StaleHandle, false))?
-                            .data
-                            .clone(),
-                    ),
-                    _ => None,
-                };
-                let (id, label, lang, resource) =
-                    (id.clone(), label.clone(), lang.clone(), resource.clone());
-                self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
-                    let track = access.prepare_attachment_for(
-                        generation,
-                        AttachmentSpec {
-                            id,
-                            label,
-                            lang,
-                            subtitle: Some(format),
-                            resource,
-                            inline_blob,
-                        },
-                    )?;
-                    Ok(WorkerPayload::Attachment(track))
-                })
-                .map(|()| None)
-                .map_err(|e| (e, false))
-            }
+            } => self.exec_attach_track(
+                ctx,
+                TrackAttachArgs {
+                    media: *media,
+                    generation: *generation,
+                    id,
+                    label,
+                    lang,
+                    subtitle: Some(*format),
+                    resource,
+                },
+            ),
             HostCommand::AttachAudioTrack {
                 media,
                 generation,
@@ -588,112 +582,239 @@ impl WindowSession {
                 label,
                 lang,
                 resource,
-            } => {
-                let (media, generation) = (*media, *generation);
-                check_media(media, generation)?;
-                if matches!(
+            } => self.exec_attach_track(
+                ctx,
+                TrackAttachArgs {
+                    media: *media,
+                    generation: *generation,
+                    id,
+                    label,
+                    lang,
+                    subtitle: None,
                     resource,
-                    iris_api::v2::enhance::EnhancementResource::Blob { .. }
-                ) {
-                    return Err((ErrorCode::Unsupported, false));
-                }
-                let (id, label, lang, resource) =
-                    (id.clone(), label.clone(), lang.clone(), resource.clone());
-                self.submit_enhancement_job(request, access, format!("track:{id}"), move |access| {
-                    let track = access.prepare_attachment_for(
-                        generation,
-                        AttachmentSpec {
-                            id,
-                            label,
-                            lang,
-                            subtitle: None,
-                            resource,
-                            inline_blob: None,
-                        },
-                    )?;
-                    Ok(WorkerPayload::Attachment(track))
-                })
-                .map(|()| None)
-                .map_err(|e| (e, false))
-            }
+                },
+            ),
             HostCommand::SetTimedOverlay {
                 media,
                 generation,
                 track,
                 window_revision,
                 cues,
-            }
-            | HostCommand::AppendTimedCues {
+            } => self.exec_timed_overlay(
+                ctx,
+                *media,
+                *generation,
+                track,
+                Some((*window_revision, *cues, false)),
+            ),
+            HostCommand::AppendTimedCues {
                 media,
                 generation,
                 track,
                 window_revision,
                 cues,
-            } => {
-                let (media, generation, window_revision, cues) =
-                    (*media, *generation, *window_revision, *cues);
-                check_overlay(media, generation)?;
-                let append = matches!(request.command(), HostCommand::AppendTimedCues { .. });
-                let bank = self.ensure_overlay_bank(&access, position_ms);
-                let blob = request
+            } => self.exec_timed_overlay(
+                ctx,
+                *media,
+                *generation,
+                track,
+                Some((*window_revision, *cues, true)),
+            ),
+            HostCommand::ClearTimedOverlay {
+                media,
+                generation,
+                track,
+            } => self.exec_timed_overlay(ctx, *media, *generation, track, None),
+            HostCommand::UpdateManifest { .. } | HostCommand::UpdateStreamContext { .. } => {
+                self.exec_stream_update(ctx)
+            }
+            HostCommand::EditAnnotation {
+                request_id,
+                selection,
+                edit,
+            } => self
+                .submit_plugin_annotation(
+                    request,
+                    ctx.access,
+                    AnnotationOp {
+                        request_id: *request_id,
+                        selection: *selection,
+                        edit: Some(edit.clone()),
+                        page: (0, 0),
+                    },
+                    annotation_target,
+                )
+                .map(|()| None)
+                .map_err(|e| (e, false)),
+            &HostCommand::ReadAnnotation {
+                request_id,
+                selection,
+                index,
+                marker_offset,
+            } => self
+                .submit_plugin_annotation(
+                    request,
+                    ctx.access,
+                    AnnotationOp {
+                        request_id,
+                        selection,
+                        edit: None,
+                        page: (index, marker_offset),
+                    },
+                    annotation_target,
+                )
+                .map(|()| None)
+                .map_err(|e| (e, false)),
+            HostCommand::SubmitTranslatedSubtitle { .. } => self.exec_translated_subtitle(ctx),
+            _ => Err((ErrorCode::BadState, false)),
+        }
+    }
+
+    fn exec_monitor_lut(
+        &mut self,
+        ctx: EnhancementCtx<'_>,
+        media: Id,
+        generation: Generation,
+        artifact: Option<Id>,
+    ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
+        ctx.check_media(media, generation)?;
+        let owner = ctx.access.owner.clone();
+        if let Some(id) = artifact {
+            self.submit_enhancement_job(ctx.request, ctx.access, "lut".into(), move |access| {
+                access.check(generation, Capability::MediaEnhance)?;
+                let artifact = access
+                    .files
+                    .approved_artifact(&access.owner, id, generation)?;
+                let lut = MonitorLut::prepare(artifact, &access.resources.ledger, &access.cancel)?;
+                Ok(WorkerPayload::Lut(lut))
+            })
+            .map(|()| None)
+            .map_err(|e| (e, false))
+        } else if self.enhance.cancel_lut(&owner) {
+            Ok(Some(ReadyEffect::ClearMonitorLut { owner }))
+        } else {
+            Err((ErrorCode::Cancelled, true))
+        }
+    }
+
+    fn exec_attach_track(
+        &mut self,
+        ctx: EnhancementCtx<'_>,
+        args: TrackAttachArgs<'_>,
+    ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
+        ctx.check_media(args.media, args.generation)?;
+        let inline_blob = match (args.subtitle, args.resource) {
+            (Some(_), iris_api::v2::enhance::EnhancementResource::Blob { blob }) => Some(
+                ctx.request
+                    .update
+                    .blobs
+                    .get(blob)
+                    .ok_or((ErrorCode::StaleHandle, false))?
+                    .data
+                    .clone(),
+            ),
+            (None, iris_api::v2::enhance::EnhancementResource::Blob { .. }) => {
+                return Err((ErrorCode::Unsupported, false));
+            }
+            _ => None,
+        };
+        let (id, label, lang, resource) = (
+            args.id.to_owned(),
+            args.label.to_owned(),
+            args.lang.clone(),
+            args.resource.clone(),
+        );
+        let generation = args.generation;
+        let subtitle = args.subtitle;
+        self.submit_enhancement_job(
+            ctx.request,
+            ctx.access,
+            format!("track:{id}"),
+            move |access| {
+                let track = access.prepare_attachment_for(
+                    generation,
+                    AttachmentSpec {
+                        id,
+                        label,
+                        lang,
+                        subtitle,
+                        resource,
+                        inline_blob,
+                    },
+                )?;
+                Ok(WorkerPayload::Attachment(track))
+            },
+        )
+        .map(|()| None)
+        .map_err(|e| (e, false))
+    }
+
+    fn exec_timed_overlay(
+        &mut self,
+        ctx: EnhancementCtx<'_>,
+        media: Id,
+        generation: Generation,
+        track: &str,
+        update: Option<(Id, Id, bool)>,
+    ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
+        if media != ctx.current_gen.media || generation != self.enhance.overlay_generation {
+            return Err((ErrorCode::StaleHandle, false));
+        }
+        let bank = self.ensure_overlay_bank(&ctx.access, ctx.position_ms);
+        let track = track.to_owned();
+        let revoke_first = self
+            .enhance
+            .pending_overlay_revocations
+            .remove(&ctx.access.owner);
+        let cue_payload = match update {
+            Some((window_revision, cues, append)) => {
+                let blob = ctx
+                    .request
                     .update
                     .blobs
                     .get(&cues)
                     .ok_or((ErrorCode::StaleHandle, false))?
                     .data
                     .clone();
-                let track = track.clone();
-                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
-                self.submit_enhancement_job(
-                    request,
-                    access,
-                    format!("overlay:{track}"),
-                    move |access| {
-                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
-                        if revoke_first {
-                            guard.revoke(&access.owner);
-                        }
-                        guard.submit(
-                            &access.owner,
-                            media,
-                            generation,
-                            &track,
-                            window_revision,
-                            &blob,
-                            append,
-                        )?;
-                        Ok(WorkerPayload::Overlay)
-                    },
-                )
-                .map(|()| None)
-                .map_err(|e| (e, false))
+                Some((window_revision, blob, append))
             }
-            HostCommand::ClearTimedOverlay {
-                media,
-                generation,
-                track,
-            } => {
-                let (media, generation) = (*media, *generation);
-                check_overlay(media, generation)?;
-                let bank = self.ensure_overlay_bank(&access, position_ms);
-                let track = track.clone();
-                let revoke_first = self.enhance.pending_overlay_revocations.remove(&owner);
-                self.submit_enhancement_job(
-                    request,
-                    access,
-                    format!("overlay:{track}"),
-                    move |access| {
-                        let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
-                        if revoke_first {
-                            guard.revoke(&access.owner);
-                        }
-                        guard.clear(&access.owner, media, generation, &track)?;
-                        Ok(WorkerPayload::Overlay)
-                    },
-                )
-                .map(|()| None)
-                .map_err(|e| (e, false))
-            }
+            None => None,
+        };
+        self.submit_enhancement_job(
+            ctx.request,
+            ctx.access,
+            format!("overlay:{track}"),
+            move |access| {
+                let mut guard = bank.lock().unwrap_or_else(PoisonError::into_inner);
+                if revoke_first {
+                    guard.revoke(&access.owner);
+                }
+                if let Some((revision, blob, append)) = cue_payload {
+                    guard.submit(CueSubmission {
+                        owner: &access.owner,
+                        media,
+                        generation,
+                        name: &track,
+                        revision,
+                        blob: &blob,
+                        append,
+                    })?;
+                } else {
+                    guard.clear(&access.owner, media, generation, &track)?;
+                }
+                Ok(WorkerPayload::Overlay)
+            },
+        )
+        .map(|()| None)
+        .map_err(|e| (e, false))
+    }
+
+    fn exec_stream_update(
+        &mut self,
+        ctx: EnhancementCtx<'_>,
+    ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
+        let owner = ctx.access.owner.clone();
+        match ctx.request.command() {
             &HostCommand::UpdateManifest {
                 session,
                 expected_revision,
@@ -709,21 +830,27 @@ impl WindowSession {
                     })
                     .map(|s| s.session)
                     .ok_or((ErrorCode::Denied, false))?;
-                let blob = request
+                let blob = ctx
+                    .request
                     .update
                     .blobs
                     .get(&document)
                     .ok_or((ErrorCode::StaleHandle, false))?
                     .data
                     .clone();
-                self.submit_enhancement_job(request, access, "stream-manifest".into(), move |_| {
-                    current.commit(current.prepare_manifest(
-                        expected_revision,
-                        format,
-                        &blob.bytes,
-                    )?)?;
-                    Ok(WorkerPayload::Stream)
-                })
+                self.submit_enhancement_job(
+                    ctx.request,
+                    ctx.access,
+                    "stream-manifest".into(),
+                    move |_| {
+                        current.commit(current.prepare_manifest(
+                            expected_revision,
+                            format,
+                            &blob.bytes,
+                        )?)?;
+                        Ok(WorkerPayload::Stream)
+                    },
+                )
                 .map(|()| None)
                 .map_err(|e| (e, false))
             }
@@ -738,7 +865,8 @@ impl WindowSession {
                     .filter(|s| s.session.id == session && s.owner == owner)
                     .map(|s| s.session)
                     .ok_or((ErrorCode::Denied, false))?;
-                let blob = request
+                let blob = ctx
+                    .request
                     .update
                     .blobs
                     .get(&context.blob)
@@ -746,137 +874,13 @@ impl WindowSession {
                     .data
                     .clone();
                 let context = context.clone();
-                self.submit_enhancement_job(request, access, "stream-context".into(), move |_| {
-                    current.refresh_context(expected_version, &context, blob)?;
-                    Ok(WorkerPayload::Stream)
-                })
-                .map(|()| None)
-                .map_err(|e| (e, false))
-            }
-            HostCommand::EditAnnotation {
-                request_id,
-                selection,
-                edit,
-            } => self
-                .submit_plugin_annotation(
-                    request,
-                    access,
-                    *request_id,
-                    *selection,
-                    Some(edit.clone()),
-                    (0, 0),
-                    annotation_target,
-                )
-                .map(|()| None)
-                .map_err(|e| (e, false)),
-            &HostCommand::ReadAnnotation {
-                request_id,
-                selection,
-                index,
-                marker_offset,
-            } => self
-                .submit_plugin_annotation(
-                    request,
-                    access,
-                    request_id,
-                    selection,
-                    None,
-                    (index, marker_offset),
-                    annotation_target,
-                )
-                .map(|()| None)
-                .map_err(|e| (e, false)),
-            HostCommand::SubmitTranslatedSubtitle {
-                request_id,
-                media,
-                generation,
-                label,
-                lang,
-                format,
-                subtitle_blob,
-            } => {
-                if !media_loaded {
-                    return Err((ErrorCode::BadState, false));
-                }
-                let blob = request
-                    .update
-                    .blobs
-                    .get(subtitle_blob)
-                    .ok_or((ErrorCode::StaleHandle, false))?
-                    .data
-                    .clone();
-                let registry = self
-                    .client
-                    .subtitle_transfers()
-                    .ok_or((ErrorCode::Cancelled, false))?;
-                let diagnostics = self.client.diagnostics_store();
-                let grant_meta = registry.get_grant(*request_id);
-                let (track_id, workbench_alive) = match grant_meta {
-                    Some(g) => (
-                        g.track_id,
-                        g.workbench_instance_id
-                            .is_none_or(|wb| self.alive_workbenches.contains(&wb)),
-                    ),
-                    None => (self.active_subtitle_track_id.unwrap_or(0), true),
-                };
-                let track_revision = self
-                    .subtitle_track_revisions
-                    .get(&track_id)
-                    .copied()
-                    .unwrap_or(0);
-                let ctx = SubtitleBindingContext {
-                    session_id: self.subtitle_session_id,
-                    media_id: current_gen.media,
-                    media_generation: current_gen.media,
-                    track_id,
-                    track_revision,
-                    installation_id: request.binding.installed.installation_id.clone(),
-                    content_digest: request.binding.installed.digest,
-                    workbench_alive,
-                };
-                let (grant, grant_cancel) = registry
-                    .verify_and_consume_submission_with_cancel(
-                        &request.binding.installed.plugin_id,
-                        *request_id,
-                        *media,
-                        *generation,
-                        *format,
-                        &blob.bytes,
-                        &ctx,
-                        diagnostics.as_ref(),
-                    )
-                    .map_err(|code| (code, false))?;
-                let delivery_guard = SubtitleDeliveryGuard {
-                    track_id: grant.track_id,
-                    track_revision: grant.track_revision,
-                    workbench_instance_id: grant.workbench_instance_id,
-                    grant_cancel: grant_cancel.clone(),
-                };
-                let (gen_val, fmt_val, blob_id, req_id) =
-                    (*generation, *format, *subtitle_blob, *request_id);
-                let (label_owned, lang_owned) = (label.clone(), lang.clone());
-                self.submit_enhancement_job_scoped(
-                    request,
-                    access,
-                    format!("translated-sub:{}", req_id.0),
-                    true,
-                    Some(delivery_guard),
-                    move |access| {
-                        let track = access.prepare_translated_subtitle_for(
-                            gen_val,
-                            &grant_cancel,
-                            AttachmentSpec {
-                                id: format!("translated-{}", req_id.0),
-                                label: label_owned,
-                                lang: Some(lang_owned),
-                                subtitle: Some(fmt_val),
-                                resource: iris_api::v2::enhance::EnhancementResource::Blob {
-                                    blob: blob_id,
-                                },
-                                inline_blob: Some(blob),
-                            },
-                        )?;
-                        Ok(WorkerPayload::Attachment(track))
+                self.submit_enhancement_job(
+                    ctx.request,
+                    ctx.access,
+                    "stream-context".into(),
+                    move |_| {
+                        current.refresh_context(expected_version, &context, blob)?;
+                        Ok(WorkerPayload::Stream)
                     },
                 )
                 .map(|()| None)
@@ -886,17 +890,126 @@ impl WindowSession {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn exec_translated_subtitle(
+        &mut self,
+        ctx: EnhancementCtx<'_>,
+    ) -> Result<Option<ReadyEffect>, (ErrorCode, bool)> {
+        let HostCommand::SubmitTranslatedSubtitle {
+            request_id,
+            media,
+            generation,
+            label,
+            lang,
+            format,
+            subtitle_blob,
+        } = ctx.request.command()
+        else {
+            return Err((ErrorCode::BadState, false));
+        };
+        if !ctx.media_loaded {
+            return Err((ErrorCode::BadState, false));
+        }
+        let blob = ctx
+            .request
+            .update
+            .blobs
+            .get(subtitle_blob)
+            .ok_or((ErrorCode::StaleHandle, false))?
+            .data
+            .clone();
+        let registry = self
+            .client
+            .subtitle_transfers()
+            .ok_or((ErrorCode::Cancelled, false))?;
+        let diagnostics = self.client.diagnostics_store();
+        let grant_meta = registry.get_grant(*request_id);
+        let (track_id, workbench_alive) = match grant_meta {
+            Some(g) => (
+                g.track_id,
+                g.workbench_instance_id
+                    .is_none_or(|wb| self.alive_workbenches.contains(&wb)),
+            ),
+            None => (self.active_subtitle_track_id.unwrap_or(0), true),
+        };
+        let track_revision = self
+            .subtitle_track_revisions
+            .get(&track_id)
+            .copied()
+            .unwrap_or(0);
+        let binding_ctx = SubtitleBindingContext {
+            session_id: self.subtitle_session_id,
+            media_id: ctx.current_gen.media,
+            media_generation: ctx.current_gen.media,
+            track_id,
+            track_revision,
+            installation_id: ctx.request.binding.installed.installation_id.clone(),
+            content_digest: ctx.request.binding.installed.digest,
+            workbench_alive,
+        };
+        let (grant, grant_cancel) = registry
+            .verify_and_consume_submission_with_cancel(
+                SubtitleSubmission {
+                    plugin_id: &ctx.request.binding.installed.plugin_id,
+                    request_id: *request_id,
+                    media: *media,
+                    generation: *generation,
+                    format: *format,
+                    subtitle_bytes: &blob.bytes,
+                },
+                &binding_ctx,
+                diagnostics.as_ref(),
+            )
+            .map_err(|code| (code, false))?;
+        let delivery_guard = SubtitleDeliveryGuard {
+            track_id: grant.track_id,
+            track_revision: grant.track_revision,
+            workbench_instance_id: grant.workbench_instance_id,
+            grant_cancel: grant_cancel.clone(),
+        };
+        let (gen_val, fmt_val, blob_id, req_id) =
+            (*generation, *format, *subtitle_blob, *request_id);
+        let (label_owned, lang_owned) = (label.clone(), lang.clone());
+        self.submit_enhancement_job_scoped(
+            ctx.request,
+            ctx.access,
+            format!("translated-sub:{}", req_id.0),
+            true,
+            Some(delivery_guard),
+            move |access| {
+                let track = access.prepare_translated_subtitle_for(
+                    gen_val,
+                    &grant_cancel,
+                    AttachmentSpec {
+                        id: format!("translated-{}", req_id.0),
+                        label: label_owned,
+                        lang: Some(lang_owned),
+                        subtitle: Some(fmt_val),
+                        resource: iris_api::v2::enhance::EnhancementResource::Blob {
+                            blob: blob_id,
+                        },
+                        inline_blob: Some(blob),
+                    },
+                )?;
+                Ok(WorkerPayload::Attachment(track))
+            },
+        )
+        .map(|()| None)
+        .map_err(|e| (e, false))
+    }
+
     fn submit_plugin_annotation(
         &mut self,
         request: &EnhancementRequest,
         access: WindowAccess,
-        request_id: Id,
-        selection: Id,
-        edit: Option<iris_api::v2::enhance::AnnotationEdit>,
-        page: (u32, u32),
+        op: AnnotationOp,
         annotation_target: impl FnOnce() -> Result<AnnotationTarget, AnnotationError>,
     ) -> Result<(), ErrorCode> {
+        let AnnotationOp {
+            request_id,
+            selection,
+            edit,
+            page,
+        } = op;
         access.check(request.update.generation, Capability::Annotations)?;
         let permit = self
             .enhance

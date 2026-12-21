@@ -459,10 +459,6 @@ impl DiagnosticsStore {
     }
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 /// Redacts secrets via `iris_core::logging::redact_text`, collapses line breaks,
 /// strips control/bidi characters, and clamps to `<= MAX_DIAGNOSTIC_MESSAGE_BYTES`.
 pub(crate) fn sanitize_diagnostic_message(raw: &str) -> String {
@@ -472,7 +468,7 @@ pub(crate) fn sanitize_diagnostic_message(raw: &str) -> String {
     for ch in redacted.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' => ' ',
-            c if c.is_control() || is_bidi_control(c) => continue,
+            c if c.is_control() || iris_api::is_bidi_control(c) => continue,
             c => c,
         };
         if cleaned.len() + mapped.len_utf8() > MAX_DIAGNOSTIC_MESSAGE_BYTES {

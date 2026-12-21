@@ -247,7 +247,10 @@ impl Cache {
             .iter()
             .filter(|e| e.kind == found.kind)
             .collect();
-        let index = siblings.iter().position(|e| e.path == entry).unwrap();
+        let index = siblings
+            .iter()
+            .position(|e| e.path == entry)
+            .ok_or(ErrorCode::Internal)?;
         let start = index.saturating_sub(16);
         for item in siblings.into_iter().skip(start).take(64) {
             let entry = PlaylistEntry {

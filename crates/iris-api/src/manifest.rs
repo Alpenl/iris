@@ -23,8 +23,17 @@ pub fn is_valid_id(s: &str) -> bool {
         && !s.split('.').any(is_windows_reserved_stem)
 }
 
-pub(crate) fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Returns `true` if `c` is a Unicode bidirectional formatting/control character
+/// (ALM, LRM, RLM, bidi embeddings/overrides/isolates, or BOM/ZWNBSP).
+pub const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 pub(crate) fn has_disallowed_single_line_char(s: &str) -> bool {
@@ -166,7 +175,35 @@ impl SourceProviderSpec {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_reserved_official_id, validate_package_path};
+    use super::{
+        is_bidi_control, is_reserved_official_id, validate_package_path, validate_single_line,
+        validate_text,
+    };
+
+    #[test]
+    fn bidi_control_covers_canonical_codepoints() {
+        let forbidden = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ];
+        for ch in forbidden {
+            assert!(
+                is_bidi_control(ch),
+                "expected bidi control U+{:04X}",
+                ch as u32
+            );
+            let sample = format!("ok{ch}text");
+            assert!(validate_single_line(&sample, 64).is_err());
+            assert!(validate_text(&sample, 64).is_err());
+        }
+        for ok in ['a', ' ', '\n', '\t', '中', '\u{200D}'] {
+            assert!(
+                !is_bidi_control(ok),
+                "unexpected bidi control U+{:04X}",
+                ok as u32
+            );
+        }
+    }
 
     #[test]
     fn package_path_and_official_namespace_match_host_rules() {

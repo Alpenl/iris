@@ -196,7 +196,7 @@ impl PluginUpdaterHandle {
     /// Enqueues an npm-style GitHub plugin fetch + SHA-256 verification job.
     pub fn start_install(&self, spec: GithubPluginSpec) -> Result<(), String> {
         if !self.is_enabled() {
-            return Err("当前插件更新器未启用".into());
+            return Err("Plugin updater is currently disabled".into());
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -208,10 +208,12 @@ impl PluginUpdaterHandle {
                     matches!(job, PendingJob::Install(queued) if queued.matches_same_package(&spec))
                 });
             if already_in_flight {
-                return Err("该插件正在拉取中，请稍候…".into());
+                return Err("This plugin is already being fetched; please wait...".into());
             }
             if q.jobs.len() >= 8 {
-                return Err("后台插件安装队列繁忙，请稍候重试".into());
+                return Err(
+                    "Background plugin install queue is busy; please try again later".into(),
+                );
             }
             q.jobs.push_back(PendingJob::Install(spec));
         }
@@ -270,15 +272,19 @@ impl PluginUpdaterHandle {
         source: GithubSourceRecord,
     ) -> Result<(), String> {
         if !self.is_enabled() {
-            return Err("当前插件更新器未启用".into());
+            return Err("Plugin updater is currently disabled".into());
         }
         if source.archive_sha256.as_deref().is_none_or(str::is_empty) {
-            return Err("缺少插件包 SHA-256 摘要，请重新检查更新".into());
+            return Err(
+                "Missing plugin package SHA-256 digest; please check for updates again".into(),
+            );
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if q.jobs.len() >= 8 {
-                return Err("后台插件下载队列繁忙，请稍候重试".into());
+                return Err(
+                    "Background plugin download queue is busy; please try again later".into(),
+                );
             }
             q.jobs.push_back(PendingJob::ReviewFetch {
                 plugin_id,
@@ -328,21 +334,25 @@ impl PluginUpdaterHandle {
             }
             q.worker_running = true;
         }
-        let config = self.config.clone();
-        let cancel = self.cancel.clone();
-        let shutdown = self.shutdown.clone();
-        let queue = self.queue.clone();
-        let waker = self.waker.clone();
+        let worker = UpdaterWorker {
+            config: self.config.clone(),
+            cancel: self.cancel.clone(),
+            shutdown: self.shutdown.clone(),
+            queue: self.queue.clone(),
+            waker: self.waker.clone(),
+        };
 
         let spawned = spawn_thread(ThreadRole::PluginUpdater, move || {
-            run_worker_loop(config, cancel, shutdown, queue, waker);
+            worker.run();
         });
         if let Err(err) = spawned {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             q.worker_running = false;
             q.jobs.clear();
             q.active_install = None;
-            return Err(format!("启动插件更新后台线程失败：{err}"));
+            return Err(format!(
+                "Failed to start plugin updater background thread: {err}"
+            ));
         }
         Ok(())
     }
@@ -354,190 +364,183 @@ impl Drop for PluginUpdaterHandle {
     }
 }
 
-fn push_event(
-    queue: &Mutex<SharedUpdaterQueue>,
-    waker: &Option<Arc<dyn Fn() + Send + Sync>>,
-    event: PluginUpdaterEvent,
-) {
-    {
-        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if q.events.len() < 128 {
-            q.events.push_back(event);
-        }
-    }
-    if let Some(wake) = waker {
-        wake();
-    }
-}
-
-fn run_worker_loop(
+struct UpdaterWorker {
     config: PluginUpdaterConfig,
     cancel: CancelToken,
     shutdown: Arc<AtomicBool>,
     queue: Arc<Mutex<SharedUpdaterQueue>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
-    loop {
-        if shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
-            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+}
+
+impl UpdaterWorker {
+    fn is_stopped(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || self.cancel.is_cancelled()
+    }
+
+    fn push_event(&self, event: PluginUpdaterEvent) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.events.len() < 128 {
+                q.events.push_back(event);
+            }
+        }
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+    }
+
+    fn pop_next_job(&self) -> Option<PendingJob> {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
             q.jobs.clear();
             q.active_install = None;
             q.worker_running = false;
+            return None;
+        }
+        match q.jobs.pop_front() {
+            Some(job) => {
+                if let PendingJob::Install(ref spec) = job {
+                    q.active_install = Some(spec.clone());
+                }
+                Some(job)
+            }
+            None => {
+                q.active_install = None;
+                q.worker_running = false;
+                None
+            }
+        }
+    }
+
+    fn run(self) {
+        while let Some(job) = self.pop_next_job() {
+            match job {
+                PendingJob::Install(spec) => self.run_install(spec),
+                PendingJob::Check { manual, targets } => self.run_check_batch(manual, targets),
+                PendingJob::ReviewFetch {
+                    plugin_id,
+                    version,
+                    download_url,
+                    source,
+                } => self.run_review_fetch(plugin_id, version, download_url, source),
+                PendingJob::FetchRegistry => self.run_registry_fetch(),
+            }
+        }
+    }
+
+    fn run_install(&self, spec: GithubPluginSpec) {
+        let spec_label = spec.display_spec();
+        self.push_event(PluginUpdaterEvent::InstallStarted {
+            spec_label: spec_label.clone(),
+        });
+        let result = execute_install_fetch(&spec, &self.config, &self.cancel);
+        let should_emit = !self.is_stopped();
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.active_install = None;
+            if should_emit && q.events.len() < 128 {
+                q.events
+                    .push_back(PluginUpdaterEvent::InstallFetched { spec_label, result });
+            }
+        }
+        if should_emit && let Some(wake) = &self.waker {
+            wake();
+        }
+    }
+
+    fn run_check_batch(&self, manual: bool, targets: Vec<GithubCheckTarget>) {
+        self.push_event(PluginUpdaterEvent::CheckBatchStarted {
+            manual,
+            count: targets.len(),
+        });
+        let mut checked = 0usize;
+        let mut updates_found = 0usize;
+        let mut errors = 0usize;
+        for target in targets {
+            if self.is_stopped() {
+                break;
+            }
+            checked += 1;
+            match execute_single_update_check(&target, manual, &self.config, &self.cancel) {
+                Ok(Some(fetched)) => {
+                    updates_found += 1;
+                    self.push_event(PluginUpdaterEvent::PluginUpdateFetched {
+                        plugin_id: target.plugin_id,
+                        new_version: fetched.version,
+                        download_url: fetched.download_url,
+                        bytes: fetched.bytes,
+                        source: fetched.source,
+                        manual,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) if self.is_stopped() => {
+                    log::debug!(
+                        "github plugin update check cancelled for {}: {err}",
+                        target.plugin_id
+                    );
+                    break;
+                }
+                Err(err) => {
+                    errors += 1;
+                    log::warn!(
+                        "github plugin update check failed for {}: {err}",
+                        target.plugin_id
+                    );
+                    self.push_event(PluginUpdaterEvent::PluginCheckFailed {
+                        plugin_id: target.plugin_id,
+                        plugin_name: target.plugin_name,
+                        error: err,
+                        manual,
+                    });
+                }
+            }
+        }
+        if !self.is_stopped() {
+            self.push_event(PluginUpdaterEvent::CheckBatchFinished {
+                manual,
+                checked,
+                updates_found,
+                errors,
+            });
+        }
+    }
+
+    fn run_review_fetch(
+        &self,
+        plugin_id: String,
+        version: String,
+        download_url: String,
+        source: GithubSourceRecord,
+    ) {
+        let result = execute_review_fetch(&download_url, source, &self.config, &self.cancel);
+        if self.is_stopped() {
             return;
         }
-
-        let next_job = {
-            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-            match q.jobs.pop_front() {
-                Some(job) => {
-                    if let PendingJob::Install(ref spec) = job {
-                        q.active_install = Some(spec.clone());
-                    }
-                    job
-                }
-                None => {
-                    q.active_install = None;
-                    q.worker_running = false;
-                    return;
-                }
-            }
-        };
-
-        match next_job {
-            PendingJob::Install(spec) => {
-                let spec_label = spec.display_spec();
-                push_event(
-                    &queue,
-                    &waker,
-                    PluginUpdaterEvent::InstallStarted {
-                        spec_label: spec_label.clone(),
-                    },
-                );
-                let result = execute_install_fetch(&spec, &config, &cancel);
-                let should_emit = !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled();
-                {
-                    let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    q.active_install = None;
-                    if should_emit && q.events.len() < 128 {
-                        q.events
-                            .push_back(PluginUpdaterEvent::InstallFetched { spec_label, result });
-                    }
-                }
-                if should_emit && let Some(wake) = &waker {
-                    wake();
-                }
-            }
-            PendingJob::Check { manual, targets } => {
-                push_event(
-                    &queue,
-                    &waker,
-                    PluginUpdaterEvent::CheckBatchStarted {
-                        manual,
-                        count: targets.len(),
-                    },
-                );
-                let mut checked = 0usize;
-                let mut updates_found = 0usize;
-                let mut errors = 0usize;
-                for target in targets {
-                    if shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
-                        break;
-                    }
-                    checked += 1;
-                    match execute_single_update_check(&target, manual, &config, &cancel) {
-                        Ok(Some(fetched)) => {
-                            updates_found += 1;
-                            push_event(
-                                &queue,
-                                &waker,
-                                PluginUpdaterEvent::PluginUpdateFetched {
-                                    plugin_id: target.plugin_id,
-                                    new_version: fetched.version,
-                                    download_url: fetched.download_url,
-                                    bytes: fetched.bytes,
-                                    source: fetched.source,
-                                    manual,
-                                },
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            if shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
-                                log::debug!(
-                                    "github plugin update check cancelled for {}: {err}",
-                                    target.plugin_id
-                                );
-                                break;
-                            }
-                            errors += 1;
-                            log::warn!(
-                                "github plugin update check failed for {}: {err}",
-                                target.plugin_id
-                            );
-                            push_event(
-                                &queue,
-                                &waker,
-                                PluginUpdaterEvent::PluginCheckFailed {
-                                    plugin_id: target.plugin_id,
-                                    plugin_name: target.plugin_name,
-                                    error: err,
-                                    manual,
-                                },
-                            );
-                        }
-                    }
-                }
-                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    push_event(
-                        &queue,
-                        &waker,
-                        PluginUpdaterEvent::CheckBatchFinished {
-                            manual,
-                            checked,
-                            updates_found,
-                            errors,
-                        },
-                    );
-                }
-            }
-            PendingJob::ReviewFetch {
+        // All verified upgrades enter the same playback-idle gate,
+        // including a user-requested download of a pending review.
+        let event = match result {
+            Ok((bytes, source)) => PluginUpdaterEvent::PluginUpdateFetched {
                 plugin_id,
-                version,
+                new_version: version,
                 download_url,
+                bytes,
                 source,
-            } => {
-                let result = execute_review_fetch(&download_url, source, &config, &cancel);
-                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    // All verified upgrades enter the same playback-idle gate,
-                    // including a user-requested download of a pending review.
-                    let event = match result {
-                        Ok((bytes, source)) => PluginUpdaterEvent::PluginUpdateFetched {
-                            plugin_id,
-                            new_version: version,
-                            download_url,
-                            bytes,
-                            source,
-                            manual: true,
-                        },
-                        Err(error) => PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error },
-                    };
-                    push_event(&queue, &waker, event);
-                }
-            }
-            PendingJob::FetchRegistry => {
-                let result = fetch_plugin_registry(
-                    &config.registry_url,
-                    config.allow_loopback_http,
-                    &cancel,
-                );
-                if !shutdown.load(Ordering::Acquire) && !cancel.is_cancelled() {
-                    push_event(
-                        &queue,
-                        &waker,
-                        PluginUpdaterEvent::RegistryFetched { result },
-                    );
-                }
-            }
+                manual: true,
+            },
+            Err(error) => PluginUpdaterEvent::ReviewFetchFailed { plugin_id, error },
+        };
+        self.push_event(event);
+    }
+
+    fn run_registry_fetch(&self) {
+        let result = fetch_plugin_registry(
+            &self.config.registry_url,
+            self.config.allow_loopback_http,
+            &self.cancel,
+        );
+        if !self.is_stopped() {
+            self.push_event(PluginUpdaterEvent::RegistryFetched { result });
         }
     }
 }
@@ -551,7 +554,7 @@ fn execute_review_fetch(
     let expected_sha256 = source
         .archive_sha256
         .as_deref()
-        .ok_or_else(|| "插件包缺少 SHA-256 摘要".to_owned())?;
+        .ok_or_else(|| "Plugin package is missing a SHA-256 digest".to_owned())?;
     let bytes = download_verified_plugin_bytes(
         download_url,
         expected_sha256,
@@ -662,7 +665,7 @@ fn execute_single_update_check(
         .manifest;
     if manifest.id != target.plugin_id {
         return Err(format!(
-            "远端插件包 ID（{}）与已安装插件（{}）不一致，已拦截更新",
+            "Remote plugin package ID ({}) does not match installed plugin ({}); update blocked",
             manifest.id, target.plugin_id
         ));
     }
@@ -704,13 +707,13 @@ fn execute_single_update_check(
 fn package_error(error: ErrorCode) -> String {
     match error {
         ErrorCode::Denied => {
-            "插件包未通过来源或声明安全校验（第三方 GitHub 仓库不允许安装 iris.* 插件）"
+            "Plugin package failed provenance or declaration security checks (third-party GitHub repositories cannot install iris.* plugins)"
         }
-        ErrorCode::QuotaExceeded => "插件包大小或条目数超出限制",
+        ErrorCode::QuotaExceeded => "Plugin package size or entry count exceeds safety limit",
         ErrorCode::InvalidArgument | ErrorCode::Unsupported => {
-            "下载的文件不是有效的 .irisplugin 插件包或清单不合法"
+            "Downloaded file is not a valid .irisplugin package or has an invalid manifest"
         }
-        _ => "解析下载的插件包失败",
+        _ => "Failed to parse downloaded plugin package",
     }
     .into()
 }

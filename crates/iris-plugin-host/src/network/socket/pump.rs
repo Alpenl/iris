@@ -138,12 +138,18 @@ impl Pump {
         }
     }
     fn step(&mut self, protocol: &mut Protocol, ws: bool) -> Result<bool, ErrorCode> {
-        if let Some(write) = &self.write
+        let write_finished_len = if let Some(write) = &self.write
             && let Action::Write { blob, text } = &write.action
             && protocol.write(&blob.bytes, *text, &mut self.offset, &mut self.started)?
         {
-            let len = blob.bytes.len();
-            self.write.take().unwrap().finish(Ok(IoOutcome::new(
+            Some(blob.bytes.len())
+        } else {
+            None
+        };
+        if let Some(len) = write_finished_len
+            && let Some(write) = self.write.take()
+        {
+            write.finish(Ok(IoOutcome::new(
                 serde_json::json!({"written":Id(len as u64)}),
                 None,
             )));
@@ -182,8 +188,9 @@ impl Pump {
                 }
             }
         }
-        if self.read.is_some() && (self.buffered.is_some() || self.eof) {
-            let read = self.read.take().unwrap();
+        if (self.buffered.is_some() || self.eof)
+            && let Some(read) = self.read.take()
+        {
             let had_buffered = self.buffered.is_some();
             let data = self.buffered.take().unwrap_or(Data {
                 bytes: Vec::new(),

@@ -97,7 +97,6 @@ impl DecorRegionBuilder {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn circle(
         self,
         center: [f32; 2],
@@ -227,7 +226,6 @@ impl ScopedSubtitleTransferBuilder {
 
 /// Allocates a bounded payload template blob (`<= MESSAGE_LIMIT`, 64 KiB) and constructs
 /// [`HostCommand::ExecuteScopedSubtitleTransfer`].
-#[allow(clippy::too_many_arguments)]
 pub fn execute_scoped_subtitle_transfer(
     host: &mut impl Host,
     request_id: Id,

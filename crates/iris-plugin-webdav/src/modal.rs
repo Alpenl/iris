@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use iris_plugin_sdk::{
     api::{
-        Color, FieldCondition, PluginModal, is_valid_id,
+        Color, FieldCondition, PluginModal, is_bidi_control, is_valid_id,
         v2::{HostCommand, source::SourceDescriptor},
         validate_single_line,
     },
@@ -26,10 +26,6 @@ const CONNECTION_ICON: &str = "globe";
 
 pub(super) fn toast(msg: impl Into<String>) -> Vec<HostCommand> {
     vec![ui::toast(msg)]
-}
-
-pub(super) fn is_bidi_control(ch: char) -> bool {
-    matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 pub(super) fn clean_descriptor_text(raw: &str, max_bytes: usize) -> String {

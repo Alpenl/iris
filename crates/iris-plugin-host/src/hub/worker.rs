@@ -1,124 +1,30 @@
+pub(super) use super::plugin_state::{
+    FailureKind, FaultState, PendingSend, Plugin, RunningRuntime, RuntimeSlot, StandbyState,
+};
 use super::{
-    Binding, Catalog, Commands, Config, Inbox, Notice, PluginInfo, PluginStatus, RuntimeDependency,
-    RuntimeState, STANDBY_TTL, Shared, SourceError, SourceSnapshot,
+    Catalog, Config, Inbox, Notice, PluginInfo, PluginStatus, RuntimeDependency, RuntimeState,
+    STANDBY_TTL, Shared, SourceError, SourceSnapshot,
     jobs::{Completed, Work},
 };
 use crate::{
     actor::Status,
-    diagnostics::{DiagnosticSource, PluginLifecycleTelemetry},
+    diagnostics::DiagnosticSource,
     installation::{
         FaultStore, InitFailureCause, Installed, NORMAL_INIT_FAILURE_THRESHOLD, Review,
         SourceSummaryStore, UPDATE_CANDIDATE_FAILURE_THRESHOLD, UpdateCommitState,
     },
-    instance::Blob,
     ledger::Resource,
-    package::ValidatedWorkbenchBundle,
     pool::WorkPool,
-    requests::RequestTicket,
     runtime::Control,
 };
-use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, Id, SourceEntrySummary, source::PlaybackSnapshot,
-};
+use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, source::PlaybackSnapshot};
 use iris_base::rt::{CancelToken, Deadline};
 use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, Instant},
 };
-
-pub(super) struct PendingSend {
-    pub(super) media_trigger: Option<super::MediaTrigger>,
-    pub window: Id,
-    pub event: HostEvent<serde_json::Value>,
-    pub generation: Generation,
-    pub request: Option<Arc<RequestTicket>>,
-    pub user_initiated: bool,
-    pub attachment: Option<(Id, Arc<Blob>)>,
-}
-
-pub(super) struct Plugin {
-    pub record: Result<Installed, ErrorCode>,
-    pub manifest: Option<Arc<iris_api::v2::Manifest>>,
-    pub workbench: Option<Arc<ValidatedWorkbenchBundle>>,
-    pub source_summaries: BTreeMap<String, Vec<SourceEntrySummary>>,
-    pub enabled: bool,
-    pub status: PluginStatus,
-    pub runtime_state: RuntimeState,
-    pub failure: Option<ErrorCode>,
-    pub fault_suspended: bool,
-    pub consecutive_init_failures: u32,
-    pub last_fault_error: Option<i32>,
-    pub runtime_auto_paused: bool,
-    pub init_confirmed_in_process: bool,
-    pub init_retryable: bool,
-    pub binding: Option<Arc<Binding>>,
-    pub sources: Option<Arc<SourceSnapshot>>,
-    pub control: Option<Control>,
-    pub loading: Option<(Id, CancelToken)>,
-    pub restart: bool,
-    pub want_windows: BTreeSet<Id>,
-    pub ui_windows: BTreeSet<Id>,
-    pub attached: BTreeSet<Id>,
-    pub pending_sends: VecDeque<PendingSend>,
-    pub standby_since: Option<(Instant, u64)>,
-    pub standby_counted: bool,
-    pub standby_missed_snapshot: bool,
-    pub in_flight_transfers: usize,
-    pub global_updates: Vec<Commands>,
-}
-impl Plugin {
-    pub(crate) fn is_declarative(&self) -> bool {
-        self.manifest.as_ref().is_some_and(|m| m.entry.is_none())
-    }
-
-    pub(crate) fn clear_standby(&mut self, telemetry: &PluginLifecycleTelemetry) {
-        self.standby_since = None;
-        if std::mem::take(&mut self.standby_counted) {
-            telemetry.dec_standby_instances();
-        }
-    }
-
-    pub(crate) fn stop(&mut self) {
-        if let Some((_, cancel)) = &self.loading {
-            cancel.cancel();
-        }
-        if let Some(binding) = self.binding.take() {
-            binding.alive.store(false, Ordering::Release);
-        }
-        if let Some(control) = &mut self.control {
-            control.stop();
-        }
-        self.attached.clear();
-        self.want_windows.clear();
-        self.ui_windows.clear();
-        self.pending_sends.clear();
-        self.global_updates.clear();
-        self.sources = None;
-        self.init_confirmed_in_process = false;
-        self.init_retryable = false;
-        self.standby_missed_snapshot = false;
-    }
-
-    pub(crate) fn stop_with_telemetry(&mut self, telemetry: &PluginLifecycleTelemetry) {
-        self.clear_standby(telemetry);
-        self.stop();
-    }
-
-    pub(crate) fn wants_control_reap(&self, has_window: bool) -> bool {
-        let Some(control) = &self.control else {
-            return false;
-        };
-        !matches!(control.status(), Status::Ready | Status::Initializing)
-            && (matches!(control.status(), Status::Stopping | Status::Stopped)
-                || self.binding.as_ref().is_none_or(|b| !b.is_live())
-                || !matches!(self.status, PluginStatus::Failed(_))
-                || self.restart
-                || !self.enabled
-                || !has_window)
-    }
-}
 pub(super) struct Window {
     pub inbox: Arc<Inbox>,
     pub snapshot: Option<PlaybackSnapshot>,
@@ -249,7 +155,7 @@ impl Worker {
             if self.shutdown
                 && self.jobs == 0
                 && self.retiring.is_empty()
-                && self.plugins.values().all(|p| p.control.is_none())
+                && self.plugins.values().all(|p| p.control().is_none())
             {
                 return;
             }
@@ -257,30 +163,28 @@ impl Worker {
             let cleaning = !self.retiring.is_empty()
                 || self.plugins.values().any(|p| {
                     p.wants_control_reap(has_window)
-                        && p.control.as_ref().is_some_and(|c| !c.is_quiescent())
+                        && p.control().is_some_and(|c| !c.is_quiescent())
                 });
             let pending_attach = !self.shutdown
                 && self.windows.keys().any(|win_id| {
                     self.plugins.values().any(|p| {
                         p.enabled
-                            && (p.is_declarative() || p.want_windows.contains(win_id))
-                            && p.control.as_ref().is_some_and(|c| {
+                            && (p.is_declarative() || p.windows.want.contains(win_id))
+                            && p.control().is_some_and(|c| {
                                 matches!(c.status(), Status::Ready | Status::Initializing)
                             })
-                            && !p.attached.contains(win_id)
+                            && !p.windows.attached.contains(win_id)
                     })
                 });
             let pending_drain = !self.shutdown
                 && self.plugins.values().any(|p| {
-                    (!p.pending_sends.is_empty() || !p.init_confirmed_in_process)
-                        && p.control
-                            .as_ref()
-                            .is_some_and(|c| c.status() == Status::Ready)
+                    (!p.windows.pending_sends.is_empty() || !p.init_confirmed())
+                        && p.control().is_some_and(|c| c.status() == Status::Ready)
                 });
             let standby_timeout = self
                 .plugins
                 .values()
-                .filter_map(|p| p.standby_since.map(|(since, _)| since + self.standby_ttl))
+                .filter_map(|p| p.standby_since().map(|(since, _)| since + self.standby_ttl))
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .min();
             // A ready Wasm plugin without a UI window may be held alive solely by a
@@ -288,10 +192,9 @@ impl Worker {
             // drop does not send a hub command; poll boundedly so standby always starts.
             let lease_poll_timeout = (!self.shutdown
                 && self.plugins.values().any(|p| {
-                    p.standby_since.is_none()
-                        && p.ui_windows.is_empty()
-                        && p.control
-                            .as_ref()
+                    p.standby_since().is_none()
+                        && p.windows.ui.is_empty()
+                        && p.control()
                             .is_some_and(|c| c.has_wasm() && c.status() == Status::Ready)
                 }))
             .then(|| {
@@ -359,11 +262,14 @@ impl Worker {
                 self.shared.subtitle_transfers.revoke_workbench(wb_id);
             }
             for plugin in self.plugins.values_mut() {
-                plugin.want_windows.remove(&id);
-                plugin.ui_windows.remove(&id);
-                plugin.pending_sends.retain(|send| send.window != id);
-                if plugin.attached.remove(&id)
-                    && let Some(control) = &mut plugin.control
+                plugin.windows.want.remove(&id);
+                plugin.windows.ui.remove(&id);
+                plugin
+                    .windows
+                    .pending_sends
+                    .retain(|send| send.window != id);
+                if plugin.windows.attached.remove(&id)
+                    && let Some(control) = plugin.control_mut()
                 {
                     let _ = control.close_window(id);
                 }
@@ -431,142 +337,100 @@ impl Worker {
         self.retiring.retain(|c| !c.is_quiescent());
         let ids: Vec<_> = self.plugins.keys().cloned().collect();
         for id in ids {
-            let mut updates = Vec::new();
-            if let Some(control) = &mut self.plugins.get_mut(&id).unwrap().control {
-                for _ in 0..8 {
-                    if let Some(update) = control.poll() {
-                        updates.push(update);
-                    } else {
-                        break;
-                    }
-                }
+            self.poll_plugin(&id);
+        }
+    }
+
+    fn poll_plugin(&mut self, id: &str) {
+        self.drain_control_updates(id);
+        if let Err(error) = self.refresh_sources(id) {
+            self.fail_plugin(id, error);
+        }
+        self.advance_control_lifecycle(id);
+        self.sync_plugin_status(id);
+    }
+
+    fn drain_control_updates(&mut self, id: &str) {
+        let mut updates = Vec::new();
+        if let Some(control) = self.plugins.get_mut(id).and_then(Plugin::control_mut) {
+            for _ in 0..8 {
+                let Some(update) = control.poll() else {
+                    break;
+                };
+                updates.push(update);
             }
-            if updates.len() == 8 {
-                self.shared.signal();
-            }
-            for update in updates {
-                self.deliver(&id, update);
-            }
-            let source_result = self.refresh_sources(&id);
-            if let Err(error) = source_result {
-                self.fail_plugin(&id, error);
-            }
-            if let Some(Status::Failed(error)) =
-                self.plugins[&id].control.as_ref().map(Control::status)
-            {
-                let pending_first_use = self.plugins[&id].control.as_ref().is_some_and(|c| {
-                    c.installed().commit_state == UpdateCommitState::PendingFirstUse
-                });
-                let was_initialized = self.plugins[&id].init_confirmed_in_process
-                    || (!pending_first_use
-                        && self.plugins[&id]
-                            .control
-                            .as_ref()
-                            .is_some_and(Control::is_actor_initialized));
-                if !was_initialized {
-                    self.handle_init_failure(&id, InitFailureCause::WasmFault(error));
-                } else {
-                    self.handle_runtime_crash(&id, error);
-                }
-            } else if self.plugins[&id]
-                .control
-                .as_ref()
-                .is_some_and(|c| c.status() == Status::Ready && c.is_actor_initialized())
-            {
-                let pending_first_use = self.plugins[&id].control.as_ref().is_some_and(|c| {
-                    c.installed().commit_state == UpdateCommitState::PendingFirstUse
-                });
-                let ready_to_confirm = !pending_first_use
-                    || self.plugins[&id]
-                        .control
-                        .as_ref()
-                        .is_none_or(|c| c.pending_actor_work() == 0);
-                if !self.plugins[&id].init_confirmed_in_process && ready_to_confirm {
-                    self.confirm_plugin_init(&id);
-                }
-                if self.plugins[&id].init_confirmed_in_process {
-                    self.drain_pending_sends(&id);
-                    self.evaluate_standby(&id);
-                }
-            }
-            let uninstalling = self.uninstalling.contains_key(&id);
-            let has_window = !self.windows.is_empty();
-            let dependency = self.compute_dependency(&id);
-            let plugin = self.plugins.get_mut(&id).unwrap();
-            let awaiting_first_use_confirm = plugin.control.as_ref().is_some_and(|c| {
-                c.has_wasm()
-                    && c.installed().commit_state == UpdateCommitState::PendingFirstUse
-                    && !plugin.init_confirmed_in_process
+        }
+        if updates.len() == 8 {
+            self.shared.signal();
+        }
+        for update in updates {
+            self.deliver(id, update);
+        }
+    }
+
+    fn advance_control_lifecycle(&mut self, id: &str) {
+        let snapshot = self
+            .plugins
+            .get(id)
+            .and_then(Plugin::running)
+            .map(|running| {
+                let control = &running.control;
+                (
+                    control.status(),
+                    control.is_actor_initialized(),
+                    control.installed().commit_state == UpdateCommitState::PendingFirstUse,
+                    control.pending_actor_work() == 0,
+                    running.init_confirmed,
+                )
             });
-            let status = if uninstalling {
-                PluginStatus::Stopping
-            } else if !plugin.enabled {
-                PluginStatus::Disabled
-            } else if plugin.fault_suspended {
-                PluginStatus::FaultSuspended
-            } else if let Some(error) = plugin.failure {
-                PluginStatus::Failed(error)
-            } else if let Some(control) = &plugin.control {
-                match control.status() {
-                    Status::Initializing => PluginStatus::Loading,
-                    Status::Ready if awaiting_first_use_confirm => PluginStatus::Loading,
-                    Status::Ready => PluginStatus::Ready,
-                    Status::Stopping => PluginStatus::Stopping,
-                    Status::Stopped => PluginStatus::Dormant,
-                    Status::Failed(error) => PluginStatus::Failed(error),
-                }
-            } else if plugin.loading.is_some() {
-                PluginStatus::Loading
+        let Some((status, actor_initialized, pending_first_use, no_pending_work, init_confirmed)) =
+            snapshot
+        else {
+            return;
+        };
+
+        if let Status::Failed(error) = status {
+            let was_initialized = init_confirmed || (!pending_first_use && actor_initialized);
+            if !was_initialized {
+                self.handle_init_failure(id, InitFailureCause::WasmFault(error));
             } else {
-                PluginStatus::Dormant
-            };
-            let runtime_state = if uninstalling || !plugin.enabled {
-                RuntimeState::Disabled
-            } else if plugin.fault_suspended {
-                RuntimeState::FaultSuspended {
-                    consecutive_init_failures: plugin.consecutive_init_failures,
-                    last_error: plugin.last_fault_error,
-                }
-            } else if let Some(error) = plugin.failure {
-                RuntimeState::SecurityBlocked { code: error }
-            } else if let Some(control) = &plugin.control {
-                if !control.has_wasm() {
-                    RuntimeState::DeclarativeApplied
-                } else {
-                    match control.status() {
-                        Status::Initializing => RuntimeState::Loading,
-                        Status::Ready if awaiting_first_use_confirm => RuntimeState::Loading,
-                        Status::Ready => {
-                            if let Some((_, since_ms)) = plugin.standby_since {
-                                RuntimeState::Standby { since_ms }
-                            } else {
-                                RuntimeState::Running {
-                                    reasons: dependency.reasons(),
-                                }
-                            }
-                        }
-                        Status::Stopping | Status::Stopped => RuntimeState::Dormant,
-                        Status::Failed(code) => RuntimeState::SecurityBlocked { code },
-                    }
-                }
-            } else if plugin.loading.is_some() {
-                RuntimeState::Loading
-            } else {
-                RuntimeState::Dormant
-            };
-            if status != plugin.status || runtime_state != plugin.runtime_state {
-                plugin.status = status;
-                plugin.runtime_state = runtime_state;
-                self.dirty = true;
+                self.handle_runtime_crash(id, error);
             }
-            // An ordinary control trap may leave authorized independent
-            // media alive. Keep that Control until an explicit stop/reload.
-            if plugin.wants_control_reap(has_window)
-                && plugin.control.as_ref().is_some_and(Control::is_quiescent)
-            {
-                plugin.control.take();
-                self.dirty = true;
-            }
+            return;
+        }
+
+        if status != Status::Ready || !actor_initialized {
+            return;
+        }
+        if !init_confirmed && (!pending_first_use || no_pending_work) {
+            self.confirm_plugin_init(id);
+        }
+        if self.plugins.get(id).is_some_and(Plugin::init_confirmed) {
+            self.drain_pending_sends(id);
+            self.evaluate_standby(id);
+        }
+    }
+
+    fn sync_plugin_status(&mut self, id: &str) {
+        let uninstalling = self.uninstalling.contains_key(id);
+        let has_window = !self.windows.is_empty();
+        let dependency = self.compute_dependency(id);
+        let Some(plugin) = self.plugins.get_mut(id) else {
+            return;
+        };
+        let (status, runtime_state) = plugin.derive_states(uninstalling, dependency);
+        if status != plugin.status || runtime_state != plugin.runtime_state {
+            plugin.status = status;
+            plugin.runtime_state = runtime_state;
+            self.dirty = true;
+        }
+        // An ordinary control trap may leave authorized independent
+        // media alive. Keep that Control until an explicit stop/reload.
+        if plugin.wants_control_reap(has_window)
+            && plugin.control().is_some_and(Control::is_quiescent)
+        {
+            plugin.runtime = RuntimeSlot::Idle;
+            self.dirty = true;
         }
     }
 
@@ -574,7 +438,7 @@ impl Worker {
         let Some(plugin) = self.plugins.get(id) else {
             return RuntimeDependency::default();
         };
-        let Some(control) = &plugin.control else {
+        let Some(control) = plugin.control() else {
             return RuntimeDependency::default();
         };
         if !control.has_wasm() {
@@ -586,7 +450,7 @@ impl Worker {
         let mut pending_notices = 0usize;
         for (win_id, w) in &self.windows {
             let state = w.inbox.lock();
-            if plugin.ui_windows.contains(win_id) || state.retained_session_owners.contains(inst_id)
+            if plugin.windows.ui.contains(win_id) || state.retained_session_owners.contains(inst_id)
             {
                 active_ui_windows += 1;
             }
@@ -609,8 +473,8 @@ impl Worker {
             active_streams: control.active_streams_count(),
             in_flight_requests: window_requests
                 + pending_notices
-                + plugin.pending_sends.len()
-                + plugin.in_flight_transfers
+                + plugin.windows.pending_sends.len()
+                + plugin.windows.in_flight_transfers
                 + subtitle_grants
                 + auth_txs
                 + pending_origins,
@@ -620,10 +484,7 @@ impl Worker {
 
     fn confirm_plugin_init(&mut self, id: &str) {
         let (record, version, has_wasm) = {
-            let Some(plugin) = self.plugins.get(id) else {
-                return;
-            };
-            let Some(control) = plugin.control.as_ref() else {
+            let Some(control) = self.plugins.get(id).and_then(Plugin::control) else {
                 return;
             };
             (
@@ -633,8 +494,8 @@ impl Worker {
             )
         };
         if !has_wasm {
-            if let Some(plugin) = self.plugins.get_mut(id) {
-                plugin.init_confirmed_in_process = true;
+            if let Some(running) = self.plugins.get_mut(id).and_then(Plugin::running_mut) {
+                running.init_confirmed = true;
                 self.dirty = true;
             }
             return;
@@ -643,7 +504,7 @@ impl Worker {
             let verify_res = self
                 .plugins
                 .get(id)
-                .and_then(|p| p.control.as_ref())
+                .and_then(Plugin::control)
                 .map(Control::verify_staged_storage)
                 .unwrap_or(Err(ErrorCode::Cancelled));
             if let Err(err) = verify_res {
@@ -662,13 +523,13 @@ impl Worker {
             let commit_res = self
                 .plugins
                 .get(id)
-                .and_then(|p| p.control.as_ref())
+                .and_then(Plugin::control)
                 .map(Control::commit_staged_storage)
                 .unwrap_or(Err(ErrorCode::Cancelled));
             if let Err(err) = commit_res {
                 log::warn!("failed to commit staged plugin storage for {id}: {err:?}");
                 if let Some(plugin) = self.plugins.get_mut(id) {
-                    if let Some(control) = plugin.control.as_mut() {
+                    if let Some(control) = plugin.control_mut() {
                         control.mark_confirmed(confirmed.clone());
                     }
                     plugin.record = Ok(confirmed);
@@ -677,7 +538,7 @@ impl Worker {
                 return;
             }
             if let Some(plugin) = self.plugins.get_mut(id) {
-                if let Some(control) = plugin.control.as_mut() {
+                if let Some(control) = plugin.control_mut() {
                     control.mark_confirmed(confirmed.clone());
                 }
                 if confirmed.grants.contains(&Capability::MediaSource)
@@ -703,12 +564,10 @@ impl Worker {
             log::warn!("failed to clear fault record for {id} ({err:?}); preserving disk file");
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
-            plugin.init_confirmed_in_process = true;
-            plugin.consecutive_init_failures = 0;
-            plugin.last_fault_error = None;
-            plugin.fault_suspended = false;
-            plugin.runtime_auto_paused = false;
-            plugin.init_retryable = false;
+            if let Some(running) = plugin.running_mut() {
+                running.init_confirmed = true;
+            }
+            plugin.fault = FaultState::Clear;
         }
         self.dirty = true;
     }
@@ -721,30 +580,29 @@ impl Worker {
             let Some(plugin) = self.plugins.get_mut(id) else {
                 return;
             };
-            let Some(control) = &plugin.control else {
+            if plugin.fault.failure_code().is_some() {
+                return;
+            }
+            let Some(running) = plugin.running_mut() else {
                 return;
             };
-            if !control.has_wasm() || plugin.failure.is_some() {
+            if !running.control.has_wasm() {
                 return;
             }
             if dep.is_idle() {
-                if plugin.standby_since.is_none() {
-                    plugin.standby_since = Some((Instant::now(), now_ms()));
-                    plugin.standby_counted = true;
-                    telemetry.inc_standby_instances();
+                if running.standby.enter(&telemetry) {
                     self.dirty = true;
                 }
-                if let Some((since, _)) = plugin.standby_since
+                if let Some((since, _)) = running.standby.since()
                     && Instant::now().duration_since(since) >= standby_ttl
-                    && control.active_streams_count() == 0
+                    && running.control.active_streams_count() == 0
                 {
-                    Some(control.standby_gate().clone())
+                    Some(running.control.standby_gate().clone())
                 } else {
                     None
                 }
             } else {
-                if plugin.standby_since.is_some() {
-                    plugin.clear_standby(&telemetry);
+                if running.standby.leave(&telemetry).0 {
                     self.dirty = true;
                 }
                 None
@@ -755,32 +613,15 @@ impl Worker {
         };
         if !gate.try_evict(|| self.compute_dependency(id).is_idle()) {
             if let Some(plugin) = self.plugins.get_mut(id)
-                && plugin.standby_since.is_some()
+                && plugin.clear_standby(&telemetry).0
             {
-                plugin.clear_standby(&telemetry);
                 self.dirty = true;
             }
             return;
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
             // Safely reclaim ControlStore while preserving compiled Module in RuntimeEngine.
-            plugin.clear_standby(&telemetry);
-            plugin.standby_missed_snapshot = false;
-            if let Some(binding) = &plugin.binding {
-                binding.alive.store(false, Ordering::Release);
-            }
-            plugin.binding = None;
-            plugin.attached.clear();
-            plugin.want_windows.clear();
-            plugin.global_updates.clear();
-            plugin.sources = None;
-            plugin.init_confirmed_in_process = false;
-            if let Some(mut control) = plugin.control.take() {
-                control.stop();
-                if !control.is_quiescent() {
-                    self.retiring.push(control);
-                }
-            }
+            plugin.stop_and_retire(&telemetry, &mut self.retiring);
             plugin.status = PluginStatus::Dormant;
             plugin.runtime_state = RuntimeState::Dormant;
             self.dirty = true;
@@ -794,16 +635,10 @@ impl Worker {
             let Some(plugin) = self.plugins.get_mut(id) else {
                 return;
             };
-            let pending = std::mem::take(&mut plugin.pending_sends);
+            let pending = std::mem::take(&mut plugin.windows.pending_sends);
             let rec = plugin.record.as_ref().ok().cloned();
             let ver = plugin.manifest.as_ref().map(|m| m.version.clone());
-            plugin.stop_with_telemetry(&telemetry);
-            if let Some(control) = plugin.control.take()
-                && !control.is_quiescent()
-            {
-                self.retiring.push(control);
-            }
-            plugin.binding = None;
+            plugin.stop_and_retire(&telemetry, &mut self.retiring);
             plugin.restart = false;
             (rec, ver, pending)
         };
@@ -884,17 +719,15 @@ impl Worker {
                         plugin.manifest = restored_meta.as_ref().map(|m| m.manifest.clone());
                         plugin.workbench = restored_meta.and_then(|m| m.workbench);
                         plugin.source_summaries = summaries;
-                        plugin.fault_suspended = false;
-                        plugin.consecutive_init_failures = 0;
-                        plugin.last_fault_error = None;
-                        plugin.failure = None;
-                        plugin.init_retryable = false;
+                        plugin.fault = FaultState::Clear;
                         plugin.status = PluginStatus::Dormant;
                         plugin.runtime_state = RuntimeState::Dormant;
                     }
                     self.config.runtime.resources.diagnostics.record_lifecycle(
                         id,
-                        &format!("更新候选初始化失败 ({error:?})，已自动回滚到上一个稳定版本"),
+                        &format!(
+                            "Update candidate initialization failed ({error:?}); rolled back to previous stable version"
+                        ),
                     );
                     self.fail_plugin_requests(id, &record.installation_id, error);
                     self.dirty = true;
@@ -907,27 +740,31 @@ impl Worker {
             }
 
             if let Some(plugin) = self.plugins.get_mut(id) {
-                plugin.consecutive_init_failures = failures;
-                plugin.last_fault_error = Some(error as i32);
                 if suspended {
-                    plugin.fault_suspended = true;
-                    plugin.failure = None;
-                    plugin.init_retryable = false;
+                    plugin.fault = FaultState::Suspended {
+                        consecutive_init_failures: failures,
+                        last_error: Some(error as i32),
+                    };
                     plugin.status = PluginStatus::FaultSuspended;
                     plugin.runtime_state = RuntimeState::FaultSuspended {
                         consecutive_init_failures: failures,
                         last_error: Some(error as i32),
                     };
                 } else {
-                    plugin.failure = Some(error);
-                    plugin.init_retryable = true;
+                    plugin.fault = FaultState::Failed {
+                        code: error,
+                        kind: FailureKind::InitRetryable,
+                    };
                     plugin.status = PluginStatus::Failed(error);
                     plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
                 }
             }
             self.fail_plugin_requests(id, &record.installation_id, error);
         } else if let Some(plugin) = self.plugins.get_mut(id) {
-            plugin.failure = Some(error);
+            plugin.fault = FaultState::Failed {
+                code: error,
+                kind: FailureKind::Hard,
+            };
             plugin.status = PluginStatus::Failed(error);
             plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
         }
@@ -939,7 +776,7 @@ impl Worker {
                 id,
                 DiagnosticSource::HostError,
                 error,
-                &format!("插件初始化失败 ({error:?})"),
+                &format!("Plugin initialization failed ({error:?})"),
             );
         self.dirty = true;
     }
@@ -950,15 +787,14 @@ impl Worker {
             let Some(plugin) = self.plugins.get_mut(id) else {
                 return;
             };
-            if plugin.failure.is_some() {
+            if plugin.fault.failure_code().is_some() {
                 return;
             }
             plugin.clear_standby(&telemetry);
-            plugin.runtime_auto_paused = true;
-            plugin.ui_windows.clear();
-            plugin.want_windows.clear();
+            plugin.windows.ui.clear();
+            plugin.windows.want.clear();
             // Never auto-replay queued side-effectful requests after a runtime crash.
-            let pending = std::mem::take(&mut plugin.pending_sends);
+            let pending = std::mem::take(&mut plugin.windows.pending_sends);
             let inst_id = plugin
                 .record
                 .as_ref()
@@ -987,9 +823,9 @@ impl Worker {
             error,
             ErrorCode::Denied | ErrorCode::InvalidArgument | ErrorCode::BadState
         ) {
-            self.fail_plugin(id, error);
+            self.fail_plugin_with_kind(id, error, FailureKind::RuntimeAutoPaused);
         } else {
-            self.fail_control(id, error);
+            self.fail_control_with_kind(id, error, FailureKind::RuntimeAutoPaused);
         }
     }
 
@@ -999,10 +835,10 @@ impl Worker {
             let Some(plugin) = self.plugins.get_mut(id) else {
                 return;
             };
-            if plugin.pending_sends.is_empty() {
+            if plugin.windows.pending_sends.is_empty() {
                 return;
             }
-            std::mem::take(&mut plugin.pending_sends)
+            std::mem::take(&mut plugin.windows.pending_sends)
         };
         for send in sends {
             if let Some(grant) = &send.media_trigger
@@ -1019,7 +855,7 @@ impl Worker {
             let is_attached = self
                 .plugins
                 .get(id)
-                .is_some_and(|p| p.attached.contains(&send.window));
+                .is_some_and(|p| p.windows.attached.contains(&send.window));
             if !is_attached {
                 if self.windows.contains_key(&send.window) {
                     remaining.push_back(send);
@@ -1030,40 +866,41 @@ impl Worker {
             // and emitting `SetSources`) before failing source-targeted wake events
             // with `StaleHandle`. Once async init work settles without registering
             // `source_id`, dispatch proceeds and fails cleanly with `StaleHandle`.
-            let waiting_for_source = match &send.event {
-                HostEvent::SourceBrowse { source_id, .. }
-                | HostEvent::SourceResolve { source_id, .. }
-                | HostEvent::SourceEntryAction { source_id, .. } => {
-                    let cancelled = send
-                        .request
-                        .as_ref()
-                        .is_some_and(|r| r.cancel.is_cancelled());
-                    !cancelled
-                        && self.windows.contains_key(&send.window)
-                        && self
-                            .plugins
-                            .get(id)
-                            .and_then(|p| p.control.as_ref())
-                            .is_some_and(|control| {
-                                !control.sources().iter().any(|s| s.id == *source_id)
-                                    && control.pending_actor_work() > 0
-                            })
-                }
-                _ => false,
-            };
+            let waiting_for_source =
+                match &send.event {
+                    HostEvent::SourceBrowse { source_id, .. }
+                    | HostEvent::SourceResolve { source_id, .. }
+                    | HostEvent::SourceEntryAction { source_id, .. } => {
+                        let cancelled = send
+                            .request
+                            .as_ref()
+                            .is_some_and(|r| r.cancel.is_cancelled());
+                        !cancelled
+                            && self.windows.contains_key(&send.window)
+                            && self.plugins.get(id).and_then(Plugin::control).is_some_and(
+                                |control| {
+                                    !control.sources().iter().any(|s| s.id == *source_id)
+                                        && control.pending_actor_work() > 0
+                                },
+                            )
+                    }
+                    _ => false,
+                };
             if waiting_for_source {
                 remaining.push_back(send);
                 continue;
             }
             let req_id = send.request.as_ref().map(|r| r.id);
             let result = self.send_attached(
-                send.window,
                 id,
-                send.event,
-                send.generation,
-                send.request.as_ref(),
-                send.user_initiated,
-                send.attachment,
+                super::dispatch::AttachedSend {
+                    window: send.window,
+                    event: send.event,
+                    generation: send.generation,
+                    request: send.request.as_ref(),
+                    user_initiated: send.user_initiated,
+                    attachment: send.attachment,
+                },
             );
             if let Err(error) = result {
                 let was_cancelled = send
@@ -1088,8 +925,8 @@ impl Worker {
             }
         }
         if let Some(plugin) = self.plugins.get_mut(id) {
-            remaining.append(&mut plugin.pending_sends);
-            plugin.pending_sends = remaining;
+            remaining.append(&mut plugin.windows.pending_sends);
+            plugin.windows.pending_sends = remaining;
         }
     }
 
@@ -1131,9 +968,7 @@ impl Worker {
             let plugin = &self.plugins[&id];
             if !plugin.enabled
                 || self.uninstalling.contains_key(&id)
-                || plugin.fault_suspended
-                || plugin.runtime_auto_paused
-                || plugin.failure.is_some()
+                || plugin.fault.blocks_auto_start()
             {
                 continue;
             }
@@ -1142,28 +977,21 @@ impl Worker {
                     .iter()
                     .any(|c| c.installed().installation_id == rec.installation_id)
             });
-            let should_load = plugin.restart || !plugin.want_windows.is_empty();
-            if plugin.control.is_none()
-                && plugin.loading.is_none()
+            let should_load = plugin.restart || !plugin.windows.want.is_empty();
+            if plugin.is_idle()
                 && should_load
                 && !has_retiring
-                && self
-                    .plugins
-                    .values()
-                    .filter(|p| p.loading.is_some())
-                    .count()
-                    < 2
+                && self.plugins.values().filter(|p| p.is_loading()).count() < 2
             {
                 self.start_load(&id);
             }
             let is_declarative = self.plugins[&id].is_declarative();
             if self.plugins[&id]
-                .control
-                .as_ref()
+                .control()
                 .is_some_and(|c| matches!(c.status(), Status::Ready | Status::Initializing))
             {
                 for &window_id in &window_ids {
-                    if is_declarative || self.plugins[&id].want_windows.contains(&window_id) {
+                    if is_declarative || self.plugins[&id].windows.want.contains(&window_id) {
                         self.attach_window(&id, window_id);
                     }
                 }
@@ -1193,13 +1021,13 @@ impl Worker {
                     } else {
                         BTreeMap::new()
                     };
-                    let live_binding = plugin.binding.as_ref().filter(|b| b.is_live());
+                    let live_binding = plugin.binding().filter(|b| b.is_live());
                     PluginInfo {
                         id: id.clone(),
                         enabled: plugin.enabled,
                         status: plugin.status,
                         runtime_state: plugin.runtime_state.clone(),
-                        runtime_auto_paused: plugin.runtime_auto_paused,
+                        runtime_auto_paused: plugin.fault.is_runtime_auto_paused(),
                         installed: plugin.record.as_ref().ok().cloned(),
                         manifest: live_binding
                             .map(|b| b.manifest.clone())
@@ -1208,7 +1036,7 @@ impl Worker {
                             .and_then(|b| b.workbench.clone())
                             .or_else(|| plugin.workbench.clone()),
                         binding: live_binding.cloned(),
-                        sources: plugin.sources.clone(),
+                        sources: plugin.sources().cloned(),
                         source_summaries: summaries,
                     }
                 })
@@ -1231,11 +1059,10 @@ impl Worker {
                                 | PluginStatus::Stopping
                                 | PluginStatus::Disabled
                         )
-                        && p.attached.contains(&win_id)
+                        && p.windows.attached.contains(&win_id)
                 })
                 .filter_map(|p| {
-                    p.binding
-                        .as_ref()
+                    p.binding()
                         .filter(|b| b.is_live())
                         .map(|b| b.installed.installation_id.as_str())
                 })
@@ -1297,6 +1124,10 @@ impl Worker {
     }
 
     pub(crate) fn fail_plugin(&mut self, id: &str, error: ErrorCode) {
+        self.fail_plugin_with_kind(id, error, FailureKind::Hard);
+    }
+
+    fn fail_plugin_with_kind(&mut self, id: &str, error: ErrorCode, kind: FailureKind) {
         self.config
             .runtime
             .resources
@@ -1305,7 +1136,7 @@ impl Worker {
                 id,
                 DiagnosticSource::HostError,
                 error,
-                &format!("插件运行失败并停止 ({error:?})"),
+                &format!("Plugin execution failed and stopped ({error:?})"),
             );
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let mut installation_id = None;
@@ -1314,7 +1145,7 @@ impl Worker {
             plugin.restart = false;
             plugin.status = PluginStatus::Failed(error);
             plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
-            plugin.failure = Some(error);
+            plugin.fault = FaultState::Failed { code: error, kind };
             self.dirty = true;
             if let Ok(record) = &plugin.record {
                 installation_id = Some(record.installation_id.clone());
@@ -1331,11 +1162,11 @@ impl Worker {
     /// Marks a plugin's control actor failed without revoking its `Binding` or
     /// stopping already-admitted `Playback` relays, while cancelling stranded
     /// `SourceRequests` and clearing window readiness.
-    fn fail_control(&mut self, id: &str, error: ErrorCode) {
+    fn fail_control_with_kind(&mut self, id: &str, error: ErrorCode, kind: FailureKind) {
         let telemetry = self.config.runtime.resources.telemetry.clone();
         let mut installation_id = None;
         if let Some(plugin) = self.plugins.get_mut(id) {
-            if plugin.failure.is_some() {
+            if plugin.fault.failure_code().is_some() {
                 return;
             }
             self.config
@@ -1346,14 +1177,16 @@ impl Worker {
                     id,
                     DiagnosticSource::HostError,
                     error,
-                    &format!("插件控制面异常 ({error:?})"),
+                    &format!("Plugin control plane faulted ({error:?})"),
                 );
             plugin.clear_standby(&telemetry);
             plugin.restart = false;
             plugin.status = PluginStatus::Failed(error);
             plugin.runtime_state = RuntimeState::SecurityBlocked { code: error };
-            plugin.failure = Some(error);
-            plugin.sources = None;
+            plugin.fault = FaultState::Failed { code: error, kind };
+            if let Some(running) = plugin.running_mut() {
+                running.sources = None;
+            }
             self.dirty = true;
             if let Ok(record) = &plugin.record {
                 installation_id = Some(record.installation_id.clone());
@@ -1406,15 +1239,20 @@ impl Worker {
     }
 
     fn refresh_sources(&mut self, id: &str) -> Result<(), ErrorCode> {
-        let plugin = self.plugins.get_mut(id).unwrap();
-        let Some(control) = &plugin.control else {
+        let Some(plugin) = self.plugins.get_mut(id) else {
             return Ok(());
         };
-        if plugin.failure.is_some() || !plugin.binding.as_ref().is_some_and(|b| b.is_live()) {
+        if plugin.fault.failure_code().is_some() {
             return Ok(());
         }
-        let sources = control.sources();
-        if plugin
+        let Some(running) = plugin.running_mut() else {
+            return Ok(());
+        };
+        if !running.binding.as_ref().is_some_and(|b| b.is_live()) {
+            return Ok(());
+        }
+        let sources = running.control.sources();
+        if running
             .sources
             .as_ref()
             .is_some_and(|s| s.sources == sources)
@@ -1423,10 +1261,10 @@ impl Worker {
         }
         let bytes = estimate_sources_bytes(sources)?;
         let lease = self.shared.ledger.reserve(
-            &control.installed().installation_id,
+            &running.control.installed().installation_id,
             &[(Resource::HostBytes, bytes * 32 + 4096)],
         )?;
-        plugin.sources = Some(Arc::new(SourceSnapshot {
+        running.sources = Some(Arc::new(SourceSnapshot {
             sources: sources.to_vec(),
             _lease: lease,
         }));
@@ -1453,11 +1291,4 @@ fn estimate_sources_bytes(
         }
     }
     Ok(total as u64)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

@@ -22,7 +22,7 @@ use iris_api::v2::{
 use iris_base::net::http_client::HttpCancel;
 use iris_base::rt::{Deadline, ThreadRole, spawn_thread_named};
 use mailbox::{Mailbox, Message};
-pub(crate) use mailbox::{command_name, is_global_command};
+pub(crate) use mailbox::{WindowSendOpts, command_name, is_global_command};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -218,7 +218,7 @@ impl Actor {
                                 record_actor_error(
                                     &diag,
                                     code,
-                                    &format!("Wasm 实例化失败 ({code:?})"),
+                                    &format!("Wasm instantiation failed ({code:?})"),
                                 );
                             }
                             return Err(code);
@@ -228,7 +228,11 @@ impl Actor {
                     run(&mut instance, &thread_shared, &thread_updates, &diag)
                 }))
                 .unwrap_or_else(|_| {
-                    record_actor_error(&diag, ErrorCode::Internal, "插件宿主执行发生内部异常");
+                    record_actor_error(
+                        &diag,
+                        ErrorCode::Internal,
+                        "Internal error during plugin host execution",
+                    );
                     Err(ErrorCode::Internal)
                 });
                 thread_shared.stop();
@@ -608,16 +612,16 @@ fn run(
             Err(code) => {
                 if code != ErrorCode::Cancelled {
                     let phase = if initialization {
-                        "初始化回调"
+                        "Init callback"
                     } else {
-                        "事件回调"
+                        "Event callback"
                     };
                     let detail = match code {
-                        ErrorCode::Timeout => format!("{phase}执行超时 (Timeout)"),
+                        ErrorCode::Timeout => format!("{phase} timed out (Timeout)"),
                         ErrorCode::QuotaExceeded => {
-                            format!("{phase}超出内存或消息配额 (QuotaExceeded)")
+                            format!("{phase} exceeded memory or message quota (QuotaExceeded)")
                         }
-                        _ => format!("{phase} Wasm 陷阱或 ABI 编解码异常 ({code:?})"),
+                        _ => format!("{phase} trapped or failed ABI codec ({code:?})"),
                     };
                     record_actor_error(diag, code, &detail);
                 }
@@ -638,7 +642,7 @@ fn run(
                         record_actor_error(
                             diag,
                             ErrorCode::InvalidArgument,
-                            "返回指令重复引用了同一个 Blob 句柄",
+                            "Returned commands referenced the same Blob handle more than once",
                         );
                         return Err(ErrorCode::InvalidArgument);
                     }
@@ -649,7 +653,9 @@ fn run(
                         record_actor_error(
                             diag,
                             code,
-                            &format!("提取返回指令 Blob 句柄失败 ({code:?})"),
+                            &format!(
+                                "Failed to detach Blob handle for returned command ({code:?})"
+                            ),
                         );
                         return Err(code);
                     }
@@ -681,9 +687,9 @@ fn run(
             Reply::Error { error } => {
                 let code = ErrorCode::from_i32(error.code).unwrap_or(ErrorCode::Internal);
                 let detail = if error.message.trim().is_empty() {
-                    format!("插件返回错误 ({code:?})")
+                    format!("Plugin returned error ({code:?})")
                 } else {
-                    format!("插件返回错误 ({code:?}): {}", error.message)
+                    format!("Plugin returned error ({code:?}): {}", error.message)
                 };
                 record_actor_error(diag, code, &detail);
                 return Err(code);

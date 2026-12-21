@@ -1,0 +1,1158 @@
+//! Canonical declarative workbench view validator shared by host loader and packager CLI.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::manifest::{has_disallowed_single_line_char, is_safe_asset_path};
+use crate::{Color, is_valid_id};
+
+use super::{
+    ButtonShape, DecorClock, ImageBindSpec, MAX_CANVAS_EXTENT, MAX_STROKE_WIDTH,
+    MAX_TEXT_VALUE_BYTES, RangeShape, TextSpec, ViewAction, ViewBinding, ViewNode,
+    WORKBENCH_MAX_DEPTH, WORKBENCH_MAX_NODES, WORKBENCH_MAX_PREFETCH_ROWS,
+    WORKBENCH_MIN_GRID_COLUMN_WIDTH, valid_color, valid_non_neg_finite, valid_point,
+    valid_pos_finite,
+};
+
+/// Validation context supplied by the host or packager CLI when validating a workbench view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchValidationContext {
+    /// `true` when validating an auxiliary window or component-slot view rather than the main
+    /// workbench view.
+    pub is_auxiliary: bool,
+    /// Auxiliary window IDs declared in `WorkbenchSpec.auxiliary`.
+    pub auxiliary_ids: BTreeSet<String>,
+    /// Optional packaged asset inventory (`assets/...`) used to verify `SvgDecor.asset` existence.
+    pub available_assets: Option<BTreeSet<String>>,
+    /// Optional default locale message keys used to verify `message_key` references.
+    pub default_locale_keys: Option<BTreeSet<String>>,
+}
+
+/// Structured diagnostic produced by [`validate_workbench_view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchDiagnostic {
+    pub file: String,
+    pub path: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl fmt::Display for WorkbenchDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}: [{}] {}",
+            self.file, self.path, self.code, self.message
+        )
+    }
+}
+
+/// Derived read/action/region summary computed by [`validate_workbench_view`] for the
+/// host's native install/activation consent UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DerivedWorkbenchScope {
+    pub bindings: BTreeSet<ViewBinding>,
+    pub actions: BTreeSet<ViewAction>,
+    pub auxiliary_targets: BTreeSet<String>,
+    pub region_ids: BTreeSet<String>,
+    pub slot_accepts: BTreeSet<String>,
+    pub has_viewport: bool,
+    pub node_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VisitCtx<'a> {
+    depth: usize,
+    in_item: bool,
+    in_region_fallback: bool,
+    enclosing_pages: &'a [BTreeSet<String>],
+}
+
+impl<'a> VisitCtx<'a> {
+    fn child(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+
+    fn item_child(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            in_item: true,
+            ..self
+        }
+    }
+
+    fn region_fallback_child(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            in_region_fallback: true,
+            ..self
+        }
+    }
+
+    fn with_pages<'b>(self, enclosing_pages: &'b [BTreeSet<String>]) -> VisitCtx<'b> {
+        VisitCtx {
+            depth: self.depth + 1,
+            in_item: self.in_item,
+            in_region_fallback: self.in_region_fallback,
+            enclosing_pages,
+        }
+    }
+}
+
+struct Validator<'a> {
+    file: &'a str,
+    ctx: &'a WorkbenchValidationContext,
+    diagnostics: Vec<WorkbenchDiagnostic>,
+    scope: DerivedWorkbenchScope,
+    region_ids: BTreeSet<String>,
+    reported_max_nodes: bool,
+}
+
+impl<'a> Validator<'a> {
+    fn err(&mut self, path: &str, code: &'static str, message: impl Into<String>) {
+        self.diagnostics.push(WorkbenchDiagnostic {
+            file: self.file.to_owned(),
+            path: path.to_owned(),
+            code,
+            message: message.into(),
+        });
+    }
+
+    fn check_opt_id(&mut self, path: &str, id: Option<&str>) {
+        if let Some(raw) = id
+            && !is_valid_id(raw)
+        {
+            self.err(path, "invalid_id", format!("invalid node id `{raw}`"));
+        }
+    }
+
+    fn check_interactive_id(&mut self, path: &str, id: &str, page_ids: &mut BTreeSet<String>) {
+        if !is_valid_id(id) {
+            self.err(path, "invalid_id", format!("invalid interactive id `{id}`"));
+            return;
+        }
+        if !page_ids.insert(id.to_owned()) {
+            self.err(
+                path,
+                "duplicate_id",
+                format!("duplicate interactive id `{id}` within the same view/page"),
+            );
+        }
+    }
+
+    fn check_opt_color(&mut self, path: &str, field: &str, color: Option<&Color>) {
+        if let Some(c) = color
+            && !valid_color(c)
+        {
+            self.err(path, "invalid_color", format!("invalid color in `{field}`"));
+        }
+    }
+
+    fn check_text_spec(&mut self, path: &str, spec: &TextSpec, in_item: bool) {
+        if spec.bind.is_none() && spec.value.is_none() && spec.message_key.is_none() {
+            self.err(
+                path,
+                "empty_text_spec",
+                "text spec must specify at least one of `bind`, `value`, or `message_key`",
+            );
+        }
+        if let Some(bind) = spec.bind {
+            self.check_text_binding(path, bind, in_item);
+        }
+        if let Some(val) = &spec.value {
+            self.check_text_literal(path, val);
+        }
+        if let Some(key) = &spec.message_key {
+            self.check_message_key(path, key);
+        }
+    }
+
+    fn check_text_binding(&mut self, path: &str, bind: ViewBinding, in_item: bool) {
+        if bind.is_collection() || bind.is_image() {
+            self.err(
+                path,
+                "invalid_text_binding",
+                format!("binding `{}` cannot be rendered as text", bind.as_str()),
+            );
+            return;
+        }
+        if bind.is_item_scoped() && !in_item {
+            self.err(
+                path,
+                "item_binding_outside_template",
+                format!(
+                    "item-scoped binding `{}` is only valid inside `list.item` or `grid.item`",
+                    bind.as_str()
+                ),
+            );
+            return;
+        }
+        self.scope.bindings.insert(bind);
+    }
+
+    fn check_text_literal(&mut self, path: &str, val: &str) {
+        if val.len() > MAX_TEXT_VALUE_BYTES || has_disallowed_single_line_char(val) {
+            self.err(
+                path,
+                "invalid_text_value",
+                "text value exceeds 256 bytes or contains disallowed control/bidi characters",
+            );
+        }
+    }
+
+    fn check_message_key(&mut self, path: &str, key: &str) {
+        if !is_valid_id(key) {
+            self.err(
+                path,
+                "invalid_locale_key",
+                format!("invalid locale message key `{key}`"),
+            );
+            return;
+        }
+        if let Some(default_keys) = &self.ctx.default_locale_keys
+            && !default_keys.contains(key)
+        {
+            self.err(
+                path,
+                "missing_locale_key",
+                format!("message_key `{key}` not found in default locale catalog"),
+            );
+        }
+    }
+
+    fn visit(
+        &mut self,
+        node: &ViewNode,
+        path: &str,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) -> usize {
+        self.scope.node_count += 1;
+        if self.scope.node_count > WORKBENCH_MAX_NODES {
+            if !self.reported_max_nodes {
+                self.reported_max_nodes = true;
+                self.err(
+                    path,
+                    "max_nodes",
+                    format!("view exceeds maximum node count of {WORKBENCH_MAX_NODES}"),
+                );
+            }
+            return 0;
+        }
+        if vctx.depth > WORKBENCH_MAX_DEPTH {
+            self.err(
+                path,
+                "max_depth",
+                format!("view exceeds maximum nesting depth of {WORKBENCH_MAX_DEPTH}"),
+            );
+            return 0;
+        }
+
+        match node {
+            ViewNode::Canvas { .. } | ViewNode::Flow { .. } | ViewNode::Pages { .. } => {
+                self.visit_container(node, path, vctx, page_ids)
+            }
+            ViewNode::List { .. } | ViewNode::Grid { .. } => {
+                self.visit_collection(node, path, vctx, page_ids)
+            }
+            ViewNode::Range { .. } | ViewNode::Button { .. } => {
+                self.visit_control(node, path, vctx, page_ids);
+                0
+            }
+            ViewNode::Viewport { .. } | ViewNode::Slot { .. } | ViewNode::Region { .. } => {
+                self.visit_host_surface(node, path, vctx, page_ids)
+            }
+            ViewNode::Text { .. } | ViewNode::SvgDecor { .. } | ViewNode::Line { .. } => {
+                self.visit_leaf(node, path, vctx);
+                0
+            }
+        }
+    }
+
+    fn visit_children_counting_viewports(
+        &mut self,
+        path: &str,
+        children: &[ViewNode],
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) -> usize {
+        let mut viewports = 0usize;
+        let child_ctx = vctx.child();
+        for (idx, child) in children.iter().enumerate() {
+            let child_path = format!("{path}.children[{idx}]");
+            viewports += self.visit(child, &child_path, child_ctx, page_ids);
+        }
+        if viewports > 1 {
+            self.err(
+                path,
+                "duplicate_viewport",
+                "at most one viewport may be active simultaneously in a layout",
+            );
+        }
+        viewports
+    }
+
+    fn visit_container(
+        &mut self,
+        node: &ViewNode,
+        path: &str,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) -> usize {
+        match node {
+            ViewNode::Canvas {
+                id,
+                size,
+                background,
+                children,
+            } => {
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "container_in_region",
+                        "`canvas` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                self.check_opt_id(path, id.as_deref());
+                if !valid_pos_finite(size[0], MAX_CANVAS_EXTENT)
+                    || !valid_pos_finite(size[1], MAX_CANVAS_EXTENT)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "canvas size must be finite and > 0 (<= 4096)",
+                    );
+                }
+                self.check_opt_color(path, "background", background.as_ref());
+                self.visit_children_counting_viewports(path, children, vctx, page_ids)
+            }
+            ViewNode::Flow {
+                id,
+                direction: _,
+                compact_below,
+                gap,
+                padding,
+                background,
+                children,
+            } => {
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "container_in_region",
+                        "`flow` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                self.check_opt_id(path, id.as_deref());
+                if let Some(cb) = compact_below
+                    && !valid_pos_finite(*cb, MAX_CANVAS_EXTENT)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "flow compact_below must be finite and > 0",
+                    );
+                }
+                if let Some(g) = gap
+                    && !valid_non_neg_finite(*g, 512.0)
+                {
+                    self.err(path, "invalid_geometry", "flow gap must be finite and >= 0");
+                }
+                if let Some(p) = padding
+                    && !valid_non_neg_finite(*p, 512.0)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "flow padding must be finite and >= 0",
+                    );
+                }
+                self.check_opt_color(path, "background", background.as_ref());
+                self.visit_children_counting_viewports(path, children, vctx, page_ids)
+            }
+            ViewNode::Pages {
+                id,
+                start,
+                children,
+            } => self.visit_pages(path, id.as_deref(), start, children, vctx, page_ids),
+            _ => unreachable!("visit_container only receives container nodes"),
+        }
+    }
+
+    fn visit_pages(
+        &mut self,
+        path: &str,
+        id: Option<&str>,
+        start: &str,
+        children: &[ViewNode],
+        vctx: VisitCtx<'_>,
+        page_ids: &BTreeSet<String>,
+    ) -> usize {
+        if vctx.in_region_fallback {
+            self.err(
+                path,
+                "container_in_region",
+                "`pages` is forbidden inside decorative `region.fallback`",
+            );
+        }
+        if vctx.in_item {
+            self.err(
+                path,
+                "pages_in_template",
+                "`pages` is forbidden inside repeating `list.item` or `grid.item`",
+            );
+        }
+        self.check_opt_id(path, id);
+        if children.is_empty() {
+            self.err(
+                path,
+                "empty_pages",
+                "pages container must declare at least one child page",
+            );
+            return 0;
+        }
+        let mut child_page_ids = BTreeSet::new();
+        for (idx, child) in children.iter().enumerate() {
+            let child_path = format!("{path}.children[{idx}]");
+            match child.id() {
+                Some(pid) if is_valid_id(pid) => {
+                    if !child_page_ids.insert(pid.to_owned()) {
+                        self.err(
+                            &child_path,
+                            "duplicate_page_id",
+                            format!("duplicate page id `{pid}` in pages container"),
+                        );
+                    }
+                }
+                Some(pid) => {
+                    self.err(
+                        &child_path,
+                        "invalid_page_id",
+                        format!("invalid page id `{pid}`"),
+                    );
+                }
+                None => {
+                    self.err(
+                        &child_path,
+                        "missing_page_id",
+                        "direct child of `pages` must declare a valid `id`",
+                    );
+                }
+            }
+        }
+        if !is_valid_id(start) || !child_page_ids.contains(start) {
+            self.err(
+                path,
+                "unknown_pages_start",
+                format!("pages.start `{start}` does not match any child page id"),
+            );
+        }
+        let mut next_enclosing = vctx.enclosing_pages.to_vec();
+        next_enclosing.push(child_page_ids);
+        let child_ctx = vctx.with_pages(&next_enclosing);
+        let mut max_viewports = 0usize;
+        for (idx, child) in children.iter().enumerate() {
+            let child_path = format!("{path}.children[{idx}]");
+            let mut child_scope_ids = page_ids.clone();
+            let child_vp = self.visit(child, &child_path, child_ctx, &mut child_scope_ids);
+            max_viewports = max_viewports.max(child_vp);
+        }
+        max_viewports
+    }
+
+    fn check_collection_common(
+        &mut self,
+        kind: &str,
+        path: &str,
+        id: &str,
+        bind: ViewBinding,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) {
+        if vctx.in_region_fallback {
+            self.err(
+                path,
+                "interactive_in_region",
+                format!(
+                    "interactive collection `{kind}` is forbidden inside decorative `region.fallback`"
+                ),
+            );
+        }
+        if vctx.in_item {
+            self.err(
+                path,
+                "collection_in_template",
+                format!(
+                    "repeating collection `{kind}` is forbidden inside `list.item` or `grid.item`"
+                ),
+            );
+        }
+        self.check_interactive_id(path, id, page_ids);
+        if !bind.is_collection() {
+            self.err(
+                path,
+                "invalid_collection_binding",
+                format!(
+                    "{kind} `{id}` must bind to `media.sources` or `source.entries`, got `{}`",
+                    bind.as_str()
+                ),
+            );
+        } else {
+            self.scope.bindings.insert(bind);
+        }
+    }
+
+    fn visit_collection(
+        &mut self,
+        node: &ViewNode,
+        path: &str,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) -> usize {
+        match node {
+            ViewNode::List { id, bind, item } => {
+                self.check_collection_common("list", path, id, *bind, vctx, page_ids);
+                let item_path = format!("{path}.item");
+                let mut item_ids = BTreeSet::new();
+                self.visit(item, &item_path, vctx.item_child(), &mut item_ids)
+            }
+            ViewNode::Grid {
+                id,
+                bind,
+                min_column_width,
+                gap,
+                prefetch_rows,
+                item,
+            } => {
+                self.check_collection_common("grid", path, id, *bind, vctx, page_ids);
+                if !min_column_width.is_finite()
+                    || *min_column_width < WORKBENCH_MIN_GRID_COLUMN_WIDTH
+                    || *min_column_width > 2048.0
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "grid min_column_width must be finite and in 48..=2048",
+                    );
+                }
+                if !valid_non_neg_finite(*gap, 256.0) {
+                    self.err(path, "invalid_geometry", "grid gap must be finite and >= 0");
+                }
+                if let Some(p) = prefetch_rows
+                    && *p > WORKBENCH_MAX_PREFETCH_ROWS
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        format!("grid prefetch_rows must be <= {WORKBENCH_MAX_PREFETCH_ROWS}"),
+                    );
+                }
+                let item_path = format!("{path}.item");
+                let mut item_ids = BTreeSet::new();
+                self.visit(item, &item_path, vctx.item_child(), &mut item_ids)
+            }
+            _ => unreachable!("visit_collection only receives collection nodes"),
+        }
+    }
+
+    fn visit_control(
+        &mut self,
+        node: &ViewNode,
+        path: &str,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) {
+        match node {
+            ViewNode::Range {
+                id,
+                bind,
+                action,
+                step,
+                shape,
+                hit_width,
+                track,
+                fill,
+                label,
+            } => {
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "interactive_in_region",
+                        "interactive `range` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                self.check_interactive_id(path, id, page_ids);
+                if *bind != ViewBinding::PlaybackPosition {
+                    self.err(
+                        path,
+                        "invalid_range_binding",
+                        format!(
+                            "range `{id}` requires `playback.position` binding, got `{}`",
+                            bind.as_str()
+                        ),
+                    );
+                } else {
+                    self.scope.bindings.insert(*bind);
+                }
+                if *action != ViewAction::SeekAbsolute {
+                    self.err(
+                        path,
+                        "invalid_range_action",
+                        format!("range `{id}` requires `seek_absolute` action"),
+                    );
+                } else {
+                    self.scope.actions.insert(*action);
+                }
+                if !step.is_finite() || *step <= 0.0 || *step > 3600.0 {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "range step must be finite and > 0 (<= 3600)",
+                    );
+                }
+                self.validate_range_shape(path, shape);
+                if let Some(hw) = hit_width
+                    && !valid_pos_finite(*hw, MAX_STROKE_WIDTH)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "range hit_width must be finite and > 0",
+                    );
+                }
+                self.check_opt_color(path, "track", track.as_ref());
+                self.check_opt_color(path, "fill", fill.as_ref());
+                if let Some(lbl) = label {
+                    let lbl_path = format!("{path}.label");
+                    self.check_text_spec(&lbl_path, lbl, vctx.in_item);
+                }
+            }
+            ViewNode::Button {
+                id,
+                action,
+                target,
+                label,
+                image,
+                shape,
+                fill,
+                foreground,
+                icon,
+            } => {
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "interactive_in_region",
+                        "interactive `button` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                self.check_interactive_id(path, id, page_ids);
+                if *action == ViewAction::SeekAbsolute {
+                    self.err(
+                        path,
+                        "button_seek_absolute",
+                        "button cannot use `seek_absolute`; use `range` instead",
+                    );
+                } else {
+                    self.scope.actions.insert(*action);
+                }
+                self.validate_button_target(path, *action, target.as_deref(), vctx.enclosing_pages);
+                if let Some(lbl) = label {
+                    let lbl_path = format!("{path}.label");
+                    self.check_text_spec(&lbl_path, lbl, vctx.in_item);
+                }
+                if let Some(img) = image {
+                    self.validate_button_image(path, img, vctx.in_item);
+                }
+                if let Some(btn_shape) = shape {
+                    self.validate_button_shape(path, btn_shape);
+                }
+                self.check_opt_color(path, "fill", fill.as_ref());
+                self.check_opt_color(path, "foreground", foreground.as_ref());
+                if let Some(ic) = icon
+                    && !is_valid_id(ic)
+                {
+                    self.err(path, "invalid_icon", format!("invalid button icon `{ic}`"));
+                }
+            }
+            _ => unreachable!("visit_control only receives Range or Button"),
+        }
+    }
+
+    fn validate_range_shape(&mut self, path: &str, shape: &RangeShape) {
+        match shape {
+            RangeShape::Arc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+                width,
+            } => {
+                if !valid_point(*center)
+                    || !valid_pos_finite(*radius, 2048.0)
+                    || !start_deg.is_finite()
+                    || start_deg.abs() > 720.0
+                    || !sweep_deg.is_finite()
+                    || *sweep_deg == 0.0
+                    || sweep_deg.abs() > 360.0
+                    || !valid_pos_finite(*width, MAX_STROKE_WIDTH)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "range arc requires finite center, radius > 0, width > 0, and non-zero sweep_deg in -360..=360",
+                    );
+                }
+            }
+            RangeShape::Bar {
+                width,
+                height,
+                radius,
+            } => {
+                if !valid_pos_finite(*width, MAX_CANVAS_EXTENT)
+                    || !valid_pos_finite(*height, 512.0)
+                    || radius.is_some_and(|r| !valid_non_neg_finite(r, 256.0))
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "range bar requires finite width > 0, height > 0, and radius >= 0",
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_button_target(
+        &mut self,
+        path: &str,
+        action: ViewAction,
+        target: Option<&str>,
+        enclosing_pages: &[BTreeSet<String>],
+    ) {
+        match action {
+            ViewAction::OpenAuxiliary => {
+                if self.ctx.is_auxiliary {
+                    self.err(
+                        path,
+                        "auxiliary_nested_open",
+                        "`open_auxiliary` is forbidden inside auxiliary views",
+                    );
+                }
+                match target {
+                    Some(aux_id) if self.ctx.auxiliary_ids.contains(aux_id) => {
+                        self.scope.auxiliary_targets.insert(aux_id.to_owned());
+                    }
+                    Some(aux_id) => {
+                        self.err(
+                            path,
+                            "unknown_auxiliary_target",
+                            format!(
+                                "`open_auxiliary` target `{aux_id}` is not declared in workbench.auxiliary"
+                            ),
+                        );
+                    }
+                    None => {
+                        self.err(
+                            path,
+                            "missing_auxiliary_target",
+                            "`open_auxiliary` requires `target` referencing workbench.auxiliary",
+                        );
+                    }
+                }
+            }
+            ViewAction::NavigateTo => match target {
+                Some(page_id) if resolves_enclosing_page(enclosing_pages, page_id) => {}
+                Some(page_id) => {
+                    self.err(
+                        path,
+                        "unknown_page_target",
+                        format!(
+                            "`navigate_to` target `{page_id}` does not match any page in enclosing `pages`"
+                        ),
+                    );
+                }
+                None => {
+                    self.err(
+                        path,
+                        "missing_page_target",
+                        "`navigate_to` requires a `target` page id in enclosing `pages`",
+                    );
+                }
+            },
+            a if a.is_page_navigation() => {
+                if let Some(page_id) = target
+                    && !resolves_enclosing_page(enclosing_pages, page_id)
+                {
+                    self.err(
+                        path,
+                        "unknown_page_target",
+                        format!(
+                            "action target `{page_id}` does not match any page in enclosing `pages`"
+                        ),
+                    );
+                }
+            }
+            _ => {
+                if target.is_some() {
+                    self.err(
+                        path,
+                        "unexpected_action_target",
+                        "this button action does not accept a `target`",
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_button_image(&mut self, path: &str, img: &ImageBindSpec, in_item: bool) {
+        let img_path = format!("{path}.image");
+        if !img.bind.is_image() {
+            self.err(
+                &img_path,
+                "invalid_image_binding",
+                format!(
+                    "image requires `item.thumbnail` binding, got `{}`",
+                    img.bind.as_str()
+                ),
+            );
+        } else if !in_item {
+            self.err(
+                &img_path,
+                "item_binding_outside_template",
+                "`item.thumbnail` is only valid inside `list.item` or `grid.item`",
+            );
+        } else {
+            self.scope.bindings.insert(img.bind);
+        }
+        if let Some([aw, ah]) = img.aspect
+            && (aw == 0
+                || ah == 0
+                || aw > 4096
+                || ah > 4096
+                || u64::from(aw) > u64::from(ah) * 64
+                || u64::from(ah) > u64::from(aw) * 64)
+        {
+            self.err(
+                &img_path,
+                "invalid_geometry",
+                "image aspect ratio components must be in 1..=4096 with ratio <= 64:1",
+            );
+        }
+    }
+
+    fn validate_button_shape(&mut self, path: &str, btn_shape: &ButtonShape) {
+        match btn_shape {
+            ButtonShape::Circle { center, radius } => {
+                if !valid_point(*center) || !valid_pos_finite(*radius, 2048.0) {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "circle button requires finite center and radius > 0",
+                    );
+                }
+            }
+            ButtonShape::Rect {
+                width,
+                height,
+                radius,
+            } => {
+                if !valid_pos_finite(*width, MAX_CANVAS_EXTENT)
+                    || !valid_pos_finite(*height, 2048.0)
+                    || radius.is_some_and(|r| !valid_non_neg_finite(r, 256.0))
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "rect button requires finite width > 0, height > 0, and radius >= 0",
+                    );
+                }
+            }
+        }
+    }
+
+    fn visit_host_surface(
+        &mut self,
+        node: &ViewNode,
+        path: &str,
+        vctx: VisitCtx<'_>,
+        page_ids: &mut BTreeSet<String>,
+    ) -> usize {
+        match node {
+            ViewNode::Viewport { id } => {
+                self.check_interactive_id(path, id, page_ids);
+                if self.ctx.is_auxiliary {
+                    self.err(
+                        path,
+                        "auxiliary_viewport_forbidden",
+                        "auxiliary views cannot contain a `viewport`",
+                    );
+                    return 0;
+                }
+                if vctx.in_item {
+                    self.err(
+                        path,
+                        "viewport_in_template",
+                        "`viewport` is forbidden inside repeating `list.item` or `grid.item`",
+                    );
+                    return 0;
+                }
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "viewport_in_region",
+                        "`viewport` is forbidden inside decorative `region.fallback`",
+                    );
+                    return 0;
+                }
+                self.scope.has_viewport = true;
+                1
+            }
+            ViewNode::Slot { id, accept } => {
+                if self.ctx.is_auxiliary {
+                    self.err(
+                        path,
+                        "auxiliary_slot_forbidden",
+                        "`slot` is forbidden inside auxiliary or component-slot views",
+                    );
+                }
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "slot_in_region",
+                        "`slot` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                if vctx.in_item {
+                    self.err(
+                        path,
+                        "slot_in_template",
+                        "`slot` is forbidden inside repeating `list.item` or `grid.item`",
+                    );
+                }
+                self.check_interactive_id(path, id, page_ids);
+                if !is_valid_id(accept) {
+                    self.err(
+                        path,
+                        "invalid_slot_accept",
+                        format!("invalid slot accept contract `{accept}`"),
+                    );
+                } else if !self.ctx.is_auxiliary && !vctx.in_region_fallback && !vctx.in_item {
+                    self.scope.slot_accepts.insert(accept.clone());
+                }
+                0
+            }
+            ViewNode::Region { id, fallback } => {
+                if vctx.in_region_fallback {
+                    self.err(
+                        path,
+                        "nested_region_forbidden",
+                        "nested `region` is forbidden inside decorative `region.fallback`",
+                    );
+                }
+                self.check_interactive_id(path, id, page_ids);
+                if is_valid_id(id) {
+                    if !self.region_ids.insert(id.clone()) {
+                        self.err(
+                            path,
+                            "duplicate_region_id",
+                            format!("duplicate region id `{id}` across workbench view"),
+                        );
+                    } else {
+                        self.scope.region_ids.insert(id.clone());
+                    }
+                }
+                let fb_ctx = vctx.region_fallback_child();
+                let mut viewports = 0usize;
+                for (idx, child) in fallback.iter().enumerate() {
+                    let fb_path = format!("{path}.fallback[{idx}]");
+                    viewports += self.visit(child, &fb_path, fb_ctx, page_ids);
+                }
+                viewports
+            }
+            _ => unreachable!("visit_host_surface only receives Viewport, Slot, or Region"),
+        }
+    }
+
+    fn visit_leaf(&mut self, node: &ViewNode, path: &str, vctx: VisitCtx<'_>) {
+        match node {
+            ViewNode::Text {
+                id,
+                bind,
+                value,
+                message_key,
+                format: _,
+                center,
+                foreground,
+                font_size,
+            } => {
+                self.check_opt_id(path, id.as_deref());
+                if bind.is_none() && value.is_none() && message_key.is_none() {
+                    self.err(
+                        path,
+                        "empty_text",
+                        "text node must specify at least one of `bind`, `value`, or `message_key`",
+                    );
+                }
+                if let Some(b) = bind {
+                    self.check_text_binding(path, *b, vctx.in_item);
+                }
+                if let Some(v) = value {
+                    self.check_text_literal(path, v);
+                }
+                if let Some(k) = message_key {
+                    self.check_message_key(path, k);
+                }
+                if let Some(c) = center
+                    && !valid_point(*c)
+                {
+                    self.err(path, "invalid_geometry", "text center must be finite");
+                }
+                self.check_opt_color(path, "foreground", foreground.as_ref());
+                if let Some(sz) = font_size
+                    && (!sz.is_finite() || !(6.0..=160.0).contains(sz))
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "text font_size must be finite and in 6..=160",
+                    );
+                }
+            }
+            ViewNode::SvgDecor {
+                id,
+                asset,
+                center,
+                size,
+                tint,
+                rotate_clock,
+            } => {
+                self.check_opt_id(path, id.as_deref());
+                if !is_safe_asset_path(asset, ".svg") {
+                    self.err(
+                        path,
+                        "unsafe_svg_asset",
+                        format!("svg_decor asset `{asset}` must be a safe `assets/*.svg` path"),
+                    );
+                } else if let Some(available) = &self.ctx.available_assets
+                    && !available.contains(asset)
+                {
+                    self.err(
+                        path,
+                        "missing_svg_asset",
+                        format!("svg_decor asset `{asset}` does not exist in package"),
+                    );
+                }
+                if let Some(c) = center
+                    && !valid_point(*c)
+                {
+                    self.err(path, "invalid_geometry", "svg_decor center must be finite");
+                }
+                if let Some(s) = size
+                    && (!valid_pos_finite(s[0], 2048.0) || !valid_pos_finite(s[1], 2048.0))
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "svg_decor size must be finite and > 0 (<= 2048)",
+                    );
+                }
+                self.check_opt_color(path, "tint", tint.as_ref());
+                if let Some(clock) = rotate_clock {
+                    self.validate_decor_clock(path, clock);
+                }
+            }
+            ViewNode::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                width,
+                color,
+            } => {
+                if !x1.is_finite()
+                    || !y1.is_finite()
+                    || !x2.is_finite()
+                    || !y2.is_finite()
+                    || !valid_pos_finite(*width, MAX_STROKE_WIDTH)
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "line coordinates must be finite and width > 0",
+                    );
+                }
+                if !valid_color(color) {
+                    self.err(path, "invalid_color", "invalid color in line");
+                }
+            }
+            _ => unreachable!("visit_leaf only receives Text, SvgDecor, or Line"),
+        }
+    }
+
+    fn validate_decor_clock(&mut self, path: &str, clock: &DecorClock) {
+        match clock {
+            DecorClock::Static => {}
+            DecorClock::EffectivePlaybackTime { period_secs } => {
+                if !valid_pos_finite(*period_secs, 86_400.0) {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "effective_playback_time period_secs must be finite and > 0",
+                    );
+                }
+            }
+            DecorClock::MediaPosition { start_deg, end_deg } => {
+                if !start_deg.is_finite()
+                    || !end_deg.is_finite()
+                    || start_deg.abs() > 720.0
+                    || end_deg.abs() > 720.0
+                    || (end_deg - start_deg).abs() > 720.0
+                {
+                    self.err(
+                        path,
+                        "invalid_geometry",
+                        "media_position clock degrees must be finite and bounded",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn resolves_enclosing_page(enclosing_pages: &[BTreeSet<String>], page_id: &str) -> bool {
+    enclosing_pages
+        .iter()
+        .rev()
+        .any(|pages| pages.contains(page_id))
+}
+
+/// Canonical declarative workbench view validator (shared by host loader and packager CLI).
+pub fn validate_workbench_view(
+    file: &str,
+    root: &ViewNode,
+    ctx: &WorkbenchValidationContext,
+) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
+    let mut validator = Validator {
+        file,
+        ctx,
+        diagnostics: Vec::new(),
+        scope: DerivedWorkbenchScope::default(),
+        region_ids: BTreeSet::new(),
+        reported_max_nodes: false,
+    };
+    let mut root_ids = BTreeSet::new();
+    let root_ctx = VisitCtx {
+        depth: 1,
+        in_item: false,
+        in_region_fallback: false,
+        enclosing_pages: &[],
+    };
+    validator.visit(root, "root", root_ctx, &mut root_ids);
+    if validator.diagnostics.is_empty() {
+        Ok(validator.scope)
+    } else {
+        Err(validator.diagnostics)
+    }
+}

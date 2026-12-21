@@ -338,11 +338,13 @@ impl RemoteReader {
             .checked_add(len.checked_sub(1).ok_or(ErrorCode::RangeInvalid)?)
             .ok_or(ErrorCode::RangeInvalid)?;
         let (mut response, retried) = self.target.open_range_with_fallback(
-            Some((offset, Some(end))),
-            known,
-            true,
-            offset > 0,
-            2 << 20,
+            stream::RangeFallbackOpts {
+                range: Some((offset, Some(end))),
+                known_total: known,
+                allow_if_range: true,
+                retry_on_200: offset > 0,
+                host_bytes: 2 << 20,
+            },
             cancel,
             || deadline,
         )?;

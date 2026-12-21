@@ -193,6 +193,13 @@ pub(crate) struct Approval {
     pub previous: Option<(String, [u8; 32])>,
 }
 
+struct InstallPackageOptions<'a> {
+    approval: Approval,
+    provenance: Provenance<'a>,
+    github: Option<GithubSourceRecord>,
+    expected: Option<InstallationState>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Installer {
     root: PathBuf,
@@ -257,10 +264,12 @@ impl Installer {
         self.install_package(
             bytes,
             package,
-            approval,
-            Provenance::Bundled(&self.bundled),
-            None,
-            None,
+            InstallPackageOptions {
+                approval,
+                provenance: Provenance::Bundled(&self.bundled),
+                github: None,
+                expected: None,
+            },
             |_| Err(ErrorCode::StaleHandle),
         )
     }
@@ -407,25 +416,29 @@ impl Installer {
         self.install_package(
             bytes,
             package,
-            approval,
-            provenance,
-            github,
-            expected,
+            InstallPackageOptions {
+                approval,
+                provenance,
+                github,
+                expected,
+            },
             remove_data,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn install_package(
         &self,
         bytes: &[u8],
         package: Package,
-        approval: Approval,
-        provenance: Provenance<'_>,
-        github: Option<GithubSourceRecord>,
-        expected: Option<InstallationState>,
+        options: InstallPackageOptions<'_>,
         remove_data: impl FnOnce(&str) -> Result<(), ErrorCode>,
     ) -> Result<Installed, ErrorCode> {
+        let InstallPackageOptions {
+            approval,
+            provenance,
+            github,
+            expected,
+        } = options;
         if github.as_ref().is_some_and(|gh| !gh.validate()) {
             return Err(ErrorCode::InvalidArgument);
         }

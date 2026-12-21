@@ -79,80 +79,66 @@ fn validate_button_spec(button: &ButtonSpec) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
-    let mut ids = BTreeSet::new();
-    let mut count = 0usize;
-    validate_widgets_recursive(values, 0, &mut ids, &mut count)
+struct WidgetValidator<'a> {
+    ids: BTreeSet<&'a str>,
+    count: usize,
 }
 
-pub(crate) fn widgets_in_sections(sections: &[SidebarSection]) -> Result<(), ErrorCode> {
-    let mut ids = BTreeSet::new();
-    let mut count = 0usize;
-    for section in sections {
-        validate_widgets_recursive(&section.widgets, 0, &mut ids, &mut count)?;
+impl<'a> WidgetValidator<'a> {
+    fn new() -> Self {
+        Self {
+            ids: BTreeSet::new(),
+            count: 0,
+        }
     }
-    Ok(())
-}
 
-fn validate_widgets_recursive<'a>(
-    values: &'a [Widget],
-    depth: usize,
-    ids: &mut BTreeSet<&'a str>,
-    count: &mut usize,
-) -> Result<(), ErrorCode> {
-    if depth > MAX_WIDGET_DEPTH {
-        return Err(ErrorCode::InvalidArgument);
+    fn claim_id(&mut self, id: &'a str) -> Result<(), ErrorCode> {
+        identifier(id)?;
+        if !self.ids.insert(id) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        Ok(())
     }
-    *count = count.saturating_add(values.len());
-    if *count > MAX_WIDGET_COUNT {
-        return Err(ErrorCode::QuotaExceeded);
+
+    fn validate_slice(&mut self, values: &'a [Widget], depth: usize) -> Result<(), ErrorCode> {
+        if depth > MAX_WIDGET_DEPTH {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        self.count = self.count.saturating_add(values.len());
+        if self.count > MAX_WIDGET_COUNT {
+            return Err(ErrorCode::QuotaExceeded);
+        }
+        for widget in values {
+            // Validate every widget field directly without allocating intermediate JSON values.
+            match widget {
+                Widget::Label { .. }
+                | Widget::Stat { .. }
+                | Widget::Progress { .. }
+                | Widget::Badge { .. }
+                | Widget::Divider => validate_display_widget(widget)?,
+                Widget::Slider { .. }
+                | Widget::Input { .. }
+                | Widget::Toggle { .. }
+                | Widget::Select { .. } => self.validate_input_widget(widget)?,
+                Widget::Button { .. } | Widget::ButtonGroup { .. } | Widget::ListItem { .. } => {
+                    self.validate_action_widget(widget)?
+                }
+                Widget::PixelGrid { .. } | Widget::Link { .. } | Widget::Image { .. } => {
+                    validate_rich_widget(widget)?
+                }
+                Widget::Row { .. } | Widget::Column { .. } | Widget::Card { .. } => {
+                    self.validate_container_widget(widget, depth)?
+                }
+            }
+            if self.count > MAX_WIDGET_COUNT {
+                return Err(ErrorCode::QuotaExceeded);
+            }
+        }
+        Ok(())
     }
-    for widget in values {
-        // Validate every widget field directly without allocating intermediate JSON values.
+
+    fn validate_input_widget(&mut self, widget: &'a Widget) -> Result<(), ErrorCode> {
         match widget {
-            Widget::Label {
-                text: label_text,
-                muted: _,
-                mono: _,
-                color,
-                size,
-                bold: _,
-                visible_when,
-            } => {
-                text(label_text, 4096)?;
-                validate_opt_color(color.as_ref())?;
-                if let Some(size) = size {
-                    finite(f64::from(*size), 8., 64.)?;
-                }
-                validate_field_condition(visible_when.as_ref())?;
-            }
-            Widget::Stat {
-                label,
-                value,
-                accent: _,
-                color,
-            } => {
-                text(label, 4096)?;
-                text(value, 4096)?;
-                validate_opt_color(color.as_ref())?;
-            }
-            Widget::Progress {
-                label,
-                ratio,
-                color,
-                value_text,
-                height,
-            } => {
-                text(label, 4096)?;
-                validate_opt_color(color.as_ref())?;
-                if let Some(value_text) = value_text {
-                    text(value_text, 4096)?;
-                }
-                finite((*ratio).into(), 0., 1.)?;
-                if let Some(height) = height {
-                    finite(f64::from(*height), 2., 32.)?;
-                }
-            }
             Widget::Slider {
                 id,
                 label,
@@ -163,10 +149,7 @@ fn validate_widgets_recursive<'a>(
                 unit,
                 action_id,
             } => {
-                identifier(id)?;
-                if !ids.insert(id.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
+                self.claim_id(id)?;
                 text(label, 4096)?;
                 if let Some(unit) = unit {
                     text(unit, 4096)?;
@@ -179,7 +162,78 @@ fn validate_widgets_recursive<'a>(
                 if min == max {
                     return Err(ErrorCode::InvalidArgument);
                 }
+                Ok(())
             }
+            Widget::Input {
+                id,
+                label,
+                value,
+                placeholder,
+                secret: _,
+                action_id,
+                visible_when,
+            } => {
+                self.claim_id(id)?;
+                if let Some(label) = label {
+                    text(label, 4096)?;
+                }
+                text(value, 4096)?;
+                text(placeholder, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+                validate_field_condition(visible_when.as_ref())
+            }
+            Widget::Toggle {
+                id,
+                label,
+                checked: _,
+                action_id,
+                visible_when,
+            } => {
+                self.claim_id(id)?;
+                text(label, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+                validate_field_condition(visible_when.as_ref())
+            }
+            Widget::Select {
+                id,
+                label,
+                selected,
+                options,
+                action_id,
+                visible_when,
+            } => {
+                self.claim_id(id)?;
+                if let Some(label) = label {
+                    text(label, 4096)?;
+                }
+                text(selected, 4096)?;
+                if let Some(action_id) = action_id {
+                    identifier(action_id)?;
+                }
+                self.count = self.count.saturating_add(options.len());
+                let mut keys = BTreeSet::new();
+                for option in options {
+                    text(&option.label, 256)?;
+                    text(&option.value, 1024)?;
+                    if !keys.insert(option.value.as_str()) {
+                        return Err(ErrorCode::InvalidArgument);
+                    }
+                }
+                if !keys.contains(selected.as_str()) {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                validate_field_condition(visible_when.as_ref())
+            }
+            _ => unreachable!("validate_input_widget called with non-input widget"),
+        }
+    }
+
+    fn validate_action_widget(&mut self, widget: &'a Widget) -> Result<(), ErrorCode> {
+        match widget {
             Widget::Button {
                 label,
                 action_id,
@@ -198,85 +252,14 @@ fn validate_widgets_recursive<'a>(
                 if let Some(tooltip) = tooltip {
                     text(tooltip, 512)?;
                 }
+                Ok(())
             }
             Widget::ButtonGroup { buttons } => {
-                *count = count.saturating_add(buttons.len());
+                self.count = self.count.saturating_add(buttons.len());
                 for button in buttons {
                     validate_button_spec(button)?;
                 }
-            }
-            Widget::Input {
-                id,
-                label,
-                value,
-                placeholder,
-                secret: _,
-                action_id,
-                visible_when,
-            } => {
-                identifier(id)?;
-                if !ids.insert(id.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                if let Some(label) = label {
-                    text(label, 4096)?;
-                }
-                text(value, 4096)?;
-                text(placeholder, 4096)?;
-                if let Some(action_id) = action_id {
-                    identifier(action_id)?;
-                }
-                validate_field_condition(visible_when.as_ref())?;
-            }
-            Widget::Toggle {
-                id,
-                label,
-                checked: _,
-                action_id,
-                visible_when,
-            } => {
-                identifier(id)?;
-                if !ids.insert(id.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                text(label, 4096)?;
-                if let Some(action_id) = action_id {
-                    identifier(action_id)?;
-                }
-                validate_field_condition(visible_when.as_ref())?;
-            }
-            Widget::Select {
-                id,
-                label,
-                selected,
-                options,
-                action_id,
-                visible_when,
-            } => {
-                identifier(id)?;
-                if !ids.insert(id.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                if let Some(label) = label {
-                    text(label, 4096)?;
-                }
-                text(selected, 4096)?;
-                if let Some(action_id) = action_id {
-                    identifier(action_id)?;
-                }
-                *count = count.saturating_add(options.len());
-                let mut keys = BTreeSet::new();
-                for option in options {
-                    text(&option.label, 256)?;
-                    text(&option.value, 1024)?;
-                    if !keys.insert(option.value.as_str()) {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                }
-                if !keys.contains(selected.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                validate_field_condition(visible_when.as_ref())?;
+                Ok(())
             }
             Widget::ListItem {
                 id,
@@ -289,10 +272,7 @@ fn validate_widgets_recursive<'a>(
                 badge_color,
                 secondary_action,
             } => {
-                identifier(id)?;
-                if !ids.insert(id.as_str()) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
+                self.claim_id(id)?;
                 text(title, 4096)?;
                 if let Some(subtitle) = subtitle {
                     text(subtitle, 4096)?;
@@ -306,47 +286,21 @@ fn validate_widgets_recursive<'a>(
                     super::remote(resource)?;
                 }
                 if let Some(secondary) = secondary_action {
-                    *count = count.saturating_add(1);
+                    self.count = self.count.saturating_add(1);
                     validate_button_spec(secondary)?;
                 }
+                Ok(())
             }
-            Widget::PixelGrid {
-                label,
-                rows,
-                copy_text,
-                caption,
-            } => {
-                text(label, 4096)?;
-                if let Some(copy_text) = copy_text {
-                    text(copy_text, 4096)?;
-                }
-                if let Some(caption) = caption {
-                    text(caption, 4096)?;
-                }
-                if rows.len() > 177 {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                let expected_width = rows.first().map(String::len).unwrap_or(0);
-                if expected_width > 177
-                    || rows.iter().any(|row| {
-                        row.len() != expected_width || !row.bytes().all(|b| b"01# ".contains(&b))
-                    })
-                {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-            }
-            Widget::Link {
-                label,
-                url,
-                button_text,
-            } => {
-                text(label, 4096)?;
-                text(url, 4096)?;
-                if let Some(button_text) = button_text {
-                    text(button_text, 4096)?;
-                }
-                crate::url_resolver::normalize_url(url, crate::url_resolver::TransportKind::Http)?;
-            }
+            _ => unreachable!("validate_action_widget called with non-action widget"),
+        }
+    }
+
+    fn validate_container_widget(
+        &mut self,
+        widget: &'a Widget,
+        depth: usize,
+    ) -> Result<(), ErrorCode> {
+        match widget {
             Widget::Row {
                 children,
                 gap,
@@ -362,7 +316,7 @@ fn validate_widgets_recursive<'a>(
                     finite(f64::from(*gap), 0., 64.)?;
                 }
                 validate_field_condition(visible_when.as_ref())?;
-                validate_widgets_recursive(children, depth + 1, ids, count)?;
+                self.validate_slice(children, depth + 1)
             }
             Widget::Card {
                 title,
@@ -378,68 +332,174 @@ fn validate_widgets_recursive<'a>(
                 validate_opt_color(bg.as_ref())?;
                 validate_opt_color(border.as_ref())?;
                 validate_field_condition(visible_when.as_ref())?;
-                validate_widgets_recursive(children, depth + 1, ids, count)?;
+                self.validate_slice(children, depth + 1)
             }
-            Widget::Badge {
-                text: badge_text,
-                color,
-                bg,
-                icon,
-                action_id,
-            } => {
-                single_line(badge_text, 128)?;
-                validate_opt_color(color.as_ref())?;
-                validate_opt_color(bg.as_ref())?;
-                if let Some(icon) = icon {
-                    identifier(icon)?;
-                }
-                if let Some(action_id) = action_id {
-                    identifier(action_id)?;
-                }
-            }
-            Widget::Image {
-                remote,
-                svg,
-                width,
-                height,
-                aspect_ratio,
-                radius,
-                caption,
-                action_id,
-            } => {
-                if remote.is_some() == svg.is_some() {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                if let Some(resource) = remote {
-                    super::remote(resource)?;
-                }
-                if let Some(svg_doc) = svg {
-                    validate_safe_svg(svg_doc)?;
-                }
-                if let Some(w) = width {
-                    finite(f64::from(*w), 8., 1024.)?;
-                }
-                if let Some(h) = height {
-                    finite(f64::from(*h), 8., 1024.)?;
-                }
-                if let Some(aspect) = aspect_ratio {
-                    numbers(&[*aspect], 0.1, 10.)?;
-                }
-                if let Some(radius) = radius {
-                    finite(f64::from(*radius), 0., 64.)?;
-                }
-                if let Some(caption) = caption {
-                    text(caption, 512)?;
-                }
-                if let Some(action_id) = action_id {
-                    identifier(action_id)?;
-                }
-            }
-            Widget::Divider => {}
+            _ => unreachable!("validate_container_widget called with non-container widget"),
         }
-        if *count > MAX_WIDGET_COUNT {
-            return Err(ErrorCode::QuotaExceeded);
+    }
+}
+
+fn validate_display_widget(widget: &Widget) -> Result<(), ErrorCode> {
+    match widget {
+        Widget::Label {
+            text: label_text,
+            muted: _,
+            mono: _,
+            color,
+            size,
+            bold: _,
+            visible_when,
+        } => {
+            text(label_text, 4096)?;
+            validate_opt_color(color.as_ref())?;
+            if let Some(size) = size {
+                finite(f64::from(*size), 8., 64.)?;
+            }
+            validate_field_condition(visible_when.as_ref())
         }
+        Widget::Stat {
+            label,
+            value,
+            accent: _,
+            color,
+        } => {
+            text(label, 4096)?;
+            text(value, 4096)?;
+            validate_opt_color(color.as_ref())
+        }
+        Widget::Progress {
+            label,
+            ratio,
+            color,
+            value_text,
+            height,
+        } => {
+            text(label, 4096)?;
+            validate_opt_color(color.as_ref())?;
+            if let Some(value_text) = value_text {
+                text(value_text, 4096)?;
+            }
+            finite((*ratio).into(), 0., 1.)?;
+            if let Some(height) = height {
+                finite(f64::from(*height), 2., 32.)?;
+            }
+            Ok(())
+        }
+        Widget::Badge {
+            text: badge_text,
+            color,
+            bg,
+            icon,
+            action_id,
+        } => {
+            single_line(badge_text, 128)?;
+            validate_opt_color(color.as_ref())?;
+            validate_opt_color(bg.as_ref())?;
+            if let Some(icon) = icon {
+                identifier(icon)?;
+            }
+            if let Some(action_id) = action_id {
+                identifier(action_id)?;
+            }
+            Ok(())
+        }
+        Widget::Divider => Ok(()),
+        _ => unreachable!("validate_display_widget called with non-display widget"),
+    }
+}
+
+fn validate_rich_widget(widget: &Widget) -> Result<(), ErrorCode> {
+    match widget {
+        Widget::PixelGrid {
+            label,
+            rows,
+            copy_text,
+            caption,
+        } => {
+            text(label, 4096)?;
+            if let Some(copy_text) = copy_text {
+                text(copy_text, 4096)?;
+            }
+            if let Some(caption) = caption {
+                text(caption, 4096)?;
+            }
+            if rows.len() > 177 {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            let expected_width = rows.first().map(String::len).unwrap_or(0);
+            if expected_width > 177
+                || rows.iter().any(|row| {
+                    row.len() != expected_width || !row.bytes().all(|b| b"01# ".contains(&b))
+                })
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
+        Widget::Link {
+            label,
+            url,
+            button_text,
+        } => {
+            text(label, 4096)?;
+            text(url, 4096)?;
+            if let Some(button_text) = button_text {
+                text(button_text, 4096)?;
+            }
+            crate::url_resolver::normalize_url(url, crate::url_resolver::TransportKind::Http)
+                .map(|_| ())
+        }
+        Widget::Image {
+            remote,
+            svg,
+            width,
+            height,
+            aspect_ratio,
+            radius,
+            caption,
+            action_id,
+        } => {
+            if remote.is_some() == svg.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            if let Some(resource) = remote {
+                super::remote(resource)?;
+            }
+            if let Some(svg_doc) = svg {
+                validate_safe_svg(svg_doc)?;
+            }
+            if let Some(w) = width {
+                finite(f64::from(*w), 8., 1024.)?;
+            }
+            if let Some(h) = height {
+                finite(f64::from(*h), 8., 1024.)?;
+            }
+            if let Some(aspect) = aspect_ratio {
+                numbers(&[*aspect], 0.1, 10.)?;
+            }
+            if let Some(radius) = radius {
+                finite(f64::from(*radius), 0., 64.)?;
+            }
+            if let Some(caption) = caption {
+                text(caption, 512)?;
+            }
+            if let Some(action_id) = action_id {
+                identifier(action_id)?;
+            }
+            Ok(())
+        }
+        _ => unreachable!("validate_rich_widget called with non-rich widget"),
+    }
+}
+
+pub(crate) fn widgets(values: &[Widget]) -> Result<(), ErrorCode> {
+    WidgetValidator::new().validate_slice(values, 0)
+}
+
+pub(crate) fn widgets_in_sections(sections: &[SidebarSection]) -> Result<(), ErrorCode> {
+    let mut validator = WidgetValidator::new();
+    for section in sections {
+        validator.validate_slice(&section.widgets, 0)?;
     }
     Ok(())
 }

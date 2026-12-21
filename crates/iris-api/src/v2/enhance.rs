@@ -243,7 +243,9 @@ fn is_public_domain(domain_lower: &str) -> bool {
         && !domain_lower.ends_with(".internal")
 }
 
-fn has_forbidden_encoded_path_chars(path: &str) -> bool {
+/// Returns `true` if `path` contains malformed percent-encoding or percent-encoded
+/// path traversal / control bytes (`.`, `/`, `\`, `0x00..=0x1f`, `0x7f`).
+pub fn has_forbidden_encoded_path_chars(path: &str) -> bool {
     let bytes = path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {

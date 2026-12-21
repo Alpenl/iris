@@ -666,10 +666,12 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
             approved_destination: None,
             workbench_instance_id: None,
         },
-        "inst-evil".into(),
-        [1u8; 32],
-        &bad_grants,
-        Some(&spec),
+        crate::subtitle_transfer::SubtitlePluginIdentity {
+            installation_id: "inst-evil".into(),
+            content_digest: [1u8; 32],
+            grants: &bad_grants,
+            transfer_spec: Some(&spec),
+        },
         &ledger,
         None,
     );
@@ -1148,6 +1150,7 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
         max_payload_bytes: None,
         disclosure: None,
     };
+    let grants = BTreeSet::from([Capability::SubtitleTranslate]);
     let issued = reg
         .begin(
             BeginSubtitleTranslationParams {
@@ -1164,10 +1167,12 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
                 approved_destination: None,
                 workbench_instance_id: None,
             },
-            installed.installation_id.clone(),
-            installed.digest,
-            &BTreeSet::from([Capability::SubtitleTranslate]),
-            Some(&spec),
+            crate::subtitle_transfer::SubtitlePluginIdentity {
+                installation_id: installed.installation_id.clone(),
+                content_digest: installed.digest,
+                grants: &grants,
+                transfer_spec: Some(&spec),
+            },
             &ledger,
             None,
         )
@@ -1175,12 +1180,14 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     let mut wrong_digest = installed.digest;
     wrong_digest[0] ^= 0xff;
     let submit_res = reg.verify_and_consume_submission(
-        "vendor.remote_tr",
-        issued.grant.request_id,
-        Id(0),
-        Generation::default(),
-        SubtitleFormat::WebVtt,
-        b"WEBVTT\n\n00:00.000 --> 00:01.000\nAlt\n",
+        crate::subtitle_transfer::SubtitleSubmission {
+            plugin_id: "vendor.remote_tr",
+            request_id: issued.grant.request_id,
+            media: Id(0),
+            generation: Generation::default(),
+            format: SubtitleFormat::WebVtt,
+            subtitle_bytes: b"WEBVTT\n\n00:00.000 --> 00:01.000\nAlt\n",
+        },
         &SubtitleBindingContext {
             session_id: Id(1),
             media_id: Id(0),

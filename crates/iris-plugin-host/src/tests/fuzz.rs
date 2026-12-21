@@ -68,6 +68,12 @@ impl Watchdog {
                     "plugin_v2_fuzz watchdog timeout ({timeout:?}) while executing case: {label}"
                 );
                 let _ = std::io::stderr().flush();
+                // On Windows desktop SKUs, `std::process::abort()` raises `__fastfail`,
+                // which triggers Windows Error Reporting (`WerFault.exe`) for ~10s and
+                // flakes the 10s watchdog regression test. Exit immediately with 134 instead.
+                #[cfg(windows)]
+                std::process::exit(134);
+                #[cfg(not(windows))]
                 std::process::abort();
             })
             .expect("spawn outer fuzz watchdog");

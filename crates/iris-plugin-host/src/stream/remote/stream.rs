@@ -66,11 +66,13 @@ impl RemoteStream {
         let known_total = self.total.or(self.target.expected);
         let host = logging::url_host(&self.target.resource.url);
         let (resp, retried) = self.target.open_range_with_fallback(
-            Some((self.offset, Some(end))),
-            known_total,
-            true,
-            true,
-            STREAM_RESERVATION,
+            RangeFallbackOpts {
+                range: Some((self.offset, Some(end))),
+                known_total,
+                allow_if_range: true,
+                retry_on_200: true,
+                host_bytes: STREAM_RESERVATION,
+            },
             &self.cancel,
             || Instant::now() + STREAM_IDLE_TIMEOUT,
         )?;
@@ -335,11 +337,13 @@ impl RemoteReader {
         };
 
         let (mut response, retried) = self.target.open_range_with_fallback(
-            range,
-            known,
-            offset > 0,
-            offset > 0,
-            STREAM_RESERVATION,
+            RangeFallbackOpts {
+                range,
+                known_total: known,
+                allow_if_range: offset > 0,
+                retry_on_200: offset > 0,
+                host_bytes: STREAM_RESERVATION,
+            },
             cancel,
             || Instant::now() + STREAM_IDLE_TIMEOUT,
         )?;
@@ -489,21 +493,31 @@ impl RemoteReader {
     }
 }
 
+pub(super) struct RangeFallbackOpts {
+    pub range: Option<(u64, Option<u64>)>,
+    pub known_total: Option<u64>,
+    pub allow_if_range: bool,
+    pub retry_on_200: bool,
+    pub host_bytes: u64,
+}
+
 impl RemoteTarget {
     /// Opens a GET range request, retrying once without `If-Range` if a
     /// multi-edge CDN rejects the pinned edge ETag with `412` or `200` (with
     /// matching byte length).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_range_with_fallback(
         &self,
-        range: Option<(u64, Option<u64>)>,
-        known_total: Option<u64>,
-        allow_if_range: bool,
-        retry_on_200: bool,
-        host_bytes: u64,
+        opts: RangeFallbackOpts,
         cancel: &HttpCancel,
         deadline: impl Fn() -> Instant,
     ) -> Result<(Response, bool), ErrorCode> {
+        let RangeFallbackOpts {
+            range,
+            known_total,
+            allow_if_range,
+            retry_on_200,
+            host_bytes,
+        } = opts;
         let mut send_if_range = range.is_some() && allow_if_range && self.has_etag();
         let mut retried = false;
         loop {

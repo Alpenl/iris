@@ -277,31 +277,7 @@ pub(crate) fn is_non_public_transfer_host(url: &Url) -> bool {
     }
 }
 
-pub(crate) fn has_forbidden_encoded_path_chars(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return true;
-            }
-            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
-                return true;
-            };
-            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
-                return true;
-            };
-            let decoded = ((hi << 4) | lo) as u8;
-            if matches!(decoded, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
-                return true;
-            }
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
+pub(crate) use iris_api::has_forbidden_encoded_path_chars;
 
 fn has_raw_dot_segments(raw_path: &str) -> bool {
     raw_path.split('/').any(|seg| seg == "." || seg == "..")

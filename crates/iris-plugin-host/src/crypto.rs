@@ -80,62 +80,87 @@ pub(crate) fn compute(
             if aad.len() > CHUNK_LIMIT {
                 return Err(ErrorCode::QuotaExceeded);
             }
-            match algorithm {
-                Cipher::Aes128Ctr | Cipher::Aes256Ctr => {
-                    if !aad.is_empty() {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                    match algorithm {
-                        Cipher::Aes128Ctr => ctr::<aes::Aes128>(&key, &iv, input),
-                        _ => ctr::<aes::Aes256>(&key, &iv, input),
-                    }
-                }
-                Cipher::Aes128Cbc => {
-                    if !aad.is_empty() || !input.len().is_multiple_of(16) {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                    if encrypt {
-                        let c = cbc::Encryptor::<aes::Aes128>::new_from_slices(&key, &iv)
-                            .map_err(|_| ErrorCode::InvalidArgument)?;
-                        Ok(c.encrypt_padded_vec_mut::<NoPadding>(input))
-                    } else {
-                        let c = cbc::Decryptor::<aes::Aes128>::new_from_slices(&key, &iv)
-                            .map_err(|_| ErrorCode::InvalidArgument)?;
-                        c.decrypt_padded_vec_mut::<NoPadding>(input)
-                            .map_err(|_| ErrorCode::InvalidArgument)
-                    }
-                }
-                Cipher::Aes256Gcm | Cipher::ChaCha20Poly1305 => {
-                    let algorithm = if matches!(algorithm, Cipher::Aes256Gcm) {
-                        &aead::AES_256_GCM
-                    } else {
-                        &aead::CHACHA20_POLY1305
-                    };
-                    let key = aead::LessSafeKey::new(
-                        aead::UnboundKey::new(algorithm, &key)
-                            .map_err(|_| ErrorCode::InvalidArgument)?,
-                    );
-                    let nonce = aead::Nonce::try_assume_unique_for_key(&iv)
-                        .map_err(|_| ErrorCode::InvalidArgument)?;
-                    let mut output = input.to_vec();
-                    if encrypt {
-                        key.seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut output)
-                            .map_err(|_| ErrorCode::Internal)?;
-                    } else {
-                        match key.open_in_place(nonce, aead::Aad::from(aad), &mut output) {
-                            Ok(plain) => {
-                                let n = plain.len();
-                                output.truncate(n);
-                            }
-                            Err(_) => {
-                                output.fill(0);
-                                return Err(ErrorCode::AuthFailed);
-                            }
-                        }
-                    }
-                    Ok(output)
-                }
+            compute_cipher(*algorithm, encrypt, &key, &iv, &aad, input)
+        }
+    }
+}
+
+fn compute_cipher(
+    algorithm: Cipher,
+    encrypt: bool,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    input: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    match algorithm {
+        Cipher::Aes128Ctr | Cipher::Aes256Ctr => {
+            if !aad.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
             }
+            match algorithm {
+                Cipher::Aes128Ctr => ctr::<aes::Aes128>(key, iv, input),
+                _ => ctr::<aes::Aes256>(key, iv, input),
+            }
+        }
+        Cipher::Aes128Cbc => compute_aes128_cbc(encrypt, key, iv, aad, input),
+        Cipher::Aes256Gcm => compute_aead(&aead::AES_256_GCM, encrypt, key, iv, aad, input),
+        Cipher::ChaCha20Poly1305 => {
+            compute_aead(&aead::CHACHA20_POLY1305, encrypt, key, iv, aad, input)
+        }
+    }
+}
+
+fn compute_aes128_cbc(
+    encrypt: bool,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    input: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    if !aad.is_empty() || !input.len().is_multiple_of(16) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if encrypt {
+        let c = cbc::Encryptor::<aes::Aes128>::new_from_slices(key, iv)
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        Ok(c.encrypt_padded_vec_mut::<NoPadding>(input))
+    } else {
+        let c = cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
+            .map_err(|_| ErrorCode::InvalidArgument)?;
+        c.decrypt_padded_vec_mut::<NoPadding>(input)
+            .map_err(|_| ErrorCode::InvalidArgument)
+    }
+}
+
+fn compute_aead(
+    algorithm: &'static aead::Algorithm,
+    encrypt: bool,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    input: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
+    let key = aead::LessSafeKey::new(
+        aead::UnboundKey::new(algorithm, key).map_err(|_| ErrorCode::InvalidArgument)?,
+    );
+    let nonce =
+        aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| ErrorCode::InvalidArgument)?;
+    let mut output = input.to_vec();
+    if encrypt {
+        key.seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut output)
+            .map_err(|_| ErrorCode::Internal)?;
+        return Ok(output);
+    }
+    match key.open_in_place(nonce, aead::Aad::from(aad), &mut output) {
+        Ok(plain) => {
+            let n = plain.len();
+            output.truncate(n);
+            Ok(output)
+        }
+        Err(_) => {
+            output.fill(0);
+            Err(ErrorCode::AuthFailed)
         }
     }
 }

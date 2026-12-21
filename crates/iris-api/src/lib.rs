@@ -16,8 +16,8 @@ pub use i18n::{
     is_valid_locale_tag, resolve_locale_tag,
 };
 pub use manifest::{
-    CommandSpec, SourceProviderSpec, is_reserved_official_id, is_safe_asset_path, is_valid_id,
-    validate_package_path, validate_single_line, validate_text,
+    CommandSpec, SourceProviderSpec, is_bidi_control, is_reserved_official_id, is_safe_asset_path,
+    is_valid_id, validate_package_path, validate_single_line, validate_text,
 };
 pub use overlay::{OverlayNode, TextAlign};
 pub use preset::{
@@ -32,6 +32,7 @@ pub use svg::{
     MAX_SVG_BYTES, ParsedSafeSvg, parse_safe_svg, parse_safe_svg_str, validate_safe_svg,
     validate_safe_svg_str,
 };
+pub use v2::enhance::has_forbidden_encoded_path_chars;
 pub use v2::manifest::{validate_network_declaration, validate_url_pattern};
 pub use version::{ApiCompatibility, ApiVersion, check_api_compatibility};
 pub use workbench::{

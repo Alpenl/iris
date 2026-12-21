@@ -633,7 +633,7 @@ impl Propfind {
                     .filter(|&ch| {
                         !matches!(ch, '/' | '\\')
                             && !ch.is_control()
-                            && !crate::modal::is_bidi_control(ch)
+                            && !iris_plugin_sdk::api::is_bidi_control(ch)
                     })
                     .collect();
                 let trimmed = cleaned.trim();

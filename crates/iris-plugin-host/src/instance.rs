@@ -261,18 +261,23 @@ impl Instance {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        Ok(ids
-            .iter()
-            .map(|id| {
-                (
-                    *id,
-                    DetachedBlob {
-                        data: state.blobs.remove(&id.0).unwrap(),
-                        _handle: state.blob_handles.remove(&id.0).unwrap(),
-                    },
-                )
-            })
-            .collect())
+        let mut detached = BTreeMap::new();
+        for &id in ids {
+            let Some(data) = state.blobs.remove(&id.0) else {
+                return Err(ErrorCode::StaleHandle);
+            };
+            let Some(handle) = state.blob_handles.remove(&id.0) else {
+                return Err(ErrorCode::StaleHandle);
+            };
+            detached.insert(
+                id,
+                DetachedBlob {
+                    data,
+                    _handle: handle,
+                },
+            );
+        }
+        Ok(detached)
     }
 
     pub(crate) fn call(

@@ -124,7 +124,7 @@ impl Worker {
                 Some(plugin),
                 None,
                 ErrorCode::StaleHandle,
-                Some("未关联本地开发目录，请先从开发目录加载或指定路径".into()),
+                Some("No local dev directory linked; load from a dev directory or specify a path first".into()),
             );
             return Ok(());
         };
@@ -194,7 +194,7 @@ impl Worker {
                 self.set_dev_source(&installed.plugin_id, Some(path));
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &installed.plugin_id,
-                    &format!("开发目录热重载完成 (v{version})"),
+                    &format!("Dev directory hot-reload completed (v{version})"),
                 );
                 if let Some(win) = self.active_window(window)
                     && let Err(err) = win.inbox.push(Notice::Installed(installed))
@@ -223,19 +223,21 @@ impl Worker {
                 }
                 let transfer_or_net = network_changed || subtitle_transfer_changed;
                 let reason = if prior_manifest_unavailable {
-                    "原插件清单不可读"
+                    "previous plugin manifest unavailable"
                 } else if !new_permissions.is_empty() && transfer_or_net {
-                    "新增权限且网络或字幕传输规则变更"
+                    "new permissions and network or subtitle transfer rules changed"
                 } else if !new_permissions.is_empty() {
-                    "新增权限"
+                    "new permissions requested"
                 } else if subtitle_transfer_changed && !network_changed {
-                    "字幕传输规则变更"
+                    "subtitle transfer rules changed"
                 } else {
-                    "网络规则变更"
+                    "network rules changed"
                 };
                 self.config.runtime.resources.diagnostics.record_lifecycle(
                     &plugin_id,
-                    &format!("开发目录重载触发权限审核 (v{version} · {reason})"),
+                    &format!(
+                        "Dev directory reload requires permission review (v{version} · {reason})"
+                    ),
                 );
                 if let Err(err) = self.present_package_review(window, *review, Some(path)) {
                     self.error(window, Some(plugin_id), None, err, None);
@@ -249,7 +251,7 @@ impl Worker {
                     plugin,
                     DiagnosticSource::HostError,
                     error,
-                    &format!("开发目录热重载失败 ({error:?})"),
+                    &format!("Dev directory hot-reload failed ({error:?})"),
                 );
                 self.error(window, Some(plugin.to_owned()), None, error, message);
             }

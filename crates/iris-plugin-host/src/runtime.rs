@@ -294,7 +294,7 @@ impl Control {
         }
         setup.resources.diagnostics.record_lifecycle(
             &installed.plugin_id,
-            &format!("插件已加载 v{}", manifest.version),
+            &format!("Plugin loaded v{}", manifest.version),
         );
         Ok(Self {
             control_id: Id(next_id()?),

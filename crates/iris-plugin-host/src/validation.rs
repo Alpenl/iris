@@ -6,9 +6,6 @@ pub(crate) use ui::{
     overlay, overlay_with_limit, theme, validate_safe_svg, widgets, widgets_in_sections,
 };
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
 pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
     if value.len() > limit {
         return Err(ErrorCode::QuotaExceeded);
@@ -24,7 +21,7 @@ pub(crate) fn text(value: &str, limit: usize) -> Result<(), ErrorCode> {
     }
     if value
         .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c))
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || iris_api::is_bidi_control(c))
     {
         return Err(ErrorCode::InvalidArgument);
     }
@@ -40,7 +37,10 @@ pub(crate) fn single_line(value: &str, limit: usize) -> Result<(), ErrorCode> {
         }
         return Ok(());
     }
-    if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+    {
         return Err(ErrorCode::InvalidArgument);
     }
     Ok(())
@@ -226,16 +226,105 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             super::url_resolver::parse_consent_origin_url(origin).map(|_| ())
         }
+        SeekRelative { .. }
+        | SeekAbsolute { .. }
+        | SeekPercent { .. }
+        | SelectChapter { .. }
+        | SetSpeed { .. }
+        | SetVolume { .. }
+        | SetAbLoop { .. }
+        | SelectSubtitleTrack { .. }
+        | SelectSecondarySubtitleTrack { .. }
+        | SelectAudioTrack { .. }
+        | SetSubtitleDelay { .. }
+        | SetAudioDelay { .. }
+        | SetSubtitlePosition { .. }
+        | RotateMedia { .. }
+        | SetVideoEq { .. }
+        | QueueRemove { .. }
+        | QueuePlayIndex { .. }
+        | QueueAdd { .. }
+        | SwitchVariant { .. } => validate_playback_command(command),
+        OpenSourceEntry { .. }
+        | OpenSourceFolder { .. }
+        | SetSources { .. }
+        | RefreshSource { .. }
+        | ProvideSourcePage { .. }
+        | SourceError { .. }
+        | ResolveStream { .. }
+        | PublishSourceSummaries { .. } => validate_source_command(command),
+        ShowToast { .. }
+        | ShowOsd { .. }
+        | CopyToClipboard { .. }
+        | SetOverlay { .. }
+        | SetSidebar { .. }
+        | SetStatuses { .. }
+        | SetToolbar { .. }
+        | OpenModal { .. }
+        | CloseModal { .. }
+        | SetTheme { .. }
+        | SetPreset { .. }
+        | ActivatePreset { .. }
+        | SetWorkbenchRegion { .. }
+        | Log { .. } => validate_ui_command(command),
+        AttachSubtitle { .. }
+        | AttachAudioTrack { .. }
+        | SetTimelineMeta { .. }
+        | SetTimedOverlay { .. }
+        | AppendTimedCues { .. }
+        | ClearTimedOverlay { .. }
+        | EditAnnotation { .. }
+        | ReadAnnotation { .. }
+        | ExecuteScopedSubtitleTransfer { .. }
+        | SubmitTranslatedSubtitle { .. } => validate_enhancement_command(command),
+        // These commands carry simple flags or opaque capabilities; consuming
+        // services check instance/session ownership and current generation.
+        TogglePlayback
+        | SetPaused { .. }
+        | StopPlayback
+        | FrameStep
+        | FrameBackStep
+        | NextChapter
+        | PrevChapter
+        | SubSeekPrev
+        | SubSeekNext
+        | ToggleMute
+        | OpenNext
+        | OpenPrevious
+        | ToggleFavorite
+        | ClearAbLoop
+        | ToggleSubtitles
+        | ToggleSecondarySubtitles
+        | SetAudioEqPreset { .. }
+        | SetAudioChannels { .. }
+        | SetLoop { .. }
+        | CycleAspect
+        | SetAspect { .. }
+        | ToggleHFlip
+        | ToggleVFlip
+        | ResetVideoEq
+        | SetDeinterlace { .. }
+        | TakeScreenshot
+        | ToggleFullscreen
+        | SetAlwaysOnTop { .. }
+        | QueueClear
+        | SetQueueOrder { .. }
+        | FocusSidebar { .. }
+        | UpdateStreamContext { .. }
+        | UpdateManifest { .. }
+        | SetMonitorLut { .. } => Ok(()),
+    }
+}
+
+fn validate_playback_command(command: &HostCommand) -> Result<(), ErrorCode> {
+    use HostCommand::*;
+    match command {
         SeekRelative { seconds } => finite(*seconds, -86400., 86400.),
         SeekAbsolute { seconds } => finite(*seconds, 0., 7. * 86400.),
         SeekPercent { percent } => finite(*percent, 0., 100.),
-        SelectChapter { index } => {
-            if *index > 10_000 {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
-            }
-        }
+        SelectChapter { index } => (*index <= 10_000)
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
         SetSpeed { speed } => finite(
             *speed,
             iris_core::settings::MIN_SPEED,
@@ -245,11 +334,9 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         SetAbLoop { start, end } => {
             finite(*start, 0., 7. * 86400.)?;
             finite(*end, 0., 7. * 86400.)?;
-            if start >= end {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
-            }
+            (start < end)
+                .then_some(())
+                .ok_or(ErrorCode::InvalidArgument)
         }
         SelectSubtitleTrack { id }
         | SelectSecondarySubtitleTrack { id }
@@ -257,49 +344,55 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             if let Some(id) = id
                 && !(1..=1024).contains(id)
             {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
+                return Err(ErrorCode::InvalidArgument);
             }
+            Ok(())
         }
         SetSubtitleDelay { seconds } | SetAudioDelay { seconds } => finite(*seconds, -60., 60.),
-        SetSubtitlePosition { pos } => {
-            if !(iris_core::settings::MIN_SUB_POS..=iris_core::settings::MAX_SUB_POS).contains(pos)
-            {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
-            }
-        }
-        RotateMedia { delta_deg } => {
-            if matches!(*delta_deg, 0 | 90 | -90 | 180 | -180 | 270 | -270) {
-                Ok(())
-            } else {
-                Err(ErrorCode::InvalidArgument)
-            }
-        }
+        SetSubtitlePosition { pos } => (iris_core::settings::MIN_SUB_POS
+            ..=iris_core::settings::MAX_SUB_POS)
+            .contains(pos)
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
+        RotateMedia { delta_deg } => matches!(*delta_deg, 0 | 90 | -90 | 180 | -180 | 270 | -270)
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
         SetVideoEq {
             brightness,
             contrast,
             saturation,
             gamma,
-        } => {
-            if [*brightness, *contrast, *saturation, *gamma]
-                .into_iter()
-                .all(|v| (-100..=100).contains(&v))
-            {
-                Ok(())
-            } else {
-                Err(ErrorCode::InvalidArgument)
+        } => [*brightness, *contrast, *saturation, *gamma]
+            .into_iter()
+            .all(|v| (-100..=100).contains(&v))
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
+        QueueRemove { index } | QueuePlayIndex { index } => (*index < 100_000)
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
+        QueueAdd { items, .. } => {
+            if items.len() > 200 {
+                return Err(ErrorCode::QuotaExceeded);
             }
-        }
-        QueueRemove { index } | QueuePlayIndex { index } => {
-            if *index >= 100_000 {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
+            for item in items {
+                validate_playlist_entry(item)?;
             }
+            Ok(())
         }
+        SwitchVariant { variant_id } => {
+            text(variant_id, 256)?;
+            if variant_id.is_empty() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
+        _ => unreachable!("validate_playback_command called with non-playback command"),
+    }
+}
+
+fn validate_source_command(command: &HostCommand) -> Result<(), ErrorCode> {
+    use HostCommand::*;
+    match command {
         OpenSourceEntry {
             source_id,
             entry_id,
@@ -332,44 +425,152 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        QueueAdd { items, .. } => {
-            if items.len() > 200 {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            for item in items {
-                validate_playlist_entry(item)?;
+        SetSources { sources } => iris_api::v2::source::SourceDescriptor::validate_all(sources)
+            .map_err(|_| ErrorCode::InvalidArgument),
+        RefreshSource { source_id } => identifier(source_id),
+        ProvideSourcePage { page: value, .. } => page(value),
+        SourceError {
+            message,
+            focus_field,
+            ..
+        } => {
+            text(message, 1024)?;
+            if let Some(field) = focus_field {
+                identifier(field)?;
             }
             Ok(())
         }
-        SwitchVariant { variant_id } => {
-            text(variant_id, 256)?;
-            if variant_id.is_empty() {
+        ResolveStream { media, .. } => validate_resolved_media(media),
+        PublishSourceSummaries {
+            source_id,
+            folder_id,
+            entries,
+        } => {
+            identifier(source_id)?;
+            if let Some(folder_id) = folder_id {
+                text(folder_id, 4096)?;
+            }
+            iris_api::v2::SourceEntrySummary::validate_all(entries)
+                .map_err(|_| ErrorCode::InvalidArgument)
+        }
+        _ => unreachable!("validate_source_command called with non-source command"),
+    }
+}
+
+fn validate_resolved_media(media: &iris_api::v2::source::ResolvedMedia) -> Result<(), ErrorCode> {
+    let stream = &media.stream;
+    for value in stream.source_id.iter() {
+        identifier(value)?;
+    }
+    for value in stream.entry_id.iter() {
+        text(value, 4096)?;
+    }
+    for value in stream.title.iter() {
+        text(value, 1024)?;
+    }
+    variants(&stream.variants)?;
+    if stream
+        .active_variant
+        .as_ref()
+        .is_some_and(|id| !stream.variants.iter().any(|v| &v.id == id))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if stream.audio_tracks.len() > 16 || stream.subtitles.len() > 32 || media.playlist.len() > 1000
+    {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    for attachments in [&stream.audio_tracks, &stream.subtitles] {
+        let mut ids = BTreeSet::new();
+        for attachment in attachments {
+            identifier(&attachment.id)?;
+            single_line(&attachment.label, 256)?;
+            if !ids.insert(&attachment.id) {
                 return Err(ErrorCode::InvalidArgument);
             }
-            Ok(())
-        }
-        ShowToast { message } | ShowOsd { message } => text(message, 512),
-        CopyToClipboard { text: value } => {
-            if value.len() > 65_536 {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            if value.is_ascii() {
-                if value
-                    .bytes()
-                    .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
-                {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-                return Ok(());
-            }
-            if value
-                .chars()
-                .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_control(c))
+            if let Some(lang) = &attachment.lang
+                && (lang.len() > 48
+                    || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
             {
                 return Err(ErrorCode::InvalidArgument);
             }
-            Ok(())
+            remote(&attachment.resource)?;
         }
+    }
+    for entry in &media.playlist {
+        validate_playlist_entry(entry)?;
+    }
+    if let Some(start) = media.start_position_secs {
+        finite(start, 0., 7. * 86400.)?;
+    }
+    validate_timeline_meta(&media.chapters, &media.heat, &media.skip)
+}
+
+fn validate_clipboard_text(value: &str) -> Result<(), ErrorCode> {
+    if value.len() > 65_536 {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    if value.is_ascii() {
+        if value
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        return Ok(());
+    }
+    if value.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || iris_api::is_bidi_control(c)
+    }) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
+fn validate_modal_command(modal: &iris_api::PluginModal) -> Result<(), ErrorCode> {
+    identifier(&modal.id)?;
+    single_line(&modal.title, 256)?;
+    if let Some(subtitle) = &modal.subtitle {
+        text(subtitle, 512)?;
+    }
+    if let Some(submit) = &modal.submit_label {
+        single_line(submit, 128)?;
+    }
+    if let Some(cancel) = &modal.cancel_label {
+        single_line(cancel, 128)?;
+    }
+    if modal.secondary_actions.len() > 8 {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    let mut action_ids = BTreeSet::new();
+    for action in &modal.secondary_actions {
+        identifier(&action.id)?;
+        single_line(&action.label, 128)?;
+        if action.label.trim().is_empty() || !action_ids.insert(&action.id) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    if let Some(status) = &modal.status {
+        text(&status.text, 512)?;
+        ui::validate_opt_color(status.color.as_ref())?;
+    }
+    if let Some(width) = modal.width {
+        finite(f64::from(width), 320., 920.)?;
+    }
+    if let Some(max_height) = modal.max_height {
+        finite(f64::from(max_height), 240., 820.)?;
+    }
+    if let Some(timer) = &modal.timer {
+        view_timer(timer)?;
+    }
+    widgets(&modal.widgets)
+}
+
+fn validate_ui_command(command: &HostCommand) -> Result<(), ErrorCode> {
+    use HostCommand::*;
+    match command {
+        ShowToast { message } | ShowOsd { message } => text(message, 512),
+        CopyToClipboard { text: value } => validate_clipboard_text(value),
         SetOverlay { nodes } => overlay(nodes, true),
         SetSidebar { panel } => {
             if let Some(panel) = panel {
@@ -423,44 +624,7 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        OpenModal { modal } => {
-            identifier(&modal.id)?;
-            single_line(&modal.title, 256)?;
-            if let Some(subtitle) = &modal.subtitle {
-                text(subtitle, 512)?;
-            }
-            if let Some(submit) = &modal.submit_label {
-                single_line(submit, 128)?;
-            }
-            if let Some(cancel) = &modal.cancel_label {
-                single_line(cancel, 128)?;
-            }
-            if modal.secondary_actions.len() > 8 {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            let mut action_ids = BTreeSet::new();
-            for action in &modal.secondary_actions {
-                identifier(&action.id)?;
-                single_line(&action.label, 128)?;
-                if action.label.trim().is_empty() || !action_ids.insert(&action.id) {
-                    return Err(ErrorCode::InvalidArgument);
-                }
-            }
-            if let Some(status) = &modal.status {
-                text(&status.text, 512)?;
-                ui::validate_opt_color(status.color.as_ref())?;
-            }
-            if let Some(width) = modal.width {
-                finite(f64::from(width), 320., 920.)?;
-            }
-            if let Some(max_height) = modal.max_height {
-                finite(f64::from(max_height), 240., 820.)?;
-            }
-            if let Some(timer) = &modal.timer {
-                view_timer(timer)?;
-            }
-            widgets(&modal.widgets)
-        }
+        OpenModal { modal } => validate_modal_command(modal),
         CloseModal { id } => {
             if let Some(id) = id {
                 identifier(id)?;
@@ -480,72 +644,20 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             Ok(())
         }
         ActivatePreset { .. } => Ok(()),
-        SetSources { sources } => iris_api::v2::source::SourceDescriptor::validate_all(sources)
-            .map_err(|_| ErrorCode::InvalidArgument),
-        RefreshSource { source_id } => identifier(source_id),
-        ProvideSourcePage { page: value, .. } => page(value),
-        SourceError {
-            message,
-            focus_field,
-            ..
+        SetWorkbenchRegion {
+            region_id, nodes, ..
         } => {
-            text(message, 1024)?;
-            if let Some(field) = focus_field {
-                identifier(field)?;
-            }
-            Ok(())
+            identifier(region_id)?;
+            iris_api::validate_decor_nodes(nodes).map_err(|_| ErrorCode::InvalidArgument)
         }
-        ResolveStream { media, .. } => {
-            let stream = &media.stream;
-            for value in stream.source_id.iter() {
-                identifier(value)?;
-            }
-            for value in stream.entry_id.iter() {
-                text(value, 4096)?;
-            }
-            for value in stream.title.iter() {
-                text(value, 1024)?;
-            }
-            variants(&stream.variants)?;
-            if stream
-                .active_variant
-                .as_ref()
-                .is_some_and(|id| !stream.variants.iter().any(|v| &v.id == id))
-            {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            if stream.audio_tracks.len() > 16
-                || stream.subtitles.len() > 32
-                || media.playlist.len() > 1000
-            {
-                return Err(ErrorCode::QuotaExceeded);
-            }
-            for attachments in [&stream.audio_tracks, &stream.subtitles] {
-                let mut ids = BTreeSet::new();
-                for attachment in attachments {
-                    identifier(&attachment.id)?;
-                    single_line(&attachment.label, 256)?;
-                    if !ids.insert(&attachment.id) {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                    if let Some(lang) = &attachment.lang
-                        && (lang.len() > 48
-                            || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-                    {
-                        return Err(ErrorCode::InvalidArgument);
-                    }
-                    remote(&attachment.resource)?;
-                }
-            }
-            for entry in &media.playlist {
-                validate_playlist_entry(entry)?;
-            }
-            if let Some(start) = media.start_position_secs {
-                finite(start, 0., 7. * 86400.)?;
-            }
-            validate_timeline_meta(&media.chapters, &media.heat, &media.skip)?;
-            Ok(())
-        }
+        Log { message, .. } => single_line(message, 512),
+        _ => unreachable!("validate_ui_command called with non-UI command"),
+    }
+}
+
+fn validate_enhancement_command(command: &HostCommand) -> Result<(), ErrorCode> {
+    use HostCommand::*;
+    match command {
         AttachSubtitle {
             id,
             label,
@@ -574,31 +686,9 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             index,
             marker_offset,
             ..
-        } => {
-            if *index >= 1000 || *marker_offset > 1000 {
-                Err(ErrorCode::InvalidArgument)
-            } else {
-                Ok(())
-            }
-        }
-        SetWorkbenchRegion {
-            region_id, nodes, ..
-        } => {
-            identifier(region_id)?;
-            iris_api::validate_decor_nodes(nodes).map_err(|_| ErrorCode::InvalidArgument)
-        }
-        PublishSourceSummaries {
-            source_id,
-            folder_id,
-            entries,
-        } => {
-            identifier(source_id)?;
-            if let Some(folder_id) = folder_id {
-                text(folder_id, 4096)?;
-            }
-            iris_api::v2::SourceEntrySummary::validate_all(entries)
-                .map_err(|_| ErrorCode::InvalidArgument)
-        }
+        } => (*index < 1000 && *marker_offset <= 1000)
+            .then_some(())
+            .ok_or(ErrorCode::InvalidArgument),
         ExecuteScopedSubtitleTransfer {
             request_id,
             transfer_id,
@@ -629,10 +719,8 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
                 return Err(ErrorCode::InvalidArgument);
             }
             single_line(label, 256)?;
-            if label.trim().is_empty() {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            if lang.is_empty()
+            if label.trim().is_empty()
+                || lang.is_empty()
                 || lang.len() > 48
                 || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
@@ -640,43 +728,7 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
             Ok(())
         }
-        Log { message, .. } => single_line(message, 512),
-        // These commands carry simple flags or opaque capabilities; consuming
-        // services check instance/session ownership and current generation.
-        TogglePlayback
-        | SetPaused { .. }
-        | StopPlayback
-        | FrameStep
-        | FrameBackStep
-        | NextChapter
-        | PrevChapter
-        | SubSeekPrev
-        | SubSeekNext
-        | ToggleMute
-        | OpenNext
-        | OpenPrevious
-        | ToggleFavorite
-        | ClearAbLoop
-        | ToggleSubtitles
-        | ToggleSecondarySubtitles
-        | SetAudioEqPreset { .. }
-        | SetAudioChannels { .. }
-        | SetLoop { .. }
-        | CycleAspect
-        | SetAspect { .. }
-        | ToggleHFlip
-        | ToggleVFlip
-        | ResetVideoEq
-        | SetDeinterlace { .. }
-        | TakeScreenshot
-        | ToggleFullscreen
-        | SetAlwaysOnTop { .. }
-        | QueueClear
-        | SetQueueOrder { .. }
-        | FocusSidebar { .. }
-        | UpdateStreamContext { .. }
-        | UpdateManifest { .. }
-        | SetMonitorLut { .. } => Ok(()),
+        _ => unreachable!("validate_enhancement_command called with non-enhancement command"),
     }
 }
 

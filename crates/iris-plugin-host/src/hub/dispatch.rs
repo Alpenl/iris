@@ -1,7 +1,7 @@
 use super::{
     Binding, Command, Commands, Notice, PluginStatus, RuntimeState, SourceError,
     jobs::{Work, guarded},
-    worker::{PendingSend, PendingUninstall, Window, Worker},
+    worker::{FaultState, PendingSend, PendingUninstall, Plugin, Window, Worker},
 };
 use crate::actor::{Status, Update};
 use crate::diagnostics::DiagnosticSource;
@@ -9,10 +9,39 @@ use crate::instance::Blob;
 use crate::ledger::Resource;
 use crate::requests::RequestTicket;
 use crate::subtitle_transfer::{
-    ExecutedSubtitleTransfer, SubtitleBindingContext, execute_scoped_transfer_http,
+    ExecutedSubtitleTransfer, ScopedTransferRequest, SubtitleBindingContext,
+    execute_scoped_transfer_http,
 };
 use iris_api::v2::{Capability, ErrorCode, Generation, HostCommand, HostEvent, Id, Role};
 use std::{collections::BTreeSet, sync::Arc};
+
+struct WindowSend {
+    window: Id,
+    event: HostEvent<serde_json::Value>,
+    generation: Generation,
+    request: Option<Arc<RequestTicket>>,
+    user_initiated: bool,
+    wake_if_dormant: bool,
+    attachment: Option<(Id, Arc<Blob>)>,
+}
+
+pub(super) struct AttachedSend<'a> {
+    pub window: Id,
+    pub event: HostEvent<serde_json::Value>,
+    pub generation: Generation,
+    pub request: Option<&'a Arc<RequestTicket>>,
+    pub user_initiated: bool,
+    pub attachment: Option<(Id, Arc<Blob>)>,
+}
+
+struct SubtitleTransferCommand<'a> {
+    request_id: Id,
+    transfer_id: Id,
+    endpoint: &'a str,
+    content_type: Option<&'a str>,
+    headers: &'a [(String, String)],
+    payload_blob: Id,
+}
 
 impl Worker {
     pub(crate) fn command(&mut self, command: Command) {
@@ -87,24 +116,24 @@ impl Worker {
                 let mut failed = Vec::new();
                 let mut refreshed_access = Vec::new();
                 for (id, plugin) in &mut self.plugins {
-                    if plugin.attached.contains(&window)
-                        && let Some(control) = &mut plugin.control
+                    let has_failure = plugin.fault.failure_code().is_some();
+                    if plugin.windows.attached.contains(&window)
+                        && let Some(running) = plugin.running_mut()
                     {
-                        if generation.media != old_generation.media
-                            && plugin.standby_since.is_some()
-                        {
-                            plugin.standby_missed_snapshot = true;
+                        if generation.media != old_generation.media {
+                            running.standby.mark_missed_snapshot();
                         }
-                        if plugin.failure.is_some() {
+                        if has_failure {
                             if generation.media != old_generation.media {
-                                let _ = control.close_window(window);
-                                plugin.attached.remove(&window);
+                                let _ = running.control.close_window(window);
+                                plugin.windows.attached.remove(&window);
                             }
                             continue;
                         }
-                        match control
+                        match running
+                            .control
                             .advance_window(window, generation)
-                            .and_then(|_| control.window_access(window))
+                            .and_then(|_| running.control.window_access(window))
                         {
                             Ok(access) => refreshed_access.push(access),
                             Err(error) => failed.push((id.clone(), error)),
@@ -136,14 +165,16 @@ impl Worker {
             } => {
                 let request_id = request.as_ref().map(|r| r.id);
                 let result = self.send(
-                    window,
                     &plugin,
-                    event,
-                    generation,
-                    request,
-                    user_initiated,
-                    wake_if_dormant,
-                    attachment,
+                    WindowSend {
+                        window,
+                        event,
+                        generation,
+                        request,
+                        user_initiated,
+                        wake_if_dormant,
+                        attachment,
+                    },
                 );
                 if let Err((error, req_back)) = result {
                     let was_cancelled = req_back.as_ref().is_some_and(|r| r.cancel.is_cancelled());
@@ -183,32 +214,30 @@ impl Worker {
                     self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
                     return;
                 }
-                if state.fault_suspended {
+                if state.fault.is_suspended() {
                     self.error(window, Some(plugin), None, ErrorCode::Denied, None);
                     return;
                 }
-                if state.runtime_auto_paused {
+                if state.fault.is_runtime_auto_paused() {
                     self.error(window, Some(plugin), None, ErrorCode::BadState, None);
                     return;
                 }
-                if state.init_retryable && state.record.is_ok() {
-                    state.failure = None;
-                    state.init_retryable = false;
+                if state.record.is_ok() {
+                    state.fault.clear_if_retryable();
                 }
-                if let Some(err) = state.failure {
+                if let Some(err) = state.fault.failure_code() {
                     self.error(window, Some(plugin), None, err, None);
                     return;
                 }
-                state.want_windows.insert(window);
+                state.windows.want.insert(window);
                 if hold_ui {
-                    state.ui_windows.insert(window);
+                    state.windows.ui.insert(window);
                 }
-                let resync_standby = state.standby_since.is_some()
-                    && std::mem::take(&mut state.standby_missed_snapshot);
-                state.clear_standby(&telemetry);
-                if resync_standby
-                    && state.attached.contains(&window)
-                    && let Some(control) = &state.control
+                let (was_standby, missed_snapshot) = state.clear_standby(&telemetry);
+                if was_standby
+                    && missed_snapshot
+                    && state.windows.attached.contains(&window)
+                    && let Some(control) = state.control()
                     && control.status() == Status::Ready
                     && let Some(win) = self.windows.get(&window)
                     && let Some(snap) = win.snapshot.clone()
@@ -230,7 +259,7 @@ impl Worker {
             }
             Command::ReleaseUi { window, plugin } => {
                 if let Some(state) = self.plugins.get_mut(&plugin) {
-                    state.ui_windows.remove(&window);
+                    state.windows.ui.remove(&window);
                     self.dirty = true;
                 }
             }
@@ -251,7 +280,7 @@ impl Worker {
                     (
                         state.record.as_ref().ok().cloned(),
                         state.manifest.as_ref().map(|m| m.version.clone()),
-                        state.fault_suspended,
+                        state.fault.is_suspended(),
                     )
                 };
                 if let (Some(rec), ver, true) = precheck
@@ -268,19 +297,10 @@ impl Worker {
                     return;
                 }
                 if let Some(state) = self.plugins.get_mut(&plugin) {
-                    state.stop_with_telemetry(&telemetry);
-                    if let Some(control) = state.control.take()
-                        && !control.is_quiescent()
-                    {
-                        self.retiring.push(control);
-                    }
-                    state.binding = None;
-                    state.fault_suspended = false;
-                    state.runtime_auto_paused = false;
-                    state.failure = None;
-                    state.init_retryable = false;
-                    state.want_windows.insert(window);
-                    state.ui_windows.insert(window);
+                    state.stop_and_retire(&telemetry, &mut self.retiring);
+                    state.fault = FaultState::Clear;
+                    state.windows.want.insert(window);
+                    state.windows.ui.insert(window);
                     state.status = PluginStatus::Dormant;
                     state.runtime_state = RuntimeState::Dormant;
                 }
@@ -297,9 +317,7 @@ impl Worker {
                 if let Some(state) = self.plugins.get_mut(&plugin) {
                     state.enabled = enabled;
                     if enabled {
-                        state.failure = None;
-                        state.runtime_auto_paused = false;
-                        state.init_retryable = false;
+                        state.fault.clear_non_suspended();
                         state.restart = state.is_declarative();
                         if state.manifest.is_some()
                             && let Ok(rec) = &state.record
@@ -353,7 +371,10 @@ impl Worker {
                 };
                 self.cancel_upgrade_jobs(&plugin);
                 let telemetry = self.config.runtime.resources.telemetry.clone();
-                let state = self.plugins.get_mut(&plugin).unwrap();
+                let Some(state) = self.plugins.get_mut(&plugin) else {
+                    self.error(window, Some(plugin), None, ErrorCode::StaleHandle, None);
+                    return;
+                };
                 state.stop_with_telemetry(&telemetry);
                 state.restart = false;
                 state.status = PluginStatus::Stopping;
@@ -391,10 +412,13 @@ impl Worker {
                     plugin.enabled = enabled;
                     plugin.stop_with_telemetry(&telemetry);
                     plugin.restart = enabled && plugin.is_declarative();
-                    plugin.runtime_auto_paused = false;
-                    plugin.init_retryable = false;
                     if !enabled {
-                        plugin.failure = None;
+                        plugin.fault.clear_non_suspended();
+                    } else if let FaultState::Failed { code, .. } = plugin.fault {
+                        plugin.fault = FaultState::Failed {
+                            code,
+                            kind: super::worker::FailureKind::Hard,
+                        };
                     }
                     if let Ok(rec) = &plugin.record {
                         stopped_targets.push((id.clone(), rec.installation_id.clone()));
@@ -417,9 +441,7 @@ impl Worker {
                     if plugin.enabled != enabled {
                         plugin.enabled = enabled;
                         if enabled {
-                            plugin.failure = None;
-                            plugin.runtime_auto_paused = false;
-                            plugin.init_retryable = false;
+                            plugin.fault.clear_non_suspended();
                             plugin.restart = plugin.is_declarative();
                             if plugin.manifest.is_some()
                                 && let Ok(rec) = &plugin.record
@@ -531,18 +553,20 @@ impl Worker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send(
         &mut self,
-        window: Id,
         plugin: &str,
-        event: HostEvent<serde_json::Value>,
-        generation: Generation,
-        request: Option<Arc<RequestTicket>>,
-        user_initiated: bool,
-        wake_if_dormant: bool,
-        attachment: Option<(Id, Arc<Blob>)>,
+        send: WindowSend,
     ) -> Result<(), (ErrorCode, Option<Arc<RequestTicket>>)> {
+        let WindowSend {
+            window,
+            event,
+            generation,
+            request,
+            user_initiated,
+            wake_if_dormant,
+            attachment,
+        } = send;
         let context_scoped_event = is_context_scoped_event(&event);
         let seek_tolerant_event = is_media_seek_tolerant_event(&event);
         let state = match self.active_window_mut(window) {
@@ -593,14 +617,11 @@ impl Worker {
         // the normal poll, and never evict in front of a foreground request.
         if !wake_if_dormant
             && self.plugins.get(plugin).is_some_and(|entry| {
-                entry.init_confirmed_in_process
-                    && entry.standby_since.is_none()
-                    && entry.ui_windows.is_empty()
-                    && entry.attached.contains(&window)
-                    && entry
-                        .control
-                        .as_ref()
-                        .is_some_and(|c| c.status() == Status::Ready)
+                entry.init_confirmed()
+                    && entry.standby_since().is_none()
+                    && entry.windows.ui.is_empty()
+                    && entry.windows.attached.contains(&window)
+                    && entry.control().is_some_and(|c| c.status() == Status::Ready)
             })
         {
             self.evaluate_standby(plugin);
@@ -615,46 +636,48 @@ impl Worker {
         {
             return Err((ErrorCode::StaleHandle, request));
         }
-        if entry.fault_suspended {
+        if entry.fault.is_suspended() {
             return Err((ErrorCode::Denied, request));
         }
-        if entry.runtime_auto_paused {
+        if entry.fault.is_runtime_auto_paused() {
             return Err((ErrorCode::BadState, request));
         }
-        if wake_if_dormant && entry.init_retryable && entry.record.is_ok() {
-            entry.failure = None;
-            entry.init_retryable = false;
+        if wake_if_dormant && entry.record.is_ok() {
+            entry.fault.clear_if_retryable();
         }
-        if let Some(error) = entry.failure {
+        if let Some(error) = entry.fault.failure_code() {
             return Err((error, request));
         }
         if !entry.enabled {
             return Err((ErrorCode::Backpressure, request));
         }
-        let is_ready_attached = entry.attached.contains(&window)
-            && entry
-                .control
-                .as_ref()
-                .is_some_and(|c| c.status() == Status::Ready);
+        let is_ready_attached = entry.windows.attached.contains(&window)
+            && entry.control().is_some_and(|c| c.status() == Status::Ready);
         if is_ready_attached {
-            if entry.standby_since.is_some() {
+            if let Some(running) = entry.running_mut()
+                && running.standby.is_standby()
+            {
                 if !wake_if_dormant {
                     // Never deliver passive broadcasts/ticks to a Standby plugin
                     // (otherwise `pending_actor_work` resets `standby_since` every tick).
-                    entry.standby_missed_snapshot = true;
+                    running.standby.mark_missed_snapshot();
                     return Ok(());
                 }
-                entry.clear_standby(&telemetry);
-                if std::mem::take(&mut entry.standby_missed_snapshot)
-                    && let Some(control) = entry.control.as_ref()
-                    && (control.installed().grants.contains(&Capability::ReadState)
-                        || control
+                let (_, had_missed_snapshot) = running.standby.leave(&telemetry);
+                if had_missed_snapshot
+                    && (running
+                        .control
+                        .installed()
+                        .grants
+                        .contains(&Capability::ReadState)
+                        || running
+                            .control
                             .installed()
                             .grants
                             .contains(&Capability::ReadChapters))
                 {
                     let snap = latest_snapshot.unwrap_or_default();
-                    let _ = control.send(
+                    let _ = running.control.send(
                         window,
                         HostEvent::StateChanged {
                             generation: current_generation,
@@ -665,13 +688,15 @@ impl Worker {
             }
             return self
                 .send_attached(
-                    window,
                     plugin,
-                    event,
-                    generation,
-                    request.as_ref(),
-                    user_initiated,
-                    attachment,
+                    AttachedSend {
+                        window,
+                        event,
+                        generation,
+                        request: request.as_ref(),
+                        user_initiated,
+                        attachment,
+                    },
                 )
                 .map_err(|err| (err, request));
         }
@@ -679,12 +704,12 @@ impl Worker {
             // Ordinary broadcasts/ticks NEVER wake Dormant plugins or extend standby.
             return Ok(());
         }
-        if entry.pending_sends.len() >= 16 {
+        if entry.windows.pending_sends.len() >= 16 {
             return Err((ErrorCode::Backpressure, request));
         }
-        entry.want_windows.insert(window);
+        entry.windows.want.insert(window);
         entry.clear_standby(&telemetry);
-        entry.pending_sends.push_back(PendingSend {
+        entry.windows.pending_sends.push_back(PendingSend {
             media_trigger,
             window,
             event,
@@ -697,17 +722,19 @@ impl Worker {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_attached(
         &mut self,
-        window: Id,
         plugin: &str,
-        event: HostEvent<serde_json::Value>,
-        generation: Generation,
-        request: Option<&Arc<RequestTicket>>,
-        user_initiated: bool,
-        attachment: Option<(Id, Arc<Blob>)>,
+        send: AttachedSend<'_>,
     ) -> Result<(), ErrorCode> {
+        let AttachedSend {
+            window,
+            event,
+            generation,
+            request,
+            user_initiated,
+            attachment,
+        } = send;
         let state = self.active_window(window).ok_or(ErrorCode::StaleHandle)?;
         let context_scoped_event = is_context_scoped_event(&event);
         let seek_tolerant_event = is_media_seek_tolerant_event(&event);
@@ -725,10 +752,7 @@ impl Worker {
         let latest_snapshot = state.snapshot.clone();
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
-        let control = plugin_entry
-            .control
-            .as_ref()
-            .ok_or(ErrorCode::Backpressure)?;
+        let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
             && control
                 .installed()
@@ -786,7 +810,9 @@ impl Worker {
             return Err(ErrorCode::Backpressure);
         }
         let lease = self.reserve_job_lease()?;
-        let review = self.reviews.remove(&id).unwrap().review.unwrap();
+        let Some(review) = self.reviews.remove(&id).and_then(|p| p.review) else {
+            return Err(ErrorCode::StaleHandle);
+        };
         let dev_source = self.dev_review_sources.remove(&id);
         let mut installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
@@ -824,10 +850,10 @@ impl Worker {
                 let Some(plugin) = self.plugins.get(&plugin_id) else {
                     continue;
                 };
-                let Some(control) = &plugin.control else {
+                let Some(control) = plugin.control() else {
                     continue;
                 };
-                if !plugin.attached.contains(&window_id) {
+                if !plugin.windows.attached.contains(&window_id) {
                     continue;
                 }
                 for id in ids {
@@ -852,7 +878,13 @@ impl Worker {
         if update.is_cancelled() {
             return;
         }
-        let Some(binding) = self.plugins[plugin].binding.clone().filter(|b| b.is_live()) else {
+        let Some(binding) = self
+            .plugins
+            .get(plugin)
+            .and_then(Plugin::binding)
+            .filter(|b| b.is_live())
+            .cloned()
+        else {
             return;
         };
         if let Some(window) = update.window {
@@ -883,12 +915,14 @@ impl Worker {
                         plugin,
                         binding.clone(),
                         &update,
-                        *request_id,
-                        *transfer_id,
-                        endpoint,
-                        content_type.as_deref(),
-                        headers,
-                        *payload_blob,
+                        SubtitleTransferCommand {
+                            request_id: *request_id,
+                            transfer_id: *transfer_id,
+                            endpoint,
+                            content_type: content_type.as_deref(),
+                            headers,
+                            payload_blob: *payload_blob,
+                        },
                     ),
                     HostCommand::SubmitTranslatedSubtitle { .. } => {
                         if update.generation.media == current_gen.media {
@@ -948,7 +982,10 @@ impl Worker {
                                 plugin,
                                 DiagnosticSource::HostError,
                                 ErrorCode::IoError,
-                                &format!("数据源请求 #{} ({kind:?}): {message}", request_id.0),
+                                &format!(
+                                    "Media source request #{} ({kind:?}): {message}",
+                                    request_id.0
+                                ),
                             );
                             self.source_error(
                                 window,
@@ -985,7 +1022,7 @@ impl Worker {
                             let notified = self
                                 .plugins
                                 .get(plugin)
-                                .and_then(|p| p.control.as_ref())
+                                .and_then(Plugin::control)
                                 .is_some_and(|control| {
                                     control
                                         .send(
@@ -1071,15 +1108,15 @@ impl Worker {
             indices,
         };
         if let Some(state) = self.plugins.get_mut(plugin) {
-            if state.global_updates.len() >= 8 {
-                state.global_updates.remove(0);
+            if state.windows.global_updates.len() >= 8 {
+                state.windows.global_updates.remove(0);
             }
-            state.global_updates.push(commands.clone());
+            state.windows.global_updates.push(commands.clone());
         }
         let attached_windows = self
             .plugins
             .get(plugin)
-            .map(|state| state.attached.clone())
+            .map(|state| state.windows.attached.clone())
             .unwrap_or_default();
         let mut backpressured = false;
         for win_id in attached_windows {
@@ -1145,9 +1182,10 @@ impl Worker {
         ) {
             return Err(ErrorCode::Denied);
         }
-        let control = self.plugins[&binding.installed.plugin_id]
-            .control
-            .as_ref()
+        let control = self
+            .plugins
+            .get(&binding.installed.plugin_id)
+            .and_then(Plugin::control)
             .ok_or(ErrorCode::StaleHandle)?;
         let permit = control.playback_permit(window, update.generation)?;
         let memory = self.shared.ledger.reserve(
@@ -1245,20 +1283,22 @@ impl Worker {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_subtitle_transfer(
         &mut self,
         window: Id,
         plugin: &str,
         binding: Arc<Binding>,
         update: &Update,
-        request_id: Id,
-        transfer_id: Id,
-        endpoint: &str,
-        content_type: Option<&str>,
-        headers: &[(String, String)],
-        payload_blob: Id,
+        cmd: SubtitleTransferCommand<'_>,
     ) -> Result<(), ErrorCode> {
+        let SubtitleTransferCommand {
+            request_id,
+            transfer_id,
+            endpoint,
+            content_type,
+            headers,
+            payload_blob,
+        } = cmd;
         let Some(win) = self.active_window(window) else {
             return Ok(());
         };
@@ -1305,13 +1345,15 @@ impl Worker {
         };
         let diagnostics = self.config.runtime.resources.diagnostics.clone();
         let plan = match self.shared.subtitle_transfers.prepare_scoped_transfer(
-            plugin,
-            request_id,
-            transfer_id,
-            endpoint,
-            content_type,
-            headers,
-            &detached.data.bytes,
+            ScopedTransferRequest {
+                plugin_id: plugin,
+                request_id,
+                transfer_id,
+                endpoint,
+                content_type,
+                headers,
+                payload_template: &detached.data.bytes,
+            },
             &ctx,
             Some(&diagnostics),
         ) {
@@ -1360,7 +1402,7 @@ impl Worker {
         }
         self.jobs += 1;
         if let Some(state) = self.plugins.get_mut(plugin) {
-            state.in_flight_transfers = state.in_flight_transfers.saturating_add(1);
+            state.windows.in_flight_transfers = state.windows.in_flight_transfers.saturating_add(1);
         }
         Ok(())
     }
@@ -1373,7 +1415,7 @@ impl Worker {
         transfer_id: Id,
         code: ErrorCode,
     ) {
-        if let Some(control) = self.plugins.get(plugin).and_then(|p| p.control.as_ref()) {
+        if let Some(control) = self.plugins.get(plugin).and_then(Plugin::control) {
             let _ = control.send(
                 window,
                 HostEvent::SubtitleTransferCompleted {

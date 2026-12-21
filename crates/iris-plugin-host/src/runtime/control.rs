@@ -1,6 +1,6 @@
 use super::{Control, LogDecision, events};
 use crate::{
-    actor::{Actor, Executor, Status, Update},
+    actor::{Actor, Executor, Status, Update, WindowSendOpts},
     diagnostics::DiagnosticSource,
     enhancement::AttachmentRegistry,
     instance::Blob,
@@ -123,9 +123,11 @@ impl Control {
             window,
             state.generation,
             bytes,
-            cancel,
-            user_initiated,
-            seek_tolerant,
+            WindowSendOpts {
+                request_cancel: cancel,
+                user_initiated,
+                seek_tolerant,
+            },
             attachment,
         )
     }
@@ -181,7 +183,9 @@ impl Control {
                 );
                 self.quarantine_with_detail(
                     ErrorCode::Denied,
-                    &format!("插件控制实例已隔离 (Denied): 非窗口上下文禁止返回指令 {names}"),
+                    &format!(
+                        "Plugin control instance quarantined (Denied): commands disallowed outside window context: {names}"
+                    ),
                 );
                 return None;
             }
@@ -258,7 +262,7 @@ impl Control {
             &self.installed.plugin_id,
             DiagnosticSource::HostError,
             error,
-            &format!("插件控制实例已隔离 ({error:?})"),
+            &format!("Plugin control instance quarantined ({error:?})"),
         );
         self.quarantined = Some(error);
         self.stop();

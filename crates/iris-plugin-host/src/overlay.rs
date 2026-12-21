@@ -66,6 +66,16 @@ pub(crate) struct OverlayBank {
     anchor: u64,
     tracks: BTreeMap<(String, String), Track>,
 }
+pub(crate) struct CueSubmission<'a> {
+    pub owner: &'a str,
+    pub media: Id,
+    pub generation: Generation,
+    pub name: &'a str,
+    pub revision: Id,
+    pub blob: &'a Arc<Blob>,
+    pub append: bool,
+}
+
 impl OverlayBank {
     pub(crate) fn new(ledger: Ledger, media: Id, generation: Generation, position_ms: u64) -> Self {
         Self {
@@ -143,17 +153,16 @@ impl OverlayBank {
         self.anchor = position_ms;
         Ok(true)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit(
-        &mut self,
-        owner: &str,
-        media: Id,
-        generation: Generation,
-        name: &str,
-        revision: Id,
-        blob: &Arc<Blob>,
-        append: bool,
-    ) -> Result<(), ErrorCode> {
+    pub(crate) fn submit(&mut self, submission: CueSubmission<'_>) -> Result<(), ErrorCode> {
+        let CueSubmission {
+            owner,
+            media,
+            generation,
+            name,
+            revision,
+            blob,
+            append,
+        } = submission;
         self.check(media, generation, revision)?;
         validation::identifier(name)?;
         if blob.owner != owner {

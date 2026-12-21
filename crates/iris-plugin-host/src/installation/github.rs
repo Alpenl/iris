@@ -220,16 +220,18 @@ impl Installer {
             .install_package(
                 &bytes,
                 package,
-                Approval {
-                    digest,
-                    grants,
-                    network,
-                    subtitle_transfer,
-                    previous: prev_pin,
+                super::InstallPackageOptions {
+                    approval: Approval {
+                        digest,
+                        grants,
+                        network,
+                        subtitle_transfer,
+                        previous: prev_pin,
+                    },
+                    provenance: Provenance::User,
+                    github: Some(updated_github),
+                    expected: Some(super::InstallationState::active(prior)),
                 },
-                Provenance::User,
-                Some(updated_github),
-                Some(super::InstallationState::active(prior)),
                 |_| Err(ErrorCode::StaleHandle),
             )
             .map_err(|error| {

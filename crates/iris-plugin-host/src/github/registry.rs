@@ -162,20 +162,16 @@ impl RegistryEntry {
     }
 }
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn validate_text_field(
     field: &str,
     raw: &str,
     max_bytes: usize,
     locale: UiLocale,
 ) -> Result<String, String> {
-    if raw.chars().any(|c| c.is_control() || is_bidi_format(c)) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+    {
         return Err(match locale {
             UiLocale::ZhHans => format!("目录字段 `{field}` 包含不允许的控制或双向格式字符"),
             UiLocale::En => {

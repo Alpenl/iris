@@ -155,7 +155,10 @@ impl SourceRequests {
                 cursor: Some(cursor.into()),
             },
         )?;
-        self.views.get_mut(&view).unwrap().pending = Some(request.id);
+        self.views
+            .get_mut(&view)
+            .ok_or(ErrorCode::StaleHandle)?
+            .pending = Some(request.id);
         Ok(request)
     }
     pub(crate) fn issue(
@@ -303,7 +306,7 @@ impl SourceRequests {
         if matches!(self.pending[&id].target, RequestTarget::Browse { .. }) {
             return Err(ErrorCode::BadState);
         }
-        Ok(self.pending.remove(&id).unwrap())
+        self.pending.remove(&id).ok_or(ErrorCode::StaleHandle)
     }
     pub(crate) fn fail(&mut self, owner: &str, id: Id, generation: Id) -> Result<(), ErrorCode> {
         self.checked(owner, id, generation)?;

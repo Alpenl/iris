@@ -12,7 +12,9 @@ use super::{
     hub::{Binding, Catalog, Client, Notice, PluginInfo, PluginStatus},
     package::ValidatedWorkbenchBundle,
     requests::BrowseTarget,
-    subtitle_transfer::{BeginSubtitleTranslationParams, SubtitleTransferGrant},
+    subtitle_transfer::{
+        BeginSubtitleTranslationParams, SubtitlePluginIdentity, SubtitleTransferGrant,
+    },
 };
 pub use effects::{
     ActionKind, EnhancementOutcome, EnhancementRequest, OverlayStep, POLL_ACTION_LIMIT,
@@ -456,10 +458,12 @@ impl WindowSession {
 
         let issued = registry.begin(
             params,
-            installed.installation_id.clone(),
-            installed.digest,
-            &installed.grants,
-            installed.subtitle_transfer.as_ref(),
+            SubtitlePluginIdentity {
+                installation_id: installed.installation_id.clone(),
+                content_digest: installed.digest,
+                grants: &installed.grants,
+                transfer_spec: installed.subtitle_transfer.as_ref(),
+            },
             &ledger,
             diagnostics.as_ref(),
         )?;

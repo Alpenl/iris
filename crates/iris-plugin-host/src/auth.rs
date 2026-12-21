@@ -376,7 +376,9 @@ impl Executor for AuthExecutor {
         {
             return Err(ErrorCode::StaleHandle);
         }
-        let transaction = state.transactions.remove(&id).unwrap();
+        let Some(transaction) = state.transactions.remove(&id) else {
+            return Err(ErrorCode::StaleHandle);
+        };
         drop(state);
         transaction.cancel.cancel();
         Ok(())

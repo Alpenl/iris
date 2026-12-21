@@ -1,7 +1,7 @@
 use super::{
     Binding, Notice,
     jobs::{Work, guarded},
-    worker::Worker,
+    worker::{Plugin, Worker},
 };
 use crate::network::{
     NetworkGrant,
@@ -70,9 +70,10 @@ impl Worker {
         }
         let (origin, _) = parse_consent_origin_url(raw)?;
         let origin = origin.display();
-        let control = self.plugins[&binding.installed.plugin_id]
-            .control
-            .as_ref()
+        let control = self
+            .plugins
+            .get(&binding.installed.plugin_id)
+            .and_then(Plugin::control)
             .ok_or(ErrorCode::StaleHandle)?;
         let network = control.network().clone();
         let store = control.origins().clone();
@@ -168,8 +169,8 @@ impl Worker {
             return Ok(());
         }
         let lease = self.reserve_job_lease()?;
-        let pending = self.origins.get_mut(&id).unwrap();
-        let review = pending.review.take().unwrap();
+        let pending = self.origins.get_mut(&id).ok_or(ErrorCode::StaleHandle)?;
+        let review = pending.review.take().ok_or(ErrorCode::Backpressure)?;
         let (network, store, cancel) = (
             pending.network.clone(),
             pending.store.clone(),
@@ -229,7 +230,7 @@ impl Worker {
                 (None, false)
             }
         };
-        if let Some(control) = self.plugins.get(plugin).and_then(|p| p.control.as_ref()) {
+        if let Some(control) = self.plugins.get(plugin).and_then(Plugin::control) {
             let result = control.send(
                 pending.window,
                 HostEvent::OriginGranted {

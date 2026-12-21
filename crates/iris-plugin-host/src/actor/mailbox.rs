@@ -18,6 +18,7 @@ use std::{
     },
 };
 mod windows;
+pub(crate) use windows::WindowSendOpts;
 
 pub(super) fn is_context_scoped_task(role: Role, task: &Task) -> bool {
     matches!(
@@ -689,38 +690,49 @@ impl Mailbox {
         if self.role != Role::Control {
             return Err((
                 ErrorCode::Denied,
-                "非控制实例禁止返回宿主控制指令".to_owned(),
+                "Non-control instances cannot emit host control commands".to_owned(),
             ));
         }
         for command in commands {
             if window.is_none() && !is_global_command(command) {
                 return Err((
                     ErrorCode::Denied,
-                    format!("非窗口上下文禁止返回指令 {}", command_name(command)),
+                    format!(
+                        "Command {} is not allowed outside a window context",
+                        command_name(command)
+                    ),
                 ));
             }
             if matches!(command, HostCommand::CopyToClipboard { .. }) && !user_initiated {
                 return Err((
                     ErrorCode::Denied,
-                    "CopyToClipboard 仅允许在用户主动交互事件中调用".to_owned(),
+                    "CopyToClipboard is only allowed during user-initiated interaction events"
+                        .to_owned(),
                 ));
             }
             if matches!(command, HostCommand::ActivatePreset { .. }) && !user_initiated {
                 return Err((
                     ErrorCode::Denied,
-                    "ActivatePreset 仅允许在用户主动交互事件中调用".to_owned(),
+                    "ActivatePreset is only allowed during user-initiated interaction events"
+                        .to_owned(),
                 ));
             }
             if !command.authorized(&self.grants) {
                 return Err((
                     ErrorCode::Denied,
-                    format!("指令 {} 缺少所需权限", command_name(command)),
+                    format!(
+                        "Command {} is missing required capability",
+                        command_name(command)
+                    ),
                 ));
             }
             if let Err(code) = crate::validation::command(command) {
                 return Err((
                     code,
-                    format!("指令 {} 参数校验失败 ({code:?})", command_name(command)),
+                    format!(
+                        "Command {} argument validation failed ({code:?})",
+                        command_name(command)
+                    ),
                 ));
             }
         }

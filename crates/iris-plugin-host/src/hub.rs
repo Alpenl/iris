@@ -6,6 +6,7 @@ mod dispatch;
 mod github_ops;
 mod jobs;
 mod origin;
+mod plugin_state;
 mod worker;
 use super::{
     actor::Update,
