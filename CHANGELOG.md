@@ -6,10 +6,13 @@ All notable changes to Iris are documented in this file.
 
 - Build the bundled macOS libmpv without the standalone Swift UI so older macOS runtimes can load it. Keep native subtitle language discovery and VideoToolbox playback.
 - Keep the displayed video frame during Windows window resizing and restore the saved position across launches. Hide the video surface when its desktop is inactive.
+- Reveal the title bar at the top of full-screen playback on Windows, with minimize, exit full screen and close controls.
+- Release the Windows virtual desktop interface before shutdown to prevent a crash when closing a photo.
 - Reduce dark edges on small Windows icons against light backgrounds.
+- Keep split-view photos visible when restoring a smaller window on Windows.
 - Continue shuffled slideshows past unreadable photos across album boundaries.
-- Preserve confirmed plugin state during recovery and uninstall. Report cleanup failures and retain the installation record for a retry.
-- Report which part of an update check failed and retry transient transport errors without exposing signed URLs.
+- Preserve confirmed plugin state during recovery, uninstall and the first run after reinstalling. Report cleanup failures and retain the installation record for a retry.
+- Report which part of an update check failed and retry temporary DNS, proxy and connection errors without exposing signed URLs.
 
 ## [v0.0.52] — 2026-12-21
 
