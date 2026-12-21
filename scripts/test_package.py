@@ -959,6 +959,15 @@ class MacDependencyTests(unittest.TestCase):
         self.assertTrue(any(command[1] == "-delete_rpath" for command in self.commands))
         self.assertFalse(any(command[1:3] == ["-change", system] for command in self.commands))
 
+    def test_rejects_sdk_swift_imports_even_when_system_runtime_exists_on_builder(self):
+        mpv = "@rpath/libmpv.2.dylib"
+        self.dylib("lib/libmpv.2.dylib", mpv)
+        swift = "/usr/lib/swift/libswiftCore.dylib"
+        self.resolve([mpv, swift])  # The rule is scoped to the media SDK.
+        self.dependencies["libmpv.2.dylib"].append(swift)
+        with self.assertRaisesRegex(RuntimeError, "Swift runtime dependency.*libmpv"):
+            self.resolve([mpv])
+
     def test_resolves_a_pinned_symlink_alias_after_relocation(self):
         identity = "/old build/prefix/lib/libmedia.2.dylib"
         source = self.dylib("lib/libmedia.2.dylib", identity)

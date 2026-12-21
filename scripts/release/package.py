@@ -430,6 +430,10 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
             if dep == identity:
                 continue
             path = PurePosixPath(posixpath.normpath(dep))
+            # A newer Swift runtime can satisfy dyld on the builder but fail
+            # before main on supported macOS versions (Iris #291).
+            if source is not None and path.name.startswith("libswift") and path.suffix == ".dylib":
+                raise RuntimeError(f"Unexpected Swift runtime dependency in media SDK: {binary.name} -> {dep}")
             if dep.startswith(("/opt/homebrew/", "/usr/local/", "/opt/local/")) or path.as_posix().startswith(
                     ("/opt/homebrew/", "/usr/local/", "/opt/local/")):
                 raise RuntimeError("Homebrew/MacPorts media forbidden: " + dep)

@@ -157,6 +157,26 @@ def source_archive(source, destination, epoch):
                     tar.add(item, arcname=str(item.relative_to(source)), recursive=False, filter=normalize)
 
 
+def macos_libmpv_meson(text):
+    # mpv d11ffba couples its Swift clipboard and standalone app to Cocoa.
+    # Iris supplies its own CGL context. Keep the CoreAudio string helpers and
+    # VideoToolbox interop without importing mpv's UI or its Swift runtime.
+    upstream = """videotoolbox_gl = get_option('videotoolbox-gl').require(
+    features['gl-cocoa'] or features['ios-gl'],
+    error_message: 'gl-cocoa nor ios-gl could be found!',
+)"""
+    embedded = """sources += files('osdep/utils-mac.c')
+dependencies += dependency('appleframeworks', modules: ['OpenGL', 'CoreVideo', 'IOSurface'])
+videotoolbox_gl = get_option('videotoolbox-gl').require(
+    darwin and plain_gl.allowed() and not features['cocoa'],
+    error_message: 'Iris requires embedded macOS OpenGL without the mpv application UI',
+)"""
+    # --resume reuses the extracted source tree.
+    if text.count(upstream) + text.count(embedded) != 1:
+        raise RuntimeError("Review the pinned mpv VideoToolbox build requirements")
+    return text.replace(upstream, embedded)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=["windows-x86_64", "macos-arm64", "macos-x86_64"])
@@ -279,10 +299,12 @@ def main():
     mpv_meson = src / "mpv/meson.build"
     mpv_meson_text = mpv_meson.read_text(encoding="utf-8")
     patched_mpv_meson = mpv_meson_text.replace(", '-L/usr/local/lib'", "")
+    if not windows:
+        patched_mpv_meson = macos_libmpv_meson(patched_mpv_meson)
+    if "'-L/usr/local/lib'" in patched_mpv_meson:
+        raise RuntimeError("Unexpected -L/usr/local/lib flag in mpv/meson.build")
     if patched_mpv_meson != mpv_meson_text:
         mpv_meson.write_text(patched_mpv_meson, encoding="utf-8", newline="\n")
-    elif "'-L/usr/local/lib'" in mpv_meson_text:
-        raise RuntimeError("Unexpected -L/usr/local/lib flag in mpv/meson.build")
     # Explicit vendoring, not network-capable Meson/CMake fallback downloads.
     for name, destination in (("fast-float", "fast_float"), ("glad", "glad"), ("jinja", "jinja"), ("markupsafe", "markupsafe"), ("vulkan-headers", "Vulkan-Headers")):
         target = src / "libplacebo/3rdparty" / destination
@@ -388,7 +410,8 @@ def main():
         options += ["-Dwin32-threads=enabled", "-Dwasapi=enabled", "-Dd3d11=enabled", "-Dshaderc=enabled",
                     "-Dspirv-cross=enabled", "-Dd3d-hwaccel=enabled", "-Dgl-win32=enabled"]
     else:
-        options += ["-Dswift-build=enabled", "-Dcoreaudio=enabled", "-Dgl-cocoa=enabled", "-Dcocoa=enabled", "-Dvideotoolbox-gl=enabled"]
+        options += ["-Dswift-build=disabled", "-Dcocoa=disabled", "-Dgl-cocoa=disabled",
+                    "-Dcoreaudio=enabled", "-Dvideotoolbox-gl=enabled"]
     meson("mpv", options)
     mpvoptions = json.loads((work / "build/mpv/meson-info/intro-buildoptions.json").read_text(encoding="utf-8"))
     values = {entry["name"]: entry["value"] for entry in mpvoptions}
@@ -402,6 +425,10 @@ def main():
         raise RuntimeError("mpv zlib support was not compiled")
     if windows and not re.search(r"^#define HAVE_D3D11 1$", mpvconfig, re.M):
         raise RuntimeError("D3D11 was not compiled")
+    if not windows:
+        for feature, expected in (("SWIFT", 0), ("COCOA", 0), ("GL", 1), ("COREAUDIO", 1), ("VIDEOTOOLBOX_GL", 1)):
+            if not re.search(rf"^#define HAVE_{feature} {expected}$", mpvconfig, re.M):
+                raise RuntimeError(f"Unexpected macOS libmpv configuration: HAVE_{feature} must be {expected}")
     shutil.copy2(work / "build/mpv/config.h", evidence / "mpv-config.h")
     # Some upstream versions omit this public header from their install list.
     # Install the unmodified header from the exact pinned corresponding source.
