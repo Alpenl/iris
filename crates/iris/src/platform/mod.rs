@@ -237,7 +237,6 @@ pub(crate) fn show_profile_error(message: &'static str) {
 
 /// User choice returned by the native startup crash-loop recovery prompt
 /// ([`prompt_safe_mode_choice`]), displayed before creating `PluginHost`.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafeModePromptChoice {
     SafeMode,
@@ -245,17 +244,22 @@ pub(crate) enum SafeModePromptChoice {
     Quit,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 struct SafeModePromptCopy {
     title: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     macos_body: String,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     windows_body: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     safe_mode_btn: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     normal_retry_btn: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     quit_btn: &'static str,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn safe_mode_prompt_copy(consecutive_failures: u32, locale: UiLocale) -> SafeModePromptCopy {
     let count = consecutive_failures.max(1);
     match locale {
@@ -286,14 +290,15 @@ fn safe_mode_prompt_copy(consecutive_failures: u32, locale: UiLocale) -> SafeMod
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 struct SafeModeConflictCopy {
     title: &'static str,
     body: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ok_btn: &'static str,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 const fn safe_mode_conflict_copy(locale: UiLocale) -> SafeModeConflictCopy {
     match locale {
         UiLocale::ZhHans => SafeModeConflictCopy {
@@ -319,7 +324,7 @@ const fn safe_mode_conflict_copy(locale: UiLocale) -> SafeModeConflictCopy {
 
 /// Maps macOS `NSAlert runModal` return codes (`NSAlertFirstButtonReturn = 1000`, etc.)
 /// to [`SafeModePromptChoice`].
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const fn macos_alert_response_to_choice(response: isize) -> SafeModePromptChoice {
     const NS_ALERT_FIRST_BUTTON_RETURN: isize = 1000;
     const NS_ALERT_SECOND_BUTTON_RETURN: isize = 1001;
@@ -332,7 +337,7 @@ pub(super) const fn macos_alert_response_to_choice(response: isize) -> SafeModeP
 
 /// Maps Win32 `MessageBoxW` return codes (`IDYES = 6`, `IDNO = 7`, `IDCANCEL = 2`)
 /// to [`SafeModePromptChoice`].
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) const fn win32_messagebox_result_to_choice(result: i32) -> SafeModePromptChoice {
     const IDYES_RAW: i32 = 6;
     const IDNO_RAW: i32 = 7;
@@ -346,7 +351,6 @@ pub(super) const fn win32_messagebox_result_to_choice(result: i32) -> SafeModePr
 /// Returns `true` when the Shift modifier key is currently held during an interactive launch.
 ///
 /// Safe to call before `Application::run` / GPUI event loop initialization.
-#[allow(dead_code)]
 pub(crate) fn is_safe_mode_shift_held() -> bool {
     if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
         return false;
@@ -370,7 +374,6 @@ pub(crate) fn is_safe_mode_shift_held() -> bool {
 ///
 /// Non-interactive environments (CI, headless, SSH, tests) default safely to
 /// [`SafeModePromptChoice::SafeMode`] without blocking.
-#[allow(dead_code)]
 pub(crate) fn prompt_safe_mode_choice(
     consecutive_failures: u32,
     locale: UiLocale,
@@ -403,7 +406,6 @@ pub(crate) fn prompt_safe_mode_choice(
 
 /// Displays a native modal alert explaining that another Iris instance is already running,
 /// so Safe Mode was not entered and nothing was forwarded. Never terminates the running instance.
-#[allow(dead_code)]
 pub(crate) fn show_safe_mode_instance_conflict(locale: UiLocale) {
     if !interactive_startup(cfg!(test), |key| std::env::var_os(key).is_some()) {
         return;
@@ -426,7 +428,6 @@ pub(crate) fn show_safe_mode_instance_conflict(locale: UiLocale) {
 
 /// Filters process launch arguments for a clean normal-mode relaunch: strips `--safe-mode`
 /// option flags before `--` while preserving positional paths and literal args after `--`.
-#[allow(dead_code)]
 pub(super) fn filter_relaunch_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Vec<std::ffi::OsString> {
@@ -454,7 +455,6 @@ pub(super) fn filter_relaunch_args(
 ///
 /// Callers exiting a Safe Mode process should release their single-instance lock
 /// (`crate::instance::release_primary_instance_lock()`) right before calling this helper.
-#[allow(dead_code)]
 pub(crate) fn relaunch_normal() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
 
@@ -711,14 +711,15 @@ pub(super) fn win32_outer_rect_for_client(
     )
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MediaKey {
     Play,
     Pause,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Toggle,
     Next,
     Prev,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Seek(f64),
 }
 

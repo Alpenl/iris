@@ -19,26 +19,23 @@ mod lockfile {
     /// Held with an exclusive OS advisory lock (`File::try_lock`) while an instance runs.
     /// The OS kernel automatically releases the lock on process exit or crash (`SIGKILL`),
     /// so crashed instances never leave stale lockfiles blocking Safe Mode.
-    #[allow(dead_code)]
     pub(crate) const INSTANCE_LOCK_FILE_NAME: &str = ".iris-instance.lock";
 
-    #[allow(dead_code)]
     struct PrimaryLockSlot {
         token: u64,
         _file: File,
     }
 
-    #[allow(dead_code)]
     static NEXT_LOCK_TOKEN: AtomicU64 = AtomicU64::new(1);
     static PRIMARY_LOCK: Mutex<Option<PrimaryLockSlot>> = Mutex::new(None);
 
     /// Holds an exclusive advisory OS lock on the instance lockfile.
     /// Dropping releases the lock immediately unless already released via
     /// [`crate::instance::release_primary_instance_lock`].
-    #[allow(dead_code)]
     #[derive(Debug)]
     pub(crate) struct InstanceLockGuard {
         primary_token: Option<u64>,
+        #[cfg(test)]
         _local_file: Option<File>,
     }
 
@@ -54,7 +51,6 @@ mod lockfile {
     }
 
     /// Outcome of probing or acquiring the advisory instance lockfile.
-    #[allow(dead_code)]
     #[derive(Debug)]
     pub(crate) enum InstanceLockOutcome {
         /// No other instance held the lock; this process now holds it.
@@ -72,7 +68,6 @@ mod lockfile {
         iris_base::fs_util::data_dir().map(|dir| dir.join(INSTANCE_LOCK_FILE_NAME))
     }
 
-    #[allow(dead_code)]
     fn open_and_try_lock(path: &Path) -> Result<Option<File>, std::io::Error> {
         iris_base::fs_util::create_parent(path)?;
         let file = iris_base::fs_util::retry_sharing_violation(|| {
@@ -92,7 +87,7 @@ mod lockfile {
 
     /// Path-parameterized non-blocking exclusive lock acquisition (does not touch
     /// process-global state).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn try_acquire_instance_lock_at(path: &Path) -> InstanceLockOutcome {
         match open_and_try_lock(path) {
             Ok(Some(file)) => InstanceLockOutcome::Acquired(InstanceLockGuard {
@@ -106,7 +101,7 @@ mod lockfile {
 
     /// Non-creating probe returning `true` iff `path` exists and is currently locked
     /// by another Iris instance. Never creates files or writes config.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn is_running_instance_locked_at(path: &Path) -> bool {
         let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
             return false;
@@ -114,7 +109,6 @@ mod lockfile {
         matches!(file.try_lock(), Err(TryLockError::WouldBlock))
     }
 
-    #[allow(dead_code)]
     pub(super) fn acquire_primary_at(path: &Path) -> InstanceLockOutcome {
         match open_and_try_lock(path) {
             Ok(Some(file)) => {
@@ -123,6 +117,7 @@ mod lockfile {
                 *slot = Some(PrimaryLockSlot { token, _file: file });
                 InstanceLockOutcome::Acquired(InstanceLockGuard {
                     primary_token: Some(token),
+                    #[cfg(test)]
                     _local_file: None,
                 })
             }
@@ -139,7 +134,6 @@ mod lockfile {
         acquire_primary_at(&path)
     }
 
-    #[allow(dead_code)]
     pub(super) fn release_primary_lockfile() {
         let mut slot = PRIMARY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         *slot = None;
@@ -280,7 +274,6 @@ mod imp {
     static NEXT_WINDOWS_TOKEN: AtomicU64 = AtomicU64::new(1);
     static PRIMARY_WINDOWS_INSTANCE: Mutex<Option<PrimaryWindowsSlot>> = Mutex::new(None);
 
-    #[allow(dead_code)]
     pub(super) fn release_primary_windows_instance() {
         let mut slot = PRIMARY_WINDOWS_INSTANCE
             .lock()
@@ -290,7 +283,6 @@ mod imp {
 
     /// Stops any active Windows single-instance IPC pipe listener while keeping the
     /// primary single-instance mutex held (used when the crash-loop prompt enters Safe Mode).
-    #[allow(dead_code)]
     pub(crate) fn stop_windows_ipc_listener() {
         let pipe_stop = {
             let mut slot = PRIMARY_WINDOWS_INSTANCE
@@ -358,7 +350,6 @@ mod imp {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) enum InstanceOutcome {
         /// This process is the primary instance; keep the guard alive.
         Primary(Guard),
@@ -385,7 +376,6 @@ mod imp {
     /// When `safe_mode == true` and another instance already owns the single-instance mutex,
     /// returns [`InstanceOutcome::SafeModeConflict`] immediately without opening the pipe,
     /// forwarding files, or allowing concurrent config writes.
-    #[allow(dead_code)]
     pub(crate) fn claim_with_mode(
         initial: &[PathBuf],
         opened: Sender<OpenRequest>,
@@ -524,10 +514,12 @@ mod imp {
             ));
         }
         let mut pid = 0;
+        // SAFETY: `pipe` is an open named-pipe client handle and `pid` is a valid out-pointer.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // Windows only honors the grant when this launch is allowed to set focus.
+        // SAFETY: `pid` is a plain Win32 process identifier queried from the verified same-session server.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
         set_pipe_mode(&pipe, PIPE_NOWAIT)?;
         let mut io = PipeIo {
@@ -582,6 +574,7 @@ mod imp {
         stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
         // The idle accept blocks. Connected reads and writes have a deadline.
+        // SAFETY: `pipe` is a live synchronous server pipe handle; null overlapped waits until connect.
         let connected =
             if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) } != 0 {
                 true
@@ -595,12 +588,14 @@ mod imp {
                 }
             };
         if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            // SAFETY: `pipe` is a valid owned server pipe handle being torn down.
             let _ = unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
             return Ok(());
         }
         if connected && let Err(e) = handle_request(pipe, session, opened) {
             log::warn!("file-open message: {e}");
         }
+        // SAFETY: `pipe` is a valid owned server pipe handle ready to disconnect before the next client.
         if unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -613,6 +608,7 @@ mod imp {
         opened: &mut Sender<OpenRequest>,
     ) -> io::Result<()> {
         let mut peer_session = u32::MAX;
+        // SAFETY: `pipe` is a connected server pipe handle and `peer_session` is a valid out-pointer.
         if unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut peer_session) } == 0
             || peer_session != session
         {
@@ -652,6 +648,7 @@ mod imp {
     }
 
     fn set_pipe_mode(pipe: &File, mode: u32) -> io::Result<()> {
+        // SAFETY: `pipe` is a valid pipe handle and `&mode` points to a live `u32` mode mask.
         if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, null(), null()) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -705,6 +702,8 @@ mod imp {
             if bytes.is_empty() {
                 return Ok(0);
             }
+            // SAFETY: `self.pipe` is a live handle, `bytes` is a valid writable buffer of
+            // `bytes.len()` bytes, and `transferred` points to stack storage in `transfer`.
             self.transfer(|transferred| unsafe {
                 ReadFile(
                     self.pipe.as_raw_handle(),
@@ -722,6 +721,8 @@ mod imp {
             if bytes.is_empty() {
                 return Ok(0);
             }
+            // SAFETY: `self.pipe` is a live handle, `bytes` is a valid readable slice of
+            // `bytes.len()` bytes, and `transferred` points to stack storage in `transfer`.
             self.transfer(|transferred| unsafe {
                 WriteFile(
                     self.pipe.as_raw_handle(),
@@ -740,16 +741,15 @@ mod imp {
     }
 }
 
-#[allow(unused_imports)]
-pub(crate) use lockfile::{
-    INSTANCE_LOCK_FILE_NAME, InstanceLockGuard, InstanceLockOutcome, acquire_primary_instance_lock,
-    is_running_instance_locked_at, try_acquire_instance_lock_at,
+#[cfg(test)]
+use lockfile::{
+    INSTANCE_LOCK_FILE_NAME, is_running_instance_locked_at, try_acquire_instance_lock_at,
 };
+pub(crate) use lockfile::{InstanceLockGuard, InstanceLockOutcome, acquire_primary_instance_lock};
 
 /// Releases any primary single-instance lock held by this process (Windows mutex/pipe
 /// and/or advisory lockfile). Call immediately before `platform::relaunch_normal()` when
 /// restarting from Safe Mode into normal mode.
-#[allow(dead_code)]
 pub(crate) fn release_primary_instance_lock() {
     #[cfg(target_os = "windows")]
     imp::release_primary_windows_instance();
@@ -758,14 +758,12 @@ pub(crate) fn release_primary_instance_lock() {
 
 /// Stops any active Windows single-instance IPC pipe listener while keeping the
 /// primary single-instance mutex held (no-op on non-Windows platforms).
-#[allow(dead_code)]
 pub(crate) fn stop_windows_ipc_listener() {
     #[cfg(target_os = "windows")]
     imp::stop_windows_ipc_listener();
 }
 
 #[cfg(target_os = "windows")]
-#[allow(unused_imports)]
 pub(crate) use imp::{Guard, InstanceOutcome, OpenRequest, claim_with_mode};
 
 #[cfg(test)]

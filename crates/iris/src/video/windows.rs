@@ -165,6 +165,221 @@ pub(super) struct WinVideoSurface {
     last_monitor_check: Instant,
 }
 
+struct RenderWorker {
+    top_hwnd: HWND,
+    mpv: RenderHandle,
+    recovery: VideoRecoveryHandle,
+    wake: mpsc::SyncSender<()>,
+    shared: Arc<Mutex<Layout>>,
+    pending: Arc<Mutex<photo::Requests>>,
+    rx: mpsc::Receiver<()>,
+    reset_tx: UnboundedSender<VideoReset>,
+    profile: DisplayProfile,
+    current_monitor: isize,
+    checked: Instant,
+    last_check_gen: u64,
+    retry_frame: bool,
+    minimized: bool,
+    logged_frame_error: bool,
+    consecutive_frame_errors: u32,
+}
+
+impl RenderWorker {
+    fn run(mut self, ready_tx: mpsc::SyncSender<Result<()>>) {
+        // COM and every D3D/render resource remain on this thread.
+        // SAFETY: Initializes an MTA COM apartment on this dedicated render worker thread;
+        // paired with `CoUninitialize` before exit when `is_ok()`.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        // SAFETY: Runs on the sole render worker thread with COM initialized and a live `top_hwnd`.
+        let initial = unsafe { Renderer::new(self.top_hwnd, self.mpv.clone(), self.wake.clone()) };
+        match initial {
+            Ok(renderer) => {
+                let _ = ready_tx.send(Ok(()));
+                self.event_loop(renderer);
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+            }
+        }
+        if initialized {
+            // SAFETY: Balances the successful `CoInitializeEx` above after `Renderer` has dropped.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    fn event_loop(&mut self, mut renderer: Renderer) {
+        loop {
+            let photo_visible = renderer.photos.is_some();
+            if !self.wait_for_wake(photo_visible) {
+                break;
+            }
+            let layout = self.take_layout();
+            if layout.stopped {
+                break;
+            }
+            // SAFETY: `self.top_hwnd` is kept alive by `WinVideoSurface::host` until after worker join.
+            self.minimized = unsafe { IsIconic(self.top_hwnd).as_bool() };
+            self.refresh_monitor_profile(&layout, photo_visible);
+            match self.draw_frame(&mut renderer, layout) {
+                Ok(()) => {
+                    self.retry_frame = false;
+                    self.logged_frame_error = false;
+                    self.consecutive_frame_errors = 0;
+                }
+                Err(err)
+                    if is_device_lost(&err, &renderer._device)
+                        || self.consecutive_frame_errors >= 2 =>
+                {
+                    let Some(rebuilt) = self.recover_surface(renderer, &err) else {
+                        break;
+                    };
+                    renderer = rebuilt;
+                }
+                Err(err) => self.record_frame_error(&mut renderer, &err),
+            }
+        }
+    }
+
+    fn wait_for_wake(&self, photo_visible: bool) -> bool {
+        let Some(timeout) = render_timeout(
+            self.retry_frame || self.minimized,
+            photo_visible,
+            self.checked.elapsed(),
+        ) else {
+            return self.rx.recv().is_ok();
+        };
+        !matches!(
+            self.rx.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
+    }
+
+    fn take_layout(&self) -> Layout {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let s = *g;
+            g.force_reset = false;
+            s
+        }
+        #[cfg(not(any(debug_assertions, feature = "devtools")))]
+        {
+            *self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    fn refresh_monitor_profile(&mut self, layout: &Layout, photo_visible: bool) {
+        let due = self.checked.elapsed() >= MONITOR_POLL_INTERVAL;
+        if layout.monitor_check == self.last_check_gen && !(due && photo_visible) {
+            return;
+        }
+        self.last_check_gen = layout.monitor_check;
+        let monitor = monitor_of(self.top_hwnd);
+        if due || monitor != self.current_monitor {
+            self.current_monitor = monitor;
+            self.profile.refresh(monitor, &self.mpv);
+            self.checked = Instant::now();
+        }
+    }
+
+    fn draw_frame(&self, renderer: &mut Renderer, layout: Layout) -> Result<()> {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        if layout.force_reset {
+            return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED).into());
+        }
+        // SAFETY: Only this render worker thread accesses `renderer`'s D3D11/DComp/mpv resources.
+        unsafe {
+            renderer.draw(
+                layout,
+                self.minimized,
+                &self.pending,
+                self.profile.srgb,
+                &self.reset_tx,
+                &self.shared,
+            )
+        }
+    }
+
+    fn recover_surface(&mut self, renderer: Renderer, err: &anyhow::Error) -> Option<Renderer> {
+        let lost = is_device_lost(err, &renderer._device);
+        let err_str = format!("{err:#}");
+        let count_str = self.consecutive_frame_errors.to_string();
+        logging::event_kv(
+            EventLevel::Warn,
+            "video",
+            if lost {
+                "device_lost"
+            } else {
+                "surface_rebuild"
+            },
+            &[
+                ("backend", "d3d11"),
+                ("consecutive_errors", &count_str),
+                ("error", &err_str),
+            ],
+        );
+        let saved_vid = capture_active_vid(
+            &renderer.render,
+            &self.recovery,
+            &self.wake,
+            &self.shared,
+            &self.rx,
+        );
+        drop(renderer);
+        let rebuilt =
+            rebuild_renderer(self.top_hwnd, &self.mpv, &self.wake, &self.shared, &self.rx)?;
+        self.current_monitor = monitor_of(self.top_hwnd);
+        self.profile.queued = None;
+        self.profile.refresh(self.current_monitor, &self.mpv);
+        self.checked = Instant::now();
+        let restored_vid = restore_active_vid(&self.recovery, saved_vid);
+        logging::event_kv(
+            EventLevel::Info,
+            "video",
+            "surface_rebuilt",
+            &[("backend", "d3d11")],
+        );
+        let _ = self.reset_tx.unbounded_send(VideoReset {
+            restored_vid,
+            photo_failed: false,
+        });
+        self.retry_frame = false;
+        self.logged_frame_error = false;
+        self.consecutive_frame_errors = 0;
+        let _ = self.wake.try_send(());
+        Some(rebuilt)
+    }
+
+    fn record_frame_error(&mut self, renderer: &mut Renderer, err: &anyhow::Error) {
+        if !self.logged_frame_error {
+            let err_str = format!("{err:#}");
+            logging::event_kv(
+                EventLevel::Warn,
+                "video",
+                "frame_error",
+                &[("backend", "d3d11"), ("error", &err_str)],
+            );
+            self.logged_frame_error = true;
+        }
+        self.consecutive_frame_errors = self.consecutive_frame_errors.saturating_add(1);
+        renderer.presented = PresentedFrame::Empty;
+        self.retry_frame = true;
+    }
+}
+
+fn restore_active_vid(recovery: &VideoRecoveryHandle, saved_vid: Option<ActiveVideoTrack>) -> bool {
+    let Some(track) = saved_vid else {
+        return false;
+    };
+    match recovery.restore_vid(track) {
+        Ok(restored) => restored,
+        Err(err) => {
+            log::warn!("queuing video track recovery: {err}");
+            false
+        }
+    }
+}
+
 impl VideoSurfaceBackend for WinVideoSurface {
     fn attach(
         window: &gpui::Window,
@@ -209,192 +424,33 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let initial_monitor = monitor_of(HWND(top_hwnd_raw as *mut _));
         let mut profile = DisplayProfile::default();
         profile.refresh(initial_monitor, &mpv);
-        let render_mpv = mpv.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
-        let shared = layout.clone();
         let photos = Arc::new(Mutex::new(photo::Requests::default()));
+        let shared = layout.clone();
         let pending = photos.clone();
-        let callback_wake = wake.clone();
+        let worker_wake = wake.clone();
         let worker =
             iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::VideoSurface, move || {
-                // COM and every D3D/render resource remain on this thread.
-                let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let top_hwnd = HWND(top_hwnd_raw as *mut _);
-                let renderer =
-                    unsafe { Renderer::new(top_hwnd, render_mpv.clone(), callback_wake.clone()) };
-                match renderer {
-                    Ok(initial_renderer) => {
-                        let _ = ready_tx.send(Ok(()));
-                        let mut renderer = initial_renderer;
-                        let mut current_monitor = initial_monitor;
-                        let mut checked = Instant::now();
-                        let mut last_check_gen = 0u64;
-                        let mut retry_frame = false;
-                        let mut minimized = false;
-                        let mut logged_frame_error = false;
-                        let mut consecutive_frame_errors = 0u32;
-                        loop {
-                            let photo_visible = renderer.photos.is_some();
-                            if let Some(timeout) = render_timeout(
-                                retry_frame || minimized,
-                                photo_visible,
-                                checked.elapsed(),
-                            ) {
-                                match rx.recv_timeout(timeout) {
-                                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                }
-                            } else if rx.recv().is_err() {
-                                break;
-                            }
-                            let layout = {
-                                #[cfg(any(debug_assertions, feature = "devtools"))]
-                                {
-                                    let mut g =
-                                        shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                    let s = *g;
-                                    g.force_reset = false;
-                                    s
-                                }
-                                #[cfg(not(any(debug_assertions, feature = "devtools")))]
-                                {
-                                    *shared.lock().unwrap_or_else(PoisonError::into_inner)
-                                }
-                            };
-                            if layout.stopped {
-                                break;
-                            }
-                            minimized = unsafe { IsIconic(top_hwnd).as_bool() };
-                            let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
-                            if layout.monitor_check != last_check_gen || (due && photo_visible) {
-                                last_check_gen = layout.monitor_check;
-                                let monitor = monitor_of(top_hwnd);
-                                if due || monitor != current_monitor {
-                                    current_monitor = monitor;
-                                    profile.refresh(monitor, &render_mpv);
-                                    checked = Instant::now();
-                                }
-                            }
-                            let srgb = profile.srgb;
-                            let draw_res = {
-                                #[cfg(any(debug_assertions, feature = "devtools"))]
-                                if layout.force_reset {
-                                    Err(windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED)
-                                        .into())
-                                } else {
-                                    unsafe {
-                                        renderer.draw(
-                                            layout, minimized, &pending, srgb, &reset_tx, &shared,
-                                        )
-                                    }
-                                }
-                                #[cfg(not(any(debug_assertions, feature = "devtools")))]
-                                unsafe {
-                                    renderer
-                                        .draw(layout, minimized, &pending, srgb, &reset_tx, &shared)
-                                }
-                            };
-                            match draw_res {
-                                Ok(()) => {
-                                    retry_frame = false;
-                                    logged_frame_error = false;
-                                    consecutive_frame_errors = 0;
-                                }
-                                Err(e)
-                                    if is_device_lost(&e, &renderer._device)
-                                        || consecutive_frame_errors >= 2 =>
-                                {
-                                    let lost = is_device_lost(&e, &renderer._device);
-                                    let err_str = format!("{e:#}");
-                                    let count_str = consecutive_frame_errors.to_string();
-                                    logging::event_kv(
-                                        EventLevel::Warn,
-                                        "video",
-                                        if lost {
-                                            "device_lost"
-                                        } else {
-                                            "surface_rebuild"
-                                        },
-                                        &[
-                                            ("backend", "d3d11"),
-                                            ("consecutive_errors", &count_str),
-                                            ("error", &err_str),
-                                        ],
-                                    );
-                                    let saved_vid = capture_active_vid(
-                                        &renderer.render,
-                                        &recovery,
-                                        &callback_wake,
-                                        &shared,
-                                        &rx,
-                                    );
-                                    drop(renderer);
-                                    let Some(rebuilt) = rebuild_renderer(
-                                        top_hwnd,
-                                        &render_mpv,
-                                        &callback_wake,
-                                        &shared,
-                                        &rx,
-                                    ) else {
-                                        break;
-                                    };
-                                    current_monitor = monitor_of(top_hwnd);
-                                    profile.queued = None;
-                                    profile.refresh(current_monitor, &render_mpv);
-                                    checked = Instant::now();
-                                    let restored_vid = match saved_vid {
-                                        Some(track) => match recovery.restore_vid(track) {
-                                            Ok(restored) => restored,
-                                            Err(e) => {
-                                                log::warn!("queuing video track recovery: {e}");
-                                                false
-                                            }
-                                        },
-                                        None => false,
-                                    };
-                                    logging::event_kv(
-                                        EventLevel::Info,
-                                        "video",
-                                        "surface_rebuilt",
-                                        &[("backend", "d3d11")],
-                                    );
-                                    let _ = reset_tx.unbounded_send(VideoReset {
-                                        restored_vid,
-                                        photo_failed: false,
-                                    });
-                                    renderer = rebuilt;
-                                    retry_frame = false;
-                                    logged_frame_error = false;
-                                    consecutive_frame_errors = 0;
-                                    let _ = callback_wake.try_send(());
-                                }
-                                Err(e) => {
-                                    if !logged_frame_error {
-                                        let err_str = format!("{e:#}");
-                                        logging::event_kv(
-                                            EventLevel::Warn,
-                                            "video",
-                                            "frame_error",
-                                            &[("backend", "d3d11"), ("error", &err_str)],
-                                        );
-                                        logged_frame_error = true;
-                                    }
-                                    consecutive_frame_errors =
-                                        consecutive_frame_errors.saturating_add(1);
-                                    renderer.presented = PresentedFrame::Empty;
-                                    retry_frame = true;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
+                RenderWorker {
+                    top_hwnd: HWND(top_hwnd_raw as *mut _),
+                    mpv,
+                    recovery,
+                    wake: worker_wake,
+                    shared,
+                    pending,
+                    rx,
+                    reset_tx,
+                    profile,
+                    current_monitor: initial_monitor,
+                    checked: Instant::now(),
+                    last_check_gen: 0,
+                    retry_frame: false,
+                    minimized: false,
+                    logged_frame_error: false,
+                    consecutive_frame_errors: 0,
                 }
-                if initialized {
-                    unsafe { CoUninitialize() };
-                }
+                .run(ready_tx);
             })?;
         match ready_rx
             .recv()
@@ -659,6 +715,7 @@ fn rebuild_renderer(
         {
             return None;
         }
+        // SAFETY: Runs on the sole render worker thread after dropping the previous `Renderer`.
         match unsafe { Renderer::new(top_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
@@ -668,6 +725,7 @@ fn rebuild_renderer(
 }
 
 fn is_device_lost(err: &anyhow::Error, device: &ID3D11Device) -> bool {
+    // SAFETY: `device` is a live `ID3D11Device` owned by the render worker thread.
     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
         return true;
     }
@@ -685,6 +743,7 @@ fn is_device_lost(err: &anyhow::Error, device: &ID3D11Device) -> bool {
 
 fn monitor_of(hwnd: HWND) -> isize {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    // SAFETY: `MonitorFromWindow` is thread-safe and handles invalid/stale HWNDs by falling back.
     unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
 }
 
@@ -712,6 +771,7 @@ struct Renderer {
 impl Renderer {
     unsafe fn new(top_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
         let (mut device, mut context) = (None, None);
+        // SAFETY: Runs on the render worker thread with COM initialized; out-pointers are stack storage.
         unsafe {
             D3D11CreateDevice(
                 None,
@@ -728,8 +788,6 @@ impl Renderer {
         let device = device.context("D3D11 device missing")?;
         let context = context.context("D3D11 context missing")?;
         let dxgi: IDXGIDevice = device.cast()?;
-        let adapter = unsafe { dxgi.GetAdapter()? };
-        let factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 1,
             Height: 1,
@@ -747,24 +805,39 @@ impl Renderer {
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             ..Default::default()
         };
-        let swap = unsafe { factory.CreateSwapChainForComposition(&device, &desc, None)? };
-        unsafe { clear_swap_black(&device, &context, &swap)? };
         // Full-client opaque black backdrop below `visual` so `WS_EX_NOREDIRECTIONBITMAP`
         // never reveals the desktop through subpixel seams or while resizing `swap`.
         let backdrop_desc = DXGI_SWAP_CHAIN_DESC1 {
             BufferCount: 2,
             ..desc
         };
-        let backdrop_swap =
-            unsafe { factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)? };
-        unsafe { clear_swap_black(&device, &context, &backdrop_swap)? };
-        let comp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
-        let target = unsafe { comp.CreateTargetForHwnd(top_hwnd, false)? };
-        let root_visual = unsafe { comp.CreateVisual()? };
-        let backdrop_visual = unsafe { comp.CreateVisual()? };
-        let backdrop_scale = unsafe { comp.CreateScaleTransform()? };
-        let visual = unsafe { comp.CreateVisual()? };
-        unsafe {
+        let (
+            factory,
+            swap,
+            backdrop_swap,
+            comp,
+            target,
+            root_visual,
+            backdrop_visual,
+            backdrop_scale,
+            visual,
+        ) =
+            // SAFETY: All DXGI/D3D11/DirectComposition COM objects are created on and remain
+            // exclusively on this render worker thread; `top_hwnd` is kept alive by `WinVideoSurface::host`.
+            unsafe {
+            let adapter = dxgi.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let swap = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+            clear_swap_black(&device, &context, &swap)?;
+            let backdrop_swap =
+                factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)?;
+            clear_swap_black(&device, &context, &backdrop_swap)?;
+            let comp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = comp.CreateTargetForHwnd(top_hwnd, false)?;
+            let root_visual = comp.CreateVisual()?;
+            let backdrop_visual = comp.CreateVisual()?;
+            let backdrop_scale = comp.CreateScaleTransform()?;
+            let visual = comp.CreateVisual()?;
             backdrop_scale.SetScaleX2(MAX_TEXTURE_DIM as f32)?;
             backdrop_scale.SetScaleY2(MAX_TEXTURE_DIM as f32)?;
             let backdrop_transform: &IDCompositionTransform = &backdrop_scale;
@@ -779,7 +852,19 @@ impl Renderer {
             root_visual.AddVisual(&visual, true, &backdrop_visual)?;
             target.SetRoot(&root_visual)?;
             comp.Commit()?;
-        }
+            (
+                factory,
+                swap,
+                backdrop_swap,
+                comp,
+                target,
+                root_visual,
+                backdrop_visual,
+                backdrop_scale,
+                visual,
+            )
+        };
+        // SAFETY: `device` is a valid `ID3D11Device` retained in `Self::_device` past `Self::render`'s drop.
         let mut render = unsafe { RenderContext::new_d3d11(mpv, device.as_raw()) }
             .context("creating mpv D3D11 render context (requires a D3D11-enabled libmpv)")?;
         render.set_update_callback(move || {
@@ -932,6 +1017,7 @@ impl Renderer {
         // is ready. Keep the old chain bound and publish the first new buffer
         // and its offsets in a single DComp commit. Steady playback reuses it.
         let replacement = if size_changed {
+            // SAFETY: Only this render worker owns `self.swap`, `self.factory`, and `self._device`.
             unsafe {
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: size.0,
@@ -948,13 +1034,13 @@ impl Renderer {
         };
         let swap = replacement.as_ref().unwrap_or(&self.swap);
         if action == SwapAction::Render {
-            let texture: ID3D11Texture2D = unsafe { swap.GetBuffer(0)? };
+            // SAFETY: `swap` is a live composition swap chain on `self._device`; `texture` is
+            // dropped before `Present` and only this thread uses `self.render`.
             unsafe {
+                let texture: ID3D11Texture2D = swap.GetBuffer(0)?;
                 self.render.render_d3d11(texture.as_raw())?;
-            }
-            drop(texture);
-            self.has_frame = true;
-            unsafe {
+                drop(texture);
+                self.has_frame = true;
                 // A relayout follows GPUI's paint. Do not wait another
                 // refresh interval before publishing the replacement.
                 swap.Present(u32::from(!immediate_present), Default::default())
@@ -965,6 +1051,7 @@ impl Renderer {
             // Keep an opaque black backing surface sized to the viewport before
             // the first video frame arrives so WS_EX_NOREDIRECTIONBITMAP never
             // punches through to the desktop wallpaper.
+            // SAFETY: Only this render worker accesses `self._device`, `self._context`, and `swap`.
             unsafe { clear_swap_black(&self._device, &self._context, swap)? };
         }
         // Commit visual offset *after* presenting the resized buffer so DComp
@@ -981,6 +1068,8 @@ impl Renderer {
             if layout.discard_if_superseded(&current, &mut self.presented) {
                 return Ok(());
             }
+            // SAFETY: Only this render worker mutates `self.visual` and `self.comp`; `swap`
+            // remains alive until committed and replaced in `self.swap`.
             unsafe {
                 // Restate the intended content on a retry too. An earlier
                 // SetContent may have succeeded before a later operation failed.
@@ -1033,6 +1122,7 @@ impl Renderer {
 
 fn client_pixel_size(hwnd: HWND) -> Option<(u32, u32)> {
     let mut rect = RECT::default();
+    // SAFETY: `hwnd` is a live window handle and `&mut rect` is stack storage.
     if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
         && rect.right > rect.left
         && rect.bottom > rect.top
@@ -1110,6 +1200,8 @@ unsafe fn clear_swap_black(
     context: &ID3D11DeviceContext,
     swap: &IDXGISwapChain1,
 ) -> Result<()> {
+    // SAFETY: Caller guarantees exclusive render-worker access to `device`, `context`, and `swap`;
+    // `texture` and `rtv` are dropped before `Present`.
     unsafe {
         {
             let texture: ID3D11Texture2D = swap.GetBuffer(0)?;
@@ -1126,6 +1218,8 @@ unsafe fn clear_swap_black(
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // SAFETY: Runs on the render worker owning `self.target` and `self.comp` to detach the
+        // visual tree cleanly before releasing COM references.
         unsafe {
             let _ = self.target.SetRoot(None);
             let _ = self.comp.Commit();
@@ -1178,6 +1272,8 @@ fn monitor_profile(monitor: isize) -> Result<String> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::ColorSystem::GetICMProfileW;
     use windows::core::{PCWSTR, PWSTR};
+    // SAFETY: `GetMonitorInfoW` validates `monitor` and fills NUL-terminated `szDevice`; the
+    // created display DC is released via `DeleteDC` before returning, and `profile` is sized to `length`.
     unsafe {
         let monitor = HMONITOR(monitor as *mut _);
         let mut info = MONITORINFOEXW::default();

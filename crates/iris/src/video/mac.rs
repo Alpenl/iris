@@ -85,6 +85,7 @@ unsafe extern "C" {
 
 unsafe extern "C" fn gl_get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     ffi_callback(ptr::null_mut(), || {
+        // SAFETY: Static NUL-terminated framework path loaded once for the process lifetime.
         static HANDLE: LazyLock<usize> = LazyLock::new(|| unsafe {
             dlopen(
                 c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(),
@@ -95,6 +96,7 @@ unsafe extern "C" fn gl_get_proc_address(_ctx: *mut c_void, name: *const c_char)
         if handle.is_null() {
             ptr::null_mut()
         } else {
+            // SAFETY: `handle` is the non-null OpenGL framework handle and libmpv supplies a valid C string `name`.
             unsafe { dlsym(handle, name) }
         }
     })
@@ -125,6 +127,7 @@ struct CurrentContext {
 
 impl CurrentContext {
     fn lock(gl: CGLContextObj) -> Option<Self> {
+        // SAFETY: `gl` is a retained `CGLContextObj` kept alive by `LayerState`; unlocks on error.
         unsafe {
             if CGLLockContext(gl) != 0 {
                 iris_core::logging::event_kv(
@@ -153,6 +156,7 @@ impl CurrentContext {
 
 impl Drop for CurrentContext {
     fn drop(&mut self) {
+        // SAFETY: Restores the previous thread-current CGL context and unlocks `self.gl` acquired in `lock`.
         unsafe {
             CGLSetCurrentContext(self.previous);
             CGLUnlockContext(self.gl);
@@ -194,6 +198,7 @@ impl LayerState {
         if !self.pending.load(Ordering::Acquire) {
             return false;
         }
+        // SAFETY: `_gl` holds the CGL lock and keeps the matching OpenGL context current.
         if let Err(e) = unsafe { render.skip_frame() } {
             let err = e.to_string();
             iris_core::logging::event_kv(
@@ -221,6 +226,7 @@ impl Drop for LayerState {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
+            // SAFETY: Locks and activates `self.gl` while freeing mpv's OpenGL render context, then restores state.
             unsafe {
                 CGLLockContext(self.gl);
                 let previous = CGLGetCurrentContext();
@@ -230,6 +236,8 @@ impl Drop for LayerState {
                 CGLUnlockContext(self.gl);
             }
         }
+        // SAFETY: `LayerState` owns one retained reference to `self.gl` and `self.pixel_format`;
+        // all `RenderContext` users are gone before Drop runs.
         unsafe {
             if !self.gl.is_null() {
                 CGLReleaseContext(self.gl);
@@ -256,6 +264,8 @@ pub(super) struct MacVideoSurface {
 }
 
 fn state_of(this: &Object) -> Option<&LayerState> {
+    // SAFETY: `irisState` holds either null or a strong `Arc<LayerState>` raw pointer valid
+    // for the lifetime of the `IrisVideoLayer` instance until `layer_dealloc`.
     unsafe {
         let p: *mut c_void = *this.get_ivar("irisState");
         (p as *const LayerState).as_ref()
@@ -271,6 +281,8 @@ fn ffi_callback<T>(fallback: T, callback: impl FnOnce() -> T) -> T {
 }
 
 extern "C" fn layer_init_with_layer(this: &mut Object, _: Sel, other: id) -> id {
+    // SAFETY: Core Animation clones presentation layers via `initWithLayer:`; increments the
+    // `Arc<LayerState>` strong count only after verifying `other` is an `IrisVideoLayer`.
     ffi_callback(nil, || unsafe {
         let initialized: id = msg_send![super(this, class!(CAOpenGLLayer)), initWithLayer: other];
         if initialized != nil && other != nil {
@@ -289,12 +301,15 @@ extern "C" fn layer_init_with_layer(this: &mut Object, _: Sel, other: id) -> id 
 }
 
 extern "C" fn layer_dealloc(this: &Object, _: Sel) {
+    // SAFETY: `dealloc` runs once when the layer's retain count hits zero; balances the
+    // `Arc::into_raw` / `Arc::increment_strong_count` stored in `irisState`.
     ffi_callback((), || unsafe {
         let state: *mut c_void = *this.get_ivar("irisState");
         if !state.is_null() {
             drop(Arc::from_raw(state.cast::<LayerState>()));
         }
     });
+    // SAFETY: Chains to `-[CAOpenGLLayer dealloc]` as required by Objective-C teardown.
     unsafe {
         let _: () = msg_send![super(this, class!(CAOpenGLLayer)), dealloc];
     }
@@ -302,6 +317,7 @@ extern "C" fn layer_dealloc(this: &Object, _: Sel) {
 
 extern "C" fn copy_pixel_format(this: &Object, _: Sel, _mask: u32) -> CGLPixelFormatObj {
     ffi_callback(ptr::null_mut(), || {
+        // SAFETY: `s.pixel_format` is a live `CGLPixelFormatObj`; returns a retained copy per Core Animation's copy rule.
         state_of(this).map_or(ptr::null_mut(), |s| unsafe {
             CGLRetainPixelFormat(s.pixel_format)
         })
@@ -310,6 +326,7 @@ extern "C" fn copy_pixel_format(this: &Object, _: Sel, _mask: u32) -> CGLPixelFo
 
 extern "C" fn copy_context(this: &Object, _: Sel, _pf: CGLPixelFormatObj) -> CGLContextObj {
     ffi_callback(ptr::null_mut(), || {
+        // SAFETY: `s.gl` is a live `CGLContextObj`; returns a retained copy per Core Animation's copy rule.
         state_of(this).map_or(ptr::null_mut(), |s| unsafe { CGLRetainContext(s.gl) })
     })
 }
@@ -343,6 +360,7 @@ extern "C" fn draw(
         let guard = state.render.lock().unwrap_or_else(|e| e.into_inner());
         let Some(render) = guard.as_ref() else { return };
         let (mut fbo, mut vp) = (0 as c_int, [0 as c_int; 4]);
+        // SAFETY: Core Animation made `ctx` current before invoking draw; both out-pointers are valid stack storage.
         unsafe {
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &mut fbo);
             glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr());
@@ -354,7 +372,9 @@ extern "C" fn draw(
         // CA has made its FBO and the context supplied by copy_context current.
         // Never block the main thread waiting for a frame's display time.
         state.force.swap(false, Ordering::AcqRel);
+        // SAFETY: `pthread_main_np` is a stateless macOS thread-identity query.
         let block = unsafe { pthread_main_np() } == 0;
+        // SAFETY: CA's OpenGL context and FBO (`fbo`, positive viewport `vp[2]xvp[3]`) are current and locked.
         if let Err(e) = unsafe { render.render_gl(fbo, vp[2], vp[3], true, block) } {
             state.force.store(true, Ordering::Release);
             let err = e.to_string();
@@ -383,6 +403,7 @@ fn layer_class() -> &'static Class {
         let mut decl =
             ClassDecl::new("IrisVideoLayer", class!(CAOpenGLLayer)).expect("IrisVideoLayer class");
         decl.add_ivar::<*mut c_void>("irisState");
+        // SAFETY: Each `extern "C"` method signature matches the `CAOpenGLLayer` selector it overrides.
         unsafe {
             decl.add_method(
                 sel!(initWithLayer:),
@@ -442,6 +463,9 @@ impl VideoSurfaceBackend for MacVideoSurface {
             other => return Err(anyhow!("unexpected window handle {other:?}")),
         };
 
+        // SAFETY: Runs on the AppKit main thread with a valid `gpui_view`; CGL resources are
+        // wrapped in `LayerState` immediately for RAII cleanup, and `layer`/`view` ownership
+        // is balanced on failure and in `MacVideoSurface::drop`.
         unsafe {
             // GL context for mpv. CAOpenGLLayer is handed this same context.
             let attrs = [
@@ -763,6 +787,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
             || h <= 0.
         {
             let was_drawable = self.state.drawable.swap(false, Ordering::AcqRel);
+            // SAFETY: Runs on the AppKit main thread; `self.view` is retained until `Drop`.
             unsafe {
                 let is_hidden: BOOL = msg_send![self.view, isHidden];
                 if is_hidden == NO {
@@ -774,6 +799,8 @@ impl VideoSurfaceBackend for MacVideoSurface {
             self.request_redraw();
             return;
         }
+        // SAFETY: Runs on the AppKit main thread; `self.view` is retained until `Drop` and
+        // `superview` is null-checked before reading its bounds or mutating the frame.
         unsafe {
             let superview: id = msg_send![self.view, superview];
             if superview == nil {
@@ -830,6 +857,7 @@ impl VideoSurfaceBackend for MacVideoSurface {
         }
         if (scale - self.scale).abs() > f64::EPSILON {
             self.scale = scale;
+            // SAFETY: Runs on the AppKit main thread; `self.layer` is retained until `Drop`.
             unsafe {
                 let _: () = msg_send![self.layer, setContentsScale: scale];
             }
@@ -881,6 +909,7 @@ impl MacVideoSurface {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(render) = render {
+            // SAFETY: Locks and activates `self.state.gl` while freeing mpv's OpenGL render context.
             unsafe {
                 CGLLockContext(self.state.gl);
                 let previous = CGLGetCurrentContext();
@@ -897,6 +926,7 @@ impl MacVideoSurface {
         {
             log::error!("video worker panicked");
         }
+        // SAFETY: Runs on the AppKit main thread; `self.view` is non-nil and retained until `Drop`.
         unsafe {
             if self.view != nil {
                 let _: () = msg_send![self.view, removeFromSuperview];
@@ -908,6 +938,7 @@ impl MacVideoSurface {
 impl Drop for MacVideoSurface {
     fn drop(&mut self) {
         self.shutdown();
+        // SAFETY: Releases the owned `NSView` and `IrisVideoLayer` references acquired in `attach` once.
         unsafe {
             if self.view != nil {
                 let _: () = msg_send![self.view, release];

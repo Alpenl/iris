@@ -42,7 +42,6 @@ static SCOPED_ASSETS: LazyLock<RwLock<ScopedAssetStore>> =
     LazyLock::new(|| RwLock::new(ScopedAssetStore::default()));
 
 /// Formats a 32-byte SHA-256 package content digest as 64 lowercase ASCII hex characters.
-#[allow(dead_code)]
 pub(crate) fn format_digest_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -54,7 +53,6 @@ pub(crate) fn format_digest_hex(digest: &[u8; 32]) -> String {
 }
 
 /// Allocates a process-unique scope token with a sanitized ASCII prefix (e.g. `"win1-s42"`).
-#[allow(dead_code)]
 pub(crate) fn next_scope_token(prefix: &str) -> String {
     let seq = NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed);
     let clean: String = prefix
@@ -118,7 +116,6 @@ fn is_valid_scoped_asset_path(path: &str) -> bool {
 /// `"plugin-assets/{scope_token}/{digest_hex}/{normalized_path}"`.
 ///
 /// Returns `None` if any component fails strict validation.
-#[allow(dead_code)]
 pub(crate) fn scoped_asset_path(
     scope_token: &str,
     digest_hex: &str,
@@ -141,7 +138,6 @@ pub(crate) fn scoped_asset_path(
 /// Payloads are deduplicated globally by `(digest_hex, normalized_path)` using immutable
 /// `Arc<[u8]>` buffers. Rejects invalid addresses, oversized payloads, per-scope/global quota
 /// overflow, or conflicting bytes for an already-registered `(digest_hex, normalized_path)`.
-#[allow(dead_code)]
 pub(crate) fn register_scoped_asset(
     scope_token: &str,
     digest_hex: &str,
@@ -224,7 +220,6 @@ pub(crate) fn register_scoped_asset(
 ///
 /// Subsequent `Assets::load` calls for any URI under `scope_token` immediately return `Ok(None)`
 /// and never fall back to another scope, digest, or built-in icon.
-#[allow(dead_code)]
 pub(crate) fn release_scoped_assets(scope_token: &str) {
     if !HAS_SCOPED_ASSETS.load(Ordering::Acquire) {
         return;
@@ -264,15 +259,14 @@ pub(crate) fn release_scoped_assets(scope_token: &str) {
 
 /// RAII lease owning a `scope_token` in the scoped plugin asset registry.
 /// Dropping the lease automatically calls [`release_scoped_assets`].
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct ScopedAssetLease {
     scope_token: String,
 }
 
-#[allow(dead_code)]
 impl ScopedAssetLease {
     /// Creates a lease with an explicit validated `scope_token`.
+    #[cfg(test)]
     pub(crate) fn new(scope_token: impl Into<String>) -> Option<Self> {
         let scope_token = scope_token.into();
         is_valid_scope_token(&scope_token).then_some(Self { scope_token })
@@ -285,6 +279,7 @@ impl ScopedAssetLease {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn scope_token(&self) -> &str {
         &self.scope_token
     }

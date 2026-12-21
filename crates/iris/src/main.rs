@@ -403,6 +403,218 @@ fn attach_parent_console(stderr: bool) {
 #[cfg(not(target_os = "windows"))]
 fn attach_parent_console(_: bool) {}
 
+fn report_startup_error(message: &'static str) {
+    attach_parent_console(true);
+    let _ = writeln!(io::stderr(), "Iris: {message}");
+    platform::show_profile_error(message);
+}
+
+#[cfg(target_os = "windows")]
+type WindowsInstanceState = (
+    instance::Guard,
+    futures::channel::mpsc::Receiver<instance::OpenRequest>,
+);
+
+#[cfg(target_os = "windows")]
+fn claim_windows_instance(
+    initial: &[PathBuf],
+    explicit_safe_mode: bool,
+    cli_locale: UiLocale,
+) -> Result<WindowsInstanceState, ExitCode> {
+    let (tx, rx) = futures::channel::mpsc::channel::<instance::OpenRequest>(0);
+    match instance::claim_with_mode(initial, tx, explicit_safe_mode) {
+        instance::InstanceOutcome::Primary(guard) => Ok((guard, rx)),
+        instance::InstanceOutcome::Forwarded => Err(ExitCode::SUCCESS),
+        instance::InstanceOutcome::SafeModeConflict => {
+            platform::show_safe_mode_instance_conflict(cli_locale);
+            Err(ExitCode::SUCCESS)
+        }
+        instance::InstanceOutcome::Rejected => {
+            attach_parent_console(true);
+            let msg = cli_locale.pick(
+                "无法将打开请求交给正在运行的实例",
+                "Failed to forward open request to running instance",
+            );
+            let _ = writeln!(io::stderr(), "Iris: {msg}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn acquire_profile_lock(
+    explicit_safe_mode: bool,
+    cli_locale: UiLocale,
+) -> Result<instance::InstanceLockGuard, ExitCode> {
+    match instance::acquire_primary_instance_lock() {
+        instance::InstanceLockOutcome::Acquired(guard) => Ok(guard),
+        instance::InstanceLockOutcome::AlreadyRunning if explicit_safe_mode => {
+            platform::show_safe_mode_instance_conflict(cli_locale);
+            Err(ExitCode::SUCCESS)
+        }
+        failure => {
+            let message = match failure {
+                instance::InstanceLockOutcome::AlreadyRunning => cli_locale.pick(
+                    "已有 Iris 实例正在使用此配置，请退出后重试。",
+                    "Another Iris instance is using this profile. Quit it before trying again.",
+                ),
+                _ => cli_locale.pick(
+                    "无法锁定 Iris 配置目录，请检查目录权限后重试。",
+                    "Unable to lock the Iris profile. Check the directory permissions and try again.",
+                ),
+            };
+            report_startup_error(message);
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn resolve_startup_launch_mode(
+    explicit_safe_mode: Option<SafeModeReason>,
+    cli_locale: UiLocale,
+) -> Option<(LaunchMode, Option<StartupHealthStore>)> {
+    let mut health = StartupHealthStore::open_default();
+    if let Some(reason) = explicit_safe_mode {
+        health.record_safe_mode_entered();
+        return Some((LaunchMode::SafeMode(reason), None));
+    }
+    let pid = std::process::id();
+    let now_ms = current_unix_ms();
+    match health.begin_normal_launch(pid, now_ms) {
+        StartupDecision::ProceedNormal => Some((LaunchMode::Normal, Some(health))),
+        StartupDecision::PromptSafeMode {
+            consecutive_failures,
+        } => match platform::prompt_safe_mode_choice(consecutive_failures, cli_locale) {
+            platform::SafeModePromptChoice::SafeMode => {
+                #[cfg(target_os = "windows")]
+                instance::stop_windows_ipc_listener();
+                health.record_safe_mode_entered();
+                Some((LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt), None))
+            }
+            platform::SafeModePromptChoice::NormalRetry => {
+                health.begin_normal_retry_after_prompt(pid, now_ms);
+                Some((LaunchMode::Normal, Some(health)))
+            }
+            platform::SafeModePromptChoice::Quit => {
+                health.cancel_pending_launch();
+                logging::shutdown();
+                None
+            }
+        },
+    }
+}
+
+fn load_startup_workbench(
+    startup_health: &mut Option<StartupHealthStore>,
+    cli_locale: UiLocale,
+) -> Option<StartupWorkbench> {
+    match StartupWorkbench::load() {
+        Ok(startup) => Some(startup),
+        Err(e) => {
+            if let Some(mut health) = startup_health.take() {
+                health.cancel_pending_launch();
+            }
+            // A partially restored profile is unsafe even for key bindings,
+            // plugins, automatic updates and the OS recent-document policy.
+            log::error!("profile unavailable before startup: {:?}", e.kind());
+            let message = cli_locale.pick(
+                "无法安全读取配置，已停止启动。请关闭其他 Iris 实例后重试。若仍失败，请保留配置目录和恢复记录。",
+                "Iris could not safely load your profile. Close other Iris instances and try again. If the problem persists, keep the profile directory and recovery record intact.",
+            );
+            report_startup_error(message);
+            logging::shutdown();
+            None
+        }
+    }
+}
+
+fn configure_app_globals(startup: &StartupWorkbench, launch_mode: LaunchMode, cx: &mut App) {
+    // Prevent GPUI 0.3.0's default `OnTypingAndAction` from hiding the mouse
+    // cursor on playback shortcuts (Space, arrows, etc.); Iris manages
+    // fullscreen idle cursor hiding explicitly.
+    cx.set_cursor_hide_mode(CursorHideMode::Never);
+    if let Err(e) = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!(
+            "../../../Resources/Fonts/SpaceGrotesk-VariableFont_wght.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../Resources/Fonts/IBMPlexMono-Regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../Resources/Fonts/IBMPlexMono-Medium.ttf"
+        )),
+    ]) {
+        log::error!("fonts: {e:#}");
+    }
+    let ui_locale = resolve_locale(
+        startup.settings().locale,
+        platform::system_locale_tag().as_deref(),
+    );
+    cx.set_global(theme::ActiveLocale(ui_locale));
+    ui::rebind_keys(cx, startup.keymap());
+    cx.set_menus(ui::app_menus(ui_locale));
+    platform::mark_app_menus_dirty();
+    platform::sync_app_menus();
+    cx.on_action(|_: &ui::Quit, cx| cx.quit());
+    cx.on_action(|_: &ui::HideApp, cx| cx.hide());
+    cx.on_action(|_: &ui::NewWindow, cx| {
+        ui::WindowManager::spawn_new_empty_window(None, cx);
+    });
+
+    let initial_theme_id =
+        if launch_mode.is_safe_mode() && startup.settings().theme_id.starts_with("plugin:") {
+            "graphite"
+        } else {
+            startup.settings().theme_id.as_str()
+        };
+    let initial_tokens =
+        theme::ThemeTokens::resolve_scaled(initial_theme_id, None, startup.settings().ui_size);
+    cx.set_global(initial_tokens);
+    cx.set_global(theme::ThemeFonts::resolve(
+        &startup.settings().ui_font,
+        &startup.settings().mono_font,
+        None,
+    ));
+
+    cx.on_app_quit(|cx| {
+        ui::WindowManager::shutdown_all_for_quit(cx);
+        // AppKit may terminate without returning from Application::run.
+        logging::shutdown();
+        async {}
+    })
+    .detach();
+}
+
+fn spawn_external_open_listeners(
+    mut open_rx: futures::channel::mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    #[cfg(target_os = "windows")] mut instance_rx: futures::channel::mpsc::Receiver<
+        instance::OpenRequest,
+    >,
+    launch_mode: LaunchMode,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        while let Some(paths) = open_rx.next().await {
+            cx.update(|cx| ui::WindowManager::route_external_open(paths, cx))
+                .await;
+        }
+    })
+    .detach();
+    #[cfg(target_os = "windows")]
+    if !launch_mode.is_safe_mode() {
+        cx.spawn(async move |cx| {
+            while let Some(request) = instance_rx.next().await {
+                handle_forwarded_open(request.ack, request.deadline, || {
+                    cx.update(|cx| ui::WindowManager::route_external_open(request.paths, cx))
+                })
+                .await;
+            }
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = launch_mode;
+}
+
 fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
@@ -418,110 +630,34 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         resolve_launch_mode(cli_safe_mode, platform::is_safe_mode_shift_held());
 
     #[cfg(target_os = "windows")]
-    let (_instance, mut instance_rx) = {
-        let (tx, rx) = futures::channel::mpsc::channel::<instance::OpenRequest>(0);
-        match instance::claim_with_mode(&initial, tx, explicit_safe_mode.is_some()) {
-            instance::InstanceOutcome::Primary(guard) => (guard, rx),
-            instance::InstanceOutcome::Forwarded => return ExitCode::SUCCESS,
-            instance::InstanceOutcome::SafeModeConflict => {
-                platform::show_safe_mode_instance_conflict(cli_locale);
-                return ExitCode::SUCCESS;
-            }
-            instance::InstanceOutcome::Rejected => {
-                attach_parent_console(true);
-                let msg = cli_locale.pick(
-                    "无法将打开请求交给正在运行的实例",
-                    "Failed to forward open request to running instance",
-                );
-                let _ = writeln!(io::stderr(), "Iris: {msg}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
+    let (_instance, instance_rx) =
+        match claim_windows_instance(&initial, explicit_safe_mode.is_some(), cli_locale) {
+            Ok(state) => state,
+            Err(code) => return code,
+        };
 
     // LaunchServices, the Windows forwarding endpoint and the CLI can all open the
     // same profile. Every non-forwarded launch needs exclusive access before it
     // reads startup health or restores settings, regardless of its launch mode.
-    let _instance_lock = match instance::acquire_primary_instance_lock() {
-        instance::InstanceLockOutcome::Acquired(guard) => guard,
-        instance::InstanceLockOutcome::AlreadyRunning if explicit_safe_mode.is_some() => {
-            platform::show_safe_mode_instance_conflict(cli_locale);
-            return ExitCode::SUCCESS;
-        }
-        failure => {
-            let message = match failure {
-                instance::InstanceLockOutcome::AlreadyRunning => cli_locale.pick(
-                    "已有 Iris 实例正在使用此配置，请退出后重试。",
-                    "Another Iris instance is using this profile. Quit it before trying again.",
-                ),
-                _ => cli_locale.pick(
-                    "无法锁定 Iris 配置目录，请检查目录权限后重试。",
-                    "Unable to lock the Iris profile. Check the directory permissions and try again.",
-                ),
-            };
-            attach_parent_console(true);
-            let _ = writeln!(io::stderr(), "Iris: {message}");
-            platform::show_profile_error(message);
-            return ExitCode::FAILURE;
-        }
+    let _instance_lock = match acquire_profile_lock(explicit_safe_mode.is_some(), cli_locale) {
+        Ok(guard) => guard,
+        Err(code) => return code,
     };
 
     logging::init();
 
-    let (launch_mode, startup_health) = if let Some(reason) = explicit_safe_mode {
-        let mut health = StartupHealthStore::open_default();
-        health.record_safe_mode_entered();
-        (LaunchMode::SafeMode(reason), None)
-    } else {
-        let mut health = StartupHealthStore::open_default();
-        let pid = std::process::id();
-        let now_ms = current_unix_ms();
-        match health.begin_normal_launch(pid, now_ms) {
-            StartupDecision::ProceedNormal => (LaunchMode::Normal, Some(health)),
-            StartupDecision::PromptSafeMode {
-                consecutive_failures,
-            } => match platform::prompt_safe_mode_choice(consecutive_failures, cli_locale) {
-                platform::SafeModePromptChoice::SafeMode => {
-                    #[cfg(target_os = "windows")]
-                    instance::stop_windows_ipc_listener();
-                    health.record_safe_mode_entered();
-                    (LaunchMode::SafeMode(SafeModeReason::CrashLoopPrompt), None)
-                }
-                platform::SafeModePromptChoice::NormalRetry => {
-                    health.begin_normal_retry_after_prompt(pid, now_ms);
-                    (LaunchMode::Normal, Some(health))
-                }
-                platform::SafeModePromptChoice::Quit => {
-                    health.cancel_pending_launch();
-                    logging::shutdown();
-                    return ExitCode::SUCCESS;
-                }
-            },
-        }
+    let Some((launch_mode, mut startup_health)) =
+        resolve_startup_launch_mode(explicit_safe_mode, cli_locale)
+    else {
+        return ExitCode::SUCCESS;
     };
 
-    let startup = match StartupWorkbench::load() {
-        Ok(startup) => startup,
-        Err(e) => {
-            if let Some(mut health) = startup_health {
-                health.cancel_pending_launch();
-            }
-            // A partially restored profile is unsafe even for key bindings,
-            // plugins, automatic updates and the OS recent-document policy.
-            log::error!("profile unavailable before startup: {:?}", e.kind());
-            attach_parent_console(true);
-            let message = cli_locale.pick(
-                "无法安全读取配置，已停止启动。请关闭其他 Iris 实例后重试。若仍失败，请保留配置目录和恢复记录。",
-                "Iris could not safely load your profile. Close other Iris instances and try again. If the problem persists, keep the profile directory and recovery record intact.",
-            );
-            let _ = writeln!(io::stderr(), "Iris: {message}");
-            platform::show_profile_error(message);
-            logging::shutdown();
-            return ExitCode::FAILURE;
-        }
+    let Some(startup) = load_startup_workbench(&mut startup_health, cli_locale) else {
+        return ExitCode::FAILURE;
     };
+
     // Native file URLs delivered by the application backend (e.g. Finder).
-    let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+    let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
     let app = platform::application()
         .with_assets(assets::Assets)
         // WindowManager includes queued GPUI opens when deciding whether this was the last window.
@@ -543,61 +679,7 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
         ui::WindowManager::activate_or_reopen(cx);
     });
     app.run(move |cx: &mut App| {
-        // Prevent GPUI 0.3.0's default `OnTypingAndAction` from hiding the mouse
-        // cursor on playback shortcuts (Space, arrows, etc.); Iris manages
-        // fullscreen idle cursor hiding explicitly.
-        cx.set_cursor_hide_mode(CursorHideMode::Never);
-        if let Err(e) = cx.text_system().add_fonts(vec![
-            Cow::Borrowed(include_bytes!(
-                "../../../Resources/Fonts/SpaceGrotesk-VariableFont_wght.ttf"
-            )),
-            Cow::Borrowed(include_bytes!(
-                "../../../Resources/Fonts/IBMPlexMono-Regular.ttf"
-            )),
-            Cow::Borrowed(include_bytes!(
-                "../../../Resources/Fonts/IBMPlexMono-Medium.ttf"
-            )),
-        ]) {
-            log::error!("fonts: {e:#}");
-        }
-        let ui_locale = resolve_locale(
-            startup.settings().locale,
-            platform::system_locale_tag().as_deref(),
-        );
-        cx.set_global(theme::ActiveLocale(ui_locale));
-        ui::rebind_keys(cx, startup.keymap());
-        cx.set_menus(ui::app_menus(ui_locale));
-        platform::mark_app_menus_dirty();
-        platform::sync_app_menus();
-        cx.on_action(|_: &ui::Quit, cx| cx.quit());
-        cx.on_action(|_: &ui::HideApp, cx| cx.hide());
-        cx.on_action(|_: &ui::NewWindow, cx| {
-            ui::WindowManager::spawn_new_empty_window(None, cx);
-        });
-
-        let initial_theme_id =
-            if launch_mode.is_safe_mode() && startup.settings().theme_id.starts_with("plugin:") {
-                "graphite"
-            } else {
-                startup.settings().theme_id.as_str()
-            };
-        let initial_tokens =
-            theme::ThemeTokens::resolve_scaled(initial_theme_id, None, startup.settings().ui_size);
-        cx.set_global(initial_tokens);
-        cx.set_global(theme::ThemeFonts::resolve(
-            &startup.settings().ui_font,
-            &startup.settings().mono_font,
-            None,
-        ));
-
-        cx.on_app_quit(|cx| {
-            ui::WindowManager::shutdown_all_for_quit(cx);
-            // AppKit may terminate without returning from Application::run.
-            logging::shutdown();
-            async {}
-        })
-        .detach();
-
+        configure_app_globals(&startup, launch_mode, cx);
         let initial_window = ui::WindowManager::bootstrap(
             startup,
             first_action,
@@ -613,27 +695,13 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 return;
             }
             cx.update(|cx| {
-                cx.spawn(async move |cx| {
-                    while let Some(paths) = open_rx.next().await {
-                        cx.update(|cx| ui::WindowManager::route_external_open(paths, cx))
-                            .await;
-                    }
-                })
-                .detach();
-                #[cfg(target_os = "windows")]
-                if !launch_mode.is_safe_mode() {
-                    cx.spawn(async move |cx| {
-                        while let Some(request) = instance_rx.next().await {
-                            handle_forwarded_open(request.ack, request.deadline, || {
-                                cx.update(|cx| {
-                                    ui::WindowManager::route_external_open(request.paths, cx)
-                                })
-                            })
-                            .await;
-                        }
-                    })
-                    .detach();
-                }
+                spawn_external_open_listeners(
+                    open_rx,
+                    #[cfg(target_os = "windows")]
+                    instance_rx,
+                    launch_mode,
+                    cx,
+                );
             });
         })
         .detach();
