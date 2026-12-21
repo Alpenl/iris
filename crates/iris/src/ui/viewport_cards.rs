@@ -3,9 +3,6 @@
 
 use super::kit::{IconSize, icon_px};
 
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-
 use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled,
@@ -21,7 +18,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::WindowShell;
 use super::actions::{OpenCommandPalette, OpenFile, OpenFolder};
-use super::kit::{badge_pill, bordered_button, ellipsis_text, hstack, icon, tip};
+use super::kit::{
+    badge_pill, bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip,
+};
 use super::plugin_runtime::annotations::{color_label_opt_name, label_swatch};
 use super::state::{BrowsePage, BuiltinDialog};
 use super::views::model_listener;
@@ -50,13 +49,8 @@ const FILMSTRIP_BORDER_IDLE: f32 = 1.;
 // The filmstrip window is recentered on every photo change. An index-based
 // ElementId would therefore reuse GPUI pointer state for a different path when
 // `start` moves. Keep identity tied to the media path instead.
-static FILMSTRIP_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-
 fn filmstrip_thumb_id(path: &Path) -> gpui::ElementId {
-    gpui::ElementId::named_usize(
-        "photo-filmstrip-thumb",
-        FILMSTRIP_HASHER.hash_one(path) as usize,
-    )
+    stable_element_id("photo-filmstrip-thumb", path)
 }
 
 pub(super) fn render_audio_card(

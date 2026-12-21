@@ -199,6 +199,12 @@ impl OverlayStackSnapshot {
         self.top_layer()
             .is_none_or(|layer| layer < ActiveOverlayLayer::BuiltinDialog)
     }
+
+    /// True when no centered modal (`Settings` or above) blocks opening an anchored
+    /// menu (`Popover`, `AppMenu`, or `ContextMenu`).
+    pub(in crate::ui) fn can_open_anchored_menu(self) -> bool {
+        self.top_layer().is_none_or(|layer| !layer.is_modal())
+    }
 }
 
 /// Centralized form-field keys for host [`BuiltinDialog`] inputs (`TextInputBuffers::form_fields`).
@@ -941,14 +947,17 @@ impl OverlayState {
         self.clear_pending_confirm();
     }
 
-    pub(super) fn close_all(&mut self) {
+    pub(super) fn close_all(&mut self) -> bool {
+        let was_dir_open = self.dir_popup.is_open();
         self.dir_popup = DirectoryPopup::Hidden;
         self.close_overlays_keep_dir_popup();
+        was_dir_open
     }
 
-    pub(super) fn close_all_with_inputs(&mut self, buffers: &mut TextInputBuffers) {
-        self.close_all();
+    pub(super) fn close_all_with_inputs(&mut self, buffers: &mut TextInputBuffers) -> bool {
+        let was_dir_open = self.close_all();
         self.sync_closed_overlay_inputs(buffers);
+        was_dir_open
     }
 
     #[cfg(test)]
@@ -2605,5 +2614,63 @@ mod tests {
         let gen0 = buf.modal_session_gen();
         buf.clear_modal_fields();
         assert!(buf.modal_session_gen() > gen0);
+    }
+
+    #[test]
+    fn anchored_menu_guard_blocks_all_centered_modals_and_close_all_reports_dir_popup() {
+        use super::{ActiveOverlayLayer, OverlayStackSnapshot};
+        use crate::ui::chrome::DirectoryPopup;
+
+        let mut snap = OverlayStackSnapshot {
+            has_host_consent: true,
+            has_trusted_workbench_modal: true,
+            has_workbench_entry_menu: true,
+            has_floating_plugin_modal: true,
+            has_builtin_dialog: true,
+            palette_open: true,
+            settings_open: true,
+            has_context_menu: true,
+            has_app_menu: true,
+            has_popover: true,
+        };
+        assert!(!snap.can_open_anchored_menu());
+
+        snap.has_host_consent = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_trusted_workbench_modal = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_workbench_entry_menu = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_floating_plugin_modal = false;
+        assert!(!snap.can_open_anchored_menu());
+        snap.has_builtin_dialog = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Palette));
+        assert!(!snap.can_open_anchored_menu());
+        snap.palette_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Settings));
+        assert!(!snap.can_open_anchored_menu());
+
+        snap.settings_open = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::ContextMenu));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_context_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::AppMenu));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_app_menu = false;
+        assert_eq!(snap.top_layer(), Some(ActiveOverlayLayer::Popover));
+        assert!(snap.can_open_anchored_menu());
+        snap.has_popover = false;
+        assert_eq!(snap.top_layer(), None);
+        assert!(snap.can_open_anchored_menu());
+
+        // `close_all_with_inputs` returns whether a floating `dir_popup` was hidden so
+        // callers always run `on_sidebar_hidden` symmetrically.
+        let mut ov = OverlayState::default();
+        let mut buf = TextInputBuffers::default();
+        assert!(!ov.close_all_with_inputs(&mut buf));
+        ov.dir_popup = DirectoryPopup::Manual;
+        assert!(ov.close_all_with_inputs(&mut buf));
+        assert!(!ov.dir_popup.is_open());
+        assert!(!ov.close_all_with_inputs(&mut buf));
     }
 }

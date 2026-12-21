@@ -597,12 +597,13 @@ impl WindowShell {
         if !self.can_open_host_modal() {
             return;
         }
+        let was_dir_open = self.overlays.dir_popup.is_open();
         if self
             .overlays
             .toggle_palette_with_inputs(&mut self.text_inputs)
         {
             self.begin_overlay_focus(window, cx);
-            self.cancel_inline_plugin_form(Some(window), cx);
+            self.finish_overlay_transition_from_dir_popup(was_dir_open, true, Some(window), cx);
             self.text_inputs.palette_input.clear();
             self.overlays.palette_index = 0;
             self.text_inputs.palette_focus.focus(window, cx);

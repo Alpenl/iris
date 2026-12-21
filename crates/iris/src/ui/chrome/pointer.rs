@@ -490,7 +490,7 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
         }
-        if self.titlebar_hover_poll_active() && !self.chrome.hide_armed {
+        if self.titlebar_hover_poll_active() {
             self.arm_chrome_hide(cx);
         }
         match self.active_pointer_drag() {
@@ -636,7 +636,7 @@ impl WindowShell {
                 if self.is_fullscreen() {
                     if wake_chrome || in_hot {
                         self.wake_cursor(cx);
-                    } else if self.chrome.cursor_visible && !self.chrome.hide_armed {
+                    } else if self.chrome.cursor_visible {
                         self.arm_chrome_hide(cx);
                     }
                 }

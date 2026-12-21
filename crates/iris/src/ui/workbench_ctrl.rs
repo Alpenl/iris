@@ -459,7 +459,7 @@ impl WindowShell {
             .active_custom_workbench()
             .and_then(|wb| wb.pre_enter_normal_size);
         let had_custom_workbench = self.app.active_custom_workbench().is_some();
-        self.overlays.close_all();
+        self.close_all_overlays(Some(window), cx);
         self.overlays.focus = Default::default();
         self.trusted_modals.clear_all();
         self.workbench_assets = None;
@@ -467,6 +467,7 @@ impl WindowShell {
         self.active_mut().set_hidden_for_workbench(false);
         self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
+        self.catalog_ui.source_tab_dropdown_open = false;
         self.text_inputs.active_form_key = None;
         settings_keys::clear_all(&mut self.text_inputs);
         self.focus.focus(window, cx);
@@ -595,9 +596,8 @@ impl WindowShell {
                 self.trusted_modals
                     .remove_kind(super::workbench_view::TrustedModalKind::SubtitleTransfer);
                 self.active_mut().set_hidden_for_workbench(false);
-                self.cancel_inline_plugin_form(Some(window), cx);
-                self.clear_plugin_slider_drag();
-                self.overlays.close_all();
+                self.close_all_overlays(Some(window), cx);
+                self.on_sidebar_hidden(Some(window), cx);
                 if let Some(previous_id) = previous_id
                     && !closed_auxiliary.is_empty()
                 {

@@ -232,6 +232,47 @@ impl WindowShell {
         self.overlay_stack_snapshot().can_open_host_modal()
     }
 
+    /// Unified anchored-menu guard blocking Popovers and Context Menus while any centered
+    /// modal (`Settings`, `Palette`, `BuiltinDialog`, `FloatingPluginModal`,
+    /// `WorkbenchEntryMenu`, `TrustedWorkbenchModal`, or `HostConsent`) is active.
+    pub(in crate::ui) fn can_open_anchored_menu(&self) -> bool {
+        self.overlay_stack_snapshot().can_open_anchored_menu()
+    }
+
+    /// Closes every overlay (including a floating `dir_popup`), syncing closed overlay
+    /// text-input buffers and running unified sidebar-hide teardown whenever `dir_popup`
+    /// was open.
+    pub(in crate::ui) fn close_all_overlays(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let was_dir_open = self.overlays.close_all_with_inputs(&mut self.text_inputs);
+        if was_dir_open {
+            self.on_sidebar_hidden(window, cx);
+        }
+    }
+
+    /// Reconciles sidebar-hosted state (`inline_form`, `sidebar_kb_active`,
+    /// `source_tab_dropdown_open`, `active_slider_drag`, view timers) after an overlay
+    /// transition that may have hidden a floating `dir_popup`.
+    pub(in crate::ui) fn finish_overlay_transition_from_dir_popup(
+        &mut self,
+        was_dir_open: bool,
+        cancel_inline_if_docked: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if was_dir_open && !self.overlays.dir_popup.is_open() {
+            self.on_sidebar_hidden(window, cx);
+        } else {
+            if cancel_inline_if_docked {
+                self.cancel_inline_plugin_form(window, cx);
+            }
+            self.clear_plugin_slider_drag();
+        }
+    }
+
     /// Unified sidebar-close teardown whenever a docked or floating sidebar hides:
     /// cancels inline plugin forms, clears keyboard nav / source-tab dropdown / slider drag,
     /// and updates sidebar view timers.
@@ -614,7 +655,7 @@ impl WindowShell {
                     this.sync_cursor_hidden(false);
                     this.chrome.titlebar_hover = false;
                     this.chrome.cursor_visible = true;
-                    this.chrome.hide_armed = false;
+                    this.chrome.cancel_chrome_hide();
                     this.cancel_all_pointer_drags(cx);
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_clipboard();

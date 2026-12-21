@@ -441,9 +441,15 @@ impl WindowShell {
         if !self.can_open_host_modal() {
             return;
         }
-        self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
+        let was_dir_open = self.overlays.dir_popup.is_open();
         self.overlays
             .open_settings_with_inputs(tab, &mut self.text_inputs);
+        self.finish_overlay_transition_from_dir_popup(
+            was_dir_open,
+            true,
+            window.as_deref_mut(),
+            cx,
+        );
         if let Some(window) = window {
             self.reconcile_input_focus(window, cx);
         }
@@ -454,11 +460,12 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let was_dir_open = self.overlays.dir_popup.is_open();
         let opened = self
             .overlays
             .toggle_settings_with_inputs(&mut self.text_inputs);
         if opened {
-            self.cancel_inline_plugin_form(window, cx);
+            self.finish_overlay_transition_from_dir_popup(was_dir_open, true, window, cx);
         }
         opened
     }

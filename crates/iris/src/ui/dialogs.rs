@@ -144,15 +144,25 @@ impl WindowShell {
                 Some(dialog_keys::PRESET_NAME)
             }
         };
+        let was_dir_open = self.overlays.dir_popup.is_open();
         match dialog {
             BuiltinDialog::OpenUrl
             | BuiltinDialog::JumpToTime
-            | BuiltinDialog::EditTimeMarker { .. } => self
-                .overlays
-                .open_dialog_with_inputs(dialog, &mut self.text_inputs),
-            _ => self
-                .overlays
-                .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs),
+            | BuiltinDialog::EditTimeMarker { .. } => {
+                self.overlays
+                    .open_dialog_with_inputs(dialog, &mut self.text_inputs);
+                self.finish_overlay_transition_from_dir_popup(
+                    was_dir_open,
+                    false,
+                    Some(window),
+                    cx,
+                );
+            }
+            _ => {
+                self.overlays
+                    .open_dialog_over_settings_with_inputs(dialog, &mut self.text_inputs);
+                self.clear_plugin_slider_drag();
+            }
         }
         self.text_inputs.active_form_key = initial_field.map(str::to_owned);
         if initial_field.is_some() {

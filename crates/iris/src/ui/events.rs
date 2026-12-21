@@ -266,7 +266,6 @@ impl WindowShell {
             }
         }
         self.chrome.render.reset();
-        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         self.chrome.scrub.reset_for_media_change();
         let modal_dismissed = self.trusted_modals.clear_media_scoped();
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);

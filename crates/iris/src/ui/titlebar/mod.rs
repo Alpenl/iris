@@ -92,13 +92,14 @@ pub(super) fn render_titlebar(
             )
         })
         .when(!mac && !m.is_fullscreen(), |d| {
+            let maximized = WindowShell::is_window_maximized(window);
             d.child(
                 // Leave the native top resize edge above the Windows drag area.
                 div()
                     .absolute()
                     .inset_0()
-                    .when(window.is_maximized(), |d| d.top_0())
-                    .when(!window.is_maximized(), |d| d.top(px(WIN_TOP_RESIZE_EDGE)))
+                    .when(maximized, |d| d.top_0())
+                    .when(!maximized, |d| d.top(px(WIN_TOP_RESIZE_EDGE)))
                     .window_control_area(WindowControlArea::Drag),
             )
         })

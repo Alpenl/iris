@@ -33,11 +33,7 @@ const PRESET_ROW_GAP_TIGHT: f32 = 1.;
 const PLUGIN_BADGE_MAX_W: f32 = 96.;
 
 fn preset_row_id(preset_id: &str) -> gpui::ElementId {
-    use std::hash::{BuildHasher, RandomState};
-    use std::sync::LazyLock;
-
-    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    gpui::ElementId::named_usize("preset-pop-row", HASHER.hash_one(preset_id) as usize)
+    crate::ui::kit::stable_element_id("preset-pop-row", preset_id)
 }
 
 pub(super) enum PresetsStatic {

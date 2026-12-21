@@ -28,7 +28,7 @@ use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
 use super::kit::{ellipsis_text, hstack};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
-use super::state::{ActiveOverlayLayer, BuiltinDialog, PopoverKind};
+use super::state::{BuiltinDialog, PopoverKind};
 use super::strings::settings::media::on_eof_label;
 use super::views::model_listener;
 use super::window_manager::{WindowLaunchAction, WindowManager};
@@ -173,7 +173,7 @@ pub(super) fn render_context_menu(
         m,
         &menu.target,
         cx.can_select_mixed_files_and_dirs(),
-        window.is_maximized(),
+        WindowShell::is_window_maximized(window),
         window.scale_factor() as f64,
     );
     let focused_ix = m
@@ -1121,7 +1121,7 @@ impl WindowShell {
             self,
             &menu.target,
             cx.can_select_mixed_files_and_dirs(),
-            window.is_maximized(),
+            WindowShell::is_window_maximized(window),
             window.scale_factor() as f64,
         );
         let Some(ContextEntry::Item { action, .. }) = entries.get(index) else {
@@ -1144,10 +1144,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .top_overlay_layer()
-            .is_some_and(ActiveOverlayLayer::is_modal)
-        {
+        if !self.can_open_anchored_menu() {
             return;
         }
         self.overlays
@@ -1165,10 +1162,7 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .top_overlay_layer()
-            .is_some_and(ActiveOverlayLayer::is_modal)
-        {
+        if !self.can_open_anchored_menu() {
             return;
         }
         if self
@@ -1207,7 +1201,7 @@ impl WindowShell {
             self,
             &menu.target,
             can_select_mixed,
-            window.is_maximized(),
+            WindowShell::is_window_maximized(window),
             window.scale_factor() as f64,
         );
         let len = entries.len();

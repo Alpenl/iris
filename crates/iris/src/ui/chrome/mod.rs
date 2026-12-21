@@ -543,7 +543,7 @@ pub(super) struct WindowChromeState {
     pub(super) show_remaining: bool,
     pub(super) resizing_dir: Option<(f32, f32)>,
     pub(super) last_cursor_activity: Instant,
-    pub(super) hide_armed: bool,
+    hide_armed: bool,
     hide_seq: u64,
     hide_deadline: Option<Instant>,
     hide_task: Option<gpui::Task<()>>,
@@ -600,6 +600,14 @@ impl WindowChromeState {
             last_viewport_h,
         }
     }
+
+    /// Disarms the chrome/cursor auto-hide polling task and invalidates any in-flight tick.
+    pub(in crate::ui) fn cancel_chrome_hide(&mut self) {
+        self.hide_seq = self.hide_seq.wrapping_add(1);
+        self.hide_armed = false;
+        self.hide_deadline = None;
+        self.hide_task = None;
+    }
 }
 
 impl WindowShell {
@@ -633,6 +641,9 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlays.popover != Some(kind) && !self.can_open_anchored_menu() {
+            return;
+        }
         self.overlays.toggle_popover(kind);
         self.reconcile_input_focus(window, cx);
         match self.overlays.popover {
@@ -661,7 +672,7 @@ impl WindowShell {
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
-        self.overlays.close_all();
+        self.close_all_overlays(None, cx);
         self.clear_plugin_slider_drag();
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
@@ -1414,9 +1425,7 @@ impl WindowShell {
         if !window.is_window_active() {
             let changed = std::mem::take(&mut self.chrome.titlebar_hover)
                 || !std::mem::replace(&mut self.chrome.cursor_visible, true);
-            self.chrome.hide_armed = false;
-            self.chrome.hide_deadline = None;
-            self.chrome.hide_task = None;
+            self.chrome.cancel_chrome_hide();
             if changed {
                 self.notify_ui(cx);
             }
@@ -1500,9 +1509,7 @@ impl WindowShell {
         }
 
         if next_wait.is_none() {
-            self.chrome.hide_armed = false;
-            self.chrome.hide_deadline = None;
-            self.chrome.hide_task = None;
+            self.chrome.cancel_chrome_hide();
         }
         next_wait
     }
@@ -2003,5 +2010,52 @@ mod tests {
                 h: 1032.,
             }
         );
+    }
+
+    #[test]
+    fn cancel_chrome_hide_disarms_task_bumps_seq_and_allows_rearm() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut chrome = super::WindowChromeState::new(
+            now,
+            1.0,
+            iris_app::InitialWindowState {
+                size: (1280., 720.),
+                origin: None,
+                mode: iris_app::InitialWindowMode::Windowed,
+            },
+            false,
+            iris_app::EffectiveShellConfig::preset(
+                iris_core::settings::WindowFrame::default(),
+                iris_core::settings::DockStyle::default(),
+            ),
+        );
+        chrome.hide_armed = true;
+        chrome.hide_seq = 7;
+        chrome.hide_deadline = Some(now + Duration::from_secs(2));
+
+        // While armed on a 2000ms cursor-hide deadline, entering the overlay titlebar
+        // (120ms poll) must preempt the timer when `arm_chrome_hide` is called unconditionally.
+        assert!(super::should_restart_chrome_hide_timer(
+            chrome.hide_armed,
+            true,
+            chrome.hide_deadline,
+            Duration::from_millis(120),
+            now,
+        ));
+
+        chrome.cancel_chrome_hide();
+        assert!(!chrome.hide_armed);
+        assert_eq!(chrome.hide_seq, 8);
+        assert!(chrome.hide_deadline.is_none());
+        assert!(chrome.hide_task.is_none());
+        assert!(super::should_restart_chrome_hide_timer(
+            chrome.hide_armed,
+            chrome.hide_task.is_some(),
+            chrome.hide_deadline,
+            Duration::from_secs(2),
+            now,
+        ));
     }
 }

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{App, ClipboardItem, Context, Window};
+use gpui::{ClipboardItem, Context, Window};
 use iris_api::v2::Id;
 use iris_app::{
     ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect, StaleCursorRecoveryAction,
@@ -297,7 +297,7 @@ impl WindowShell {
             if self.catalog_ui.inline_form.is_some() {
                 self.overlays.close_overlays_keep_dir_popup();
             } else {
-                self.overlays.close_all();
+                self.close_all_overlays(None, cx);
             }
         }
         if d.modal_changed {
@@ -844,7 +844,7 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn sync_plugin_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_trusted_modal() {
             self.overlays.close_app_menu();
             // Keep plugin focus pending. All trusted prompts take focus in
@@ -880,7 +880,7 @@ impl WindowShell {
             }
             Some(_) => {
                 self.begin_overlay_focus(window, cx);
-                self.overlays.close_all();
+                self.close_all_overlays(Some(window), cx);
                 None
             }
             None => None,
