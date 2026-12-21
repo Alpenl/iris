@@ -1,10 +1,8 @@
 //! A local contact sheet. Only Enter or a double click changes the player.
 //! GPUI retains the row offset across the trip to a full-size photo.
 
-use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -16,7 +14,7 @@ use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
 
 use super::kit::list_row::interactive_scrollbar;
-use super::kit::{IconSize, bordered_button, ellipsis_text, hstack, icon, tip};
+use super::kit::{IconSize, bordered_button, ellipsis_text, hstack, icon, stable_element_id, tip};
 use super::state::ScrollbarTarget;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -29,10 +27,8 @@ const ROW_HEIGHT: f32 = 144.;
 // The filtered photo list can be rebuilt while the gallery remains mounted.
 // An index-only ElementId would let GPUI carry pointer state onto another path
 // after that rebuild. Keep identity tied to the displayed file.
-static GALLERY_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-
 fn gallery_photo_id(path: &Path) -> gpui::ElementId {
-    gpui::ElementId::named_usize("gallery-photo", GALLERY_HASHER.hash_one(path) as usize)
+    stable_element_id("gallery-photo", path)
 }
 
 #[derive(Default, PartialEq)]

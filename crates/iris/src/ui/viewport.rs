@@ -16,7 +16,7 @@ use iris_core::library::Kind;
 use iris_core::settings::Side;
 
 use super::chrome::FloatingDockGeometry;
-use super::context_menu::{ContextMenu, ContextTarget};
+use super::context_menu::ContextTarget;
 use super::kit::ellipsis_text;
 use super::views::model_listener;
 use super::{IrisWindow, WindowShell};
@@ -681,13 +681,7 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.catalog_ui.sidebar_kb_active = false;
-        self.overlays.open_context_menu(ContextMenu {
-            pos: ev.position,
-            target: ContextTarget::Viewport,
-        });
-        self.reconcile_input_focus(window, cx);
-        cx.stop_propagation();
-        self.notify_ui(cx);
+        self.open_context_menu_at(ev.position, ContextTarget::Viewport, window, cx);
     }
 
     fn on_viewport_left_down(

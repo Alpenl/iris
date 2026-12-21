@@ -408,12 +408,7 @@ impl WinCaption {
             return;
         }
         match self {
-            Self::Minimize => {
-                shell.chrome.titlebar_hover = false;
-                shell.chrome.cursor_visible = true;
-                shell.notify_ui(cx);
-                window.minimize_window();
-            }
+            Self::Minimize => shell.minimize_window(window, cx),
             Self::Size => shell.toggle_fullscreen(&ToggleFullscreen, window, cx),
             Self::Close => shell.close_window(window, cx),
         }

@@ -149,13 +149,6 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) store_flush: Option<gpui::Task<()>>,
 }
 
-impl CatalogUiState {
-    /// Temporary bridge for unowned `vfs_ctrl.rs::clear_search_on_navigation` until
-    /// `land-manager` removes the call at `vfs_ctrl.rs:39` and deletes this method.
-    #[inline]
-    pub(in crate::ui) fn clear_pending_remote_search_clear(&self) {}
-}
-
 /// Startup parameters for constructing an [`IrisWindow`] / [`WindowShell`].
 pub(in crate::ui) struct WindowInitSpec {
     pub(in crate::ui) window_id: u64,
@@ -250,7 +243,7 @@ impl WindowShell {
         self.cancel_inline_plugin_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
-        self.plugin_ui.active_slider_drag = None;
+        self.clear_plugin_slider_drag();
         self.sync_view_timer(cx);
     }
 
@@ -306,6 +299,15 @@ impl WindowShell {
         }
         self.cursor_hidden = hide;
         platform::set_cursor_hidden(hide);
+    }
+
+    /// Synchronously restores global cursor visibility and titlebar hover state before minimizing.
+    pub(in crate::ui) fn minimize_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_cursor_hidden(false);
+        self.chrome.titlebar_hover = false;
+        self.chrome.cursor_visible = true;
+        self.notify_ui(cx);
+        window.minimize_window();
     }
 
     fn handle_root_capture_key_down(
@@ -1089,15 +1091,7 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn sync_always_on_top_for_playback(&mut self, window: &mut Window) {
-        if platform::IS_MACOS && (window.is_fullscreen() || self.macos_floating_grace_pending) {
-            return;
-        }
-        let target = self.always_on_top_target();
-        if target == self.native_always_on_top {
-            return;
-        }
-        self.native_always_on_top = target;
-        platform::set_always_on_top(window, target);
+        self.sync_native_always_on_top(window);
     }
 
     #[inline]

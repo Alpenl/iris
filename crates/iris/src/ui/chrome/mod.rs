@@ -1178,13 +1178,15 @@ impl WindowShell {
         let fs_out = self.app.broadcast_plugin_state_changed(Instant::now());
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
-        if fs {
-            self.cancel_inline_plugin_form(Some(window), cx);
-        }
-        self.clear_plugin_slider_drag();
         self.overlays.dir_popup = DirectoryPopup::Hidden;
-        self.catalog_ui.sidebar_kb_active = false;
-        self.sync_view_timer(cx);
+        if fs {
+            self.on_sidebar_hidden(Some(window), cx);
+        } else {
+            self.clear_plugin_slider_drag();
+            self.catalog_ui.sidebar_kb_active = false;
+            self.catalog_ui.source_tab_dropdown_open = false;
+            self.sync_view_timer(cx);
+        }
         let pos = window.mouse_position();
         self.chrome.mouse_pos = Some(pos);
         self.chrome.last_pointer_pos = Some(pos);

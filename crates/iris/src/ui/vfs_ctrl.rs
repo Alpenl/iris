@@ -36,7 +36,6 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn clear_search_on_navigation(&mut self) {
-        self.catalog_ui.clear_pending_remote_search_clear();
         if !self.text_inputs.search_input.is_empty() || !self.catalog().search_query().is_empty() {
             self.text_inputs.search_input.clear();
             self.app.set_search_query(String::new());

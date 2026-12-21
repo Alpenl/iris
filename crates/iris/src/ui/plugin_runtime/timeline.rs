@@ -1,8 +1,4 @@
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-use std::time::Duration;
-
-use super::super::{WindowShell, views::model_listener};
+use super::super::{WindowShell, kit::stable_element_id, views::model_listener};
 use crate::theme::ThemeTokens;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -12,13 +8,8 @@ use iris_app::can_seek_skip_range;
 
 // Plugin timeline ranges may be replaced while the track remains mounted.
 // Keep the hit target tied to the range identity instead of its current index.
-static SKIP_RANGE_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-
 fn skip_range_id(start_ms: u64, end_ms: u64, label: &str) -> gpui::ElementId {
-    gpui::ElementId::named_usize(
-        "plugin-skip",
-        SKIP_RANGE_HASHER.hash_one((start_ms, end_ms, label)) as usize,
-    )
+    stable_element_id("plugin-skip", (start_ms, end_ms, label))
 }
 
 pub(in crate::ui) fn plugin_timeline_ranges(
@@ -98,25 +89,7 @@ pub(in crate::ui) fn plugin_timeline_ranges(
                             let ok = out.error.is_none();
                             this.apply_playback_action(out, cx);
                             if ok {
-                                this.chrome.scrub.seek_preview_ratio = Some(target_ratio);
-                                this.chrome.scrub.seek_preview_timeout =
-                                    Some(cx.spawn(async move |this, cx| {
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(350))
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            if !this.chrome.scrub.seeking
-                                                && this
-                                                    .chrome
-                                                    .scrub
-                                                    .seek_preview_ratio
-                                                    .take()
-                                                    .is_some()
-                                            {
-                                                this.notify_ui(cx);
-                                            }
-                                        });
-                                    }));
+                                this.schedule_seek_preview_timeout(Some(target_ratio), cx);
                                 let loc = this.ui_locale();
                                 let ts = iris_core::player::format_time(target);
                                 let prefix = loc.pick("已跳过", "Skipped");

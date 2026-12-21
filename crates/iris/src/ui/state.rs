@@ -1026,6 +1026,7 @@ impl OverlayState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open_context_menu(&mut self, menu: ContextMenu) {
         self.close_blocking_overlays();
         self.reset_menu_scroll();

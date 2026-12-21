@@ -315,6 +315,13 @@ impl WindowShell {
         self.open_media_uri(&item.uri, Some(item.title), cx);
         self.dismiss_floating_sidebar_if_open(cx);
     }
+
+    /// Re-clamps keyboard playlist focus against the current queue/source rows.
+    pub(in crate::ui) fn clamp_playlist_focus(&mut self) {
+        let view = self.app.playlist_view();
+        self.catalog_ui.playlist_focus =
+            clamp_playlist_focus(&view, self.catalog_ui.playlist_focus);
+    }
 }
 
 pub(super) fn render_playlist_page(
@@ -661,9 +668,7 @@ fn render_queue_row(
             if queue_row_matches(this.catalog().queue(), qix, &remove_uri)
                 && this.app.remove_queue_uri(&remove_uri)
             {
-                let view = this.app.playlist_view();
-                this.catalog_ui.playlist_focus =
-                    clamp_playlist_focus(&view, this.catalog_ui.playlist_focus);
+                this.clamp_playlist_focus();
                 this.broadcast_queue_changed_now(Some(w), cx);
                 this.notify_ui(cx);
             }

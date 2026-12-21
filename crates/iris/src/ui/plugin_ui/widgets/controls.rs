@@ -129,7 +129,6 @@ fn slider_value_at_x(
 
 impl WindowShell {
     /// Drives an active plugin slider drag from `#root`'s window-level pointer move handler.
-    #[allow(dead_code)] // Wired by land-manager into `#root` (`chrome/pointer.rs`).
     pub(in crate::ui) fn handle_plugin_slider_drag_move(
         &mut self,
         position: Point<Pixels>,
@@ -176,7 +175,6 @@ impl WindowShell {
     }
 
     /// Finishes an active plugin slider drag from `#root`'s window-level pointer up handler.
-    #[allow(dead_code)] // Wired by land-manager into `#root` (`chrome/pointer.rs`).
     pub(in crate::ui) fn finish_plugin_slider_drag(
         &mut self,
         position: Option<Point<Pixels>>,

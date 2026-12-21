@@ -244,12 +244,8 @@ impl WindowShell {
     /// Dismisses an open floating / bottom drawer sidebar (e.g. on scrim click or starting playback).
     pub(in crate::ui) fn dismiss_floating_sidebar_if_open(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_floats() && self.overlays.dir_popup.is_open() {
-            self.cancel_inline_plugin_form(None, cx);
-            self.clear_plugin_slider_drag();
             self.overlays.dir_popup = super::DirectoryPopup::Hidden;
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
-            self.sync_view_timer(cx);
+            self.on_sidebar_hidden(None, cx);
             self.notify_ui(cx);
         }
     }

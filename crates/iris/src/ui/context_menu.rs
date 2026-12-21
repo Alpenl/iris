@@ -1442,8 +1442,7 @@ impl WindowShell {
                 self.reset_appearance(w, cx);
             }
             ContextAction::MinimizeWindow => {
-                w.minimize_window();
-                self.notify_ui(cx);
+                self.minimize_window(w, cx);
             }
             ContextAction::ToggleMaximize => {
                 platform::toggle_maximize(w);

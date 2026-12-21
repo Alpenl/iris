@@ -181,12 +181,14 @@ impl WindowShell {
 
     /// Synchronizes OS always-on-top level against `always_on_top_target()` while
     /// respecting macOS fullscreen isolation (never floats an `NSWindow` inside a
-    /// macOS fullscreen Space) and pending startup fullscreen grace.
+    /// macOS fullscreen Space) and pending startup fullscreen / floating grace.
     pub(in crate::ui) fn sync_native_always_on_top(&mut self, window: &Window) {
+        let pending_grace = self.chrome.geometry.is_pending_startup_fullscreen()
+            || self.macos_floating_grace_pending;
         if let AlwaysOnTopSyncAction::Apply(pinned) = plan_native_always_on_top_sync(
             platform::IS_MACOS,
             window.is_fullscreen(),
-            self.chrome.geometry.is_pending_startup_fullscreen(),
+            pending_grace,
             self.always_on_top_target(),
             self.native_always_on_top,
         ) {

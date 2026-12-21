@@ -91,7 +91,6 @@ pub(super) struct PhotoTransfer {
 impl PhotoTransfer {
     /// Cancels only the active clipboard copy (used on window deactivation so
     /// disk screenshots survive alt-tabbing, matching mpv screenshot behavior).
-    #[allow(dead_code)] // Called by Stage 3 window-activation cleanup in `ui/mod.rs`.
     pub(super) fn cancel_clipboard(&mut self) {
         self.clipboard.cancel();
     }

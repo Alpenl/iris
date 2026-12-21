@@ -245,6 +245,7 @@ impl WindowShell {
                 }
             }
             if std::mem::take(&mut flags.queue_dirty) {
+                self.clamp_playlist_focus();
                 let out = self.app.broadcast_plugin_queue_changed(now);
                 if plugin_outcome_non_empty(&out) {
                     pending.push(out);
@@ -596,21 +597,20 @@ impl WindowShell {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if open == Some(false) || mode.is_some_and(|m| m != SidebarMode::Browse) {
-            self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
-            self.clear_plugin_slider_drag();
-        }
         if let Some(mode) = mode {
+            if open != Some(false) && mode != SidebarMode::Browse {
+                self.cancel_inline_plugin_form(window.as_deref_mut(), cx);
+                self.clear_plugin_slider_drag();
+            }
             self.app.set_sidebar_mode(mode);
         }
         if open == Some(false) {
-            self.catalog_ui.sidebar_kb_active = false;
-            self.catalog_ui.source_tab_dropdown_open = false;
             if self.sidebar_floats() {
                 self.overlays.dir_popup = DirectoryPopup::Hidden;
             } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false) {
-                self.apply_workbench_changes(wb, window, cx);
+                self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
             }
+            self.on_sidebar_hidden(window, cx);
         } else if open == Some(true) || mode.is_some() {
             if mode.is_none() && !self.sidebar_is_visible() {
                 self.app.apply_default_sidebar_mode_on_open();

@@ -788,7 +788,12 @@ pub(super) fn bind_window_actions(
                 this.close_window(window, cx);
             },
         ))
-        .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+        .on_action(model_listener(
+            model,
+            |this, _: &MinimizeWindow, window, cx| {
+                this.minimize_window(window, cx);
+            },
+        ))
         .on_action(|_: &ZoomWindow, window, _| platform::toggle_maximize(window))
 }
 

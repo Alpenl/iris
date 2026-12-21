@@ -266,7 +266,10 @@ impl WindowShell {
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
         cancelled |= self.text_inputs.clear_drag();
-        cancelled |= self.plugin_ui.active_slider_drag.take().is_some();
+        if self.plugin_ui.active_slider_drag.is_some() {
+            self.clear_plugin_slider_drag();
+            cancelled = true;
+        }
         cancelled |= self.cancel_workbench_interactions(iris_app::DialCancelReason::FocusLost, cx);
         cancelled
     }
@@ -519,12 +522,13 @@ impl WindowShell {
                 return;
             }
             Some(ActivePointerDrag::PluginSlider) => {
-                // Integration hook: `land-manager` wires `handle_plugin_slider_drag_move` here.
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    self.plugin_ui.active_slider_drag = None;
-                    self.reconcile_dock_hover(window, cx);
-                    self.wake_cursor(cx);
-                    self.notify_ui(cx);
+                if self.handle_plugin_slider_drag_move(
+                    ev.position,
+                    ev.pressed_button == Some(MouseButton::Left),
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
                 }
                 return;
             }
@@ -649,7 +653,9 @@ impl WindowShell {
         if self.handle_text_field_drag_up() {
             cx.stop_propagation();
         }
-        // Integration hook: `land-manager` wires `finish_plugin_slider_drag` here.
+        if self.finish_plugin_slider_drag(Some(ev.position), window, cx) {
+            cx.stop_propagation();
+        }
         let click_origin = self.active_mut().pending_click_origin.take();
         let drag_released = self.active_mut().clear_viewport_gestures();
         if let Some(start) = click_origin
