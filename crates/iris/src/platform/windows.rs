@@ -1134,11 +1134,15 @@ unsafe extern "system" fn window_subclass_wndproc(
             }));
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
-        WM_WINDOWPOSCHANGED
-        | WM_DPICHANGED
-        | WM_ACTIVATE
-        | WM_DISPLAYCHANGE
-        | WM_DWMCOMPOSITIONCHANGED => {
+        WM_WINDOWPOSCHANGED => {
+            // The new client rect is authoritative here. DefWindowProc sends
+            // WM_SIZE synchronously, and GPUI's resize callback can publish
+            // the new viewport before it returns. Move the popup first so
+            // DComp cannot fit the new picture into the old screen bounds.
+            let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_DPICHANGED | WM_ACTIVATE | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| sync_registered_underlay(hwnd)));
             res
@@ -1155,12 +1159,10 @@ unsafe extern "system" fn window_subclass_wndproc(
             }
             res
         }
-        WM_SHOWWINDOW | WM_SIZE => {
+        WM_SHOWWINDOW => {
             let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                if (msg == WM_SHOWWINDOW && wparam.0 == 0)
-                    || (msg == WM_SIZE && wparam.0 == SIZE_MINIMIZED as usize)
-                {
+                if wparam.0 == 0 {
                     if let Some(video_hwnd) = registered_underlay_hwnd(key) {
                         hide_underlay_hwnd(video_hwnd);
                     }

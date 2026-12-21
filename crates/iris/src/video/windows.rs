@@ -151,14 +151,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
                 let top_hwnd = HWND(top_hwnd_raw as *mut _);
                 let video_hwnd = HWND(video_hwnd_raw as *mut _);
-                let renderer = unsafe {
-                    Renderer::new(
-                        top_hwnd,
-                        video_hwnd,
-                        render_mpv.clone(),
-                        callback_wake.clone(),
-                    )
-                };
+                let renderer =
+                    unsafe { Renderer::new(video_hwnd, render_mpv.clone(), callback_wake.clone()) };
                 match renderer {
                     Ok(initial_renderer) => {
                         let _ = ready_tx.send(Ok(()));
@@ -268,7 +262,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     );
                                     drop(renderer);
                                     let Some(rebuilt) = rebuild_renderer(
-                                        top_hwnd,
                                         video_hwnd,
                                         &render_mpv,
                                         &callback_wake,
@@ -560,7 +553,6 @@ fn wait_for_render(device: &ID3D11Device) -> Result<()> {
 }
 
 fn rebuild_renderer(
-    top_hwnd: HWND,
     video_hwnd: HWND,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
@@ -592,7 +584,7 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe { Renderer::new(top_hwnd, video_hwnd, mpv.clone(), wake.clone()) } {
+        match unsafe { Renderer::new(video_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -622,7 +614,8 @@ fn monitor_of(hwnd: HWND) -> isize {
 }
 
 struct Renderer {
-    // Top-level GPUI HWND used for client pixel size queries; the DComp target binds to `video_hwnd`.
+    // Clip to the actual DComp target. The host may already have received
+    // a new size while this window still has its previous screen bounds.
     hwnd: HWND,
     render: RenderContext,
     swap: IDXGISwapChain1,
@@ -645,12 +638,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    unsafe fn new(
-        top_hwnd: HWND,
-        video_hwnd: HWND,
-        mpv: RenderHandle,
-        wake: mpsc::SyncSender<()>,
-    ) -> Result<Self> {
+    unsafe fn new(video_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
@@ -732,7 +720,7 @@ impl Renderer {
             &[("backend", "d3d11")],
         );
         Ok(Self {
-            hwnd: top_hwnd,
+            hwnd: video_hwnd,
             render,
             swap,
             factory,

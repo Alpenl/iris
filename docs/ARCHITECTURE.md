@@ -253,11 +253,11 @@ NSWindow contentView
 ### 实现：无主点击穿透底层 HWND（`WinVideoUnderlay`）承载独立 DirectComposition 目标
 
 - 因 GPUI 0.3.0 已占用宿主 `top_hwnd` 的 `topmost = false` 槽位（且 `WS_CHILD` 或 owned popup 在 DWM 中都会浮于宿主 `topmost = false` 目标之上），`platform::WinVideoUnderlay` 在 UI 线程创建一个**无主**（`hwndParent = None`）的底层窗口：`WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW`（不进任务栏/Alt-Tab、点击穿透、永不抢焦点）。
-- `video/windows.rs` 用**自己的** D3D11 设备（不带 `SINGLETHREADED`）和 DComp 设备在 `video_hwnd` 上建 `CreateTargetForHwnd(video_hwnd, false)`，承载 mpv 交换链、不透明黑底与原生照片视觉树；`IsIconic`、显示器检测与客户区像素尺寸仍读取 `top_hwnd`。
+- `video/windows.rs` 用**自己的** D3D11 设备（不带 `SINGLETHREADED`）和 DComp 设备在 `video_hwnd` 上建 `CreateTargetForHwnd(video_hwnd, false)`，承载 mpv 交换链、不透明黑底与原生照片视觉树。`IsIconic` 和显示器检测读取 `top_hwnd`，视频和照片按合成目标 `video_hwnd` 的实际客户区裁切。
 - `platform/windows.rs` 先创建隐藏的 `video_hwnd`，再为主窗口安装 `GWLP_WNDPROC`。主窗口登记唯一关联后才允许显示。安装、关联或首次定位失败会中止视频挂接，已创建的底层窗口随局部对象释放。
 - 位置、尺寸、显隐、激活、DPI、显示器和 DWM 合成状态变化时重新核对主窗口。主窗口隐藏、最小化、销毁或检测到 DWM 遮蔽时隐藏视频。恢复时按客户区定位并紧贴主窗口下方，取消置顶时先将底层窗口移出置顶层。重新定位失败时隐藏旧画面，下次窗口消息再同步。不得持有窗口状态锁调用 `SetWindowPos`。
 - GPUI 和视频使用两个 DWM 目标。视频挂接时直接给这两个 HWND 设置 `DWMWA_TRANSITIONS_FORCEDISABLED`，释放视频后重新启用主窗口的默认过渡。该属性只支持设置，读取会在 Windows 10 19045 返回 `E_INVALIDARG`。不更改系统动画设置。
-- 纯平移可在 `WM_WINDOWPOSCHANGING` 复用当前客户区边距。最大化和还原会改变非客户区，必须按已提交的实际客户区同步。所有原生事件与虚拟桌面定时检查都走 `sync_video_underlay`，遮蔽或无法确认桌面归属时隐藏。恢复可见性不依赖新的 GPUI 布局回调。
+- 纯平移可在 `WM_WINDOWPOSCHANGING` 复用当前客户区边距。最大化和还原会改变非客户区。收到 `WM_WINDOWPOSCHANGED` 时，在系统过程同步派发 `WM_SIZE` 给 GPUI 之前按已提交的实际客户区定位视频窗口。所有原生事件与虚拟桌面定时检查都走 `sync_video_underlay`，遮蔽或无法确认桌面归属时隐藏。恢复可见性不依赖新的 GPUI 布局回调。
 - 视口更新统一经 `VideoSurface::set_frame` 同时传入矩形、DPI 和适用于居中画面的显示尺寸。更换视频尺寸时，保留正在显示的交换链。仅当旧画面是已提交的同一比例、完整居中的视频且布局仍有效时，按新视口预缩放并裁去溢出的黑边。新交换链首帧呈现后在渲染线程用 `IDXGIDevice2::EnqueueSetEvent` 等本设备完成绘制，再一次提交新画面、偏移和变换。若这时布局已过期，下次唤醒须重绘 mpv 保留的帧，即使尺寸已经变回原值。只有隐藏播放器视口时才移除画面。常规播放复用已有交换链。
 - 原生 `WM_SIZING` 期间记录实时缩放状态，Fit-to-Video 和延迟 `SetWindowPos` 任务在 `WM_EXITSIZEMOVE` 后再重试，避免与系统拖动同时改写边框。异步边界任务执行时重新读取 `GetDpiForWindow`，而不是使用排队时的缩放因子，避免跨显示器 DPI 变化后按旧比例换算客户区。这两项适配只作用于 Windows 原生窗口调整路径。
 - DComp 视觉树与底层窗口均不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
