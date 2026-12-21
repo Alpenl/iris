@@ -28,6 +28,26 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
+/// Stable, URL-free context for reporting which part of an HTTP exchange failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpPhase {
+    Request,
+    TlsHandshake,
+    ResponseHeaders,
+    ResponseBody,
+}
+
+impl std::fmt::Display for HttpPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Request => "HTTP request",
+            Self::TlsHandshake => "TLS handshake",
+            Self::ResponseHeaders => "HTTP response headers",
+            Self::ResponseBody => "HTTP response body",
+        })
+    }
+}
+
 pub fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
@@ -643,10 +663,12 @@ fn open_stream_with_credentials(
             if raw.len() >= MAX_RESPONSE_HEADER_BYTES {
                 bail!("HTTP response headers exceed limit");
             }
-            let n =
-                transport.read(&mut tmp[..(MAX_RESPONSE_HEADER_BYTES - raw.len()).min(4096)])?;
+            let n = transport
+                .read(&mut tmp[..(MAX_RESPONSE_HEADER_BYTES - raw.len()).min(4096)])
+                .context(HttpPhase::ResponseHeaders)?;
             if n == 0 {
-                bail!("unexpected EOF reading HTTP response headers");
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    .context(HttpPhase::ResponseHeaders);
             }
             raw.extend_from_slice(&tmp[..n]);
         };
@@ -716,9 +738,9 @@ fn open_stream_with_credentials(
     bail!("HTTP redirect loop")
 }
 
-/// Reads at most `max` bytes from an open [`HttpStream`] under `cancel` and `deadline`.
-/// Enforces `Content-Encoding: identity` (or absent), validates any declared `Content-Length`,
-/// and when `truncate` is `false` fails if the body exceeds `max`.
+/// Reads at most `max` remaining bytes from an open [`HttpStream`] under `cancel` and `deadline`.
+/// Enforces `Content-Encoding: identity` (or absent) and relies on [`HttpBody`] for framing.
+/// When `truncate` is `false`, fails if the remaining body exceeds `max`.
 pub fn read_bounded(
     stream: &mut HttpStream,
     max: usize,
@@ -727,52 +749,25 @@ pub fn read_bounded(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     ensure_identity_headers(&stream.headers)?;
-    let declared = stream
-        .headers
-        .get("content-length")
-        .and_then(|v| parse_decimal_u64(v));
-    read_bounded_body(&mut stream.body, declared, max, truncate, cancel, deadline)
-}
-
-fn read_bounded_body(
-    body: &mut impl Read,
-    declared: Option<u64>,
-    max: usize,
-    truncate: bool,
-    cancel: &HttpCancel,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    if !truncate && declared.is_some_and(|n| n > max as u64) {
+    // Framing is determined once in open_stream. Content-Length on HEAD/304
+    // describes a representation, and a caller may have consumed a prefix.
+    let remaining_len = match &stream.body {
+        HttpBody::Fixed(_, remaining) => Some(*remaining),
+        _ => None,
+    };
+    if !truncate && remaining_len.is_some_and(|n| n > max as u64) {
         bail!("HTTP body exceeds byte limit");
     }
     let limit = if truncate { max } else { max.saturating_add(1) };
-    let initial_cap = declared
+    let initial_cap = remaining_len
         .and_then(|n| usize::try_from(n).ok())
         .map_or(0, |n| n.min(limit).min(256 * 1024));
     let mut out = Vec::with_capacity(initial_cap);
     let mut buf = [0u8; 64 * 1024];
     while out.len() < limit {
-        if cancel.is_cancelled() {
-            bail!("HTTP request cancelled");
-        }
-        if Instant::now() >= deadline {
-            bail!("HTTP request deadline exceeded");
-        }
+        remaining_timeout(cancel, Some(deadline), IO_TIMEOUT)?;
         let cap = (limit - out.len()).min(buf.len());
-        let n = match body.read(&mut buf[..cap]) {
-            Ok(n) => n,
-            // Some HTTPS origins close the TLS session without sending a
-            // close_notify after a complete Content-Length response. Once the
-            // declared bytes are already present, that transport quirk is an
-            // EOF marker rather than a truncated body.
-            Err(err)
-                if err.kind() == io::ErrorKind::UnexpectedEof
-                    && declared.is_some_and(|n| out.len() as u64 >= n) =>
-            {
-                break;
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let n = stream.body.read(&mut buf[..cap])?;
         if n == 0 {
             break;
         }
@@ -780,9 +775,6 @@ fn read_bounded_body(
     }
     if out.len() > max {
         bail!("HTTP body exceeds byte limit");
-    }
-    if declared.is_some_and(|n| (out.len() as u64) < n.min(limit as u64)) {
-        bail!("truncated HTTP body");
     }
     Ok(out)
 }
@@ -1010,81 +1002,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_reader_accepts_unnotified_tls_eof_after_declared_body() {
-        struct CompleteThenUnexpectedEof {
-            bytes: &'static [u8],
-            offset: usize,
-        }
-
-        impl Read for CompleteThenUnexpectedEof {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                if self.offset == self.bytes.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "missing close_notify",
-                    ));
+    fn bounded_response(method: &str, reply: &[u8], keep_open: bool) -> Result<Vec<u8>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = Url::parse(&format!("http://{}/latest.json", listener.local_addr()?))?;
+        let cancel = HttpCancel::default();
+        let deadline = Instant::now() + IO_TIMEOUT;
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
                 }
-                let count = out.len().min(self.bytes.len() - self.offset);
-                out[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
-                self.offset += count;
-                Ok(count)
-            }
-        }
-
-        let mut body = CompleteThenUnexpectedEof {
-            bytes: b"manifest",
-            offset: 0,
-        };
-        let bytes = super::read_bounded_body(
-            &mut body,
-            Some(8),
-            64,
-            false,
-            &HttpCancel::default(),
-            Instant::now() + IO_TIMEOUT,
-        )
-        .unwrap();
-        assert_eq!(bytes, b"manifest");
+                socket.write_all(reply).unwrap();
+                keep_open.then_some(socket)
+            });
+            let mut stream = open_stream(
+                Request {
+                    method,
+                    url: url.clone(),
+                    headers: &BTreeMap::new(),
+                    body: None,
+                    range: None,
+                },
+                &NetworkScope::new(url),
+                &cancel,
+                Some(deadline),
+            )?;
+            let _peer = server.join().unwrap();
+            read_bounded(&mut stream, 8, false, &cancel, deadline)
+        })
     }
 
     #[test]
-    fn bounded_reader_still_rejects_unexpected_eof_before_declared_body() {
-        struct TruncatedThenUnexpectedEof {
-            bytes: &'static [u8],
-            offset: usize,
+    fn bounded_reader_finishes_framed_responses_without_transport_eof() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nmanifest"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nmanifest\r\n0\r\n\r\n",
+        ] {
+            assert_eq!(bounded_response("GET", reply, true).unwrap(), b"manifest");
         }
+    }
 
-        impl Read for TruncatedThenUnexpectedEof {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                if self.offset == self.bytes.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "truncated body",
-                    ));
-                }
-                let count = out.len().min(self.bytes.len() - self.offset);
-                out[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
-                self.offset += count;
-                Ok(count)
-            }
+    #[test]
+    fn bounded_reader_rejects_premature_eof_in_headers_and_body() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nmanifest\r\n",
+        ] {
+            let error = bounded_response("GET", reply, false).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         }
+    }
 
-        let mut body = TruncatedThenUnexpectedEof {
-            bytes: b"short",
-            offset: 0,
-        };
-        let error = super::read_bounded_body(
-            &mut body,
-            Some(8),
-            64,
-            false,
-            &HttpCancel::default(),
-            Instant::now() + IO_TIMEOUT,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("unexpected end of file") || error.contains("truncated body"));
+    #[test]
+    fn bounded_reader_rejects_oversized_fixed_and_streaming_bodies() {
+        for reply in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nmanifest!\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\nmanifest!",
+        ] {
+            let error = bounded_response("GET", reply, true).unwrap_err();
+            assert_eq!(error.to_string(), "HTTP body exceeds byte limit");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_uses_message_framing_for_bodyless_responses() {
+        for (method, reply) in [
+            (
+                "HEAD",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"[..],
+            ),
+            (
+                "GET",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 12\r\n\r\n",
+            ),
+        ] {
+            assert!(bounded_response(method, reply, true).unwrap().is_empty());
+        }
     }
 
     fn read_range(reply: &'static [u8], start: u64, len: usize) -> Result<(Vec<u8>, Option<u64>)> {

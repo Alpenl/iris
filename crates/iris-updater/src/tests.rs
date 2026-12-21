@@ -620,10 +620,14 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     //    build without keys all announce the release but never download it.
     let mut no_keys = config("latest.json", "no-keys");
     no_keys.manifest_keys.clear();
+    let mut wrong_api_key = config("missing.json", "api-wrong-key");
+    wrong_api_key.github_api_latest_url = format!("{base}/api/signed-latest");
+    wrong_api_key.manifest_keys = vec![public_key(&wrong_key)];
     for cfg in [
         config("wrong-key.json", "wrong"),
         config("missing.json", "api"),
         no_keys,
+        wrong_api_key,
     ] {
         let UpdaterState::Available {
             info,
@@ -634,7 +638,8 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
             panic!("untrusted release must be notify-only");
         };
         assert_eq!(info.version, "0.0.5");
-        assert!(info.asset.is_none() && !can_replace_in_place && fallback_reason.is_some());
+        assert!(info.asset.is_none() && info.delta.is_none());
+        assert!(!can_replace_in_place && fallback_reason.is_some());
     }
 
     // 2b. When primary `latest.json` URL fails (404/CDN hiccup) but GitHub API fallback

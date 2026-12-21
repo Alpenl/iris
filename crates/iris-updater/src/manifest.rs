@@ -4,10 +4,13 @@
 //! announces the new version.
 
 use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use iris_base::net::http_client::{HttpCancel, NetworkScope, Request, open_stream, read_bounded};
+use iris_base::net::http_client::{
+    HttpCancel, HttpClientError, HttpPhase, NetworkScope, Request, open_stream, read_bounded,
+};
 use iris_base::rt::CancelToken;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
@@ -149,7 +152,7 @@ pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> 
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
     ) {
-        bail!("untrusted update host: {host_lc}");
+        bail!("untrusted update host");
     }
     Ok(url)
 }
@@ -168,28 +171,29 @@ pub(super) fn fetch_latest_release(
     config: &UpdaterConfig,
     cancel: &CancelToken,
 ) -> Result<ReleaseUpdateInfo> {
-    let mut primary_err = None;
+    cancel.check(None)?;
+    let mut failures = Vec::new();
     if !config.latest_json_url.trim().is_empty() {
         match fetch_from_latest_json(config, cancel) {
             Ok(info) => return Ok(info),
-            Err(err) => {
-                if cancel.is_cancelled() {
-                    return Err(err);
-                }
-                log::debug!("latest.json probe fell back to GitHub API: {err:#}");
-                primary_err = Some(err);
-            }
+            Err(err) => failures.push(format!("latest.json: {err}")),
         }
+        cancel.check(None)?;
     }
     if !config.github_api_latest_url.trim().is_empty() {
+        if let Some(primary) = failures.first() {
+            log::debug!("{primary}, trying GitHub API");
+        }
         match fetch_from_github_api(config, cancel) {
             Ok(info) => return Ok(info),
-            Err(api_err) => {
-                return Err(api_err);
-            }
+            Err(err) => failures.push(format!("GitHub API: {err}")),
         }
+        cancel.check(None)?;
     }
-    Err(primary_err.unwrap_or_else(|| anyhow::anyhow!("no update endpoint configured")))
+    if failures.is_empty() {
+        bail!("no update endpoint configured");
+    }
+    bail!("{}", failures.join(" | "))
 }
 
 fn fetch_from_latest_json(
@@ -203,10 +207,8 @@ fn fetch_from_latest_json(
     let signed = match verify_latest_json_at_url(config, &bytes, &sig_url, cancel) {
         Ok(()) => true,
         Err(err) => {
-            if cancel.is_cancelled() {
-                return Err(err);
-            }
-            log::warn!("latest.json is not trusted for auto-install: {err:#}");
+            cancel.check(None)?;
+            log::warn!("latest.json is not trusted for auto-install: {err}");
             false
         }
     };
@@ -301,14 +303,17 @@ fn parse_manifest_release_info(
     })
 }
 
-fn verify_latest_json_at(
+fn fetch_signed_api_manifest(
     config: &UpdaterConfig,
-    manifest: &[u8],
+    manifest_url_raw: &str,
     sig_url_raw: &str,
     cancel: &CancelToken,
-) -> Result<()> {
+) -> Result<ReleaseUpdateInfo> {
+    let manifest_url = parse_trusted_update_url(manifest_url_raw, config.allow_loopback_http)?;
     let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
-    verify_latest_json_at_url(config, manifest, &sig_url, cancel)
+    let bytes = fetch_bounded_bytes(&manifest_url, &update_request_headers(config), cancel)?;
+    verify_latest_json_at_url(config, &bytes, &sig_url, cancel)?;
+    parse_manifest_release_info(config, &bytes, true)
 }
 
 fn verify_latest_json_at_url(
@@ -320,7 +325,8 @@ fn verify_latest_json_at_url(
     if config.manifest_keys.is_empty() {
         bail!("no update signing public key configured");
     }
-    let sig = fetch_bounded_bytes(sig_url, &update_request_headers(config), cancel)?;
+    let sig = fetch_bounded_bytes(sig_url, &update_request_headers(config), cancel)
+        .map_err(|err| anyhow::anyhow!("latest.json.sig: {err}"))?;
     verify_manifest_signature(&config.manifest_keys, manifest, &sig)
 }
 
@@ -348,23 +354,20 @@ fn fetch_from_github_api(
     if !config.manifest_keys.is_empty()
         && let Some(manifest_asset) = rel.assets.iter().find(|a| a.name == "latest.json")
         && let Some(sig_asset) = rel.assets.iter().find(|a| a.name == "latest.json.sig")
-        && let Ok(manifest_url) = parse_trusted_update_url(
-            &manifest_asset.browser_download_url,
-            config.allow_loopback_http,
-        )
-        && let Ok(manifest_bytes) =
-            fetch_bounded_bytes(&manifest_url, &update_request_headers(config), cancel)
-        && verify_latest_json_at(
+    {
+        match fetch_signed_api_manifest(
             config,
-            &manifest_bytes,
+            &manifest_asset.browser_download_url,
             &sig_asset.browser_download_url,
             cancel,
-        )
-        .is_ok()
-        && let Ok(signed_info) = parse_manifest_release_info(config, &manifest_bytes, true)
-        && signed_info.version == version
-    {
-        return Ok(signed_info);
+        ) {
+            Ok(info) if info.version == version => return Ok(info),
+            Ok(_) => log::warn!("signed latest.json version differs from GitHub release"),
+            Err(err) => {
+                cancel.check(None)?;
+                log::warn!("GitHub API manifest is not trusted for auto-install: {err}");
+            }
+        }
     }
 
     // Without an Ed25519-signed `latest.json`, the REST API response never selects an
@@ -489,35 +492,84 @@ pub fn select_delta_for_target(
     })
 }
 
+/// Only retain structured, non-secret diagnostics. Transport errors can contain
+/// a proxy address or a signed redirect URL, including in their cause chain.
+#[derive(Debug)]
+enum ManifestRequestError {
+    Status(u16),
+    Client(HttpClientError),
+    Io(HttpPhase, ErrorKind),
+    Rejected(HttpPhase),
+}
+
+impl ManifestRequestError {
+    fn from_http(err: anyhow::Error, phase: HttpPhase) -> Self {
+        if let Some(client) = err.downcast_ref::<HttpClientError>() {
+            return Self::Client(*client);
+        }
+        let phase = err.downcast_ref::<HttpPhase>().copied().unwrap_or(phase);
+        match err.downcast_ref::<io::Error>() {
+            Some(io) => Self::Io(phase, io.kind()),
+            None => Self::Rejected(phase),
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Status(408 | 429 | 500..=599)
+                | Self::Io(
+                    _,
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::TimedOut
+                        | ErrorKind::WouldBlock
+                        | ErrorKind::Interrupted
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                )
+        )
+    }
+}
+
+impl std::fmt::Display for ManifestRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(code) => write!(f, "HTTP {code}"),
+            Self::Client(err) => write!(f, "{err}"),
+            Self::Io(phase, kind) => write!(f, "{phase}: {kind}"),
+            Self::Rejected(phase) => write!(f, "{phase} rejected"),
+        }
+    }
+}
+
 fn fetch_bounded_bytes(
     url: &Url,
     headers: &BTreeMap<String, String>,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + MANIFEST_TIMEOUT;
-    let mut last_error = None;
-    for attempt in 1..=MANIFEST_ATTEMPTS {
-        if cancel.is_cancelled() {
-            bail!("HTTP request cancelled");
-        }
-        match fetch_bounded_bytes_once(url, headers, cancel, deadline) {
+    let mut attempt = 1;
+    loop {
+        cancel.check(None)?;
+        let err = match fetch_bounded_bytes_once(url, headers, cancel, deadline) {
             Ok(bytes) => return Ok(bytes),
-            Err(err) => {
-                if !retryable_manifest_error(&err) || attempt == MANIFEST_ATTEMPTS {
-                    return Err(err);
-                }
-                last_error = Some(err);
-                let backoff_until = Instant::now() + MANIFEST_RETRY_BACKOFF;
-                while Instant::now() < backoff_until {
-                    if cancel.is_cancelled() {
-                        bail!("HTTP request cancelled");
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+            Err(err) => err,
+        };
+        cancel.check(None)?;
+        let backoff_until = Instant::now() + MANIFEST_RETRY_BACKOFF;
+        if !err.retryable() || attempt >= MANIFEST_ATTEMPTS || backoff_until >= deadline {
+            bail!("{err} (attempt {attempt})");
         }
+        while let Some(left) = backoff_until.checked_duration_since(Instant::now()) {
+            cancel.check(None)?;
+            std::thread::sleep(left.min(Duration::from_millis(25)));
+        }
+        attempt += 1;
     }
-    Err(last_error.expect("manifest retry loop must record a failure"))
 }
 
 fn update_request_headers(config: &UpdaterConfig) -> BTreeMap<String, String> {
@@ -534,7 +586,7 @@ fn fetch_bounded_bytes_once(
     headers: &BTreeMap<String, String>,
     cancel: &HttpCancel,
     deadline: Instant,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, ManifestRequestError> {
     let scope = NetworkScope::new(url.clone());
     let mut stream = open_stream(
         Request {
@@ -547,40 +599,58 @@ fn fetch_bounded_bytes_once(
         &scope,
         cancel,
         Some(deadline),
-    )?;
+    )
+    .map_err(|err| ManifestRequestError::from_http(err, HttpPhase::Request))?;
     if stream.status != 200 {
-        bail!("HTTP {}", stream.status);
+        return Err(ManifestRequestError::Status(stream.status));
     }
     read_bounded(&mut stream, MANIFEST_MAX_BYTES, false, cancel, deadline)
-}
-
-fn retryable_manifest_error(err: &anyhow::Error) -> bool {
-    let text = err.to_string();
-    if text.contains("byte limit") || text.contains("unsupported content encoding") {
-        return false;
-    }
-    if let Some(code) = text
-        .strip_prefix("HTTP ")
-        .and_then(|s| s.parse::<u16>().ok())
-    {
-        return code == 408 || code == 429 || code >= 500;
-    }
-    !text.contains("cancelled") && !text.contains("deadline exceeded")
+        .map_err(|err| ManifestRequestError::from_http(err, HttpPhase::ResponseBody))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fetch_bounded_bytes, retryable_manifest_error, update_request_headers};
-    use anyhow::anyhow;
-    use iris_base::net::http_client::HttpCancel;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use super::{
+        HttpCancel, HttpClientError, HttpPhase, ManifestRequestError, UpdaterConfig,
+        fetch_bounded_bytes, fetch_latest_release, update_request_headers,
+    };
+    use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
     use std::thread;
     use url::Url;
+
+    fn config(base: &str) -> UpdaterConfig {
+        UpdaterConfig {
+            current_version: "0.0.48".into(),
+            latest_json_url: format!("{base}/latest.json?sig=private"),
+            github_api_latest_url: format!("{base}/api/latest?token=secret"),
+            updates_root: None,
+            install_target: super::InstallTargetKind::Unsupported {
+                reason: crate::FallbackReason::UnsupportedPlatform,
+            },
+            platform_target: None,
+            allow_loopback_http: true,
+            manifest_keys: vec![[1; 32]],
+        }
+    }
+
+    fn accept_request(listener: &TcpListener, path: &str) -> TcpStream {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(super::MANIFEST_TIMEOUT))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+        }
+        assert_eq!(request.split_whitespace().nth(1), Some(path));
+        stream
+    }
 
     #[test]
     fn retries_truncated_manifest_response_within_the_same_budget() {
@@ -621,19 +691,111 @@ mod tests {
 
     #[test]
     fn manifest_retry_policy_keeps_limits_and_client_errors_fail_closed() {
-        assert!(!retryable_manifest_error(&anyhow!(
-            "HTTP body exceeds byte limit"
-        )));
-        assert!(!retryable_manifest_error(&anyhow!("HTTP 404")));
-        assert!(retryable_manifest_error(&anyhow!("truncated HTTP body")));
-        assert!(retryable_manifest_error(&anyhow!("HTTP 503")));
+        use ManifestRequestError::{Client, Io, Rejected, Status};
+        for error in [
+            Status(403),
+            Status(404),
+            Status(600),
+            Client(HttpClientError::Cancelled),
+            Client(HttpClientError::Timeout),
+            Client(HttpClientError::Denied),
+            Rejected(HttpPhase::ResponseBody),
+            Io(HttpPhase::TlsHandshake, ErrorKind::InvalidData),
+        ] {
+            assert!(!error.retryable(), "{error}");
+        }
+        for error in [
+            Status(408),
+            Status(429),
+            Status(503),
+            Io(HttpPhase::ResponseBody, ErrorKind::UnexpectedEof),
+            Io(HttpPhase::Request, ErrorKind::ConnectionReset),
+        ] {
+            assert!(error.retryable(), "{error}");
+        }
+    }
+
+    #[test]
+    fn manifest_errors_keep_tls_phase_without_exposing_raw_transport_messages() {
+        let source = io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "https://example.test/asset?sig=secret",
+        );
+        let error = ManifestRequestError::from_http(
+            anyhow::Error::new(source).context(HttpPhase::TlsHandshake),
+            HttpPhase::Request,
+        );
+        assert!(error.retryable());
+        assert_eq!(
+            error.to_string(),
+            format!("TLS handshake: {}", ErrorKind::UnexpectedEof)
+        );
+        assert!(!format!("{error:?}").contains("secret"));
+    }
+
+    #[test]
+    fn check_reports_both_failures_without_signed_urls_or_response_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = thread::spawn(move || {
+            accept_request(&listener, "/latest.json?sig=private")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+            accept_request(&listener, "/api/latest?token=secret")
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nprivate")
+                .unwrap();
+        });
+        let error = fetch_latest_release(&config, &HttpCancel::default()).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "latest.json: HTTP response body rejected (attempt 1) | GitHub API: HTTP 403 (attempt 1)"
+        );
+        assert_eq!(format!("{error:#}"), error.to_string());
+    }
+
+    #[test]
+    fn cancellation_during_api_signature_lookup_stops_release_discovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = config(&base);
+        config.latest_json_url.clear();
+        let cancel = HttpCancel::default();
+        let server_cancel = cancel.clone();
+        let server = thread::spawn(move || {
+            let api = serde_json::json!({
+                "tag_name": "v0.0.50",
+                "html_url": format!("{base}/release"),
+                "assets": [
+                    {"name": "latest.json", "browser_download_url": format!("{base}/latest.json")},
+                    {"name": "latest.json.sig", "browser_download_url": format!("{base}/latest.json.sig")}
+                ]
+            }).to_string();
+            write!(
+                accept_request(&listener, "/api/latest?token=secret"),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{api}",
+                api.len()
+            )
+            .unwrap();
+            accept_request(&listener, "/latest.json")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            let _signature = accept_request(&listener, "/latest.json.sig");
+            server_cancel.cancel();
+        });
+        let error = fetch_latest_release(&config, &cancel).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&iris_base::rt::WaitError::Cancelled)
+        );
     }
 
     #[test]
     fn update_requests_identify_the_running_client() {
-        let mut config = super::UpdaterConfig::production();
-        config.current_version = "0.0.48".into();
-        let headers = update_request_headers(&config);
+        let headers = update_request_headers(&config("http://127.0.0.1:9090"));
         assert_eq!(
             headers.get("User-Agent"),
             Some(&"Iris-Updater/0.0.48".to_owned())

@@ -21,7 +21,7 @@ pub type HttpCancel = CancelToken;
 use super::address::{
     AddressKind, address_kind, is_public_or_tun_domain_ip, is_tun_or_nat64_domain_ip,
 };
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT};
+use super::{CONNECT_TIMEOUT, HttpPhase, IO_TIMEOUT};
 use dns::resolve_system;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,7 +773,8 @@ fn connect_authorized_with_resolver(
         tcp.last_write_timeout = None;
         while conn.is_handshaking() {
             remaining_timeout(cancel, Some(handshake_end), CONNECT_TIMEOUT)?;
-            conn.complete_io(&mut tcp)?;
+            conn.complete_io(&mut tcp)
+                .context(HttpPhase::TlsHandshake)?;
         }
         tcp.restore_deadline(cancel, deadline)?;
         Ok((
@@ -797,6 +798,38 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use url::Url;
+
+    #[test]
+    fn eof_during_tls_handshake_preserves_the_io_error_and_phase() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(super::IO_TIMEOUT)).unwrap();
+                // End the server half of the connection after the ClientHello starts.
+                socket.read_exact(&mut [0; 1]).unwrap();
+                socket.shutdown(std::net::Shutdown::Write).unwrap();
+                std::io::copy(&mut socket, &mut std::io::sink()).unwrap();
+            });
+            let error = super::connect_transport(
+                &url,
+                &NetworkScope::new(url.clone()),
+                &HttpCancel::default(),
+                Some(Instant::now() + super::IO_TIMEOUT),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                error.downcast_ref::<super::HttpPhase>(),
+                Some(&super::HttpPhase::TlsHandshake)
+            );
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        });
+    }
 
     #[test]
     fn resolved_policy_applies_ports_and_pins_private_redirects() {
