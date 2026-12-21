@@ -723,12 +723,14 @@ fn run_download_job(
             }
         };
         match apply::download_and_stage_delta_update(
-            updates_root,
-            &config.install_target,
-            &config.current_version,
-            &info,
-            delta,
-            config.allow_loopback_http,
+            &apply::DeltaStageRequest {
+                updates_root,
+                install_target: &config.install_target,
+                current_version: &config.current_version,
+                info: &info,
+                delta,
+                allow_loopback_http: config.allow_loopback_http,
+            },
             cancel,
             &mut on_delta_progress,
         ) {

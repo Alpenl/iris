@@ -390,19 +390,12 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn is_forbidden_char(ch: char) -> bool {
-    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')) || is_bidi_control(ch)
+    crate::text::is_disallowed_multiline_char(ch)
 }
 
 pub(crate) fn is_forbidden_export_char(ch: char) -> bool {
-    ch.is_control() || is_bidi_control(ch)
+    crate::text::is_control_or_bidi(ch)
 }
 
 pub(crate) fn sanitize_single_line_title(raw: &str, max_bytes: usize) -> Option<String> {

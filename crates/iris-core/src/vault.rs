@@ -243,6 +243,8 @@ mod os_store {
             TargetAlias: std::ptr::null_mut(),
             UserName: user.as_mut_ptr(),
         };
+        // SAFETY: `cred` and its pointed buffers (`target`, `user`, `bytes`) are valid
+        // NUL-terminated UTF-16 strings / byte slice for the duration of `CredWriteW`.
         let ok = unsafe { CredWriteW(&cred, 0) };
         if ok == 0 {
             return Err(io::Error::last_os_error().to_string());
@@ -256,6 +258,8 @@ mod os_store {
         } else if cred.CredentialBlob.is_null() {
             return Err("CredReadW returned an invalid credential blob".into());
         } else {
+            // SAFETY: `cred` came from a successful `CredReadW` call and `CredentialBlob`
+            // is checked non-null for `CredentialBlobSize` bytes while `cred` is live.
             unsafe {
                 std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
             }
@@ -268,6 +272,8 @@ mod os_store {
     pub fn get(scope: &str, key: &str) -> Result<Option<String>, String> {
         let target = super::windows_target_name(scope, key);
         let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: `target` is a valid NUL-terminated UTF-16 string and `credential` is a
+        // writable out-pointer populated by `CredReadW` on success.
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
         if ok == 0 {
             let error = io::Error::last_os_error();
@@ -280,13 +286,16 @@ mod os_store {
         if credential.is_null() {
             return Err("CredReadW returned a null credential".into());
         }
+        // SAFETY: `CredReadW` succeeded and `credential` was verified non-null above.
         let value = secret(unsafe { &*credential });
+        // SAFETY: `credential` was allocated by `CredReadW` and is freed exactly once here.
         unsafe { CredFree(credential as *const c_void) };
         value.map(Some)
     }
 
     pub fn delete(scope: &str, key: &str) -> Result<(), String> {
         let target = super::windows_target_name(scope, key);
+        // SAFETY: `target` is a valid NUL-terminated UTF-16 string for `CredDeleteW`.
         let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok != 0 {
             return Ok(());

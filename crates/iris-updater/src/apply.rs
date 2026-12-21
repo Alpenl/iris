@@ -923,11 +923,13 @@ pub(super) fn download_and_stage_update(
     let _ = fs::remove_file(&part_path);
 
     let download_res = stream_download_verified(
-        &asset.url,
-        &part_path,
-        &expected_sha,
-        asset.size,
-        allow_loopback_http,
+        &VerifiedDownload {
+            raw_url: &asset.url,
+            part_path: &part_path,
+            expected_sha256: &expected_sha,
+            declared_asset_size: asset.size,
+            allow_loopback_http,
+        },
         cancel,
         on_progress,
     );
@@ -987,20 +989,32 @@ pub(super) fn download_and_stage_update(
     })
 }
 
+/// Inputs for staging an incremental (`.delta.zip`) update against an installed app tree.
+pub(super) struct DeltaStageRequest<'a> {
+    pub(super) updates_root: &'a Path,
+    pub(super) install_target: &'a InstallTargetKind,
+    pub(super) current_version: &'a str,
+    pub(super) info: &'a ReleaseUpdateInfo,
+    pub(super) delta: &'a ReleaseDeltaSpec,
+    pub(super) allow_loopback_http: bool,
+}
+
 /// Downloads a signed `.delta.zip`, verifies its SHA-256, reconstructs the full target app tree
 /// against `install_target`'s existing files, verifies every file's SHA-256, canonical tree digest,
 /// and platform executable/code-signature invariants, and writes `ready.json`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn download_and_stage_delta_update(
-    updates_root: &Path,
-    install_target: &InstallTargetKind,
-    current_version: &str,
-    info: &ReleaseUpdateInfo,
-    delta: &ReleaseDeltaSpec,
-    allow_loopback_http: bool,
+    req: &DeltaStageRequest<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate> {
+    let DeltaStageRequest {
+        updates_root,
+        install_target,
+        current_version,
+        info,
+        delta,
+        allow_loopback_http,
+    } = *req;
     if parse_semver(&info.version).is_none_or(|version| version.to_string() != info.version) {
         return Err(StageError::InvalidArchive(
             "update release version is not canonical semver".into(),
@@ -1071,11 +1085,13 @@ pub(super) fn download_and_stage_delta_update(
     let _ = fs::remove_file(&part_path);
 
     let download_res = stream_download_verified(
-        &delta.url,
-        &part_path,
-        &expected_delta_sha,
-        Some(delta.size),
-        allow_loopback_http,
+        &VerifiedDownload {
+            raw_url: &delta.url,
+            part_path: &part_path,
+            expected_sha256: &expected_delta_sha,
+            declared_asset_size: Some(delta.size),
+            allow_loopback_http,
+        },
         cancel,
         on_progress,
     );
@@ -1176,12 +1192,16 @@ fn delete_list_sha256(list: &str) -> String {
     hex_encode(ring::digest::digest(&SHA256, list.as_bytes()).as_ref())
 }
 
-fn stream_download_verified(
-    raw_url: &str,
-    part_path: &Path,
-    expected_sha256: &str,
+struct VerifiedDownload<'a> {
+    raw_url: &'a str,
+    part_path: &'a Path,
+    expected_sha256: &'a str,
     declared_asset_size: Option<u64>,
     allow_loopback_http: bool,
+}
+
+fn stream_download_verified(
+    spec: &VerifiedDownload<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<()> {
@@ -1191,17 +1211,8 @@ fn stream_download_verified(
         if cancel.is_cancelled() {
             return Err(StageError::Cancelled.into());
         }
-        let _ = fs::remove_file(part_path);
-        match stream_download_verified_once(
-            raw_url,
-            part_path,
-            expected_sha256,
-            declared_asset_size,
-            allow_loopback_http,
-            cancel,
-            on_progress,
-            deadline,
-        ) {
+        let _ = fs::remove_file(spec.part_path);
+        match stream_download_verified_once(spec, cancel, on_progress, deadline) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if !retryable_download_error(&err) || attempt == DOWNLOAD_ATTEMPTS {
@@ -1238,17 +1249,19 @@ fn retryable_download_error(err: &anyhow::Error) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_download_verified_once(
-    raw_url: &str,
-    part_path: &Path,
-    expected_sha256: &str,
-    declared_asset_size: Option<u64>,
-    allow_loopback_http: bool,
+    spec: &VerifiedDownload<'_>,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
     deadline: Instant,
 ) -> Result<()> {
+    let VerifiedDownload {
+        raw_url,
+        part_path,
+        expected_sha256,
+        declared_asset_size,
+        allow_loopback_http,
+    } = *spec;
     let url = parse_trusted_update_url(raw_url, allow_loopback_http)?;
     let scope = NetworkScope::new(url.clone());
     let mut stream = open_stream(
@@ -2072,7 +2085,7 @@ fn spawn_windows_swap_helper(
     exe_path: &Path,
     staged: &StagedUpdate,
 ) -> Result<()> {
-    let log_path = spawn_windows_swap_helper_with_pid(
+    let (log_path, _child) = spawn_windows_swap_helper_with_pid(
         mode,
         app_dir,
         exe_path,
@@ -2092,7 +2105,7 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     staged: &StagedUpdate,
     wait_pid: u32,
     wait_ticks: u32,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, std::process::Child)> {
     use std::os::windows::process::CommandExt;
     // Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS: Win32 ignores CREATE_NO_WINDOW
     // when DETACHED_PROCESS is set, and Windows PowerShell 5.1 exits silently with empty
@@ -2101,10 +2114,11 @@ pub(super) fn spawn_windows_swap_helper_with_pid(
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut cmd = windows_swap_command(mode, app_dir, exe_path, staged, wait_pid, wait_ticks)?;
     let log_path = set_swap_stdio(&mut cmd, &staged.staging_dir);
-    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+    let child = cmd
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|err| RelaunchError::SpawnWindowsHelperFailed(err.to_string()))?;
-    Ok(log_path)
+    Ok((log_path, child))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2292,12 +2306,15 @@ mod tests {
 
         let part = dir.join("asset.zip.part");
         let cancel = CancelToken::new();
+        let url = format!("http://{address}/asset.zip");
         super::stream_download_verified(
-            &format!("http://{address}/asset.zip"),
-            &part,
-            &expected,
-            Some(body.len() as u64),
-            true,
+            &super::VerifiedDownload {
+                raw_url: &url,
+                part_path: &part,
+                expected_sha256: &expected,
+                declared_asset_size: Some(body.len() as u64),
+                allow_loopback_http: true,
+            },
             &cancel,
             &mut |_, _| {},
         )

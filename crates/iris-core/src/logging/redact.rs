@@ -275,12 +275,12 @@ fn redact_tracked_secrets_cow(text: Cow<'_, str>) -> Cow<'_, str> {
 }
 
 fn strip_log_controls(text: &str) -> Cow<'_, str> {
-    let unsafe_control = |c: char| {
-        (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-            || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-    };
-    if text.chars().any(unsafe_control) {
-        Cow::Owned(text.chars().filter(|&c| !unsafe_control(c)).collect())
+    if crate::text::has_disallowed_multiline_char(text) {
+        Cow::Owned(
+            text.chars()
+                .filter(|&c| !crate::text::is_disallowed_multiline_char(c))
+                .collect(),
+        )
     } else {
         Cow::Borrowed(text)
     }
@@ -927,8 +927,7 @@ mod tests {
         assert_eq!(fields["password"], "<redacted>");
         assert_eq!(fields["https://cdn.test/<redacted>"], "safe");
         assert!(!clean.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
-                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            (c.is_control() && !matches!(c, '\r' | '\n' | '\t')) || crate::text::is_bidi_format(c)
         }));
     }
 }

@@ -70,18 +70,9 @@ fn parse_native_tracks(mpv: &Mpv) -> Vec<(String, bool, i64)> {
             let url = v["external-filename"].as_str()?.to_owned();
             if url.is_empty()
                 || url.len() > 4 * 1024
-                || url.chars().any(|ch| {
-                    ch == '\0'
-                        || matches!(
-                            ch,
-                            '\u{061C}'
-                                | '\u{200E}'
-                                | '\u{200F}'
-                                | '\u{202A}'..='\u{202E}'
-                                | '\u{2066}'..='\u{2069}'
-                                | '\u{FEFF}'
-                        )
-                })
+                || url
+                    .chars()
+                    .any(|ch| ch == '\0' || crate::text::is_bidi_format(ch))
             {
                 return None;
             }
@@ -107,15 +98,7 @@ fn native_track(mpv: &Mpv, track: &dyn ExternalTrack) -> Option<i64> {
 }
 
 fn is_forbidden_track_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200E}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    crate::text::is_control_or_bidi(ch)
 }
 
 fn validate_external_track(track: &dyn ExternalTrack) -> Result<()> {

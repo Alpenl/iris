@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iris_mpv::{Event, Mpv, Value};
 use serde_json::json;
 
@@ -307,6 +307,299 @@ pub(in crate::player) fn active_playlist_entry_id(mpv: &Mpv) -> Option<i64> {
         .ok()
 }
 
+enum DispatchAction {
+    Forward(Option<i64>),
+    Continue,
+    Break,
+}
+
+struct PumpLoop {
+    mpv: Arc<Mpv>,
+    tx: UnboundedSender<SessionUpdate>,
+    stopped: CancelToken,
+    shutting_down: CancelToken,
+    source: Arc<Mutex<Weak<Service>>>,
+    scoped_source: Arc<Mutex<Weak<dyn ScopedStream>>>,
+    recovery: VideoRecoveryHandle,
+    playing: Option<i64>,
+    hls: bool,
+    restricted: bool,
+    pending_hooks: VecDeque<PendingLoadHook>,
+    last_decode_burst: Option<Instant>,
+    suppressed_decode_errors: u32,
+}
+
+impl PumpLoop {
+    fn run(mut self) {
+        while !self.stopped.is_cancelled() && !self.shutting_down.is_cancelled() {
+            drain_ready_load_hooks(
+                &self.mpv,
+                &mut self.pending_hooks,
+                &mut self.hls,
+                self.shutting_down.is_cancelled(),
+            );
+            let Some(raw) = self.mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
+                continue;
+            };
+            let _dispatch_timer = DispatchTimer::new(&raw);
+            let scope = match self.dispatch_event(&raw) {
+                DispatchAction::Forward(scope) => scope,
+                DispatchAction::Continue => continue,
+                DispatchAction::Break => break,
+            };
+            if let Some(event) = SessionEvent::from_backend(raw) {
+                let _ = self.tx.unbounded_send(SessionUpdate {
+                    playlist_entry_id: scope,
+                    event,
+                });
+            }
+        }
+        cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+    }
+
+    fn dispatch_event(&mut self, raw: &Event) -> DispatchAction {
+        match raw {
+            Event::Shutdown => {
+                cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
+                self.recovery.on_shutdown();
+                DispatchAction::Break
+            }
+            Event::CommandReply { .. } => DispatchAction::Forward(None),
+            Event::GetPropertyReply {
+                id, error, value, ..
+            } => {
+                self.recovery.on_property_reply(*id, *error, value);
+                DispatchAction::Continue
+            }
+            Event::StartFile(id) => {
+                cancel_pending_hooks_matching(
+                    &self.mpv,
+                    &mut self.pending_hooks,
+                    &mut self.hls,
+                    |h| h.entry_id != Some(*id),
+                );
+                self.hls = false;
+                self.restricted = false;
+                self.playing = Some(*id);
+                self.recovery.on_start_file(*id);
+                DispatchAction::Continue
+            }
+            Event::EndFile {
+                playlist_entry_id, ..
+            } => {
+                cancel_pending_hooks_matching(
+                    &self.mpv,
+                    &mut self.pending_hooks,
+                    &mut self.hls,
+                    |h| h.entry_id == Some(*playlist_entry_id),
+                );
+                self.recovery.on_end_file(*playlist_entry_id);
+                if self.playing == Some(*playlist_entry_id) {
+                    self.playing = None;
+                    self.hls = false;
+                    self.restricted = false;
+                }
+                DispatchAction::Forward(Some(*playlist_entry_id))
+            }
+            Event::Hook { userdata, id } => {
+                self.handle_hook(*userdata, *id);
+                DispatchAction::Continue
+            }
+            Event::QueueOverflow => DispatchAction::Forward(self.handle_queue_overflow()),
+            Event::Log {
+                prefix,
+                level,
+                text,
+            } => {
+                self.handle_log(prefix, level, text);
+                DispatchAction::Continue
+            }
+            Event::PropertyChange { id, .. }
+                if matches!(
+                    *id,
+                    prop::PAUSE
+                        | prop::VOLUME
+                        | prop::MUTE
+                        | prop::SPEED
+                        | prop::SUB_VISIBLE
+                        | prop::SECONDARY_SUB_VISIBLE
+                        | prop::SUB_POS
+                        | prop::AUDIO_DEVICES
+                ) =>
+            {
+                DispatchAction::Forward(None)
+            }
+            _ => match self.playing {
+                Some(id) => DispatchAction::Forward(Some(id)),
+                None => DispatchAction::Continue,
+            },
+        }
+    }
+
+    fn handle_hook(&mut self, userdata: u64, id: u64) {
+        match userdata {
+            HOOK_LOAD => {
+                if self.handle_load_hook(id) {
+                    return;
+                }
+            }
+            HOOK_PRELOADED if self.restricted => {
+                if scoped::restore_attachment_policy(&self.mpv).is_err() {
+                    log::error!("could not restore scoped attachment policy");
+                    let _ = self.mpv.command_async(&["stop"]);
+                }
+                self.restricted = false;
+            }
+            HOOK_PRELOADED if self.hls => {
+                // The HLS demuxer captures its open policy. Future
+                // attachments must see the restrictive defaults.
+                if disable_hls(&self.mpv).is_err() {
+                    log::error!("could not restore mpv reference policy");
+                    let _ = self.mpv.command_async(&["stop"]);
+                }
+                self.hls = false;
+            }
+            _ => (),
+        }
+        // SAFETY: This event came from this handle's wait_event call, and this
+        // is its only continuation after completing the hook's work.
+        let _ = unsafe { self.mpv.continue_hook(id) };
+    }
+
+    /// Handles `HOOK_LOAD`. Returns `true` when the hook was deferred to a background
+    /// HLS probe worker (so the caller must not continue it yet).
+    fn handle_load_hook(&mut self, id: u64) -> bool {
+        let open_path = self.mpv.get_property_string("stream-open-filename");
+        self.restricted = self
+            .scoped_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .is_some_and(|session| matches_scoped_root(session.root_url(), &open_path));
+        let Some(service) = self
+            .source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+        else {
+            return false;
+        };
+        if self.shutting_down.is_cancelled() {
+            reset_hls_policy(&self.mpv, &mut self.hls);
+            return false;
+        }
+        let Ok(path) = open_path else {
+            reset_hls_policy(&self.mpv, &mut self.hls);
+            log::warn!("could not prepare scoped HLS playback");
+            return false;
+        };
+        let Ok(probe_cancel) = self.shutting_down.child() else {
+            reset_hls_policy(&self.mpv, &mut self.hls);
+            return false;
+        };
+        self.spawn_hls_probe(id, service, path, probe_cancel)
+    }
+
+    fn spawn_hls_probe(
+        &mut self,
+        id: u64,
+        service: Arc<Service>,
+        path: String,
+        probe_cancel: CancelToken,
+    ) -> bool {
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker_cancel = probe_cancel.clone();
+        let worker_mpv = Arc::downgrade(&self.mpv);
+        match spawn_thread(ThreadRole::HlsProbeWorker, move || {
+            // Declare `_wake` first so it drops last (after `result_tx` sends or
+            // disconnects on unwind), ensuring `MpvEventPump` always wakes up.
+            let _wake = WakeOnDrop(worker_mpv);
+            let result_tx = result_tx;
+            let result = service.playlist_url_cancellable(&path, &worker_cancel);
+            let _ = result_tx.send(result);
+        }) {
+            Ok(_handle) => {
+                self.pending_hooks.push_back(PendingLoadHook {
+                    id,
+                    entry_id: self.playing,
+                    result_rx,
+                    probe_cancel,
+                });
+                true
+            }
+            Err(err) => {
+                probe_cancel.cancel();
+                reset_hls_policy(&self.mpv, &mut self.hls);
+                log::warn!("could not spawn HLS probe worker: {err}");
+                false
+            }
+        }
+    }
+
+    fn handle_queue_overflow(&mut self) -> Option<i64> {
+        let prev_playing = self.playing;
+        let playing = active_playlist_entry_id(&self.mpv);
+        self.playing = playing;
+        cancel_pending_hooks_matching(&self.mpv, &mut self.pending_hooks, &mut self.hls, |h| {
+            playing.is_none() || h.entry_id != playing
+        });
+        if playing != prev_playing || playing.is_none() {
+            if self.hls {
+                let _ = disable_hls(&self.mpv);
+            }
+            self.hls = false;
+            self.restricted = false;
+        }
+        self.recovery.on_overflow(playing);
+        log::warn!("mpv event queue overflow; resyncing active entry {playing:?}");
+        None
+    }
+
+    fn handle_log(&mut self, prefix: &str, level: &str, text: &str) {
+        let detail = logging::redact_text(text.trim_end());
+        let mapped = match level {
+            "fatal" | "error" => log::Level::Error,
+            "warn" => log::Level::Warn,
+            "info" => log::Level::Info,
+            _ => log::Level::Debug,
+        };
+        log::log!(target: "iris::mpv", mapped, "{prefix}/{level}: {detail}");
+        if prefix == "vd" && detail.contains("Attempting next decoding method") {
+            logging::event(
+                EventLevel::Warn,
+                "player",
+                "decode_fallback",
+                json!({ "prefix": prefix, "detail": detail }),
+            );
+            return;
+        }
+        if !(matches!(prefix, "vd" | "vo" | "d3d11") || (prefix == "ffmpeg" && level == "error")) {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .last_decode_burst
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+        if due {
+            let skipped = std::mem::take(&mut self.suppressed_decode_errors);
+            self.last_decode_burst = Some(now);
+            logging::event(
+                EventLevel::Warn,
+                "player",
+                "mpv_diagnostic",
+                json!({
+                    "prefix": prefix,
+                    "mpv_level": level,
+                    "detail": detail,
+                    "suppressed_since_last": skipped,
+                }),
+            );
+        } else {
+            self.suppressed_decode_errors = self.suppressed_decode_errors.saturating_add(1);
+        }
+    }
+}
+
 pub(in crate::player) fn spawn_event_pump(
     mpv: Arc<Mpv>,
     recovery: VideoRecoveryHandle,
@@ -321,256 +614,25 @@ pub(in crate::player) fn spawn_event_pump(
     // relies on.
     let (tx, rx) = unbounded();
     let cancel = CancelToken::new();
-    let stopped = cancel.clone();
     let shutdown = CancelToken::new();
-    let shutting_down = shutdown.clone();
     let relay = Arc::new(Mutex::new(Weak::<Service>::new()));
-    let source = relay.clone();
     let scoped_ref = Arc::new(Mutex::new(scoped::empty_scoped()));
-    let scoped_source = scoped_ref.clone();
-    let pump_recovery = recovery.clone();
-    let thread = spawn_thread(ThreadRole::MpvEventPump, move || {
-        let mut playing = None;
-        let mut hls = false;
-        let mut restricted = false;
-        let mut pending_hooks: VecDeque<PendingLoadHook> = VecDeque::new();
-        let mut last_decode_burst: Option<Instant> = None;
-        let mut suppressed_decode_errors: u32 = 0;
-        while !stopped.is_cancelled() && !shutting_down.is_cancelled() {
-            drain_ready_load_hooks(
-                &mpv,
-                &mut pending_hooks,
-                &mut hls,
-                shutting_down.is_cancelled(),
-            );
-            let Some(raw) = mpv.wait_event(EVENT_WAIT_TIMEOUT_SECS) else {
-                continue;
-            };
-            let _dispatch_timer = DispatchTimer::new(&raw);
-            let scope = match &raw {
-                Event::Shutdown => {
-                    cancel_pending_hooks(&mpv, &mut pending_hooks, &mut hls);
-                    pump_recovery.on_shutdown();
-                    break;
-                }
-                Event::CommandReply { .. } => None,
-                Event::GetPropertyReply {
-                    id, error, value, ..
-                } => {
-                    pump_recovery.on_property_reply(*id, *error, value);
-                    continue;
-                }
-                Event::StartFile(id) => {
-                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
-                        h.entry_id != Some(*id)
-                    });
-                    hls = false;
-                    restricted = false;
-                    playing = Some(*id);
-                    pump_recovery.on_start_file(*id);
-                    continue;
-                }
-                Event::EndFile {
-                    playlist_entry_id, ..
-                } => {
-                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
-                        h.entry_id == Some(*playlist_entry_id)
-                    });
-                    pump_recovery.on_end_file(*playlist_entry_id);
-                    if playing == Some(*playlist_entry_id) {
-                        playing = None;
-                        hls = false;
-                        restricted = false;
-                    }
-                    Some(*playlist_entry_id)
-                }
-                Event::Hook { userdata, id } => {
-                    match *userdata {
-                        HOOK_LOAD => {
-                            let open_path = mpv.get_property_string("stream-open-filename");
-                            restricted = scoped_source
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .upgrade()
-                                .is_some_and(|session| {
-                                    matches_scoped_root(session.root_url(), &open_path)
-                                });
-                            let service = source
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .upgrade();
-                            if let Some(service) = service {
-                                if shutting_down.is_cancelled() {
-                                    reset_hls_policy(&mpv, &mut hls);
-                                } else {
-                                    match open_path {
-                                        Ok(path) => match shutting_down.child() {
-                                            Ok(probe_cancel) => {
-                                                let (result_tx, result_rx) = mpsc::channel();
-                                                let worker_cancel = probe_cancel.clone();
-                                                let worker_mpv = Arc::downgrade(&mpv);
-                                                match spawn_thread(
-                                                    ThreadRole::HlsProbeWorker,
-                                                    move || {
-                                                        // Declare `_wake` first so it drops last
-                                                        // (after `result_tx` sends or disconnects
-                                                        // on unwind), ensuring `MpvEventPump`
-                                                        // always wakes up.
-                                                        let _wake = WakeOnDrop(worker_mpv);
-                                                        let result_tx = result_tx;
-                                                        let result = service
-                                                            .playlist_url_cancellable(
-                                                                &path,
-                                                                &worker_cancel,
-                                                            );
-                                                        let _ = result_tx.send(result);
-                                                    },
-                                                ) {
-                                                    Ok(_handle) => {
-                                                        pending_hooks.push_back(PendingLoadHook {
-                                                            id: *id,
-                                                            entry_id: playing,
-                                                            result_rx,
-                                                            probe_cancel,
-                                                        });
-                                                        continue;
-                                                    }
-                                                    Err(err) => {
-                                                        probe_cancel.cancel();
-                                                        reset_hls_policy(&mpv, &mut hls);
-                                                        log::warn!(
-                                                            "could not spawn HLS probe worker: {err}"
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                reset_hls_policy(&mpv, &mut hls);
-                                            }
-                                        },
-                                        Err(_) => {
-                                            reset_hls_policy(&mpv, &mut hls);
-                                            log::warn!("could not prepare scoped HLS playback");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        HOOK_PRELOADED if restricted => {
-                            if scoped::restore_attachment_policy(&mpv).is_err() {
-                                log::error!("could not restore scoped attachment policy");
-                                let _ = mpv.command_async(&["stop"]);
-                            }
-                            restricted = false;
-                        }
-                        HOOK_PRELOADED if hls => {
-                            // The HLS demuxer captures its open policy. Future
-                            // attachments must see the restrictive defaults.
-                            if disable_hls(&mpv).is_err() {
-                                log::error!("could not restore mpv reference policy");
-                                let _ = mpv.command_async(&["stop"]);
-                            }
-                            hls = false;
-                        }
-                        _ => (),
-                    }
-                    // SAFETY: This event came from this handle's wait_event call, and this
-                    // is its only continuation after completing the hook's work.
-                    let _ = unsafe { mpv.continue_hook(*id) };
-                    continue;
-                }
-                Event::QueueOverflow => {
-                    let prev_playing = playing;
-                    playing = active_playlist_entry_id(&mpv);
-                    cancel_pending_hooks_matching(&mpv, &mut pending_hooks, &mut hls, |h| {
-                        playing.is_none() || h.entry_id != playing
-                    });
-                    if playing != prev_playing || playing.is_none() {
-                        if hls {
-                            let _ = disable_hls(&mpv);
-                        }
-                        hls = false;
-                        restricted = false;
-                    }
-                    pump_recovery.on_overflow(playing);
-                    log::warn!("mpv event queue overflow; resyncing active entry {playing:?}");
-                    None
-                }
-                Event::Log {
-                    prefix,
-                    level,
-                    text,
-                } => {
-                    let detail = logging::redact_text(text.trim_end());
-                    let mapped = match level.as_str() {
-                        "fatal" | "error" => log::Level::Error,
-                        "warn" => log::Level::Warn,
-                        "info" => log::Level::Info,
-                        _ => log::Level::Debug,
-                    };
-                    log::log!(target: "iris::mpv", mapped, "{prefix}/{level}: {detail}");
-                    if prefix == "vd" && detail.contains("Attempting next decoding method") {
-                        logging::event(
-                            EventLevel::Warn,
-                            "player",
-                            "decode_fallback",
-                            json!({ "prefix": prefix, "detail": detail }),
-                        );
-                    } else if matches!(prefix.as_str(), "vd" | "vo" | "d3d11")
-                        || (prefix == "ffmpeg" && level == "error")
-                    {
-                        let now = Instant::now();
-                        let due = last_decode_burst
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
-                        if due {
-                            let skipped = std::mem::take(&mut suppressed_decode_errors);
-                            last_decode_burst = Some(now);
-                            logging::event(
-                                EventLevel::Warn,
-                                "player",
-                                "mpv_diagnostic",
-                                json!({
-                                    "prefix": prefix,
-                                    "mpv_level": level,
-                                    "detail": detail,
-                                    "suppressed_since_last": skipped,
-                                }),
-                            );
-                        } else {
-                            suppressed_decode_errors = suppressed_decode_errors.saturating_add(1);
-                        }
-                    }
-                    continue;
-                }
-                Event::PropertyChange { id, .. }
-                    if matches!(
-                        *id,
-                        prop::PAUSE
-                            | prop::VOLUME
-                            | prop::MUTE
-                            | prop::SPEED
-                            | prop::SUB_VISIBLE
-                            | prop::SECONDARY_SUB_VISIBLE
-                            | prop::SUB_POS
-                            | prop::AUDIO_DEVICES
-                    ) =>
-                {
-                    None
-                }
-                _ => match playing {
-                    Some(id) => Some(id),
-                    None => continue,
-                },
-            };
-            if let Some(event) = SessionEvent::from_backend(raw) {
-                let _ = tx.unbounded_send(SessionUpdate {
-                    playlist_entry_id: scope,
-                    event,
-                });
-            }
-        }
-        cancel_pending_hooks(&mpv, &mut pending_hooks, &mut hls);
-    })?;
+    let pump_loop = PumpLoop {
+        mpv,
+        tx,
+        stopped: cancel.clone(),
+        shutting_down: shutdown.clone(),
+        source: relay.clone(),
+        scoped_source: scoped_ref.clone(),
+        recovery: recovery.clone(),
+        playing: None,
+        hls: false,
+        restricted: false,
+        pending_hooks: VecDeque::new(),
+        last_decode_burst: None,
+        suppressed_decode_errors: 0,
+    };
+    let thread = spawn_thread(ThreadRole::MpvEventPump, move || pump_loop.run())?;
     Ok((
         EventPump {
             cancel,

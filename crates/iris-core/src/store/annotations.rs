@@ -229,17 +229,13 @@ fn is_valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-}
-
 fn validate_label(value: &str) -> Result<(), AnnotationError> {
     if value.len() > 256 {
         return Err(AnnotationError::QuotaExceeded);
     }
     if value
         .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c))
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || crate::text::is_bidi_format(c))
     {
         return Err(AnnotationError::InvalidArgument);
     }
@@ -316,7 +312,7 @@ pub(super) struct AnnotationStore {
     /// A failed disk refresh keeps the last accepted records for display, but
     /// blocks annotation reads that could classify missing data as unrated and
     /// all new writes until a valid snapshot is observed.
-    pub(super) write_blocked: bool,
+    pub(super) write_guard: crate::write_guard::WriteGuard,
     revision: u64,
     lease: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -326,7 +322,7 @@ impl std::fmt::Debug for AnnotationStore {
         f.debug_struct("AnnotationStore")
             .field("records", &self.records.len())
             .field("loaded", &self.loaded)
-            .field("write_blocked", &self.write_blocked)
+            .field("write_blocked", &self.write_guard.is_blocked())
             .finish()
     }
 }
@@ -336,6 +332,10 @@ impl AnnotationStore {
         let mut store = Self::default();
         store.refresh(directory);
         store
+    }
+
+    pub(super) fn is_write_blocked(&self) -> bool {
+        self.write_guard.is_blocked()
     }
 
     pub(super) fn refresh(&mut self, directory: &Path) {
@@ -350,7 +350,7 @@ impl AnnotationStore {
             Ok(Some(file)) if file.try_lock_shared().is_ok() => Some(file),
             Ok(None) => None,
             Err(_) => {
-                self.write_blocked = true;
+                self.write_guard.mark_load_error();
                 self.revision = revision;
                 return;
             }
@@ -366,7 +366,7 @@ impl AnnotationStore {
                 // for display, while all annotation-dependent operations are
                 // disabled until a valid disk snapshot is seen again.
                 // Fence delayed snapshots from before this failed read.
-                self.write_blocked = true;
+                self.write_guard.mark_load_error();
                 self.revision = revision;
                 log::warn!(
                     "could not load personal annotations; existing data will not be replaced and writes are blocked"
@@ -376,7 +376,7 @@ impl AnnotationStore {
         };
         self.records = Arc::new(records);
         self.loaded = true;
-        self.write_blocked = false;
+        self.write_guard.clear();
         self.revision = revision;
         self.lease = None;
     }
@@ -385,7 +385,7 @@ impl AnnotationStore {
     /// read the canonical file. Advance the revision so a delayed snapshot
     /// from before the failure cannot silently clear the fail-closed state.
     pub(super) fn block_writes(&mut self) {
-        self.write_blocked = true;
+        self.write_guard.mark_load_error();
         if let Ok(revision) = next_revision() {
             self.revision = revision;
         }
@@ -461,7 +461,7 @@ fn sanitize_single_line_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')) || is_bidi_control(ch) {
+        if crate::text::is_disallowed_multiline_char(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -490,7 +490,7 @@ fn escape_ffmetadata(raw: &str) -> String {
             out.push_str("\\\n");
             continue;
         }
-        if (ch.is_control() && !matches!(ch, '\n' | '\t')) || is_bidi_control(ch) {
+        if (ch.is_control() && !matches!(ch, '\n' | '\t')) || crate::text::is_bidi_format(ch) {
             continue;
         }
         if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
@@ -689,17 +689,17 @@ mod tests {
         store.refresh(dir.path());
         assert!(store.revision > revision);
         assert!(store.loaded);
-        assert!(store.write_blocked);
+        assert!(store.is_write_blocked());
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
         assert!(!store.accept(newer));
-        assert!(store.write_blocked);
+        assert!(store.is_write_blocked());
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(4));
 
         // Once the canonical snapshot is readable again, the retained view may
         // safely resume writes and annotation-dependent operations.
         std::fs::write(&path, valid).unwrap();
         store.refresh(dir.path());
-        assert!(!store.write_blocked);
+        assert!(!store.is_write_blocked());
         assert_eq!(store.get(&uri).map(|value| value.rating), Some(5));
     }
 

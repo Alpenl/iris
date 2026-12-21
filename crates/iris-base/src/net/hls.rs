@@ -7,6 +7,8 @@
 //! compatibility and quota policies.
 
 use std::collections::BTreeMap;
+
+use crate::text::has_control_or_bidi;
 use std::fmt;
 
 use crate::net::range::parse_decimal_u64;
@@ -201,11 +203,7 @@ fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, 
         }
         raw
     };
-    if opts.reject_unicode_controls
-        && line
-            .chars()
-            .any(|ch| ch.is_control() || is_unicode_format_control(ch))
-    {
+    if opts.reject_unicode_controls && crate::text::has_control_or_bidi(line) {
         return Err(HlsError::InvalidSyntax("invalid HLS control character"));
     }
     if line.is_empty() {
@@ -225,17 +223,6 @@ fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, 
     } else {
         Ok(HlsLine::Uri(line))
     }
-}
-
-fn is_unicode_format_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Allowed byte set for unquoted RFC 8216 attribute values.
@@ -309,9 +296,7 @@ pub fn parse_attributes(
             if (!opts.allow_empty_quoted && v.is_empty())
                 || opts.max_quoted_value_bytes.is_some_and(|cap| v.len() > cap)
                 || v.contains(['\\', '\t'])
-                || (opts.reject_unicode_controls_in_quoted
-                    && v.chars()
-                        .any(|ch| ch.is_control() || is_unicode_format_control(ch)))
+                || (opts.reject_unicode_controls_in_quoted && has_control_or_bidi(v))
             {
                 return Err(HlsError::InvalidSyntax("invalid quoted HLS attribute"));
             }

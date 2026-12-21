@@ -190,6 +190,7 @@ pub fn is_slow_network_path(path: &Path) -> bool {
                     // Win32 DRIVE_REMOTE; the API requires a trailing separator.
                     const DRIVE_REMOTE: u32 = 4;
                     let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+                    // SAFETY: `root` is a valid NUL-terminated UTF-16 drive root (`X:\`).
                     return unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE;
                 }
                 _ => {}
@@ -241,17 +242,21 @@ fn macos_network_mount(path: &Path) -> bool {
         // Use the cached mount table without waiting for a network volume to respond.
         let mut mounts = Vec::new();
         let mut has_network = false;
+        // SAFETY: Passing NULL and 0 queries the current mount table entry count without writing.
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
         if count > 0
             && let Ok(bytes) = i32::try_from(count as usize * size_of::<libc::statfs>())
         {
             let mut raw: Vec<MaybeUninit<libc::statfs>> = Vec::with_capacity(count as usize);
+            // SAFETY: `raw` has capacity for `count` `statfs` structs (`bytes` bytes).
             let filled =
                 unsafe { libc::getfsstat(raw.as_mut_ptr().cast(), bytes, libc::MNT_NOWAIT) };
             let n = filled.min(count).max(0) as usize;
             mounts.reserve(n);
             for i in 0..n {
+                // SAFETY: `getfsstat` initialized the first `n` elements of `raw`.
                 let mount = unsafe { &*raw.as_ptr().add(i).cast::<libc::statfs>() };
+                // SAFETY: `f_mntonname` is a kernel-populated NUL-terminated C string buffer.
                 let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) }.to_bytes();
                 let is_net = mount.f_flags & libc::MNT_LOCAL as u32 == 0;
                 has_network |= is_net;

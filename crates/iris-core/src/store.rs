@@ -57,30 +57,16 @@ fn valid_extra_tail(tail: &str) -> bool {
 /// display controls. Local paths are hex/percent encoded in TSV and may legally
 /// contain tabs or newlines on Unix, so they remain supported.
 pub(super) fn media_uri_has_forbidden_char(uri: &MediaUri) -> bool {
-    let has_forbidden = |text: &str| {
-        text.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-    };
     match uri {
         MediaUri::Local(_) => false,
-        MediaUri::HttpUrl(raw) => has_forbidden(raw),
+        MediaUri::HttpUrl(raw) => crate::text::has_control_or_bidi(raw),
         MediaUri::Plugin {
             plugin_id,
             source_id,
             entry_id,
         } => [plugin_id, source_id, entry_id]
             .into_iter()
-            .any(|part| has_forbidden(part)),
+            .any(|part| crate::text::has_control_or_bidi(part)),
     }
 }
 
@@ -310,10 +296,10 @@ impl Store {
     }
     /// Failed reads cannot be interpreted as an album full of unrated photos.
     pub fn annotations_available(&self) -> bool {
-        self.annotations.loaded && !self.annotations.write_blocked
+        self.annotations.loaded && !self.annotations.is_write_blocked()
     }
     pub fn annotation_target(&self) -> Result<AnnotationTarget, AnnotationError> {
-        if self.annotations.write_blocked {
+        if self.annotations.is_write_blocked() {
             return Err(AnnotationError::Io);
         }
         Ok(AnnotationTarget::new(

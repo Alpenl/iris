@@ -158,7 +158,6 @@ impl ActionEntry {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn act(
     id: &'static str,
     category: ActionCategory,

@@ -316,13 +316,13 @@ impl Mpv {
         // the result node on success and transfers ownership to this caller.
         let code =
             unsafe { sys::mpv_command_node(self.handle, &raw mut root_node, &raw mut result) };
-        // SAFETY: mpv owns any result allocations even when a command reports an error. Free the
-        // result exactly once on every return path.
         let id = if code >= 0 {
+            // SAFETY: `code >= 0` guarantees `result` is a valid node populated by `mpv_command_node`.
             unsafe { event::load_entry_id(&result) }
         } else {
             None
         };
+        // SAFETY: mpv owns any result allocations even when a command reports an error; free once here.
         unsafe { sys::mpv_free_node_contents(&raw mut result) };
         check(code, || "loadfile_with_options".into())?;
         id.ok_or_else(|| Error {
@@ -366,9 +366,8 @@ impl Mpv {
         // SAFETY: `args` stays alive through `mpv_command_node`. On success, mpv
         // populates `result` and transfers ownership to this caller.
         let code = unsafe { sys::mpv_command_node(self.handle, &raw mut args, &raw mut result) };
-        // SAFETY: Free the result node contents exactly once regardless of command or decode
-        // outcome. mpv may have populated partial contents before returning an error.
         let frame = if code >= 0 {
+            // SAFETY: `code >= 0` guarantees `result` is a valid node returned by `screenshot-raw`.
             unsafe { event::decode_raw_frame(&result) }
         } else {
             Err(Error {
@@ -376,6 +375,7 @@ impl Mpv {
                 context: "screenshot-raw video".into(),
             })
         };
+        // SAFETY: Free the result node contents exactly once regardless of command or decode outcome.
         unsafe { sys::mpv_free_node_contents(&raw mut result) };
         check(code, || "screenshot-raw video".into())?;
         frame
@@ -538,8 +538,9 @@ impl Mpv {
         if raw.is_null() {
             return None;
         }
+        // SAFETY: `raw` is non-null and remains valid until the next `mpv_wait_event` under `wait_lock`.
         let ev = unsafe { &*raw };
-        // SAFETY: `ev` is valid for the duration of this `wait_lock` guard.
+        // SAFETY: `ev` came from `mpv_wait_event` and is valid for the duration of `wait_lock`.
         unsafe { event::decode_event(ev) }
     }
 }

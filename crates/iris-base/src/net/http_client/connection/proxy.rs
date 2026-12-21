@@ -361,23 +361,10 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
 }
 
 fn contains_forbidden_proxy_char(raw: &str) -> bool {
-    raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
-        || percent_decode_str(raw).decode_utf8().is_ok_and(|decoded| {
-            decoded
-                .chars()
-                .any(|ch| ch.is_control() || is_bidi_format(ch))
-        })
-}
-
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text::has_control_or_bidi(raw)
+        || percent_decode_str(raw)
+            .decode_utf8()
+            .is_ok_and(|decoded| crate::text::has_control_or_bidi(&decoded))
 }
 
 #[inline]
@@ -611,48 +598,60 @@ fn connect_proxy_socket(
     Ok(Some((timed, registration)))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared timing, cancellation, and policy options for proxy transport connections.
+pub(crate) struct ProxyConnectOptions<'a> {
+    pub(crate) idle_timeout: Duration,
+    pub(crate) cancel: &'a HttpCancel,
+    pub(crate) connect_deadline: Option<Instant>,
+    pub(crate) body_deadline: Option<Instant>,
+    pub(crate) scope: &'a NetworkScope,
+}
+
 pub(crate) fn connect_via_proxy(
     proxy: &ProxyEndpoint,
     target_host: &str,
     target_port: u16,
-    idle_timeout: Duration,
-    cancel: &HttpCancel,
-    connect_deadline: Option<Instant>,
-    body_deadline: Option<Instant>,
-    scope: &NetworkScope,
+    opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) =
-        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    let Some((mut timed, registration)) = connect_proxy_socket(
+        proxy,
+        opts.idle_timeout,
+        opts.cancel,
+        opts.connect_deadline,
+        opts.scope,
+    )?
     else {
         return Ok(None);
     };
 
     match proxy.proto {
         ProxyProto::HttpConnect => {
-            handshake_http_connect(&mut timed, proxy, target_host, target_port, cancel)
+            handshake_http_connect(&mut timed, proxy, target_host, target_port, opts.cancel)
         }
-        ProxyProto::Socks5 => handshake_socks5(&mut timed, proxy, target_host, target_port, cancel),
+        ProxyProto::Socks5 => {
+            handshake_socks5(&mut timed, proxy, target_host, target_port, opts.cancel)
+        }
     }
     .context(HttpPhase::ProxyConnect)?;
-    timed.restore_deadline(cancel, body_deadline)?;
+    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
     Ok(Some((timed, registration)))
 }
 
 pub(super) fn connect_http_forward_proxy(
     proxy: &ProxyEndpoint,
-    idle_timeout: Duration,
-    cancel: &HttpCancel,
-    connect_deadline: Option<Instant>,
-    body_deadline: Option<Instant>,
-    scope: &NetworkScope,
+    opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) =
-        connect_proxy_socket(proxy, idle_timeout, cancel, connect_deadline, scope)?
+    let Some((mut timed, registration)) = connect_proxy_socket(
+        proxy,
+        opts.idle_timeout,
+        opts.cancel,
+        opts.connect_deadline,
+        opts.scope,
+    )?
     else {
         return Ok(None);
     };
-    timed.restore_deadline(cancel, body_deadline)?;
+    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
     Ok(Some((timed, registration)))
 }
 

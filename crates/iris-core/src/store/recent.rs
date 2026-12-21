@@ -25,7 +25,7 @@ pub(super) fn sanitize_recent_title(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len().min(MAX_RECENT_TITLE_BYTES));
     let mut pending_space = false;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format(ch) {
+        if crate::text::is_control_or_bidi(ch) {
             if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
                 pending_space = true;
             }
@@ -48,18 +48,6 @@ pub(super) fn sanitize_recent_title(raw: &str) -> Option<String> {
         out.push(ch);
     }
     (!out.is_empty()).then_some(out)
-}
-
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 fn decode_hex_utf8(hex_text: &str, max_bytes: usize) -> Option<String> {

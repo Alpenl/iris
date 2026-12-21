@@ -407,19 +407,21 @@ pub(super) fn sign_manifest(key: &Ed25519KeyPair, manifest: &[u8]) -> Vec<u8> {
 }
 
 fn wait_for_terminal_state(rx: &mut UnboundedReceiver<UpdaterEvent>) -> UpdaterState {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut last_state = None;
     while Instant::now() < deadline {
-        if let Ok(UpdaterEvent::StateChanged { state, .. }) = rx.try_recv()
-            && !matches!(
+        while let Ok(UpdaterEvent::StateChanged { state, .. }) = rx.try_recv() {
+            if !matches!(
                 state,
                 UpdaterState::Checking { .. } | UpdaterState::Downloading { .. }
-            )
-        {
-            return state;
+            ) {
+                return state;
+            }
+            last_state = Some(state);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("updater did not reach a terminal state");
+    panic!("updater did not reach a terminal state (last_state={last_state:?})");
 }
 
 #[test]
@@ -454,7 +456,7 @@ fn public_key_file_parsing_skips_comments_and_rejects_bad_lengths() {
 static APP_UPDATER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn wait_for_app_updater_idle() {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while iris_base::rt::live_threads(iris_base::rt::ThreadRole::AppUpdater) > 0 {
         assert!(Instant::now() < deadline, "AppUpdater thread did not exit");
         std::thread::sleep(Duration::from_millis(10));
@@ -793,6 +795,20 @@ fn macos_swap_helper_writes_stderr_to_truncated_swap_log() {
     }
 }
 
+// Serialize Windows PowerShell swap-helper tests: running them concurrently launches
+// multiple `powershell.exe`, `Add-Type`/`csc.exe`, synchronous `SHChangeNotify` shell
+// flushes, and `ie4uinit.exe` processes at once, contending with `UseShellExecute`
+// `.cmd` launches and starving 10-second polling deadlines.
+#[cfg(windows)]
+static WINDOWS_SWAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn lock_windows_swap_tests() -> std::sync::MutexGuard<'static, ()> {
+    WINDOWS_SWAP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(windows)]
 struct WindowsSwapFixture {
     _dir: TestDir,
@@ -864,7 +880,7 @@ impl WindowsSwapFixture {
 
     fn assert_restarted(&self, expected: bool) {
         if expected {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(25);
             while !self.marker.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -878,13 +894,14 @@ impl WindowsSwapFixture {
 #[cfg(windows)]
 #[test]
 fn windows_portable_swap_aborts_when_old_process_lives() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(false);
     std::fs::write(fixture.app.join("keep.dll"), "keep").unwrap();
     std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
     std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
     let child = ChildGuard(
         std::process::Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
+            .args(["-n", "60", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap(),
@@ -909,6 +926,7 @@ fn windows_portable_swap_aborts_when_old_process_lives() {
 #[cfg(windows)]
 #[test]
 fn windows_inno_failure_preserves_staging_and_does_not_restart() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(true);
     std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
     let output = fixture.run("inno", 999_999_999);
@@ -923,6 +941,7 @@ fn windows_inno_failure_preserves_staging_and_does_not_restart() {
 #[cfg(windows)]
 #[test]
 fn windows_inno_success_quotes_destination_cleans_staging_and_restarts() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(true);
     std::fs::write(
         &fixture.staged.payload_path,
@@ -951,6 +970,7 @@ fn windows_inno_success_quotes_destination_cleans_staging_and_restarts() {
 #[cfg(windows)]
 #[test]
 fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(false);
     std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
     std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
@@ -991,6 +1011,7 @@ fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
 #[cfg(windows)]
 #[test]
 fn windows_portable_failure_restores_backup_and_preserves_staging() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(false);
     std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
     std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
@@ -1014,6 +1035,7 @@ fn windows_portable_failure_restores_backup_and_preserves_staging() {
 #[cfg(windows)]
 #[test]
 fn windows_portable_swap_handles_brackets_and_nested_dirs_on_apply_and_rollback() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::with_app_name(false, "install [Media] dir");
     std::fs::create_dir_all(fixture.app.join("Resources/Plugins")).unwrap();
     std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
@@ -1083,6 +1105,8 @@ fn windows_portable_swap_handles_brackets_and_nested_dirs_on_apply_and_rollback(
 #[test]
 fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
     use std::os::windows::fs::OpenOptionsExt;
+
+    let _serial = lock_windows_swap_tests();
 
     // 1. Happy path: dir_delta with a nested subdirectory and delete-list entry inside it.
     let mut fixture = WindowsSwapFixture::new(false);
@@ -1288,6 +1312,7 @@ fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
 #[cfg(windows)]
 #[test]
 fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(true);
     std::fs::write(
         &fixture.staged.payload_path,
@@ -1297,7 +1322,7 @@ fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
         ),
     )
     .unwrap();
-    let log_path = super::apply::spawn_windows_swap_helper_with_pid(
+    let (log_path, mut helper) = super::apply::spawn_windows_swap_helper_with_pid(
         "inno",
         &fixture.app,
         &fixture.relaunch,
@@ -1306,22 +1331,16 @@ fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
         3,
     )
     .unwrap();
+    let status = helper.wait().unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(status.code(), Some(0), "swap.log={log:?}");
     fixture.assert_restarted(true);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        if log.contains("Inno installer exited with code: 0")
+    assert!(
+        log.contains("Inno installer exited with code: 0")
             && log.contains("Relaunching updated application:")
-            && !fixture.staged.staging_dir.exists()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "production swap helper did not complete cleanly; swap.log={log:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+            && !fixture.staged.staging_dir.exists(),
+        "production swap helper did not complete cleanly; swap.log={log:?}"
+    );
     let args = std::fs::read_to_string(&fixture.args).unwrap();
     assert!(
         args.contains(&format!("/DIR=\"{}\"", fixture.app.display())),
@@ -1332,6 +1351,7 @@ fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
 #[cfg(windows)]
 #[test]
 fn windows_spawn_helper_writes_stderr_to_truncated_swap_log_on_failure() {
+    let _serial = lock_windows_swap_tests();
     let fixture = WindowsSwapFixture::new(true);
     let log_path = fixture
         .staged
@@ -1341,7 +1361,7 @@ fn windows_spawn_helper_writes_stderr_to_truncated_swap_log_on_failure() {
         .join("swap.log");
     std::fs::write(&log_path, "previous log sentinel").unwrap();
     std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
-    let returned_log = super::apply::spawn_windows_swap_helper_with_pid(
+    let (returned_log, mut helper) = super::apply::spawn_windows_swap_helper_with_pid(
         "inno",
         &fixture.app,
         &fixture.relaunch,
@@ -1351,19 +1371,14 @@ fn windows_spawn_helper_writes_stderr_to_truncated_swap_log_on_failure() {
     )
     .unwrap();
     assert_eq!(returned_log, log_path);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        if log.contains("Inno installer failed with exit code 3") {
-            assert!(!log.contains("previous log sentinel"));
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "stderr missing from swap.log: {log:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let status = helper.wait().unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(status.code(), Some(3), "swap.log={log:?}");
+    assert!(
+        log.contains("Inno installer failed with exit code 3"),
+        "stderr missing from swap.log: {log:?}"
+    );
+    assert!(!log.contains("previous log sentinel"));
     assert!(fixture.staged.staging_dir.is_dir());
     assert!(fixture.staged.payload_path.is_file());
     fixture.assert_restarted(false);
@@ -1783,12 +1798,14 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         ),
     ];
 
+    let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_server.clone();
     let server = std::thread::spawn(move || {
-        for _ in 0..8 {
-            let Ok((mut stream, _)) = listener.accept() else {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                 break;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
             let mut req_buf = [0u8; 2048];
             let Ok(n) = stream.read(&mut req_buf) else {
                 continue;
@@ -1887,7 +1904,9 @@ fn signed_incremental_update_reconstructs_and_falls_back_to_full_on_base_mismatc
         other => panic!("expected automatic fallback to ReadyToRestart, got {other:?}"),
     }
     wait_for_app_updater_idle();
-    drop(server);
+    stop_server.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
 }
 
 #[test]
@@ -2102,14 +2121,16 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
     .unwrap();
     let load = || {
         super::apply::download_and_stage_delta_update(
-            &dir,
-            &InstallTargetKind::MacAppBundle {
-                app_bundle: dir.join("Installed.app"),
+            &super::apply::DeltaStageRequest {
+                updates_root: &dir,
+                install_target: &InstallTargetKind::MacAppBundle {
+                    app_bundle: dir.join("Installed.app"),
+                },
+                current_version: "0.0.4",
+                info: &info,
+                delta: &delta,
+                allow_loopback_http: true,
             },
-            "0.0.4",
-            &info,
-            &delta,
-            true,
             &CancelToken::new(),
             &mut |_, _| {},
         )
@@ -2594,7 +2615,7 @@ fn zip_preflight_extraction_and_delta_reject_malicious_symlinks_and_duplicates()
 
 #[test]
 fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
-    use super::apply::download_and_stage_delta_update;
+    use super::apply::{DeltaStageRequest, download_and_stage_delta_update};
     use super::{DeltaTargetKind, ReleaseDeltaSpec, ReleaseUpdateInfo};
     use iris_base::rt::CancelToken;
 
@@ -2649,17 +2670,16 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
         exe_path: dir.join("app/iris.exe"),
     };
     let cancel = CancelToken::new();
-    let staged = download_and_stage_delta_update(
-        &updates_root,
-        &target,
-        "0.0.17",
-        &info,
-        &delta,
-        true,
-        &cancel,
-        &mut |_, _| {},
-    )
-    .expect("valid cache with delete-list.txt should hit without network");
+    let req = DeltaStageRequest {
+        updates_root: &updates_root,
+        install_target: &target,
+        current_version: "0.0.17",
+        info: &info,
+        delta: &delta,
+        allow_loopback_http: true,
+    };
+    let staged = download_and_stage_delta_update(&req, &cancel, &mut |_, _| {})
+        .expect("valid cache with delete-list.txt should hit without network");
     assert_eq!(
         staged.deleted_rel_paths,
         vec!["obsolete.dll", "sub/old.txt"]
@@ -2710,19 +2730,7 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
 
     // Removing delete-list.txt invalidates the cache hit (so download is attempted and fails on unreachable URL).
     std::fs::remove_file(stage_dir.join("delete-list.txt")).unwrap();
-    assert!(
-        download_and_stage_delta_update(
-            &updates_root,
-            &target,
-            "0.0.17",
-            &info,
-            &delta,
-            true,
-            &cancel,
-            &mut |_, _| {},
-        )
-        .is_err()
-    );
+    assert!(download_and_stage_delta_update(&req, &cancel, &mut |_, _| {}).is_err());
 }
 
 #[test]

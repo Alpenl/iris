@@ -19,6 +19,7 @@ use crate::library::Kind;
 use crate::media_uri::MediaUri;
 use crate::photo::FileVersion;
 use crate::playlist::{is_forbidden_export_char, sanitize_single_line_title};
+use crate::write_guard::WriteGuard;
 
 /// Allow long, percent-encoded file URIs while bounding the entire snapshot.
 pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -126,7 +127,7 @@ pub struct QueueStore {
     items: Vec<QueueItem>,
     order: QueueOrder,
     backing_path: Option<PathBuf>,
-    write_blocked: bool,
+    write_guard: WriteGuard,
     warned_write_blocked: bool,
     /// Last known on-disk file identity when disk matched `(self.items, self.order)`.
     disk_version: Option<FileVersion>,
@@ -155,7 +156,7 @@ impl QueueStore {
                 items,
                 order,
                 backing_path: Some(path.to_path_buf()),
-                write_blocked: false,
+                write_guard: WriteGuard::default(),
                 warned_write_blocked: false,
                 disk_version,
                 disk_matches_local: true,
@@ -172,7 +173,7 @@ impl QueueStore {
                 );
                 Self {
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: true,
+                    write_guard: WriteGuard::load_error(),
                     warned_write_blocked: false,
                     ..Self::default()
                 }
@@ -181,7 +182,7 @@ impl QueueStore {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_guard.is_blocked()
     }
 
     pub fn backing_path(&self) -> Option<&Path> {
@@ -214,7 +215,7 @@ impl QueueStore {
         if self.items == next_items && self.order == next_order {
             return Ok(false);
         }
-        if self.write_blocked {
+        if self.write_guard.is_blocked() {
             if !self.warned_write_blocked {
                 log::warn!("refusing to overwrite unreadable or corrupt queue.json");
                 self.warned_write_blocked = true;
@@ -251,7 +252,7 @@ impl QueueStore {
                 Ok(Some((items, order, _))) => (items, order),
                 Ok(None) => (Vec::new(), QueueOrder::default()),
                 Err(err) => {
-                    self.write_blocked = true;
+                    self.write_guard.mark_load_error();
                     return Err(err);
                 }
             };
@@ -284,7 +285,7 @@ impl QueueStore {
 
     /// Explicitly writes `queue` to `path` unless this store is `write_blocked`.
     pub fn save_to(&self, path: &Path, queue: &PlayQueue) -> Result<(), QueueStoreError> {
-        if self.write_blocked {
+        if self.write_guard.is_blocked() {
             return Err(QueueStoreError::WriteBlocked);
         }
         let items = filter_persistable_items(queue.items())?;

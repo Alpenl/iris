@@ -123,14 +123,6 @@ pub(super) fn sanitize_line_value(v: &str) -> String {
         .to_string()
 }
 
-pub(super) fn is_bidi_or_control(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-        )
-}
-
 /// Strips control and Unicode bidi characters, trims outer whitespace, and truncates safely
 /// on UTF-8 boundaries to `max_bytes` bytes (with trailing whitespace re-trimmed).
 pub(crate) fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
@@ -141,7 +133,7 @@ pub(crate) fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
     }
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for ch in raw.chars() {
-        if is_bidi_or_control(ch) {
+        if crate::text::is_control_or_bidi(ch) {
             continue;
         }
         if out.is_empty() && ch.is_whitespace() {

@@ -488,6 +488,46 @@ macro_rules! field {
             save: |s| join_id_list(&s.$name),
         }
     };
+    ($name:ident: clamped_int $ty:ty, $min:expr, $max:expr) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Ok(val) = v.parse::<$ty>() {
+                    s.$name = val.clamp($min, $max);
+                }
+            },
+            save: |s| Some(s.$name.clamp($min, $max).to_string()),
+        }
+    };
+    ($name:ident: clamped_float $ty:ty, $min:expr, $max:expr, fmt = $fmt:literal) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(val) = parse_finite::<$ty>(v) {
+                    s.$name = val.clamp($min, $max);
+                }
+            },
+            save: |s| Some(format!($fmt, s.$name.clamp($min, $max))),
+        }
+    };
+    ($name:ident: clamped_f64 $min:expr, $max:expr, default = $default:expr, fmt = $fmt:literal) => {
+        Field {
+            key: stringify!($name),
+            load: |s, v| {
+                if let Some(val) = parse_finite::<f64>(v) {
+                    s.$name = val.clamp($min, $max);
+                }
+            },
+            save: |s| {
+                let val = if s.$name.is_finite() {
+                    s.$name.clamp($min, $max)
+                } else {
+                    $default
+                };
+                Some(format!($fmt, val))
+            },
+        }
+    };
     ($name:ident: load = $load:expr, save = $save:expr) => {
         Field {
             key: stringify!($name),
@@ -501,16 +541,7 @@ macro_rules! field {
 /// `field_table_covers_every_settings_field`.
 const FIELDS: &[Field] = &[
     field!(directory_side: enum),
-    field!(directory_width:
-    load = |s, v| {
-        if let Some(w) = parse_finite::<f32>(v) {
-            s.directory_width = w.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH);
-        }
-    },
-    save = |s| Some(format!(
-        "{:.0}",
-        s.directory_width.clamp(MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH)
-    ))),
+    field!(directory_width: clamped_float f32, MIN_DIRECTORY_WIDTH, MAX_DIRECTORY_WIDTH, fmt = "{:.0}"),
     field!(directory_width_auto: bool),
     field!(directory_open: bool),
     field!(sidebar_row_density: enum),
@@ -554,20 +585,8 @@ const FIELDS: &[Field] = &[
     field!(hwdec: enum),
     field!(resume_playback: bool),
     field!(sub_lang: enum),
-    field!(sub_scale:
-        load = |s, v| {
-            if let Some(scale) = parse_finite::<f64>(v) {
-                s.sub_scale = scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE);
-            }
-        },
-        save = |s| Some(format!("{:.2}", s.sub_scale.clamp(MIN_SUB_SCALE, MAX_SUB_SCALE)))),
-    field!(sub_pos:
-        load = |s, v| {
-            if let Ok(pos) = v.parse::<i64>() {
-                s.sub_pos = pos.clamp(MIN_SUB_POS, MAX_SUB_POS);
-            }
-        },
-        save = |s| Some(s.sub_pos.clamp(MIN_SUB_POS, MAX_SUB_POS).to_string())),
+    field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
+    field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
     field!(sub_font:
     load = |s, v| {
         s.sub_font = sanitize_sub_font(v);
@@ -576,34 +595,8 @@ const FIELDS: &[Field] = &[
         let clean = sanitize_sub_font(&s.sub_font);
         (!clean.is_empty()).then_some(clean)
     }),
-    field!(sub_border_size:
-    load = |s, v| {
-        if let Some(size) = parse_finite::<f64>(v) {
-            s.sub_border_size = size.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE);
-        }
-    },
-    save = |s| {
-        let size = if s.sub_border_size.is_finite() {
-            s.sub_border_size.clamp(MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE)
-        } else {
-            DEFAULT_SUB_BORDER_SIZE
-        };
-        Some(format!("{size:.2}"))
-    }),
-    field!(sub_shadow_offset:
-    load = |s, v| {
-        if let Some(off) = parse_finite::<f64>(v) {
-            s.sub_shadow_offset = off.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET);
-        }
-    },
-    save = |s| {
-        let off = if s.sub_shadow_offset.is_finite() {
-            s.sub_shadow_offset.clamp(MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET)
-        } else {
-            DEFAULT_SUB_SHADOW_OFFSET
-        };
-        Some(format!("{off:.2}"))
-    }),
+    field!(sub_border_size: clamped_f64 MIN_SUB_BORDER_SIZE, MAX_SUB_BORDER_SIZE, default = DEFAULT_SUB_BORDER_SIZE, fmt = "{:.2}"),
+    field!(sub_shadow_offset: clamped_f64 MIN_SUB_SHADOW_OFFSET, MAX_SUB_SHADOW_OFFSET, default = DEFAULT_SUB_SHADOW_OFFSET, fmt = "{:.2}"),
     field!(sub_back_opacity:
         load = |s, v| {
             if let Ok(op) = v.parse::<i64>() {
@@ -616,34 +609,10 @@ const FIELDS: &[Field] = &[
     field!(deinterlace: enum),
     field!(audio_channels: enum),
     field!(audio_eq_preset: enum),
-    field!(video_eq_brightness:
-        load = |s, v| {
-            if let Ok(value) = v.parse::<i64>() {
-                s.video_eq_brightness = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
-            }
-        },
-        save = |s| Some(s.video_eq_brightness.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
-    field!(video_eq_contrast:
-        load = |s, v| {
-            if let Ok(value) = v.parse::<i64>() {
-                s.video_eq_contrast = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
-            }
-        },
-        save = |s| Some(s.video_eq_contrast.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
-    field!(video_eq_saturation:
-        load = |s, v| {
-            if let Ok(value) = v.parse::<i64>() {
-                s.video_eq_saturation = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
-            }
-        },
-        save = |s| Some(s.video_eq_saturation.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
-    field!(video_eq_gamma:
-        load = |s, v| {
-            if let Ok(value) = v.parse::<i64>() {
-                s.video_eq_gamma = value.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ);
-            }
-        },
-        save = |s| Some(s.video_eq_gamma.clamp(-MAX_VIDEO_EQ, MAX_VIDEO_EQ).to_string())),
+    field!(video_eq_brightness: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+    field!(video_eq_contrast: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+    field!(video_eq_saturation: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
+    field!(video_eq_gamma: clamped_int i64, -MAX_VIDEO_EQ, MAX_VIDEO_EQ),
     field!(video_wheel: enum),
     field!(ctrl_wheel: enum),
     field!(shift_wheel: enum),
@@ -652,13 +621,7 @@ const FIELDS: &[Field] = &[
     field!(side_buttons: enum),
     field!(single_click_pause: bool),
     field!(photo_double_click_actual: bool),
-    field!(fullscreen_hide_ms:
-        load = |s, v| {
-            if let Ok(ms) = v.parse::<u64>() {
-                s.fullscreen_hide_ms = ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS);
-            }
-        },
-        save = |s| Some(s.fullscreen_hide_ms.clamp(MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS).to_string())),
+    field!(fullscreen_hide_ms: clamped_int u64, MIN_FULLSCREEN_HIDE_MS, MAX_FULLSCREEN_HIDE_MS),
     field!(photo_default: enum),
     field!(sort_by: enum),
     field!(sort_order: enum),

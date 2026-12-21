@@ -144,16 +144,7 @@ pub(super) fn bound_sub_text(raw: &str) -> Option<String> {
 }
 
 fn is_forbidden_sub_text_char(ch: char) -> bool {
-    (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    crate::text::is_disallowed_multiline_char(ch)
 }
 
 /// Keeps audio-device names safe for structured mpv commands and UI labels.
@@ -161,20 +152,7 @@ fn is_forbidden_sub_text_char(ch: char) -> bool {
 /// input unusable and falls back to mpv's automatic device selection.
 pub(super) fn sanitize_audio_device(raw: &str) -> String {
     let clean = raw.trim();
-    if clean.is_empty()
-        || clean.chars().any(|ch| {
-            ch.is_control()
-                || matches!(
-                    ch,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-    {
+    if clean.is_empty() || crate::text::has_control_or_bidi(clean) {
         "auto".into()
     } else {
         clean.to_owned()

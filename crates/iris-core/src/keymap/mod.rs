@@ -6,59 +6,14 @@ mod catalog;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::fs_util;
+use crate::text::{has_control_or_bidi, is_control_or_bidi};
+use crate::write_guard::WriteGuard;
 
 const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
-
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-fn has_control_or_bidi(text: &str) -> bool {
-    text.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
-}
-
-#[derive(Debug, Default)]
-struct WriteBlockFlag(AtomicBool);
-
-impl WriteBlockFlag {
-    fn new(blocked: bool) -> Self {
-        Self(AtomicBool::new(blocked))
-    }
-
-    fn is_blocked(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn block(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-impl Clone for WriteBlockFlag {
-    fn clone(&self) -> Self {
-        Self::new(self.is_blocked())
-    }
-}
-
-impl PartialEq for WriteBlockFlag {
-    fn eq(&self, other: &Self) -> bool {
-        self.is_blocked() == other.is_blocked()
-    }
-}
-
-impl Eq for WriteBlockFlag {}
 
 pub use catalog::{
     ACTIONS, ActionCategory, ActionEntry, KeymapScheme, PHOTO_RATING_ACTIONS, actions, find_action,
@@ -301,7 +256,7 @@ fn normalize_key_cow(raw: &str) -> Option<Cow<'_, str>> {
         || (raw.as_bytes().contains(&b'-') && raw != "-")
         || raw
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || is_bidi_format(c))
+            .any(|c| c.is_whitespace() || is_control_or_bidi(c))
     {
         return None;
     }
@@ -661,7 +616,7 @@ pub struct Keymap {
     pub scheme: KeymapScheme,
     pub overrides: BTreeMap<String, String>,
     backing_path: Option<PathBuf>,
-    write_blocked: WriteBlockFlag,
+    write_guard: WriteGuard,
 }
 
 impl Keymap {
@@ -669,7 +624,7 @@ impl Keymap {
         keymap_path()
             .map(|p| Self::load_from(&p))
             .unwrap_or_else(|| Self {
-                write_blocked: WriteBlockFlag::new(true),
+                write_guard: WriteGuard::load_error(),
                 ..Self::default()
             })
     }
@@ -679,7 +634,7 @@ impl Keymap {
             scheme: KeymapScheme::default(),
             overrides: BTreeMap::new(),
             backing_path: Some(path.to_path_buf()),
-            write_blocked: WriteBlockFlag::new(false),
+            write_guard: WriteGuard::default(),
         };
         match fs_util::read_regular_file_bounded(path, MAX_KEYMAP_JSON_BYTES) {
             Ok(Some(bytes)) => {
@@ -693,7 +648,7 @@ impl Keymap {
                             "parsing keymap from {} failed ({e}); keeping file intact and blocking writes",
                             path.display()
                         );
-                        km.write_blocked.block();
+                        km.write_guard.mark_load_error();
                     }
                 }
             }
@@ -703,19 +658,19 @@ impl Keymap {
                     "reading keymap from {} failed ({e}); keeping file intact and blocking writes",
                     path.display()
                 );
-                km.write_blocked.block();
+                km.write_guard.mark_load_error();
             }
         }
         km
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked.is_blocked()
+        self.write_guard.is_blocked()
     }
 
     /// Protect a disk file after an incomplete backup rollback.
     pub fn block_writes(&mut self) {
-        self.write_blocked.block();
+        self.write_guard.mark_restore_conflict();
     }
 
     /// Only stores loaded from disk have a destination. A default keymap is in-memory.
@@ -735,7 +690,7 @@ impl Keymap {
             Ok(existing) => existing,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_blocked.block();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err);
             }
@@ -744,7 +699,7 @@ impl Keymap {
             Ok(json) => json,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_blocked.block();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err);
             }
@@ -912,7 +867,7 @@ impl Keymap {
             scheme,
             overrides,
             backing_path: self.backing_path.clone(),
-            write_blocked: WriteBlockFlag::new(false),
+            write_guard: WriteGuard::default(),
         };
         let saved = match next.persistence_path() {
             Some(path) => next.save_to(&path),
@@ -920,7 +875,7 @@ impl Keymap {
         };
         if let Err(err) = saved {
             if next.is_write_blocked() {
-                self.write_blocked.block();
+                self.write_guard.mark_load_error();
                 log::warn!("keymap save blocked by unreadable or incompatible disk file: {err}");
                 return Err(KeymapImportError::WriteBlocked);
             }
@@ -1107,7 +1062,7 @@ mod tests {
                 scheme,
                 overrides: BTreeMap::new(),
                 backing_path: None,
-                write_blocked: super::WriteBlockFlag::new(false),
+                write_guard: super::WriteGuard::default(),
             };
             for is_macos in [true, false] {
                 for entry in ACTIONS {

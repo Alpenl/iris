@@ -25,20 +25,7 @@ fn bounded_metadata_string(raw: &str) -> String {
 }
 
 fn has_forbidden_metadata_char(raw: &str) -> bool {
-    raw.chars()
-        .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
-}
-
-fn has_forbidden_bidi_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text::has_control_or_bidi(raw)
 }
 
 fn parse_mpv_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
@@ -530,11 +517,9 @@ fn valid_external_filename(path: &str) -> bool {
         // bidi controls remain forbidden because they can corrupt parsing or UI.
         !path
             .chars()
-            .any(|ch| ch == '\0' || has_forbidden_bidi_char(ch))
+            .any(|ch| ch == '\0' || crate::text::is_bidi_format(ch))
     } else {
-        !path
-            .chars()
-            .any(|ch| ch.is_control() || has_forbidden_bidi_char(ch))
+        !crate::text::has_control_or_bidi(path)
     }
 }
 

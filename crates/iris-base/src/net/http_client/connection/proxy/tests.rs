@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_PROXY, ProxyEndpoint, ProxyProto, ProxyState, connect_via_proxy, matches_no_proxy,
-    parse_proxy_endpoint,
+    DEFAULT_PROXY, ProxyConnectOptions, ProxyEndpoint, ProxyProto, ProxyState, connect_via_proxy,
+    matches_no_proxy, parse_proxy_endpoint,
 };
 use crate::net::http_client::{HttpCancel, NetworkScope, Transport, connect_transport};
 use std::io::{Read, Write};
@@ -246,19 +246,17 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
     let cancel = HttpCancel::default();
     let deadline = Some(Instant::now() + Duration::from_secs(3));
     let scope = NetworkScope::new(Url::parse("https://api.bilibili.com/").unwrap());
+    let opts = ProxyConnectOptions {
+        idle_timeout: Duration::from_secs(3),
+        cancel: &cancel,
+        connect_deadline: deadline,
+        body_deadline: deadline,
+        scope: &scope,
+    };
     assert!(
-        connect_via_proxy(
-            &closed_ep,
-            "api.bilibili.com",
-            443,
-            Duration::from_secs(3),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
-        )
-        .unwrap()
-        .is_none()
+        connect_via_proxy(&closed_ep, "api.bilibili.com", 443, &opts)
+            .unwrap()
+            .is_none()
     );
 
     let reject_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -275,19 +273,7 @@ fn closed_loopback_proxy_returns_none_for_direct_fallback_while_active_rejection
             .unwrap();
     });
     let reject_ep = parse_proxy_endpoint(&format!("http://127.0.0.1:{reject_port}")).unwrap();
-    assert!(
-        connect_via_proxy(
-            &reject_ep,
-            "api.bilibili.com",
-            443,
-            Duration::from_secs(3),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
-        )
-        .is_err()
-    );
+    assert!(connect_via_proxy(&reject_ep, "api.bilibili.com", 443, &opts).is_err());
     server.join().unwrap();
 }
 
@@ -336,11 +322,13 @@ fn socks5h_tunnel_sends_domain_atyp_03_with_rfc1929_auth_without_local_dns() {
         &ep,
         "unresolvable.invalid",
         443,
-        Duration::from_secs(5),
-        &cancel,
-        deadline,
-        deadline,
-        &scope,
+        &ProxyConnectOptions {
+            idle_timeout: Duration::from_secs(5),
+            cancel: &cancel,
+            connect_deadline: deadline,
+            body_deadline: deadline,
+            scope: &scope,
+        },
     )
     .unwrap()
     .unwrap();
@@ -440,8 +428,10 @@ fn policy_proxy_denies_loopback_mixed_and_empty_dns_before_any_connection() {
                 &scope,
                 &HttpCancel::default(),
                 None,
-                true,
-                false,
+                super::super::ConnectOptions {
+                    negotiate_tls: true,
+                    allow_http_forward_proxy: false,
+                },
                 &|host, _, _, _| resolver(host),
             )
             .err()
@@ -476,8 +466,10 @@ fn policy_proxy_preserves_dns_errors_without_connecting() {
             &scope,
             &HttpCancel::default(),
             None,
-            true,
-            false,
+            super::super::ConnectOptions {
+                negotiate_tls: true,
+                allow_http_forward_proxy: false,
+            },
             &|host, _, _, _| resolver(host),
         )
         .err()
@@ -546,8 +538,10 @@ fn policy_proxy_keeps_domain_and_unrestricted_proxy_skips_target_dns() {
                 &scope,
                 &HttpCancel::default(),
                 Some(Instant::now() + Duration::from_secs(5)),
-                true,
-                false,
+                super::super::ConnectOptions {
+                    negotiate_tls: true,
+                    allow_http_forward_proxy: false,
+                },
                 &|host, _, _, _| resolver(host),
             )
             .unwrap();
@@ -589,8 +583,10 @@ fn policy_proxy_fallback_reuses_checked_addresses() {
         &scope,
         &HttpCancel::default(),
         Some(Instant::now() + Duration::from_secs(5)),
-        true,
-        false,
+        super::super::ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: false,
+        },
         &|host, _, _, _| resolver(host),
     )
     .unwrap();
@@ -816,15 +812,19 @@ fn socks5_only_exposes_transport_replies_as_io_failures() {
             sock.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
         });
         let deadline = Some(Instant::now() + timeout);
+        let cancel = HttpCancel::default();
+        let scope = NetworkScope::new(Url::parse("https://93.184.216.34/").unwrap());
         let error = connect_via_proxy(
             &ep,
             "93.184.216.34",
             443,
-            timeout,
-            &HttpCancel::default(),
-            deadline,
-            deadline,
-            &NetworkScope::new(Url::parse("https://93.184.216.34/").unwrap()),
+            &ProxyConnectOptions {
+                idle_timeout: timeout,
+                cancel: &cancel,
+                connect_deadline: deadline,
+                body_deadline: deadline,
+                scope: &scope,
+            },
         )
         .err()
         .unwrap();
@@ -864,11 +864,13 @@ fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
             &ep,
             "example.com",
             443,
-            Duration::from_secs(5),
-            &cancel,
-            deadline,
-            deadline,
-            &scope,
+            &ProxyConnectOptions {
+                idle_timeout: Duration::from_secs(5),
+                cancel: &cancel,
+                connect_deadline: deadline,
+                body_deadline: deadline,
+                scope: &scope,
+            },
         )
         .is_err()
     );
@@ -877,7 +879,9 @@ fn socks5_rfc1929_auth_rejects_invalid_subnegotiation_version() {
 
 #[test]
 fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_fallback() {
-    use super::super::{HttpProxyMode, connect_authorized_with_resolver, connect_http_transport};
+    use super::super::{
+        ConnectOptions, HttpProxyMode, connect_authorized_with_resolver, connect_http_transport,
+    };
     use super::route_key_for_url;
 
     struct ResetProxy;
@@ -949,8 +953,10 @@ fn connect_http_transport_distinguishes_tunnel_route_from_loopback_proxy_direct_
         &NetworkScope::new(fallback_url.clone()),
         &cancel,
         Some(Instant::now() + Duration::from_secs(5)),
-        false,
-        true,
+        ConnectOptions {
+            negotiate_tls: false,
+            allow_http_forward_proxy: true,
+        },
         &|_, _, _, _| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
     )
     .unwrap();

@@ -2,13 +2,14 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bounded_json;
 use crate::fs_util;
 use crate::media_uri::MediaUri;
+use crate::text::has_control_or_bidi;
+use crate::write_guard::{WriteBlock, WriteGuard};
 
 const MAX_LOCATIONS_JSON_BYTES: usize = 512 * 1024;
 const MAX_LOCATIONS_BOOKMARKS: usize = 256;
@@ -34,19 +35,6 @@ struct PersistedLocations {
 #[derive(Serialize)]
 struct PersistedLocationsRef<'a> {
     bookmarks: &'a [PinnedBookmark],
-}
-
-fn has_control_or_bidi(text: &str) -> bool {
-    text.chars().any(|ch| {
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-    })
 }
 
 fn media_uri_has_control_or_bidi(uri: &MediaUri) -> bool {
@@ -119,56 +107,12 @@ fn validate_bookmarks(bookmarks: &[PinnedBookmark]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum WriteBlock {
-    None = 0,
-    Unreadable = 1,
-    RestoreConflict = 2,
-}
-
-#[derive(Debug, Default)]
-struct WriteBlockCell(AtomicU8);
-
-impl WriteBlockCell {
-    fn new(block: WriteBlock) -> Self {
-        Self(AtomicU8::new(block as u8))
-    }
-
-    fn get(&self) -> WriteBlock {
-        match self.0.load(Ordering::Acquire) {
-            1 => WriteBlock::Unreadable,
-            2 => WriteBlock::RestoreConflict,
-            _ => WriteBlock::None,
-        }
-    }
-
-    fn set(&self, block: WriteBlock) {
-        self.0.store(block as u8, Ordering::Release);
-    }
-
-    fn mark_unreadable(&self) {
-        let _ = self.0.compare_exchange(
-            WriteBlock::None as u8,
-            WriteBlock::Unreadable as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-
-impl Clone for WriteBlockCell {
-    fn clone(&self) -> Self {
-        Self::new(self.get())
-    }
-}
-
 /// Persistent store for pinned bookmarks (`<data_dir>/locations.json`).
 #[derive(Clone, Debug, Default)]
 pub struct LocationStore {
     pub bookmarks: Vec<PinnedBookmark>,
     backing_path: Option<PathBuf>,
-    write_block: WriteBlockCell,
+    write_guard: WriteGuard,
 }
 
 impl PartialEq for LocationStore {
@@ -188,7 +132,7 @@ impl LocationStore {
         Self::file_path()
             .map(|p| Self::load_from(&p))
             .unwrap_or_else(|| Self {
-                write_block: WriteBlockCell::new(WriteBlock::Unreadable),
+                write_guard: WriteGuard::load_error(),
                 ..Self::default()
             })
     }
@@ -197,7 +141,7 @@ impl LocationStore {
         if !matches!(crate::profile_restore::pending(path), Ok(false)) {
             return Self {
                 backing_path: Some(path.to_owned()),
-                write_block: WriteBlockCell::new(WriteBlock::RestoreConflict),
+                write_guard: WriteGuard::restore_conflict(),
                 ..Self::default()
             };
         }
@@ -208,7 +152,7 @@ impl LocationStore {
                         Ok(()) => Self {
                             bookmarks: parsed.bookmarks,
                             backing_path: None,
-                            write_block: WriteBlockCell::new(WriteBlock::None),
+                            write_guard: WriteGuard::new(WriteBlock::None),
                         },
                         Err(e) => {
                             log::warn!(
@@ -216,7 +160,7 @@ impl LocationStore {
                                 path.display()
                             );
                             Self {
-                                write_block: WriteBlockCell::new(WriteBlock::Unreadable),
+                                write_guard: WriteGuard::load_error(),
                                 ..Self::default()
                             }
                         }
@@ -227,7 +171,7 @@ impl LocationStore {
                             path.display()
                         );
                         Self {
-                            write_block: WriteBlockCell::new(WriteBlock::Unreadable),
+                            write_guard: WriteGuard::load_error(),
                             ..Self::default()
                         }
                     }
@@ -240,7 +184,7 @@ impl LocationStore {
                     path.display()
                 );
                 Self {
-                    write_block: WriteBlockCell::new(WriteBlock::Unreadable),
+                    write_guard: WriteGuard::load_error(),
                     ..Self::default()
                 }
             }
@@ -273,14 +217,14 @@ impl LocationStore {
                     Ok(disk) => match validate_bookmarks(&disk.bookmarks) {
                         Ok(()) => {
                             self.bookmarks = disk.bookmarks;
-                            self.write_block.set(WriteBlock::None);
+                            self.write_guard.clear();
                         }
                         Err(e) => {
                             log::warn!(
                                 "validating reloaded locations from {} failed ({e}); keeping file intact and blocking writes",
                                 path.display()
                             );
-                            self.write_block.set(WriteBlock::Unreadable);
+                            self.write_guard.set(WriteBlock::LoadError);
                         }
                     },
                     Err(e) => {
@@ -288,35 +232,35 @@ impl LocationStore {
                             "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
                             path.display()
                         );
-                        self.write_block.set(WriteBlock::Unreadable);
+                        self.write_guard.set(WriteBlock::LoadError);
                     }
                 }
             }
             Ok(None) => {
                 self.bookmarks.clear();
-                self.write_block.set(WriteBlock::None);
+                self.write_guard.clear();
             }
             Err(e) => {
                 log::warn!(
                     "reloading locations from {} failed ({e}); keeping file intact and blocking writes",
                     path.display()
                 );
-                self.write_block.set(WriteBlock::Unreadable);
+                self.write_guard.set(WriteBlock::LoadError);
             }
         }
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_block.get() != WriteBlock::None
+        self.write_guard.is_blocked()
     }
 
     /// Protect a disk file after a restore conflict or incomplete rollback.
     pub fn block_writes(&mut self) {
-        self.write_block.set(WriteBlock::RestoreConflict);
+        self.write_guard.mark_restore_conflict();
     }
 
     pub fn has_restore_conflict(&self) -> bool {
-        self.write_block.get() == WriteBlock::RestoreConflict
+        self.write_guard.has_restore_conflict()
     }
 
     /// Destination of both normal saves and portable backup restores.
@@ -337,13 +281,13 @@ impl LocationStore {
         let next = Self {
             bookmarks,
             backing_path: self.backing_path.clone(),
-            write_block: WriteBlockCell::new(WriteBlock::None),
+            write_guard: WriteGuard::default(),
         };
         if let Some(path) = next.persistence_path()
             && let Err(err) = next.save_to(&path)
         {
             if next.is_write_blocked() {
-                self.write_block.mark_unreadable();
+                self.write_guard.mark_load_error();
             }
             log::error!("saving locations to {} failed: {err}", path.display());
             return Err(err);
@@ -377,7 +321,7 @@ impl LocationStore {
             Ok(existing) => existing,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_block.mark_unreadable();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err);
             }
@@ -386,7 +330,7 @@ impl LocationStore {
             Ok(json) => json,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_block.mark_unreadable();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err);
             }

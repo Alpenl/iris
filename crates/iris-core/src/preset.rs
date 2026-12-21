@@ -9,12 +9,12 @@
 mod runtime;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::SidebarMode;
 use crate::fs_util;
+use crate::locale::UiLocale;
 use crate::player::AspectMode;
 use crate::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_DIRECTORY_WIDTH, DeinterlaceMode,
@@ -24,6 +24,7 @@ use crate::settings::{
     MIN_SUB_SHADOW_OFFSET, OnEof, OsdAnchor, PhotoDefault, Settings, Side, UiSize, WindowFrame,
     sanitize_sub_font,
 };
+use crate::write_guard::WriteGuard;
 
 pub use runtime::PresetRuntime;
 
@@ -185,6 +186,56 @@ impl WorkspacePreset {
             } => Some((plugin_id.as_str(), plugin_name.as_str(), icon.as_deref())),
             _ => None,
         }
+    }
+
+    /// Returns the display name for `locale`, localizing built-in presets while
+    /// preserving user-defined custom and plugin preset names verbatim.
+    pub fn localized_name(&self, locale: UiLocale) -> &str {
+        if self.is_builtin() {
+            match self.id.as_str() {
+                "default" => return locale.pick("默认工作区", "Default Workspace"),
+                "cinema" => return locale.pick("沉浸观影", "Cinema"),
+                "study" => return locale.pick("精听学习", "Study"),
+                "compact" => return locale.pick("小窗置顶", "Compact Pin"),
+                _ => {}
+            }
+        }
+        &self.name
+    }
+
+    /// Returns the description for `locale`, localizing built-in presets while
+    /// preserving user-defined custom and plugin preset descriptions verbatim.
+    pub fn localized_description(&self, locale: UiLocale) -> &str {
+        if self.is_builtin() {
+            match self.id.as_str() {
+                "default" => {
+                    return locale.pick(
+                        "恢复你的个人日常基线配置",
+                        "Restore your personal baseline configuration",
+                    );
+                }
+                "cinema" => {
+                    return locale.pick(
+                        "纯黑 OLED 主题 · 无边框 · 悬浮胶囊控制栏 · 收起侧栏",
+                        "Pure black OLED theme · Frameless · Floating capsule dock · Collapsed sidebar",
+                    );
+                }
+                "study" => {
+                    return locale.pick(
+                        "控制栏逐帧与 A-B 按钮 · 3 秒快进步长 · 放大字幕 · 变速不变调",
+                        "Frame-step & A-B loop controls · 3s seek step · Larger subtitles · Pitch-preserving speed",
+                    );
+                }
+                "compact" => {
+                    return locale.pick(
+                        "640×360 无边框窗口置顶 · 贴合画面比例",
+                        "640×360 frameless always-on-top window · Fit window to video",
+                    );
+                }
+                _ => {}
+            }
+        }
+        &self.description
     }
 }
 
@@ -418,34 +469,11 @@ pub fn presets_path() -> Option<PathBuf> {
 
 /// Manages built-in and persisted custom workspace presets (`presets.json`) with Fail-Closed
 /// write protection when disk loading/parsing fails.
-#[derive(Debug, Default)]
-struct WriteBlockFlag(AtomicBool);
-
-impl WriteBlockFlag {
-    fn new(blocked: bool) -> Self {
-        Self(AtomicBool::new(blocked))
-    }
-
-    fn is_blocked(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    fn block(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-impl Clone for WriteBlockFlag {
-    fn clone(&self) -> Self {
-        Self::new(self.is_blocked())
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct PresetManager {
     presets: Vec<WorkspacePreset>,
     backing_path: Option<PathBuf>,
-    write_blocked: WriteBlockFlag,
+    write_guard: WriteGuard,
 }
 
 impl Default for PresetManager {
@@ -459,7 +487,7 @@ impl PresetManager {
         Self {
             presets: Self::builtin_presets(),
             backing_path: None,
-            write_blocked: WriteBlockFlag::new(false),
+            write_guard: WriteGuard::default(),
         }
     }
 
@@ -467,7 +495,7 @@ impl PresetManager {
         match presets_path() {
             Some(path) => Self::load_from(&path),
             None => Self {
-                write_blocked: WriteBlockFlag::new(true),
+                write_guard: WriteGuard::load_error(),
                 ..Self::in_memory()
             },
         }
@@ -481,7 +509,7 @@ impl PresetManager {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: WriteBlockFlag::new(false),
+                    write_guard: WriteGuard::default(),
                 };
             }
             Err(e) => {
@@ -492,21 +520,24 @@ impl PresetManager {
                 return Self {
                     presets,
                     backing_path: Some(path.to_path_buf()),
-                    write_blocked: WriteBlockFlag::new(true),
+                    write_guard: WriteGuard::load_error(),
                 };
             }
         };
         let read = read_custom_presets(&bytes, &mut presets);
-        if let Err(err) = &read {
+        let write_guard = if let Err(err) = &read {
             log::warn!(
                 "cannot read all presets from {} ({err}); keeping file intact and blocking writes",
                 path.display()
             );
-        }
+            WriteGuard::load_error()
+        } else {
+            WriteGuard::default()
+        };
         Self {
             presets,
             backing_path: Some(path.to_path_buf()),
-            write_blocked: WriteBlockFlag::new(read.is_err()),
+            write_guard,
         }
     }
 
@@ -585,11 +616,11 @@ impl PresetManager {
     }
 
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked.is_blocked()
+        self.write_guard.is_blocked()
     }
 
     pub fn block_writes(&mut self) {
-        self.write_blocked.block();
+        self.write_guard.mark_restore_conflict();
     }
 
     pub fn persistence_path(&self) -> Option<PathBuf> {
@@ -871,7 +902,7 @@ impl PresetManager {
         Ok(Self {
             presets,
             backing_path: self.backing_path.clone(),
-            write_blocked: WriteBlockFlag::new(false),
+            write_guard: WriteGuard::default(),
         })
     }
 
@@ -884,7 +915,7 @@ impl PresetManager {
         let candidate = self.with_custom_presets(incoming)?;
         if let Err(err) = candidate.save() {
             if candidate.is_write_blocked() {
-                self.write_blocked.block();
+                self.write_guard.mark_load_error();
             }
             return Err(err);
         }
@@ -904,7 +935,7 @@ impl PresetManager {
             Ok(existing) => existing,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_blocked.block();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err.to_string());
             }
@@ -913,7 +944,7 @@ impl PresetManager {
             Ok(json) => json,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.write_blocked.block();
+                    self.write_guard.mark_load_error();
                 }
                 return Err(err.to_string());
             }
@@ -1297,7 +1328,7 @@ mod tests {
         let mut failing = PresetManager {
             presets: mgr.presets.clone(),
             backing_path: Some(bad_dir),
-            write_blocked: super::WriteBlockFlag::new(false),
+            write_guard: super::WriteGuard::default(),
         };
         let before = failing.presets.clone();
         assert!(failing.save_custom(mk("third", "Third")).is_err());
@@ -1555,5 +1586,35 @@ mod tests {
         assert!(io_mgr.get("beta").is_none());
         std::fs::remove_dir_all(&io_path).unwrap();
         assert_eq!(io_mgr.save_custom(second).unwrap(), "beta");
+    }
+
+    #[test]
+    fn builtin_presets_provide_localized_names_and_descriptions() {
+        use crate::locale::UiLocale;
+
+        for preset in PresetManager::builtin_presets() {
+            assert_eq!(preset.localized_name(UiLocale::ZhHans), preset.name);
+            assert_eq!(
+                preset.localized_description(UiLocale::ZhHans),
+                preset.description
+            );
+            let en_name = preset.localized_name(UiLocale::En);
+            let en_desc = preset.localized_description(UiLocale::En);
+            assert!(!en_name.is_empty() && en_name != preset.name);
+            assert!(!en_desc.is_empty() && en_desc != preset.description);
+        }
+
+        let custom = WorkspacePreset {
+            id: "default".into(),
+            name: "My Custom".into(),
+            description: "Custom desc".into(),
+            origin: PresetOrigin::Custom,
+            layout: None,
+            playback: None,
+            plugins: None,
+            open_source: None,
+        };
+        assert_eq!(custom.localized_name(UiLocale::En), "My Custom");
+        assert_eq!(custom.localized_description(UiLocale::En), "Custom desc");
     }
 }

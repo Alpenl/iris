@@ -157,7 +157,7 @@ impl AnnotationStore {
         self.loaded = true;
         // A snapshot came from a successful transaction and therefore proves
         // that the canonical file is readable again.
-        self.write_blocked = false;
+        self.write_guard.clear();
         self.revision = snapshot.revision;
         self.lease = Some(snapshot.lease);
         changed

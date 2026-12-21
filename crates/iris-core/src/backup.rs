@@ -172,21 +172,7 @@ impl fmt::Display for BackupError {
 
 impl std::error::Error for BackupError {}
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn has_control_or_bidi(text: &str) -> bool {
-    text.chars().any(|c| c.is_control() || is_bidi_format(c))
-}
-
-fn has_conf_forbidden_chars(text: &str) -> bool {
-    text.chars()
-        .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_format(c))
-}
+use crate::text::{has_control_or_bidi, has_disallowed_multiline_char as has_conf_forbidden_chars};
 
 /// Builds a sanitized portable [`ProfileBundle`] from the caller's clean personal baseline.
 ///

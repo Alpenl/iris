@@ -3,6 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use super::containers::{ColourTag, Header, MAX_ICC};
+use crate::text::is_bidi_format;
 
 /// Lightweight EXIF summary extracted from file headers (no full decode).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,17 +31,6 @@ impl ExifSummary {
             && self.iso.is_none()
             && self.date_taken.is_none()
     }
-}
-
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

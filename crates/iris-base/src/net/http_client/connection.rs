@@ -16,6 +16,7 @@ use url::{Host, Url};
 
 pub use crate::rt::SocketRegistration;
 use crate::rt::{CancelToken, Deadline, WaitError};
+use crate::text::has_control_or_bidi;
 pub type HttpCancel = CancelToken;
 
 use super::address::{
@@ -172,25 +173,12 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
     Ok(parsed)
 }
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn contains_forbidden_url_char(raw: &str) -> bool {
     has_malformed_percent_escape(raw)
-        || raw.chars().any(|ch| ch.is_control() || is_bidi_format(ch))
-        || percent_decode_str(raw).decode_utf8().is_ok_and(|decoded| {
-            decoded
-                .chars()
-                .any(|ch| ch.is_control() || is_bidi_format(ch))
-        })
+        || has_control_or_bidi(raw)
+        || percent_decode_str(raw)
+            .decode_utf8()
+            .is_ok_and(|decoded| has_control_or_bidi(&decoded))
 }
 
 fn has_malformed_percent_escape(raw: &str) -> bool {
@@ -560,6 +548,12 @@ fn resolve_authorized_addresses(
     Ok(addrs)
 }
 
+#[derive(Clone, Copy)]
+struct ConnectOptions {
+    negotiate_tls: bool,
+    allow_http_forward_proxy: bool,
+}
+
 pub fn connect_transport(
     url: &Url,
     scope: &NetworkScope,
@@ -571,8 +565,10 @@ pub fn connect_transport(
         scope,
         cancel,
         deadline,
-        true,
-        false,
+        ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: false,
+        },
         &resolve_system,
     )?;
     Ok((transport, reg))
@@ -587,7 +583,17 @@ pub fn connect_http_transport(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
-    connect_authorized_with_resolver(url, scope, cancel, deadline, true, true, &resolve_system)
+    connect_authorized_with_resolver(
+        url,
+        scope,
+        cancel,
+        deadline,
+        ConnectOptions {
+            negotiate_tls: true,
+            allow_http_forward_proxy: true,
+        },
+        &resolve_system,
+    )
 }
 
 /// Formats an HTTP/1.1 request-target according to [`HttpProxyMode`].
@@ -612,8 +618,7 @@ fn connect_authorized_with_resolver(
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
-    negotiate_tls: bool,
-    allow_http_forward_proxy: bool,
+    options: ConnectOptions,
     resolve: &impl Fn(&str, &HttpCancel, Option<Instant>, &NetworkScope) -> Result<Vec<IpAddr>>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
     if let Some(check) = &scope.url_check {
@@ -642,6 +647,13 @@ fn connect_authorized_with_resolver(
 
     let mut checked_addrs = None;
     let mut proxy_mode = HttpProxyMode::Direct;
+    let proxy_ctx = proxy::ProxyConnectOptions {
+        idle_timeout,
+        cancel,
+        connect_deadline,
+        body_deadline: deadline,
+        scope,
+    };
     let proxied = if !scope.bypasses_proxy(url)
         && let Some(proxy_ep) = proxy::resolve_for_url(url)
     {
@@ -656,16 +668,7 @@ fn connect_authorized_with_resolver(
         }
         // The proxy still receives the hostname and resolves it independently;
         // DNS rebinding and local/proxy DNS differences are outside this check.
-        match proxy::connect_via_proxy(
-            &proxy_ep,
-            host,
-            port,
-            idle_timeout,
-            cancel,
-            connect_deadline,
-            deadline,
-            scope,
-        ) {
+        match proxy::connect_via_proxy(&proxy_ep, host, port, &proxy_ctx) {
             Ok(Some(pair)) => {
                 proxy_mode = HttpProxyMode::Tunnel {
                     route: proxy::ProxyRouteKey::from_endpoint(proxy_ep),
@@ -674,21 +677,14 @@ fn connect_authorized_with_resolver(
             }
             Ok(None) => None,
             Err(err)
-                if allow_http_forward_proxy
+                if options.allow_http_forward_proxy
                     && url.scheme() == "http"
                     && proxy_ep.proto == proxy::ProxyProto::HttpConnect
                     && err
                         .downcast_ref::<proxy::HttpConnectRejected>()
                         .is_some_and(|r| matches!(r.status, 403 | 405 | 501)) =>
             {
-                let pair = proxy::connect_http_forward_proxy(
-                    &proxy_ep,
-                    idle_timeout,
-                    cancel,
-                    connect_deadline,
-                    deadline,
-                    scope,
-                )?;
+                let pair = proxy::connect_http_forward_proxy(&proxy_ep, &proxy_ctx)?;
                 if pair.is_some() {
                     proxy_mode = HttpProxyMode::ForwardProxy {
                         proxy_auth: proxy_ep.auth.as_ref().map(proxy::basic_proxy_auth_header),
@@ -763,7 +759,7 @@ fn connect_authorized_with_resolver(
         sock.set_write_timeout(Some(timeout))?;
         (TimedSocket::new(sock, deadline, idle_timeout, timeout), reg)
     };
-    if negotiate_tls && matches!(url.scheme(), "https" | "wss") {
+    if options.negotiate_tls && matches!(url.scheme(), "https" | "wss") {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad SNI: {host}"))?;
         let mut conn = rustls::ClientConnection::new(tls_config()?, sni)?;
         let handshake_end =

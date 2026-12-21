@@ -38,10 +38,10 @@ pub fn parse_public_keys(text: &str) -> Result<Vec<[u8; ED25519_PUBLIC_KEY_LEN]>
         }
         let raw = STANDARD
             .decode(line)
-            .with_context(|| format!("第 {} 行公钥不是有效的 base64", idx + 1))?;
+            .with_context(|| format!("public key on line {} is not valid base64", idx + 1))?;
         let key: [u8; ED25519_PUBLIC_KEY_LEN] = raw.try_into().map_err(|raw: Vec<u8>| {
             anyhow::anyhow!(
-                "第 {} 行公钥长度为 {} 字节，应为 32 字节",
+                "public key on line {} has length {} bytes (expected 32 bytes)",
                 idx + 1,
                 raw.len()
             )
@@ -58,17 +58,17 @@ pub fn verify_manifest_signature(
     signature_file: &[u8],
 ) -> Result<()> {
     if keys.is_empty() {
-        bail!("此构建未配置更新签名公钥");
+        bail!("no update signing public key configured in this build");
     }
     if signature_file.len() > MAX_SIGNATURE_FILE_BYTES {
-        bail!("latest.json.sig 过大");
+        bail!("latest.json.sig exceeds maximum size");
     }
-    let text = std::str::from_utf8(signature_file).context("latest.json.sig 不是 UTF-8 文本")?;
+    let text = std::str::from_utf8(signature_file).context("latest.json.sig is not valid UTF-8")?;
     let signature = STANDARD
         .decode(text.trim())
-        .context("latest.json.sig 不是有效的 base64")?;
+        .context("latest.json.sig is not valid base64")?;
     if signature.len() != ED25519_SIGNATURE_LEN {
-        bail!("latest.json.sig 长度无效");
+        bail!("latest.json.sig has invalid signature length");
     }
     let mut message = Vec::with_capacity(MANIFEST_SIGNATURE_CONTEXT.len() + manifest.len());
     message.extend_from_slice(MANIFEST_SIGNATURE_CONTEXT);
@@ -79,7 +79,7 @@ pub fn verify_manifest_signature(
             .is_ok()
     });
     if !trusted {
-        bail!("latest.json 签名校验失败");
+        bail!("latest.json signature verification failed");
     }
     Ok(())
 }

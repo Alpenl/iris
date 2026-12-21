@@ -73,39 +73,18 @@ const MAX_SCOPED_ATTACHMENTS: usize = 32;
 const MAX_SCOPED_ATTACHMENT_URL_BYTES: usize = 16 * 1024;
 
 fn has_forbidden_scoped_char(text: &str) -> bool {
-    text.chars().any(|ch| {
-        (ch.is_control())
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-    })
+    crate::text::has_control_or_bidi(text)
 }
 
 fn has_forbidden_scoped_url_char(url: &str) -> bool {
     let memory_payload = url
         .get(..9)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("memory://"));
-    url.chars().any(|ch| {
-        if memory_payload && matches!(ch, '\r' | '\n' | '\t') {
-            return false;
-        }
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-    })
+    if memory_payload {
+        crate::text::has_disallowed_multiline_char(url)
+    } else {
+        crate::text::has_control_or_bidi(url)
+    }
 }
 
 fn validate_scoped_attachments(attachments: &[ScopedAttachment]) -> Result<()> {

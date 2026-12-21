@@ -11,25 +11,12 @@ use url::Url;
 
 pub use crate::plugin_ids::WEBDAV_PLUGIN_ID;
 
-fn is_forbidden_identity_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 fn contains_forbidden_url_char(raw: &str) -> bool {
     has_malformed_percent_escape(raw)
-        || raw.chars().any(is_forbidden_identity_char)
+        || crate::text::has_control_or_bidi(raw)
         || percent_decode_str(raw)
             .decode_utf8()
-            .is_ok_and(|decoded| decoded.chars().any(is_forbidden_identity_char))
+            .is_ok_and(|decoded| crate::text::has_control_or_bidi(&decoded))
 }
 
 fn has_malformed_percent_escape(raw: &str) -> bool {
@@ -401,7 +388,7 @@ impl MediaUri {
                 entry_id,
             } => [plugin_id, source_id, entry_id]
                 .into_iter()
-                .all(|part| !part.is_empty() && !part.chars().any(is_forbidden_identity_char)),
+                .all(|part| !part.is_empty() && !crate::text::has_control_or_bidi(part)),
         }
     }
 
@@ -430,10 +417,10 @@ impl MediaUri {
             } => entry_id
                 .trim_end_matches('/')
                 .rsplit('/')
-                .find(|seg| !seg.is_empty() && !seg.chars().any(is_forbidden_identity_char))
+                .find(|seg| !seg.is_empty() && !crate::text::has_control_or_bidi(seg))
                 .map(String::from)
                 .or_else(|| {
-                    (!source_id.is_empty() && !source_id.chars().any(is_forbidden_identity_char))
+                    (!source_id.is_empty() && !crate::text::has_control_or_bidi(source_id))
                         .then(|| source_id.clone())
                 })
                 .unwrap_or_else(|| "Plugin stream".into()),
@@ -449,13 +436,13 @@ impl MediaUri {
                     .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
                     .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
                     .filter(|label| {
-                        !label.trim().is_empty() && !label.chars().any(is_forbidden_identity_char)
+                        !label.trim().is_empty() && !crate::text::has_control_or_bidi(label)
                     })
                     .or_else(|| {
                         parsed
                             .host()
                             .map(|host| host.to_string())
-                            .filter(|host| !host.chars().any(is_forbidden_identity_char))
+                            .filter(|host| !crate::text::has_control_or_bidi(host))
                     })
                     .unwrap_or_else(|| "HTTP stream".into())
             }

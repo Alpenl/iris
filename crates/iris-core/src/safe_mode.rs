@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use iris_base::{bounded_json, fs_util};
 use serde::{Deserialize, Serialize};
 
+use crate::write_guard::WriteGuard;
+
 /// Number of consecutive incomplete normal launches required before prompting
 /// the user to enter Safe Mode on the next normal launch.
 pub const STARTUP_CRASH_LOOP_THRESHOLD: u32 = 2;
@@ -167,7 +169,7 @@ fn load_record(path: &Path) -> Result<Option<StartupHealthRecord>, LoadFailure> 
 pub struct StartupHealthStore {
     path: Option<PathBuf>,
     record: StartupHealthRecord,
-    write_blocked: bool,
+    write_guard: WriteGuard,
     claimed_in_progress: bool,
 }
 
@@ -182,7 +184,7 @@ impl StartupHealthStore {
             None => Self {
                 path: None,
                 record: StartupHealthRecord::default(),
-                write_blocked: false,
+                write_guard: WriteGuard::default(),
                 claimed_in_progress: false,
             },
         }
@@ -199,7 +201,7 @@ impl StartupHealthStore {
         let mut store = Self {
             path: Some(path),
             record: StartupHealthRecord::default(),
-            write_blocked: false,
+            write_guard: WriteGuard::default(),
             claimed_in_progress: false,
         };
         store.reload_from_disk();
@@ -214,7 +216,7 @@ impl StartupHealthStore {
     /// Returns `true` when disk loading failed and writes are blocked to preserve
     /// the original file on disk.
     pub fn is_write_blocked(&self) -> bool {
-        self.write_blocked
+        self.write_guard.is_blocked()
     }
 
     /// Current in-memory startup health record.
@@ -229,24 +231,24 @@ impl StartupHealthStore {
         match load_record(path) {
             Ok(Some(record)) => {
                 self.record = record;
-                self.write_blocked = false;
+                self.write_guard.clear();
             }
             Ok(None) => {
                 self.record = StartupHealthRecord::default();
-                self.write_blocked = false;
+                self.write_guard.clear();
             }
             Err(err) => {
                 log::warn!(
                     "reading startup-health.json failed ({err}); preserving file on disk and blocking writes"
                 );
                 self.record = StartupHealthRecord::default();
-                self.write_blocked = true;
+                self.write_guard.mark_load_error();
             }
         }
     }
 
     fn persist_best_effort(&self) {
-        if self.write_blocked {
+        if self.write_guard.is_blocked() {
             return;
         }
         let Some(path) = self.path.as_deref() else {
