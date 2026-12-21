@@ -175,7 +175,21 @@ def _workspace_member_dirs():
     return dirs
 
 
-_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target"})
+_SKIP_APP_DIRS = frozenset({"__pycache__", "IconConcepts", "target", ".git"})
+
+
+def _source_files(base):
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _SKIP_APP_DIRS and not os.path.islink(os.path.join(dirpath, d))
+        ]
+        for fname in filenames:
+            if fname in (".DS_Store", ".git") or fname.endswith(".pyc"):
+                continue
+            p = Path(dirpath) / fname
+            if not p.is_symlink() and p.is_file():
+                yield p
 
 
 def _application_input_paths():
@@ -192,26 +206,16 @@ def _application_input_paths():
         )
         if (ROOT / name).is_file()
     }
-    directories = ["crates", "Resources", "scripts/release"]
+    # cargo vendor omits path dependencies. Keep their original paths so
+    # [patch.crates-io] still resolves in the extracted application archive.
+    directories = ["crates", "Resources", "scripts/release", "third_party"]
     for member_dir in _workspace_member_dirs():
         if not any(member_dir == existing or member_dir.startswith(existing + "/") for existing in directories):
             directories.append(member_dir)
     for directory in directories:
         base = ROOT / directory
-        if not base.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in _SKIP_APP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-            ]
-            dp = Path(dirpath)
-            for fname in filenames:
-                if fname == ".DS_Store" or fname.endswith(".pyc"):
-                    continue
-                p = dp / fname
-                if not p.is_symlink() and p.is_file():
-                    files.add(p)
+        if base.is_dir() and not base.is_symlink():
+            files.update(_source_files(base))
     return sorted(files)
 
 
@@ -462,6 +466,27 @@ def mac_dependencies(executable, prefix, manifest, frameworks, arch, root_source
     return graph
 
 
+def _verified_vendor_files(directory):
+    if not directory.is_dir():
+        raise RuntimeError("Vendored crate missing: " + str(directory))
+    checksum_path = directory / ".cargo-checksum.json"
+    if not checksum_path.is_file():
+        raise RuntimeError("Vendored crate checksum manifest missing: " + str(directory))
+    checksums = json.loads(checksum_path.read_text(encoding="utf-8"))["files"]
+    paths = []
+    for relative in checksums:
+        file = directory / relative
+        if (PureWindowsPath(relative).anchor or ".." in PureWindowsPath(relative).parts
+                or "\\" in relative or not file.is_file()):
+            raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
+        paths.append(file)
+    digests = _hash_files(paths)
+    for relative, digest in checksums.items():
+        if digests[directory / relative] != digest:
+            raise RuntimeError("Vendored crate file checksum mismatch: " + str(directory / relative))
+    return checksums.keys()
+
+
 def rust_notices(destination, env, checkpoint, state):
     if state.get("rust_notices"):
         if not (destination / "rust-license-manifest.json").is_file():
@@ -488,45 +513,48 @@ def rust_notices(destination, env, checkpoint, state):
     allowed_metadata_licenses = resolve_metadata_licenses()
     entries = []
     for package in metadata["packages"]:
+        crate_dir = package["name"] + "-" + package["version"]
         if package["source"] is None:
-            continue
-        directory = vendor / (package["name"] + "-" + package["version"])
-        if not directory.is_dir():
-            raise RuntimeError("Vendored crate missing: " + str(directory))
-        checksum_path = directory / ".cargo-checksum.json"
-        if not checksum_path.is_file():
-            raise RuntimeError("Vendored crate checksum manifest missing: " + str(directory))
-        checksums = json.loads(checksum_path.read_text(encoding="utf-8"))
-        file_checks = [(directory / relative, digest) for relative, digest in checksums["files"].items()]
-        for file, _ in file_checks:
-            if not file.is_file():
-                raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
-        digests = _hash_files([file for file, _ in file_checks])
-        for file, digest in file_checks:
-            if digests[file] != digest:
-                raise RuntimeError("Vendored crate file checksum mismatch: " + str(file))
+            if package["id"] in metadata["workspace_members"]:
+                continue
+            # A local third-party crate is part of iris-source, not rust-vendor.
+            # Use the same file selection as the application source archive.
+            directory = Path(package["manifest_path"]).parent
+            if (not directory.is_relative_to(ROOT / "third_party")
+                    or directory.resolve() != directory):
+                raise RuntimeError(f"Local dependency outside packaged third_party source: {directory}")
+            crate_files = {p.relative_to(directory).as_posix() for p in _source_files(directory)}
+        else:
+            directory = vendor / crate_dir
+            crate_files = _verified_vendor_files(directory)
         files = []
-        for file in directory.rglob("*"):
-            if file.is_file() and re.match(r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?$", file.name):
-                rel_notice = file.relative_to(directory)
-                target = notices / directory.name / rel_notice
+        for relative in crate_files:
+            file = directory / relative
+            if re.match(r"(?i)(licen[sc]e|copying|copyright|notice)([.\-_].*)?$", file.name):
+                target = notices / crate_dir / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(file, target)
-                files.append(rel_notice.as_posix())
+                files.append(relative)
         if package["license_file"]:
             custom = Path(package["license_file"])
             if custom.is_absolute() or ".." in custom.parts:
                 raise RuntimeError(f"Declared license must be within the vendored crate: {directory}: {custom}")
             original = directory / custom
             custom_posix = custom.as_posix()
-            if custom_posix not in checksums["files"] or not original.is_file():
+            if custom_posix not in crate_files or not original.is_file():
                 raise RuntimeError(f"Declared license missing from verified vendor files: {original}")
             if custom_posix not in files:
-                target = notices / directory.name / custom
+                target = notices / crate_dir / custom
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
                 files.append(custom_posix)
         crate = f"{package['name']}@{package['version']}"
+        if package["source"] is None and not any(
+            (name == package["license_file"] or re.match(r"(?i)(licen[sc]e|copying)([.\-_].*)?$", Path(name).name))
+            and (directory / name).read_bytes().strip()
+            for name in files
+        ):
+            raise RuntimeError(f"No license file for local dependency: {crate}")
         if not files and crate == "alloc-stdlib@0.2.4" and package["license"] == "BSD-3-Clause":
             shared = vendor / "alloc-no-stdlib-2.0.4" / "LICENSE"
             if shared.is_symlink() or not shared.is_file():
@@ -543,7 +571,7 @@ def rust_notices(destination, env, checkpoint, state):
             if (
                 crate not in allowed_metadata_licenses
                 or not package["license"]
-                or "Cargo.toml" not in checksums["files"]
+                or "Cargo.toml" not in crate_files
                 or not (directory / "Cargo.toml").is_file()
             ):
                 raise RuntimeError(f"No upstream license notice in vendored crate: {crate}")
@@ -603,6 +631,7 @@ def _rust_reuse_inputs(application):
         name: digest
         for name, digest in application.items()
         if name.endswith("Cargo.toml")
+        or name.startswith("third_party/")
         or name in (
             "Cargo.lock",
             "deny.toml",

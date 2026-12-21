@@ -44,7 +44,7 @@ def _sha256_json(payload: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-_SKIP_FIXTURE_DIRS = frozenset({"target", "__pycache__", ".git"})
+_SKIP_BUILD_DIRS = frozenset({"target", "__pycache__", ".git"})
 
 
 def _normalized_file_sha256(path: Path) -> str:
@@ -63,19 +63,25 @@ def _wasm_fixture_input_digests(root: Path, *, covered_paths: set[str]) -> dict[
         p = root / rel_file
         if p.is_file():
             digests[rel_file] = _normalized_file_sha256(p)
-    for rel_dir in (
+    digests.update(_tree_digests(root, (
         "crates/iris-api/src",
         "crates/iris-plugin-sdk/src",
         "crates/iris-plugin-sdk/tests/fixtures",
         "examples/plugins",
-    ):
+    ), covered_paths))
+    return digests
+
+
+def _tree_digests(root: Path, directories: tuple[str, ...], covered_paths: set[str]) -> dict[str, str]:
+    digests = {}
+    for rel_dir in directories:
         base = root / rel_dir
-        if not base.is_dir():
+        if not base.is_dir() or base.is_symlink():
             continue
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             dirnames[:] = sorted(
                 d for d in dirnames
-                if d not in _SKIP_FIXTURE_DIRS and not os.path.islink(os.path.join(dirpath, d))
+                if d not in _SKIP_BUILD_DIRS and not os.path.islink(os.path.join(dirpath, d))
             )
             dp = Path(dirpath)
             for fname in sorted(filenames):
@@ -136,6 +142,8 @@ def compute_hashes(root: Path = ROOT) -> dict[str, str]:
             "external_packages": root_external,
             "root_manifest": root_manifest,
             "member_manifests": member_manifests,
+            # Patched path dependencies have no registry checksum in Cargo.lock.
+            "local_dependencies": _tree_digests(root, ("third_party",), set()),
         }),
         "wasm_deps_hash": wasm_deps_hash,
         "wasm_fixtures_hash": _sha256_json({

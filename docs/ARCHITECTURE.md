@@ -64,7 +64,7 @@ crates/
 - `ui/controls/{mod,dock/{mod,rows},fields,timeline}.rs` 与 `ui/popover/more/{mod,sections}.rs` 负责媒体控制栏和窄窗溢出。控制栏样式（标准 / 悬浮）独立于窗口模式，音视频和照片共用收藏、详情、插件、更多及全屏入口。`UiStatus` 按宽度显示 2 至 6 项并提供可点击的 `+N`，`UiToolbar` 最多显示 2、4、8 或 12 项，其余归入 `PluginOverflow`。
 - 窗口还包含 7 标签设置中心（`ui/settings/{general,appearance,playback,tracks,shortcuts,plugins,about}.rs` 含独立的「窗口」与「控制栏」开关、`settings_command_id` 快捷按钮与插件诊断抽屉 `ui/settings/plugin_diagnostics.rs`）、插件控件树与矢量叠层渲染（`ui/plugin_ui/{mod,overlay,widgets/{mod,layout}}.rs` 与 `ui/plugin_runtime/{mod,overlay}.rs`：零特定插件硬编码，通用解析 7 类控件 `visible_when` 条件显隐、`PluginModal.secondary_actions` 次级提交与 `PluginModal.status` 页脚状态行、递归渲染 `Row`/`Column`/`Card`/`Badge`/`Image`、可折叠分区、可调尺寸弹窗、`OverlayNode::{Polyline, Circle}`、`CueContent::Text.{opacity, bg}` 与 `250ms` `ViewTimer`；`HostConsent` 固定内置 `"graphite"` 隔离渲染）及单根视图 `IrisWindow` 构建的零副作用渲染树——每帧经 `LayoutProbes::reset_frame_anchors()` 清零陈旧锚点坐标，1–4Hz 播放进度与插件批处理更新经 `views.rs` 的纯布尔谓词过滤掉隐藏态无效帧后再经 `notify_ui` 通知根视图重绘。
 - `crates/iris/src/instance.rs`：Windows 单实例与跨平台安全模式单实例冲突守卫，见第 9 节。macOS 由系统把打开请求发给已运行进程，经 GPUI `on_open_urls` 进来，只接受 `file://`；安全模式冷启动若检测到已有常规实例运行则拒绝转发/并发写盘并提示退出旧实例。
-- `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——GPUI 0.3.0 平台初始化 `platform::application()`（`gpui_platform_macos` / `gpui_platform_windows`）、安全模式平台入口（冷启动 Shift 键检测 `is_safe_mode_shift_held`、2 次启动崩溃循环原生弹窗 `prompt_safe_mode_choice`、单实例冲突提示 `show_safe_mode_instance_conflict` 与正常重启 `relaunch_normal`）、全屏光标显隐、Windows 无主视频底层窗口 `WinVideoUnderlay`、macOS 原生 `set_native_titlebar_visibility` / `set_traffic_light_position` / `set_window_appearance` 适配，以及配合 `WindowOptions.app_owns_titlebar_drag = true` 的最小 `-[NSWindow performWindowDragWithEvent:]` 拖动封装（已删除 0.2.2 伪造 `NSLeftMouseUp` 绕过；不直接调用 `window.start_window_move()` 以规避 `gpui_platform_macos-0.3.0` 持非重入 `parking_lot::Mutex` 触发 `windowDidMove:` 死锁且缺少事件类型/窗口守卫的上游缺陷；Windows 保留最小 Win32 窗口拖动、最大化切换、DWM 深浅色与 `WM_SETICON` 适配）、窗口置顶、播放期显示防休眠 `SleepPreventer`、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Iris 自身 Windows FFI 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。触控板走 GPUI 0.3.0 的 `PinchEvent`。Windows 触摸屏的 `GID_ZOOM` 通过同一窗口过程转换为 `PinchEvent`，经每窗有界队列送回 UI，复用相同的焦点、视口和浮层判断。
+- `crates/iris/src/platform/{mod.rs,macos/{mod,imageio}.rs,windows.rs}`：按 OS 拆分的原生系统桥接——GPUI 0.3.0 平台初始化 `platform::application()`（`gpui_platform_macos` / `gpui_platform_windows`）、安全模式平台入口（冷启动 Shift 键检测 `is_safe_mode_shift_held`、2 次启动崩溃循环原生弹窗 `prompt_safe_mode_choice`、单实例冲突提示 `show_safe_mode_instance_conflict` 与正常重启 `relaunch_normal`）、全屏光标显隐、Windows 媒体宿主窗口 `WinVideoHost`、macOS 原生 `set_native_titlebar_visibility` / `set_traffic_light_position` / `set_window_appearance` 适配，以及配合 `WindowOptions.app_owns_titlebar_drag = true` 的最小 `-[NSWindow performWindowDragWithEvent:]` 拖动封装（已删除 0.2.2 伪造 `NSLeftMouseUp` 绕过；不直接调用 `window.start_window_move()` 以规避 `gpui_platform_macos-0.3.0` 持非重入 `parking_lot::Mutex` 触发 `windowDidMove:` 死锁且缺少事件类型/窗口守卫的上游缺陷；Windows 保留最小 Win32 窗口拖动、最大化切换、DWM 深浅色与 `WM_SETICON` 适配）、窗口置顶、播放期显示防休眠 `SleepPreventer`、媒体键与系统播放中心桥接 `MediaKeyBridge`（macOS `MediaPlayer.framework` / Windows WinRT `SystemMediaTransportControls`，Iris 自身 Windows FFI 统一使用 `windows 0.61` 绑定）、默认截图目录与照片内存缩略图解码 `decode_thumbnail`。触控板走 GPUI 0.3.0 的 `PinchEvent`。Windows 触摸屏的 `GID_ZOOM` 通过同一窗口过程转换为 `PinchEvent`，经每窗有界队列送回 UI，复用相同的焦点、视口和浮层判断。
 - `crates/iris/src/debug.rs`：调试控制管道（`IRIS_CONTROL`），见第 8 节。
 
 ### 控件与窗口状态
@@ -242,7 +242,7 @@ NSWindow contentView
   1. `gpui_renderer_d3d11-0.3.0/src/directx_renderer.rs:1085` 改为 `CreateTargetForHwnd(hwnd, false)`（占用了顶层 HWND 的 `topmost = false` 槽位，同一 HWND 上不能再创建第二个 `topmost = false` 目标）。
   2. `directx_renderer.rs:424-428` 在 `WindowBackgroundAppearance::Opaque` 下改为清成不透明白色 `[1.0; 4]`，仅 `Transparent` 等非不透明外观清成 `[0.0; 4]`。
 - 设了环境变量 `GPUI_DISABLE_DIRECT_COMPOSITION`（`gpui_platform_windows-0.3.0/src/platform.rs:255`）时，GPUI 仍会改走不透明的普通交换链，下面的视频层透不出来。
-- `WindowBackgroundAppearance::Transparent` 建窗时仍会调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_TRANSPARENTGRADIENT, accent_flags = 2)`（Windows 11 系统强调色染色，Zed #65402）；Iris 在 `WinVideoUnderlay::create` 中经 `disable_window_composition_accent` 请求重置为 `ACCENT_DISABLED (state = 0)`，保持 GPUI 内部 `Transparent` 透明清屏 `[0.0; 4]` 同时消除 Win11 强调色底色。
+- `WindowBackgroundAppearance::Transparent` 建窗时仍会调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_TRANSPARENTGRADIENT, accent_flags = 2)`（Windows 11 系统强调色染色，Zed #65402）；Iris 在 `WinVideoHost::attach` 中经 `disable_window_composition_accent` 请求重置为 `ACCENT_DISABLED (state = 0)`，保持 GPUI 内部 `Transparent` 透明清屏 `[0.0; 4]` 同时消除 Win11 强调色底色。
 
 ### mpv render API 的 D3D11 事实（mpv 0.42，`/opt/homebrew/include/mpv/render_d3d11.h`）
 
@@ -250,26 +250,23 @@ NSWindow contentView
 - mpv 用设备的 immediate context 渲染，**不恢复**设备上下文状态。
 - 用 `D3D11_CREATE_DEVICE_SINGLETHREADED` 创建的设备不支持 d3d11va 直接硬解（只能 copy-back）。
 
-### 实现：无主点击穿透底层 HWND（`WinVideoUnderlay`）承载独立 DirectComposition 目标
+### 一个窗口内的两层 DirectComposition 目标
 
-- 因 GPUI 0.3.0 已占用宿主 `top_hwnd` 的 `topmost = false` 槽位（且 `WS_CHILD` 或 owned popup 在 DWM 中都会浮于宿主 `topmost = false` 目标之上），`platform::WinVideoUnderlay` 在 UI 线程创建一个**无主**（`hwndParent = None`）的底层窗口：`WS_POPUP` + `WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW`（不进任务栏/Alt-Tab、点击穿透、永不抢焦点）。
-- `video/windows.rs` 用**自己的** D3D11 设备（不带 `SINGLETHREADED`）和 DComp 设备在 `video_hwnd` 上建 `CreateTargetForHwnd(video_hwnd, false)`，承载 mpv 交换链、不透明黑底与原生照片视觉树。`IsIconic` 和显示器检测读取 `top_hwnd`，视频和照片使用 UI 布局时采集的主窗口客户区裁切。切换虚拟桌面时，隐藏的视频窗口可能仍是旧尺寸。渲染线程不会把旧视口与正在还原的窗口尺寸混用。
-- `platform/windows.rs` 先创建隐藏的 `video_hwnd`，再为主窗口安装 `GWLP_WNDPROC`。主窗口登记唯一关联后才允许显示。安装、关联或首次定位失败会中止视频挂接，已创建的底层窗口随局部对象释放。
-- 位置、尺寸、显隐、激活、DPI、显示器和 DWM 合成状态变化时重新核对主窗口。主窗口隐藏、最小化、销毁或检测到 DWM 遮蔽时隐藏视频。恢复时按客户区定位并紧贴主窗口下方，取消置顶时先将底层窗口移出置顶层。重新定位失败时隐藏旧画面，下次窗口消息再同步。不得持有窗口状态锁调用 `SetWindowPos`。
-- GPUI 和视频使用两个 DWM 目标。视频挂接时直接给这两个 HWND 设置 `DWMWA_TRANSITIONS_FORCEDISABLED`，释放视频后重新启用主窗口的默认过渡。该属性只支持设置，读取会在 Windows 10 19045 返回 `E_INVALIDARG`。不更改系统动画设置。
-- 纯平移可在 `WM_WINDOWPOSCHANGING` 复用当前客户区边距。最大化和还原会改变非客户区。收到 `WM_WINDOWPOSCHANGED` 时，在系统过程同步派发 `WM_SIZE` 给 GPUI 之前按已提交的实际客户区定位视频窗口。所有原生事件与虚拟桌面定时检查都走 `sync_video_underlay`，遮蔽或无法确认桌面归属时隐藏。恢复可见性不依赖新的 GPUI 布局回调。同一 UI 线程上的视频窗口共享虚拟桌面 COM 接口，窗口过程经线程局部弱引用查找。最后一个窗口释放时即释放接口，避免每次平移都激活 COM，或者在 GPUI 关闭 OLE 后才由线程局部析构调用 Release。
-- 视口更新统一经 `VideoSurface::set_frame` 同时传入矩形、DPI 和适用于居中画面的显示尺寸。更换视频尺寸时，保留正在显示的交换链。仅当旧画面是已提交的同一比例、完整居中的视频且布局仍有效时，按新视口预缩放并裁去溢出的黑边。新交换链首帧呈现后在渲染线程用 `IDXGIDevice2::EnqueueSetEvent` 等本设备完成绘制，再一次提交新画面、偏移和变换。若这时布局已过期，下次唤醒须重绘 mpv 保留的帧，即使尺寸已经变回原值。等待重绘时保留已绑定画面的显示尺寸，连续过期也能继续缩放。图片分栏裁剪范围与视口不匹配时等待成对的新布局，保留上一次合成，不将图片标记为解码失败。只有隐藏播放器视口时才移除画面。常规播放复用已有交换链。
+- `third_party/gpui_renderer_d3d11` 来自 crates.io 的 0.3.0，来源、摘要与修改记录见目录内的 `NOTICE`。上游渲染器占用了唯一的下层目标，且 Windows 的 `draw_surfaces` 没有绘制实现。Iris 通过 Cargo 的 `[patch.crates-io]` 让 GPUI 以 `CreateTargetForHwnd(hwnd, true)` 创建上层目标。该参数只控制窗口内部的图层顺序。更新 GPUI 时需复核创建和设备恢复两条路径。发布归档包含修改后的源码及 Apache 许可。
+- `video/windows.rs` 为同一个 HWND 创建下层目标 `CreateTargetForHwnd(hwnd, false)`。黑底、mpv 交换链、原生照片与透明控件共用客户区，系统负责整窗动画、Z 序、圆角和虚拟桌面可见性。首页和播放页使用同一套窗口操作。视频仍由独立的 D3D11 设备和受管渲染线程处理。
+- `platform::WinVideoHost` 在 UI 线程挂接主窗口的输入和尺寸消息。关闭时先停止渲染线程并释放媒体目标，再解除窗口过程。主窗口先收到 `WM_NCDESTROY` 时也会移除登记。
+- 窗口离散变大或缩小时，在 `WM_WINDOWPOSCHANGING` 中等待 DWM 完成上一帧，避免裁剪边界恰好在合成中途改变。隐藏、纯平移、尺寸不变与实时拉伸均跳过等待。窗口过程在 GPUI 调整自己的交换链前处理 `WM_SIZE`。仅当上次布局中的完整居中视频覆盖整个客户区时，系统消息才能直接给出新的物理视口。侧栏、分栏、图片和裁切画面继续使用 GPUI 的测量。两处通知写入同一个 `Layout`，渲染线程消费最新值。
+- GPUI 经 `VideoSurface::set_frame` 同时传入矩形、DPI 和适用于居中画面的显示尺寸。更换视频尺寸时，保留正在显示的交换链。仅当旧画面是已提交的同一比例、完整居中的视频且布局仍有效时，按新视口预缩放并裁去溢出的黑边。预缩放和换链各自只在核对最新布局、修改视觉树和异步提交时持有布局锁。新交换链首帧呈现后在渲染线程用 `IDXGIDevice2::EnqueueSetEvent` 等本设备完成绘制，再一次提交新画面、偏移和变换。若这时布局已过期，下次唤醒须重绘 mpv 保留的帧，即使尺寸已经变回原值。等待重绘时保留已绑定画面的显示尺寸，连续过期也能继续缩放。图片分栏裁剪范围与视口不匹配时等待成对的新布局，保留上一次合成，不将图片标记为解码失败。只有隐藏播放器视口时才移除画面。常规播放复用已有交换链。
 - 原生 `WM_SIZING` 期间记录实时缩放状态，Fit-to-Video 和延迟 `SetWindowPos` 任务在 `WM_EXITSIZEMOVE` 后再重试，避免与系统拖动同时改写边框。异步边界任务执行时重新读取 `GetDpiForWindow`，而不是使用排队时的缩放因子，避免跨显示器 DPI 变化后按旧比例换算客户区。这两项适配只作用于 Windows 原生窗口调整路径。
-- DComp 视觉树与底层窗口均不截获鼠标和键盘，输入仍全部落在 GPUI 窗口上，和 macOS 一致。
-- Iris 自身 Win32/COM 绑定继续统一使用微软 `windows` / `windows-sys` `0.61`（与 `gpui_platform_windows 0.3.0` 内部的 `windows 0.62` 共存）；关闭时严格先停止并 join `iris-video` 线程、释放 DComp 目标与 render context，再 `DestroyWindow(video_hwnd)` 并退出 mpv。
+- Iris 的 Win32/COM 绑定使用微软 `windows` / `windows-sys` 0.61，GPUI 渲染器依赖的 0.62 接口不跨 crate 传递。
 - `crates/iris/app.manifest` 启用 Common Controls v6、PerMonitorV2 与 `longPathAware`；通过直连 `gpui_platform_windows`（禁用默认 `gpui/windows-manifest`）避免与 GPUI 内置 `gpui.rc` 产生 MSVC `CVT1100` 重复 `RT_MANIFEST` 冲突。
 
 ### 已验证边界与剩余风险
 
-1. **独立提交与双窗口同步帧差**：GPUI 0.3.0 切换至 `WinVideoUnderlay` 无主底层窗口后，需在 Windows 实体机复核边框拖拽缩放、最大化/还原、全屏、置顶切换与 Alt-Tab Z 序同步；未用高速摄影证明每帧严格同步，不承诺零帧差。
+1. **同窗合成**。两台 D3D11 设备仍有独立提交队列。验收需要观察动画中每次合成的可见边缘，并分别验证播放和暂停。仅检查 HWND 的目标尺寸无法判断过渡帧是否正确。实机范围见 [测试记录](TESTING.md)。
 2. **透明背景**：GPUI 0.3.0 改用 `WindowBackgroundAppearance::Transparent` 并在建窗后立即经 `SetWindowCompositionAttribute(ACCENT_DISABLED)` 清除 Win11 强调色底色，待 Windows 实机复核无染色且视频与照片正常透出。
 3. **环境变量**：`main` 在创建线程前清掉 `GPUI_DISABLE_DIRECT_COMPOSITION`，避免环境把 GPUI 切换成不透明普通交换链。
-4. **截图**：Windows 调试 `snap` 捕获 `top_hwnd` 所在可见桌面矩形，可同时看到 GPUI 与底层 `video_hwnd` 合成结果；要求窗口可见、未被遮挡，不是离屏／后台窗口截图。macOS 仍为只截本窗口。
+4. **截图**：Windows 调试 `snap` 捕获 `top_hwnd` 所在可见桌面矩形，可同时看到 GPUI 与媒体层的合成结果；要求窗口可见、未被遮挡，不是离屏／后台窗口截图。macOS 仍为只截本窗口。
 5. **调试流**：Windows 当前用户 SID 的保护 DACL、拒绝远程命名管道；macOS Unix socket 权限 0600 并检查 peer uid。单行 16 KiB、待处理队列最多 256 条。普通 release 不创建监听。
 6. **SDR 色彩**：D3D 目标为 BGRA8；读取所在显示器的系统 ICC 交给 mpv / Little CMS，移动到另一显示器后更新。无配置文件时使用 SDR sRGB。HDR/EDR、任意 ICC 与 Windows ACM 全组合未验证，不宣称 HDR 支持。
 

@@ -67,12 +67,12 @@ pub(crate) use macos::{
 };
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    MediaKeyBridge, SleepPreventer, WinVideoUnderlay, begin_window_drag,
-    exit_fullscreen_unmaximized, is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty,
-    next_traffic_light_slot, pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
-    sync_app_menus, sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights,
-    sync_window_appearance, sync_window_aspect_lock, sync_window_icon, titlebar_double_click,
-    toggle_fullscreen, toggle_maximize, touchscreen_pinches,
+    MediaKeyBridge, SleepPreventer, WinVideoHost, begin_window_drag, exit_fullscreen_unmaximized,
+    is_cursor_inside_window, is_window_resizing, mark_app_menus_dirty, next_traffic_light_slot,
+    pipe, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden, sync_app_menus,
+    sync_fullscreen_shell, sync_pin_hover, sync_traffic_lights, sync_window_appearance,
+    sync_window_aspect_lock, sync_window_icon, titlebar_double_click, toggle_fullscreen,
+    toggle_maximize, touchscreen_pinches,
 };
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[cfg(target_os = "windows")]

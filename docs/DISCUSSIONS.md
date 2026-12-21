@@ -13,7 +13,7 @@
 ### 关键取舍
 1. **为什么坚持手写 `iris-mpv` + 原生下层合成，而不把视频帧塞进 GPUI 纹理？**
    - GPUI（立项时 0.2.2，现 0.3.0）的 `surface()` 仅接受 `CVPixelBuffer`，且让 UI 框架逐帧搬运视频纹理会引入额外拷贝与色彩损失。
-   - 将视频放在 GPUI 透明视图下方的原生层（macOS `CAOpenGLLayer`、Windows DirectComposition 底层目标——0.2.2 为同 HWND 双目标，0.3.0 因 GPUI 占用 `topmost=false` 改为无主底层窗口 `WinVideoUnderlay`），视频帧零拷贝直出，UI 静止时可以做到 `0 Hz` 空转，互不拖累。
+   - 将视频放在 GPUI 透明视图下方的原生层（macOS `CAOpenGLLayer`、Windows 同一 HWND 的 DirectComposition 下层目标），视频帧零拷贝直出，UI 静止时可以做到 `0 Hz` 空转，互不拖累。
 2. **为什么不提前抽 `MediaBackend` trait？**
    - 只有一套 `libmpv` 实现时写抽象接口必猜错边界（例如未来照片走原生 ImageIO / WIC 图层时，替换的是视图层而非内核播放命令抽象）。坚持“等真正有第二套实现再提炼”。
 3. **为什么选择路线 B（主程序 `MIT OR Apache-2.0` + 动态链接自建 LGPL 媒体库）？**

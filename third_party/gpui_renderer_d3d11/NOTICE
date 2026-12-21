@@ -1,0 +1,11 @@
+GPUI Direct3D 11 renderer 0.3.0
+https://crates.io/crates/gpui_renderer_d3d11/0.3.0
+Source revision 531fd5df2f7fb9c6f8406f885c5254dfa5755ba9
+Source path crates/gpui_renderer_d3d11
+Distributed under the Apache License, Version 2.0 (LICENSE-APACHE).
+Upstream crates.io archive SHA-256
+45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447
+
+Iris changes the DirectComposition target in src/directx_renderer.rs
+to the upper layer of the application's HWND. This lets Iris use the
+lower layer for video and photos without creating a second window.

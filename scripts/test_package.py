@@ -1142,6 +1142,12 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             self.assertTrue((source_root / "scripts/build-official-plugins.py").is_file())
             self.assertTrue((source_root / "examples/plugins/watch-stats/Cargo.toml").is_file())
             self.assertTrue((source_root / "examples/plugins/virtual-audio/Cargo.toml").is_file())
+            with (source_root / "Cargo.toml").open("rb") as manifest:
+                patches = tomllib.load(manifest)["patch"]["crates-io"]
+            renderer = Path(patches["gpui_renderer_d3d11"]["path"])
+            for name in ("Cargo.toml", "build.rs", "LICENSE-APACHE", "NOTICE", "src/directx_renderer.rs", "src/shaders.hlsl"):
+                self.assertEqual((source_root / renderer / name).read_bytes(),
+                                 (package.ROOT / renderer / name).read_bytes())
             self.assertFalse((source_root / "docs").exists())
             self.assertFalse((source_root / "examples/registry.json").exists())
             self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
@@ -1161,6 +1167,9 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
         reuse_inputs = package._rust_reuse_inputs(package.application_inputs())
         self.assertIn("examples/plugins/watch-stats/Cargo.toml", reuse_inputs)
         self.assertIn("examples/plugins/virtual-audio/Cargo.toml", reuse_inputs)
+        self.assertIn("third_party/gpui_renderer_d3d11/LICENSE-APACHE", reuse_inputs)
+        self.assertIn("third_party/gpui_renderer_d3d11/NOTICE", reuse_inputs)
+        self.assertIn("third_party/gpui_renderer_d3d11/src/directx_renderer.rs", reuse_inputs)
 
         # Verify workspace member build artifacts and excluded paths are omitted.
         with tempfile.TemporaryDirectory() as directory:
@@ -1188,6 +1197,8 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 "examples/plugins/ws-member/__pycache__/tmp.pyc",
                 "examples/plugins/ws-member/.DS_Store",
                 "examples/plugins/non-member/plugin.json",
+                "third_party/local/target/debug/build.out",
+                "third_party/local/.git/config",
             ):
                 p = fake_root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -1208,6 +1219,50 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                     "examples/plugins/ws-member/src/lib.rs",
                 },
             )
+
+    def test_local_dependency_licenses_ship_without_a_registry_vendor_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ("Cargo.lock", "LICENSE-MIT", "LICENSE-APACHE"):
+                (root / name).touch()
+            local = root / "third_party/renderer"
+            local.mkdir(parents=True)
+            (local / "Cargo.toml").touch()
+            (local / "NOTICE.md").write_bytes(b"Modified for this app\n")
+            license_path = local / "LICENSE-APACHE"
+            license_path.write_bytes(b"Original license\n")
+            row = dict(name="renderer", version="0.3.0", license="Apache-2.0", license_file=None,
+                       source=None, id="local", manifest_path=str(local / "Cargo.toml"))
+
+            def collect(label):
+                dest = root / label
+                (dest / "rust-vendor").mkdir(parents=True)
+                (dest / "cargo-vendor-config.toml").touch()
+                metadata = {"workspace_members": ["app"], "packages": [
+                    dict(row, id="app", name="app", manifest_path=str(root / "crates/app/Cargo.toml")), row,
+                ]}
+                with patch.object(package, "ROOT", root), patch.object(
+                    package.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(metadata))
+                ):
+                    package.rust_notices(dest, {}, dest / "checkpoint.json", {"vendor": True})
+                return dest
+
+            dest = collect("ok")
+            entry, = json.loads((dest / "rust-license-manifest.json").read_bytes())
+            self.assertEqual(entry["name"], "renderer")
+            self.assertEqual(entry["notices"], ["LICENSE-APACHE", "NOTICE.md"])
+            for name in entry["notices"]:
+                self.assertEqual((dest / "rust-licenses/renderer-0.3.0" / name).read_bytes(), (local / name).read_bytes())
+            license_path.write_bytes(b"\n")
+            with self.assertRaisesRegex(RuntimeError, "No license file"):
+                collect("empty")
+            license_path.unlink()
+            # A change notice on its own is insufficient.
+            with self.assertRaisesRegex(RuntimeError, "No license file"):
+                collect("missing")
+            row["manifest_path"] = str(root / "not_packaged/Cargo.toml")
+            with self.assertRaisesRegex(RuntimeError, "outside packaged third_party"):
+                collect("outside")
 
     def test_verify_sdk_files_enforces_path_traversal_checks_on_all_platforms(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3654,6 +3709,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 "scripts/release/sources.lock.json",
                 "crates/iris/Cargo.toml",
                 "LICENSE-MIT",
+                "third_party/renderer/src/lib.rs",
+                "third_party/renderer/LICENSE-APACHE",
+                "third_party/renderer/NOTICE",
             ):
                 with self.subTest(mutated_key=mutated_key):
                     bad_app = dict(app_hashes)
@@ -4179,6 +4237,17 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             h_feat = mod.compute_hashes(root)
             self.assertNotEqual(h_feat["deps_hash"], h1["deps_hash"])
             self.assertEqual(h_feat["rust_registry_hash"], h1["rust_registry_hash"])
+
+            # Path patches are not part of the registry graph and must not
+            # invalidate the independent Wasm build when only their source changes.
+            local = root / "third_party/renderer/src/lib.rs"
+            local.parent.mkdir(parents=True)
+            local.write_text("pub const TOP: bool = false;\n", encoding="utf-8")
+            before = mod.compute_hashes(root)
+            local.write_text("pub const TOP: bool = true;\n", encoding="utf-8")
+            after = mod.compute_hashes(root)
+            self.assertNotEqual(before.pop("deps_hash"), after.pop("deps_hash"))
+            self.assertEqual(before, after)
 
             # Mutating an external package in Cargo.lock MUST change all hashes.
             (root / "Cargo.lock").write_text(

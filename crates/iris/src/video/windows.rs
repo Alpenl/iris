@@ -1,6 +1,5 @@
-//! Independent D3D11 device, composed on a click-through underlay HWND synced
-//! to the client rect behind GPUI's transparent `WS_EX_NOREDIRECTIONBITMAP`
-//! window.
+//! Iris owns the lower DirectComposition target of the GPUI window.
+//! Chrome and media move, resize and switch desktops with that one HWND.
 //! Only the render worker touches its immediate context and mpv render API.
 
 mod photo;
@@ -78,6 +77,36 @@ impl Layout {
             && self.client_size == other.client_size
     }
 
+    /// When the video occupies the entire client, Win32 already knows its
+    /// exact physical bounds. With a dock, sidebar or photo pane only GPUI
+    /// can determine the viewport, so keep that measurement intact.
+    fn resize_client(&mut self, size: (u32, u32)) -> bool {
+        let Some((width, height)) = self.client_size else {
+            return false;
+        };
+        let [x, y, w, h] = self.rect;
+        if self.stopped
+            || self.video_size.is_none()
+            || size.0 == 0
+            || size.1 == 0
+            || (width, height) == size
+            || x != 0.
+            || y != 0.
+            || (w * self.scale).round() != f64::from(width)
+            || (h * self.scale).round() != f64::from(height)
+        {
+            return false;
+        }
+        self.rect = [
+            0.,
+            0.,
+            f64::from(size.0) / self.scale,
+            f64::from(size.1) / self.scale,
+        ];
+        self.client_size = Some(size);
+        true
+    }
+
     fn can_refit(self, committed: PresentedFrame, latest: &Self) -> bool {
         // A frame drained by mpv while a native photo is on screen is not
         // necessarily attached to the visual. Only refit published content.
@@ -95,10 +124,7 @@ impl Layout {
         // requested size returned to the previously committed A (A→B→A),
         // the next wake must redraw mpv's retained frame, not confirm A.
         // The bound buffer itself is still a valid scaling source for C.
-        *committed = match committed.video_size() {
-            Some(size) => PresentedFrame::Retained(size),
-            None => PresentedFrame::Empty,
-        };
+        *committed = committed.retained();
         true
     }
 }
@@ -121,6 +147,10 @@ impl PresentedFrame {
         }
     }
 
+    fn retained(self) -> Self {
+        self.video_size().map_or(Self::Empty, Self::Retained)
+    }
+
     fn matches(self, layout: &Layout) -> bool {
         matches!(self, Self::Exact(previous) if previous.same_frame(layout))
     }
@@ -131,7 +161,7 @@ pub(super) struct WinVideoSurface {
     photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
-    underlay: Option<crate::platform::WinVideoUnderlay>,
+    host: Option<crate::platform::WinVideoHost>,
     last_monitor_check: Instant,
 }
 
@@ -141,19 +171,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
         mpv: RenderHandle,
         recovery: VideoRecoveryHandle,
     ) -> Result<(Self, UnboundedReceiver<VideoReset>)> {
-        // GPUI 0.3.0 binds `CreateTargetForHwnd(top_hwnd, false)`, so Iris hosts its own
-        // DComp target on an unowned click-through underlay HWND synced behind `top_hwnd`.
-        let underlay = crate::platform::WinVideoUnderlay::create(window)
-            .context("creating Windows video underlay")?;
-        let top_hwnd_raw = underlay.top_hwnd();
-        let video_hwnd_raw = underlay.video_hwnd();
-        // SDR output; use the monitor's ICC when one is installed. HDR/EDR is
-        // intentionally not inferred from a 10-bit source or an HDR desktop.
-        mpv.set_display_color_target("bt.709", "srgb")?;
-        let initial_monitor = monitor_of(HWND(top_hwnd_raw as *mut _));
-        let mut profile = DisplayProfile::default();
-        profile.refresh(initial_monitor, &mpv);
-        let render_mpv = mpv.clone();
         let raw_scale = window.scale_factor() as f64;
         let scale = if raw_scale.is_finite() && raw_scale > 0. {
             raw_scale
@@ -171,6 +188,28 @@ impl VideoSurfaceBackend for WinVideoSurface {
             stopped: false,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
+        let host = crate::platform::WinVideoHost::attach(window, {
+            let layout = layout.clone();
+            let wake = wake.clone();
+            move |size| {
+                if layout
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .resize_client(size)
+                {
+                    let _ = wake.try_send(());
+                }
+            }
+        })
+        .context("attaching Windows media to the GPUI window")?;
+        let top_hwnd_raw = host.hwnd().0 as isize;
+        // SDR output; use the monitor's ICC when one is installed. HDR/EDR is
+        // intentionally not inferred from a 10-bit source or an HDR desktop.
+        mpv.set_display_color_target("bt.709", "srgb")?;
+        let initial_monitor = monitor_of(HWND(top_hwnd_raw as *mut _));
+        let mut profile = DisplayProfile::default();
+        profile.refresh(initial_monitor, &mpv);
+        let render_mpv = mpv.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (reset_tx, reset_rx) = unbounded();
         let shared = layout.clone();
@@ -182,9 +221,8 @@ impl VideoSurfaceBackend for WinVideoSurface {
                 // COM and every D3D/render resource remain on this thread.
                 let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
                 let top_hwnd = HWND(top_hwnd_raw as *mut _);
-                let video_hwnd = HWND(video_hwnd_raw as *mut _);
                 let renderer =
-                    unsafe { Renderer::new(video_hwnd, render_mpv.clone(), callback_wake.clone()) };
+                    unsafe { Renderer::new(top_hwnd, render_mpv.clone(), callback_wake.clone()) };
                 match renderer {
                     Ok(initial_renderer) => {
                         let _ = ready_tx.send(Ok(()));
@@ -227,7 +265,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                             if layout.stopped {
                                 break;
                             }
-                            // Check minimized state on GPUI's top-level HWND, never the popup underlay.
                             minimized = unsafe { IsIconic(top_hwnd).as_bool() };
                             let due = checked.elapsed() >= MONITOR_POLL_INTERVAL;
                             if layout.monitor_check != last_check_gen || (due && photo_visible) {
@@ -294,7 +331,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
                                     );
                                     drop(renderer);
                                     let Some(rebuilt) = rebuild_renderer(
-                                        video_hwnd,
+                                        top_hwnd,
                                         &render_mpv,
                                         &callback_wake,
                                         &shared,
@@ -369,14 +406,14 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     photos,
                     wake,
                     worker: Some(worker),
-                    underlay: Some(underlay),
+                    host: Some(host),
                     last_monitor_check: Instant::now(),
                 },
                 reset_rx,
             )),
             Err(e) => {
                 let _ = worker.join();
-                drop(underlay);
+                drop(host);
                 Err(e)
             }
         }
@@ -441,9 +478,9 @@ impl VideoSurfaceBackend for WinVideoSurface {
         // Clamping the previous layout to the new HWND would shrink the video
         // one frame early on restore. Capture the clip with the UI measurement.
         let client_size = self
-            .underlay
+            .host
             .as_ref()
-            .and_then(|underlay| client_pixel_size(HWND(underlay.top_hwnd() as *mut _)));
+            .and_then(|host| client_pixel_size(host.hwnd()));
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         layout.rect = rect;
         layout.client_size = client_size;
@@ -492,8 +529,8 @@ impl WinVideoSurface {
                 log::error!("video worker panicked");
             }
         }
-        // Release the underlay HWND strictly AFTER the worker exits and drops its DComp target.
-        self.underlay.take();
+        // Release the subclass only after the renderer drops its DComp target.
+        self.host.take();
     }
 }
 
@@ -591,7 +628,7 @@ fn wait_for_render(device: &ID3D11Device) -> Result<()> {
 }
 
 fn rebuild_renderer(
-    video_hwnd: HWND,
+    top_hwnd: HWND,
     mpv: &RenderHandle,
     wake: &mpsc::SyncSender<()>,
     layout: &Mutex<Layout>,
@@ -622,7 +659,7 @@ fn rebuild_renderer(
         {
             return None;
         }
-        match unsafe { Renderer::new(video_hwnd, mpv.clone(), wake.clone()) } {
+        match unsafe { Renderer::new(top_hwnd, mpv.clone(), wake.clone()) } {
             Ok(renderer) => return Some(renderer),
             Err(e) => log::warn!("recreating D3D11 surface failed: {e:#}"),
         }
@@ -673,7 +710,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    unsafe fn new(video_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
+    unsafe fn new(top_hwnd: HWND, mpv: RenderHandle, wake: mpsc::SyncSender<()>) -> Result<Self> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
@@ -722,7 +759,7 @@ impl Renderer {
             unsafe { factory.CreateSwapChainForComposition(&device, &backdrop_desc, None)? };
         unsafe { clear_swap_black(&device, &context, &backdrop_swap)? };
         let comp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi)? };
-        let target = unsafe { comp.CreateTargetForHwnd(video_hwnd, false)? };
+        let target = unsafe { comp.CreateTargetForHwnd(top_hwnd, false)? };
         let root_visual = unsafe { comp.CreateVisual()? };
         let backdrop_visual = unsafe { comp.CreateVisual()? };
         let backdrop_scale = unsafe { comp.CreateScaleTransform()? };
@@ -823,10 +860,12 @@ impl Renderer {
                 // pages while preserving the opaque black `_backdrop_visual`.
                 // SAFETY: Only this render worker owns the DComp visual tree.
                 unsafe { self.detach_visual()? };
+                self.presented = PresentedFrame::Empty;
+            } else {
+                // Minimizing leaves the visual bound. It can still cover a
+                // resize on restore, even if mpv has paused in the meantime.
+                self.presented = self.presented.retained();
             }
-            // Keep the latest image in mpv's current frame and redraw it with
-            // the restored geometry even if no new frame arrives.
-            self.presented = PresentedFrame::Empty;
             self.has_frame |= skip_render_update(&self.render)?;
             return Ok(());
         }
@@ -837,35 +876,17 @@ impl Renderer {
         };
         let geometry_changed = !self.presented.matches(&layout);
         let needs_attach = !self.visual_attached;
-        // SAFETY: This is D3D11 and runs on the sole render worker.
-        let update = unsafe { self.render.update() };
-        let new_frame = update & RenderContext::UPDATE_FRAME != 0;
         let (ox, oy, size) = physical_rect(layout.rect, layout.scale, layout.client_size);
         let size_changed = size != self.size;
         let immediate_present = geometry_changed || size_changed || needs_attach;
-        use super::SwapAction;
-        let action = SwapAction::for_update(
-            new_frame,
-            self.has_frame,
-            immediate_present,
-            handoff.is_some(),
-        );
-        match action {
-            SwapAction::Idle => return Ok(()),
-            SwapAction::Confirm => return self.confirm_photo_present(handoff, pending),
-            SwapAction::Render | SwapAction::Clear => {}
-        }
-        // Moving the popup immediately also changes its clip. Place the
-        // retained image before allocating or drawing a larger back buffer.
-        if size_changed
+        // Commit the retained fit before entering mpv or allocating a new
+        // chain. A superseded resize may have transformed the old buffer,
+        // even when the viewport has already returned to its original size.
+        if (size_changed || matches!(self.presented, PresentedFrame::Retained(_)))
             && self.has_frame
             && self.visual_attached
             && let Some(video) = layout.video_size
             && let Some((scale, dx, dy)) = retained_frame_fit(self.size, size, video)
-            && layout.can_refit(
-                self.presented,
-                &latest.lock().unwrap_or_else(PoisonError::into_inner),
-            )
         {
             // SAFETY: This thread exclusively owns the visual tree. Clip the
             // transformed letterbox to the new viewport, including sidebars.
@@ -878,14 +899,34 @@ impl Renderer {
                 clip.SetTop2(-dy / scale)?;
                 clip.SetRight2((size.0 as f32 - dx) / scale)?;
                 clip.SetBottom2((size.1 as f32 - dy) / scale)?;
-                let bounds: &IDCompositionClip = &clip;
-                self.visual.SetClip(bounds)?;
-                let affine: &IDCompositionTransform = &transform;
-                self.visual.SetTransform(affine)?;
-                self.visual.SetOffsetX2(ox + dx)?;
-                self.visual.SetOffsetY2(oy + dy)?;
-                self.comp.Commit()?;
+                // Serialize only the visual edits and the asynchronous commit
+                // with layout publication. Never wait on the GPU under this lock.
+                let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                if layout.can_refit(self.presented, &current) {
+                    let bounds: &IDCompositionClip = &clip;
+                    self.visual.SetClip(bounds)?;
+                    let affine: &IDCompositionTransform = &transform;
+                    self.visual.SetTransform(affine)?;
+                    self.visual.SetOffsetX2(ox + dx)?;
+                    self.visual.SetOffsetY2(oy + dy)?;
+                    self.comp.Commit()?;
+                }
             }
+        }
+        // SAFETY: This is D3D11 and runs on the sole render worker.
+        let update = unsafe { self.render.update() };
+        let new_frame = update & RenderContext::UPDATE_FRAME != 0;
+        use super::SwapAction;
+        let action = SwapAction::for_update(
+            new_frame,
+            self.has_frame,
+            immediate_present,
+            handoff.is_some(),
+        );
+        match action {
+            SwapAction::Idle => return Ok(()),
+            SwapAction::Confirm => return self.confirm_photo_present(handoff, pending),
+            SwapAction::Render | SwapAction::Clear => {}
         }
         // ResizeBuffers discards the displayed buffers before a replacement
         // is ready. Keep the old chain bound and publish the first new buffer
@@ -914,8 +955,8 @@ impl Renderer {
             drop(texture);
             self.has_frame = true;
             unsafe {
-                // Avoid stalling geometry/resize commits on VSync so the video
-                // swapchain tracks GPUI's immediate `WM_SIZE` repaints tightly.
+                // A relayout follows GPUI's paint. Do not wait another
+                // refresh interval before publishing the replacement.
                 swap.Present(u32::from(!immediate_present), Default::default())
                     .ok()?;
             }
@@ -936,11 +977,9 @@ impl Renderer {
             }
             // A newer request already queued a wake. Never bind a replacement
             // rendered for obsolete geometry during a burst of resize events.
-            {
-                let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                if layout.discard_if_superseded(&current, &mut self.presented) {
-                    return Ok(());
-                }
+            let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
+            if layout.discard_if_superseded(&current, &mut self.presented) {
+                return Ok(());
             }
             unsafe {
                 // Restate the intended content on a retry too. An earlier
@@ -953,6 +992,7 @@ impl Renderer {
                 self.attach_visual(false)?;
                 self.comp.Commit()?;
             }
+            drop(current);
             if let Some(new_swap) = replacement {
                 // Commit accepted the replacement. Retire the old chain now,
                 // without stalling the next resize on a desktop-wide flush.
@@ -1208,6 +1248,51 @@ mod tests {
     }
 
     #[test]
+    fn native_resize_only_publishes_a_known_full_client_video_viewport() {
+        let video = Layout {
+            video_size: Some((3840., 2160.)),
+            client_size: Some((1600, 900)),
+            scale: 1.25,
+            ..initial_layout()
+        };
+        let mut full = video;
+        assert!(!full.resize_client((0, 0)));
+        assert!(full.same_frame(&video));
+        assert!(full.resize_client((1920, 1040)));
+        assert_eq!(full.rect, [0., 0., 1536., 832.]);
+        assert_eq!(full.client_size, Some((1920, 1040)));
+        assert!(!full.resize_client((1920, 1040)));
+        assert!(full.resize_client((1600, 900)));
+        assert!(full.same_frame(&video));
+        for mut other in [
+            Layout {
+                rect: [0., 32., 1280., 688.],
+                ..video
+            },
+            Layout {
+                rect: [0., 0., 980., 720.],
+                ..video
+            },
+            Layout {
+                video_size: None,
+                ..video
+            },
+            Layout {
+                client_size: None,
+                ..video
+            },
+            Layout {
+                stopped: true,
+                ..video
+            },
+        ] {
+            let old = other;
+            assert!(!other.resize_client((1920, 1040)));
+            assert!(old.same_frame(&other));
+        }
+    }
+
+    #[test]
     fn retained_fit_requires_a_published_video_and_a_current_matching_layout() {
         let video = Layout {
             video_size: Some((1920., 1080.)),
@@ -1218,6 +1303,10 @@ mod tests {
             ..video
         };
         assert!(target.can_refit(Exact(video), &target));
+        let minimized = Exact(video).retained();
+        assert!(target.can_refit(minimized, &target));
+        assert!(!minimized.matches(&video));
+        assert!(!target.can_refit(Empty.retained(), &target));
         assert!(!target.can_refit(Empty, &target));
         assert!(!target.can_refit(Exact(initial_layout()), &target));
         assert!(!target.can_refit(Exact(video), &video));
@@ -1295,7 +1384,7 @@ mod tests {
             photos: Default::default(),
             wake,
             worker: None,
-            underlay: None,
+            host: None,
             last_monitor_check: Instant::now(),
         };
         let rect = [24., 18., 800., 480.];
