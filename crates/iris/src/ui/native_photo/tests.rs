@@ -80,7 +80,7 @@ fn a_replaced_or_removed_photo_never_promotes_the_old_pixels() {
     let path = album.add("one.png", 1);
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &path), true);
-    let old = photos.current.as_ref().unwrap().pixels.clone();
+    let old = photos.current_frame().unwrap().pixels.clone();
     assert!(load(&photos, &path).1);
     let request = photos.request(&path);
     let prepared = iris_core::player::prepare(&path, None).unwrap();
@@ -100,16 +100,17 @@ fn privacy_preserves_only_visible_pixels_and_never_reinserts_them_as_a_neighbour
     let b = album.add("b.png", 11);
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &a), true);
-    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    photos.compare =
+        CompareState::Active(photos.pin(Some(OrientationTransform::IDENTITY)).unwrap());
     let pending = photos.request(&a);
     photos.clear_history();
     assert!(!pending.scope.live());
-    assert!(photos.current.is_some() && !photos.comparing());
+    assert!(photos.has_active() && !photos.comparing());
     assert!(photos.request(&a).cached.is_none());
     photos.install(load(&photos, &b), true);
-    assert!(photos.cached.is_empty() && photos.request(&a).cached.is_none());
+    assert!(photos.cache.frames.is_empty() && photos.request(&a).cached.is_none());
     photos.install(load(&photos, &a), false);
-    assert!(photos.cached.is_empty() && photos.request(&a).cached.is_none());
+    assert!(photos.cache.frames.is_empty() && photos.request(&a).cached.is_none());
 }
 
 #[test]
@@ -123,16 +124,17 @@ fn completed_prefetch_never_duplicates_visible_or_cached_paths() {
 
     // A completion racing with navigation must not leave a neighbour copy of
     // the frame that is already on screen.
-    photos.cached.push_back(frame_a.clone());
+    photos.cache.frames.push_back(frame_a.clone());
     photos.cache_prefetched(frame_a.clone());
-    assert!(photos.cached.is_empty());
+    assert!(photos.cache.frames.is_empty());
 
     photos.install(load(&photos, &b), true);
     photos.cache_prefetched(frame_a.clone());
     photos.cache_prefetched(frame_a);
     assert_eq!(
         photos
-            .cached
+            .cache
+            .frames
             .iter()
             .filter(|frame| media_path_identity(&frame.path) == media_path_identity(&a))
             .count(),
@@ -145,14 +147,15 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
     let album = Album::new("pin");
     let mut photos = NativePhotos::default();
     photos.install(load(&photos, &album.add("one.png", 8)), true);
-    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
+    photos.compare =
+        CompareState::Active(photos.pin(Some(OrientationTransform::IDENTITY)).unwrap());
     let pending = photos.scope.clone();
-    let pin = photos.reference.as_mut().unwrap();
+    let pin = photos.compare.reference_mut().unwrap();
     assert!(needs_upgrade(4096, 1024, &mut pin.requested));
     assert!(!needs_upgrade(4096, 1024, &mut pin.requested));
     photos.cancel();
     assert!(!pending.live());
-    let pin = photos.reference.as_mut().unwrap();
+    let pin = photos.compare.reference_mut().unwrap();
     assert!(needs_upgrade(4096, 1024, &mut pin.requested));
     assert!(!needs_upgrade(1024, 1024, &mut pin.requested));
     assert!(needs_upgrade(4096, 1024, &mut pin.requested));
@@ -163,27 +166,28 @@ fn cancel_while_a_reference_sharpens_allows_the_next_page_to_retry() {
 
 #[test]
 fn stale_upgrade_completion_cannot_clear_a_new_request() {
+    let album = Album::new("upgrade-slots");
+    let path = album.add("reference.png", 12);
     let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &path), true);
     let old = photos.begin_upgrade();
     photos.cancel();
     let current = photos.begin_upgrade();
-    photos.requested = 4096;
+    photos.active.as_mut().unwrap().requested = 4096;
 
     assert!(!photos.complete_upgrade(old));
-    assert!(photos.upgrading);
-    assert_eq!(photos.requested, 4096);
+    assert!(photos.upgrade.in_flight);
+    assert_eq!(photos.active.as_ref().unwrap().requested, 4096);
     assert!(photos.complete_upgrade(current));
     photos.reset_upgrade_request(false);
-    assert!(!photos.upgrading);
-    assert_eq!(photos.requested, 0);
+    assert!(!photos.upgrade.in_flight);
+    assert_eq!(photos.active.as_ref().unwrap().requested, 0);
 
-    let album = Album::new("upgrade-slots");
-    let path = album.add("reference.png", 12);
-    photos.install(load(&photos, &path), true);
-    photos.reference = photos.pin(Some(OrientationTransform::IDENTITY));
-    photos.reference.as_mut().unwrap().requested = 4096;
+    photos.compare =
+        CompareState::Active(photos.pin(Some(OrientationTransform::IDENTITY)).unwrap());
+    photos.compare.reference_mut().unwrap().requested = 4096;
     photos.reset_upgrade_request(true);
-    assert_eq!(photos.reference.as_ref().unwrap().requested, 0);
+    assert_eq!(photos.compare.reference().unwrap().requested, 0);
 }
 
 #[test]
@@ -211,11 +215,15 @@ fn animated_queue_never_reuses_a_frame_and_stills_decode_natively() {
     let decoded = block_on(photos.request(&animation).decode_open(&queue)).unwrap();
     assert!(decoded.frame.animated && decoded.frame.select(&mut queue));
     photos.install((decoded.frame, false), true);
+    assert!(
+        photos.pin(Some(OrientationTransform::IDENTITY)).is_none(),
+        "animated frames must not be pinned as comparison references"
+    );
     assert!(photos.request(&animation).cached.is_none());
     photos.cancel();
     assert!(block_on(pending.decode_open(&queue)).is_none());
     photos.install(load(&photos, &still), true);
-    assert!(photos.cached.is_empty());
+    assert!(photos.cache.frames.is_empty());
     let prepared = iris_core::player::prepare(&still, None).unwrap();
     let still_decoded = block_on(photos.request(&still).decode_open(&prepared)).unwrap();
     assert!(!still_decoded.frame.animated);
@@ -240,7 +248,7 @@ fn a_hundred_superseded_requests_and_window_drop_fence_queued_decodes() {
                 photos.cancel();
             }
         }
-        assert_eq!(photos.cancelled, 100);
+        assert_eq!(photos.cache.cancelled, 100);
         assert!(photos.scope.live());
         drop(photos);
         drop(held);
@@ -318,4 +326,106 @@ fn first_decode_adopts_window_cancellation_and_codec_lock() {
     launch.attach(&mut photos);
     drop(photos);
     assert!(!request.scope.live());
+}
+
+#[test]
+fn pending_compare_promotes_only_when_distinct_same_folder_target_commits() {
+    let album = Album::new("pending-compare");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 20);
+    let other = Album::new("pending-compare-other");
+    let c = other.add("c.png", 30);
+
+    let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &a), true);
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(42, pin);
+
+    // While target B is loading, compare is pending (never flashing A|A split).
+    assert!(!photos.comparing());
+    assert!(photos.comparing_or_pending());
+    assert!(photos.has_pending_compare(42));
+    assert!(photos.compare_labels_for(Some(&a)).is_none());
+
+    // Failure or cancellation clears pending compare without sticking in A|A.
+    photos.clear_pending_compare();
+    assert!(!photos.comparing() && !photos.comparing_or_pending());
+
+    // Mismatched generation or re-opening A never promotes to A|A.
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(43, pin);
+    photos.install_for_generation(load(&photos, &a), true, Some(43));
+    assert!(!photos.comparing());
+
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(44, pin);
+    photos.install_for_generation(load(&photos, &b), true, Some(999));
+    assert!(!photos.comparing());
+
+    // Cross-folder target never promotes.
+    photos.install(load(&photos, &a), true);
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(45, pin);
+    photos.install_for_generation(load(&photos, &c), true, Some(45));
+    assert!(!photos.comparing());
+
+    // Matching generation + distinct same-folder B promotes cleanly to Active A|B.
+    photos.install(load(&photos, &a), true);
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.stage_compare(46, pin);
+    photos.install_for_generation(load(&photos, &b), true, Some(46));
+    let a_id = media_path_identity(&a);
+    let b_id = media_path_identity(&b);
+    assert!(photos.comparing());
+    assert_eq!(
+        photos.compare_labels_for(Some(&b_id)),
+        Some(["a.png".to_owned(), "b.png".to_owned()])
+    );
+    // Labels never appear for a mismatched session path (e.g. during fallback loading cover).
+    assert!(photos.compare_labels_for(Some(&a_id)).is_none());
+    assert!(photos.compare_labels_for(None).is_none());
+}
+
+#[test]
+fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_active_frame() {
+    let album = Album::new("fallback-reset");
+    let a = album.add("a.png", 10);
+    let b = album.add("b.png", 20);
+    let hdr = media_path_identity(&album.0.join("hdr.avif"));
+    let b_id = media_path_identity(&b);
+
+    let mut photos = NativePhotos::default();
+    photos.install(load(&photos, &a), true);
+    photos.install(load(&photos, &b), true);
+    photos.keep_view = true;
+    photos.direction = 1;
+    let pin = photos.pin(Some(OrientationTransform::IDENTITY)).unwrap();
+    photos.compare = CompareState::Active(pin);
+    assert_eq!(photos.cache.frames.len(), 1);
+
+    // Stepping from native B to same-folder mpv-fallback photo `hdr.avif`
+    // clears active plane & compare, retains B + A in cache, and keeps `keep_view`/`direction`.
+    assert!(photos.release_active_for_fallback(Some(&hdr)));
+    assert!(!photos.has_active());
+    assert!(!photos.comparing());
+    assert!(photos.keep_view);
+    assert_eq!(photos.direction, 1);
+    assert!(photos.is_reusable());
+    assert_eq!(photos.cache.frames.len(), 2);
+
+    // GPU rejection of the SAME photo (`PhotoRecovered`) does not re-cache the rejected plane.
+    photos.install(load(&photos, &b), true);
+    let before = photos.cache.frames.len();
+    assert!(photos.release_active_for_fallback(Some(&b_id)));
+    assert_eq!(photos.cache.frames.len(), before);
+    assert!(photos.keep_view);
+    assert_eq!(photos.direction, 1);
+
+    // Leaving photo playback for Video/Audio clears `keep_view` and `direction`
+    // even when `active` is already `None` (mpv-fallback photo -> Video/Audio).
+    assert!(!photos.has_active());
+    photos.clear_viewer();
+    assert!(!photos.keep_view);
+    assert_eq!(photos.direction, 0);
+    assert!(photos.cache.frames.is_empty());
 }

@@ -21,7 +21,7 @@ use windows::Win32::{
 use super::{GetDpiForWindow, GetSystemMetricsForDpi, appearance, hwnd};
 use crate::platform::{TouchZoom, WindowAspectLock};
 
-type ClientResize = Arc<dyn Fn((u32, u32)) + Send + Sync>;
+type ClientResize = Arc<dyn Fn((u32, u32), bool) + Send + Sync>;
 
 struct WinWindowState {
     resize: ClientResize,
@@ -29,6 +29,7 @@ struct WinWindowState {
     prev_wndproc_raw: isize,
     scale_factor: f64,
     is_fullscreen: bool,
+    minimized: bool,
     restore_maximized: bool,
     live_resize: bool,
     aspect_lock: Option<WindowAspectLock>,
@@ -56,6 +57,19 @@ pub(super) fn is_fullscreen_or_live_resize(hwnd: HWND) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
         .is_some_and(|st| st.is_fullscreen || st.live_resize)
+}
+
+/// Updates the subclass fullscreen flag synchronously before `window.toggle_fullscreen()`
+/// so re-entrant `WM_GETMINMAXINFO` uses the target presentation without clamping to `rcWork`.
+pub(super) fn set_fullscreen_hint(hwnd: HWND, fullscreen: bool) {
+    let key = hwnd.0 as isize;
+    if let Some(st) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&key)
+    {
+        st.is_fullscreen = fullscreen;
+    }
 }
 
 pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> bool {
@@ -360,18 +374,23 @@ unsafe extern "system" fn window_subclass_wndproc(
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
-        WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
-            // GPUI resizes its swap chain before delivering the bounds
-            // notification. Give the media worker the same client size first.
+        WM_SIZE => {
+            // Track iconic transitions so the render worker can sleep while
+            // minimized and wake immediately on restore even at identical size.
+            let is_minimized = wparam.0 == SIZE_MINIMIZED as usize;
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let resize = WIN_WINDOW_STATES
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&key)
-                    .map(|state| state.resize.clone());
-                if let Some(resize) = resize {
+                let notify = {
+                    let mut guard = WIN_WINDOW_STATES
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.get_mut(&key).and_then(|state| {
+                        let was_minimized = std::mem::replace(&mut state.minimized, is_minimized);
+                        (!is_minimized).then(|| (state.resize.clone(), was_minimized))
+                    })
+                };
+                if let Some((resize, restored)) = notify {
                     let size = lparam.0 as u32;
-                    resize((size & 0xffff, size >> 16));
+                    resize((size & 0xffff, size >> 16), restored);
                 }
             }));
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
@@ -468,6 +487,8 @@ fn install_window_subclass(
     // SAFETY: `SetWindowLongPtrW(GWLP_WNDPROC)` returned the non-null previous Win32 `WNDPROC`
     // function pointer (same ABI width as `isize` / `WNDPROC`).
     let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
+    // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
+    let minimized = unsafe { IsIconic(top_hwnd).as_bool() };
     WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -479,6 +500,7 @@ fn install_window_subclass(
                 prev_wndproc_raw: prev_raw,
                 scale_factor,
                 is_fullscreen,
+                minimized,
                 restore_maximized: false,
                 live_resize: false,
                 aspect_lock: None,
@@ -521,7 +543,7 @@ pub(crate) struct WinVideoHost(HWND);
 impl WinVideoHost {
     pub(crate) fn attach(
         window: &gpui::Window,
-        resize: impl Fn((u32, u32)) + Send + Sync + 'static,
+        resize: impl Fn((u32, u32), bool) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
         let host = hwnd(window).ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))?;
         appearance::disable_window_composition_accent(host);
@@ -578,7 +600,7 @@ mod tests {
     fn invalid_video_host_cannot_register_a_subclass() {
         let missing = HWND::default();
         assert!(
-            super::install_window_subclass(Arc::new(|_| unreachable!()), missing, 1., false)
+            super::install_window_subclass(Arc::new(|_, _| unreachable!()), missing, 1., false)
                 .is_err()
         );
         assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));

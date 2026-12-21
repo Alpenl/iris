@@ -223,6 +223,16 @@ impl Viewport {
         self.workbench_hidden.get()
     }
 
+    /// Clears all transient viewport pointer-gesture origins (`drag_origin`,
+    /// `pending_win_drag_origin`, `pending_click_origin`). Returns `true` if
+    /// an active pan drag was cleared so callers can refresh cursor styling.
+    pub(super) fn clear_viewport_gestures(&mut self) -> bool {
+        let was_dragging = self.drag_origin.take().is_some();
+        self.pending_win_drag_origin = None;
+        self.pending_click_origin = None;
+        was_dragging
+    }
+
     /// Hides or reveals the window's single native video surface when a custom declarative
     /// workbench switches between non-player pages and player pages WITHOUT unloading media.
     pub(in crate::ui) fn set_hidden_for_workbench(&mut self, hidden: bool) {
@@ -236,17 +246,18 @@ impl Viewport {
             ..self.probe.get()
         });
         self.layout_height.set(None);
-        if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
-            v.set_frame([0.; 4], None, None);
+        if hidden {
+            self.clear_viewport_gestures();
+            if let Some(v) = self.video.borrow_mut().as_mut() {
+                v.set_frame([0.; 4], None, None);
+            }
         }
     }
 
     /// A rejected replacement may leave the current source playing. End its
     /// gesture, but keep the view while that source can still be displayed.
     pub(super) fn finish_failed_open(&mut self, keep_visual: bool) -> bool {
-        self.drag_origin = None;
-        self.pending_win_drag_origin = None;
-        self.pending_click_origin = None;
+        self.clear_viewport_gestures();
         let had_transform = self.image.zoom != 0. || self.image.pan != [0., 0.];
         if !keep_visual {
             self.image.reset();
@@ -291,7 +302,7 @@ impl WindowShell {
             .map(|r| r.0)
             .unwrap_or([0.; 4]);
         let (w, h) = self.playback_view().display_size();
-        let width = if self.photos.comparing() {
+        let width = if self.photo_comparing_active() {
             rect[2] * 0.5
         } else {
             rect[2]
@@ -330,7 +341,7 @@ impl WindowShell {
     }
 
     pub(super) fn photo_view_at_scale(&self, scale: f64) -> Option<ImageView> {
-        if self.playback_view().kind() != Some(Kind::Photo) {
+        if !self.photo_interactive() {
             return None;
         }
         let (viewport, media) = self.image_geometry();
@@ -344,7 +355,7 @@ impl WindowShell {
     }
 
     pub(super) fn photo_view_at_width(&self) -> Option<ImageView> {
-        if self.gallery_open() || self.photo_open_failed() || !self.photo_ready() {
+        if !self.photo_interactive() {
             return None;
         }
         let (viewport, media) = self.image_geometry();
@@ -369,6 +380,9 @@ impl WindowShell {
     }
 
     pub(super) fn photo_pinch_allowed(&self, point: Point<Pixels>, cx: &App) -> bool {
+        if !self.photo_interactive() {
+            return false;
+        }
         let top = if self.show_overlay_titlebar() {
             f64::from(f32::from(ThemeTokens::of(cx).titlebar_h))
         } else {
@@ -391,6 +405,7 @@ impl WindowShell {
     }
 
     pub(super) fn apply_image_change(&mut self, previous: ImageView, cx: &mut Context<Self>) {
+        self.reconcile_photo_peek();
         let current = self.active().image;
         if (current.zoom, current.pan) != (previous.zoom, previous.pan) {
             self.apply_image_view(cx);
@@ -401,6 +416,7 @@ impl WindowShell {
     }
 
     pub(super) fn apply_image_view(&mut self, cx: &mut Context<Self>) {
+        self.reconcile_photo_peek();
         self.sync_native_photo(cx);
         let (zoom, pan) = (self.active().image.zoom, self.active().image.pan);
         if let Err(e) = self.app.playback_mut().transform_view(zoom, pan) {
@@ -417,7 +433,7 @@ impl WindowShell {
     fn photo_pointer(&self, point: Point<Pixels>) -> Option<[f64; 2]> {
         let rect = self.active().probe.get().rect?;
         let mut local = rect.local_position(point);
-        if self.photos.comparing() && local[0] >= rect.0[2] * 0.5 {
+        if self.photo_comparing_active() && local[0] >= rect.0[2] * 0.5 {
             local[0] -= rect.0[2] * 0.5;
         }
         Some(local)
@@ -432,6 +448,7 @@ impl WindowShell {
         if !self.image_geometry_ready() {
             return;
         }
+        self.photos.discard_peek();
         let (viewport, media) = self.image_geometry();
         let pt = point
             .and_then(|p| self.photo_pointer(p))
@@ -451,21 +468,20 @@ impl WindowShell {
     pub(super) fn toggle_image_size_at(
         &mut self,
         point: Option<Point<Pixels>>,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.image_geometry_ready() {
             return;
         }
+        self.photos.discard_peek();
         let (viewport, media) = self.image_geometry();
         let pointer = point.and_then(|p| self.photo_pointer(p));
         let previous = self.active().image;
-        self.active_mut().image.toggle_actual_size_at(
-            pointer,
-            viewport,
-            media,
-            f64::from(window.scale_factor()),
-        );
+        let scale = self.photo_backing_scale();
+        self.active_mut()
+            .image
+            .toggle_actual_size_at(pointer, viewport, media, scale);
         self.apply_image_change(previous, cx);
     }
 
@@ -474,7 +490,9 @@ impl WindowShell {
         InputContext {
             media: self.playback_view().kind(),
             zoomed: self.image_can_pan(),
-            overlay: self.has_blocking_overlay() || self.overlays.dir_popup.is_open(),
+            overlay: self.has_blocking_overlay()
+                || self.overlays.dir_popup.is_open()
+                || self.gallery_open(),
             video_wheel: s.video_wheel,
             ctrl_wheel: s.ctrl_wheel,
             shift_wheel: s.shift_wheel,
@@ -686,23 +704,24 @@ impl WindowShell {
             && !self.has_blocking_overlay()
             && (ev.modifiers.alt || ev.modifiers.secondary(cx))
         {
-            self.chrome.scrub.click_seq += 1;
-            let vp = self.active_mut();
-            vp.drag_origin = None;
-            vp.pending_win_drag_origin = None;
-            vp.pending_click_origin = None;
+            self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
+            if self.active_mut().clear_viewport_gestures() {
+                self.notify_ui(cx);
+            }
             platform::begin_window_drag(window);
             cx.stop_propagation();
             return;
         }
         let ctx = self.input_context();
         if ev.click_count >= 2 {
-            self.chrome.scrub.click_seq += 1;
-            self.active_mut().pending_win_drag_origin = None;
-            self.active_mut().pending_click_origin = None;
+            self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
+            if self.active_mut().clear_viewport_gestures() {
+                self.notify_ui(cx);
+            }
             if let Some(cmd) = input::resolve_pointer_input(PointerInput::DoubleClick, ctx) {
                 self.execute_pointer_command(cmd, ev.position, window, cx);
             }
+            cx.stop_propagation();
             return;
         }
         if self.viewport_drag_window_active() && !ctx.zoomed && !ctx.overlay {
@@ -1010,16 +1029,28 @@ pub(in crate::ui) fn render_viewport(
         && !media_failed
         && session.state().loaded
         && matches!(kind, Some(Kind::Video | Kind::Photo));
-    let handing_off =
-        has_visual_surface
-            && kind == Some(Kind::Photo)
-            && session.native_photo_rotation().is_none()
-            && (!m.photo_ready()
-                || vp.video.borrow().as_ref().is_some_and(|video| {
-                    video.awaiting_photo_present(m.playback().load_generation())
-                }));
-    if handing_off {
+    let mpv_photo = has_visual_surface
+        && kind == Some(Kind::Photo)
+        && session.native_photo_rotation().is_none();
+    let photo_ready = m.photo_ready();
+    let awaiting_present = mpv_photo
+        && photo_ready
+        && vp
+            .video
+            .borrow()
+            .as_ref()
+            .is_some_and(|video| video.awaiting_photo_present(m.playback().load_generation()));
+    let handing_off = mpv_photo && (!photo_ready || awaiting_present);
+    // Only poll via animation frame while D3D11 is actively fencing an already-ready
+    // mpv still. While `!photo_ready`, mpv's own SessionUpdate drives UI notification.
+    if awaiting_present {
         window.request_animation_frame();
+    }
+    if m.catalog_ui.gallery.is_mounted_or_viewing() && !m.can_open_gallery() {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.refresh_gallery(cx));
+        });
     }
     let has_visual_surface = has_visual_surface && !handing_off;
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -1167,7 +1198,7 @@ pub(in crate::ui) fn render_viewport(
                     .child(label),
             )
         })
-        .when_some(m.photos.labels(), |d, names| {
+        .when_some(m.photo_compare_labels(), |d, names| {
             let top = pres.inspector_top(m.is_fullscreen(), &t);
             d.child(
                 div()
@@ -1508,5 +1539,29 @@ mod tests {
         assert!(!vp.is_hidden_for_workbench());
         assert!(vp.probe.get().rect.is_none());
         assert_eq!(vp.image, saved_image);
+    }
+
+    #[test]
+    fn clear_viewport_gestures_and_workbench_hide_clear_all_three_origins() {
+        let mut vp = super::Viewport::new(None);
+        let p = gpui::point(gpui::px(10.), gpui::px(20.));
+        assert!(!vp.clear_viewport_gestures());
+
+        vp.drag_origin = Some(p);
+        vp.pending_win_drag_origin = Some(p);
+        vp.pending_click_origin = Some(p);
+        assert!(vp.clear_viewport_gestures());
+        assert!(vp.drag_origin.is_none());
+        assert!(vp.pending_win_drag_origin.is_none());
+        assert!(vp.pending_click_origin.is_none());
+
+        // Hiding viewport for custom workbench also clears all active gesture origins.
+        vp.drag_origin = Some(p);
+        vp.pending_win_drag_origin = Some(p);
+        vp.pending_click_origin = Some(p);
+        vp.set_hidden_for_workbench(true);
+        assert!(vp.drag_origin.is_none());
+        assert!(vp.pending_win_drag_origin.is_none());
+        assert!(vp.pending_click_origin.is_none());
     }
 }

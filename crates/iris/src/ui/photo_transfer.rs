@@ -28,38 +28,142 @@ pub(super) enum CopyPhoto {
 }
 
 #[derive(Default)]
-pub(super) struct PhotoTransfer {
-    clipboard: Option<Arc<AtomicBool>>,
-    screenshot: Option<Arc<AtomicBool>>,
-    export: Option<Arc<AtomicBool>>,
-}
+struct CancelSlot(Option<Arc<AtomicBool>>);
 
-fn cancel(slot: &mut Option<Arc<AtomicBool>>) {
-    if let Some(flag) = slot.take() {
-        flag.store(true, Ordering::Release);
+impl CancelSlot {
+    fn arm(&mut self) -> Arc<AtomicBool> {
+        self.cancel();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.0 = Some(flag.clone());
+        flag
+    }
+
+    fn cancel(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn complete(&mut self, flag: &Arc<AtomicBool>) -> bool {
+        if flag.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, flag))
+        {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
+#[derive(Default)]
+enum ExportState {
+    #[default]
+    Idle,
+    Running {
+        id: u64,
+        cancelled: Arc<AtomicBool>,
+    },
+    Cancelling {
+        id: u64,
+        cancelled: Arc<AtomicBool>,
+    },
+}
+
+enum ExportOutcome {
+    Cancelled,
+    Finished(CopyReport),
+}
+
+#[derive(Default)]
+pub(super) struct PhotoTransfer {
+    clipboard: CancelSlot,
+    screenshot: CancelSlot,
+    export: ExportState,
+    next_export_id: u64,
+}
+
 impl PhotoTransfer {
+    /// Cancels only the active clipboard copy (used on window deactivation so
+    /// disk screenshots survive alt-tabbing, matching mpv screenshot behavior).
+    #[allow(dead_code)] // Called by Stage 3 window-activation cleanup in `ui/mod.rs`.
+    pub(super) fn cancel_clipboard(&mut self) {
+        self.clipboard.cancel();
+    }
+
+    /// Cancels media-scoped transfers (clipboard copy and disk screenshot)
+    /// when navigating away from the current photo.
     pub(super) fn cancel_current(&mut self) {
-        cancel(&mut self.clipboard);
-        cancel(&mut self.screenshot);
+        self.clipboard.cancel();
+        self.screenshot.cancel();
     }
 
     pub(super) fn clear(&mut self) {
         self.cancel_current();
-        cancel(&mut self.export);
+        match std::mem::take(&mut self.export) {
+            ExportState::Idle => {}
+            ExportState::Running { cancelled, .. } | ExportState::Cancelling { cancelled, .. } => {
+                cancelled.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub(super) fn exporting(&self) -> bool {
-        self.export.is_some()
+        !matches!(self.export, ExportState::Idle)
     }
 
-    pub(super) fn cancel_export(&self) {
-        if let Some(flag) = &self.export {
-            // Keep the slot until completion so the user receives the count
-            // already published. Privacy and shutdown remove it immediately.
-            flag.store(true, Ordering::Release);
+    pub(super) fn export_cancelling(&self) -> bool {
+        matches!(self.export, ExportState::Cancelling { .. })
+    }
+
+    fn begin_export(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.next_export_id = self.next_export_id.wrapping_add(1).max(1);
+        let id = self.next_export_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.export = ExportState::Running {
+            id,
+            cancelled: cancelled.clone(),
+        };
+        (id, cancelled)
+    }
+
+    /// Requests cancellation of an in-flight batch export while keeping the job
+    /// tracked in `Cancelling` state until completion reports partial counts.
+    /// Returns `true` when transitioning from `Running` -> `Cancelling`.
+    pub(super) fn cancel_export(&mut self) -> bool {
+        match std::mem::take(&mut self.export) {
+            ExportState::Running { id, cancelled } => {
+                cancelled.store(true, Ordering::Release);
+                self.export = ExportState::Cancelling { id, cancelled };
+                true
+            }
+            other => {
+                self.export = other;
+                false
+            }
+        }
+    }
+
+    /// Completes the export job matching `id` and returns whether cancellation
+    /// was requested (`Some(was_cancelled)`), or `None` if already cleared.
+    fn finish_export(&mut self, id: u64) -> Option<bool> {
+        let matches = match &self.export {
+            ExportState::Running { id: active, .. }
+            | ExportState::Cancelling { id: active, .. } => *active == id,
+            ExportState::Idle => false,
+        };
+        if !matches {
+            return None;
+        }
+        match std::mem::take(&mut self.export) {
+            ExportState::Running { cancelled, .. } => Some(cancelled.load(Ordering::Acquire)),
+            ExportState::Cancelling { .. } => Some(true),
+            ExportState::Idle => None,
         }
     }
 }
@@ -81,13 +185,11 @@ impl WindowShell {
 
     pub(super) fn can_copy_photo(&self) -> bool {
         let session = self.playback_view();
-        !self.settings().privacy_mode
-            && !self.gallery_open()
-            && !self.photo_open_failed()
+        self.photo_interactive()
+            && !self.settings().privacy_mode
             && session.may_share_current_identity()
             && session.current().is_some()
             && session.photo_version().is_some()
-            && self.photo_ready()
     }
 
     pub(super) fn can_copy_photo_pixels(&self) -> bool {
@@ -117,15 +219,14 @@ impl WindowShell {
         let Some((path, version)) = self.local_photo_identity() else {
             return;
         };
-        cancel(&mut self.photo_transfer.clipboard);
+        self.photo_transfer.clipboard.cancel();
         let Some(board) = Clipboard::snapshot() else {
             self.show_error_toast(loc.pick("剪贴板不可用", "Clipboard unavailable"), cx);
             return;
         };
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.photo_transfer.clipboard = Some(flag.clone());
+        let flag = self.photo_transfer.clipboard.arm();
         let cancelled = flag.clone();
         let full = self
             .photo_plane()
@@ -162,10 +263,9 @@ impl WindowShell {
         cx.spawn_in(window, async move |this, cx| {
             let data = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if flag.load(Ordering::Acquire) {
+                if !this.photo_transfer.clipboard.complete(&flag) {
                     return;
                 }
-                this.photo_transfer.clipboard = None;
                 if !window.is_window_active()
                     || generation != this.playback().load_generation()
                     || epoch != this.app.privacy_epoch()
@@ -224,10 +324,8 @@ impl WindowShell {
         let format = self.settings().screenshot_format;
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        cancel(&mut self.photo_transfer.screenshot);
-        self.photo_transfer.screenshot = Some(cancelled.clone());
-        let flag = cancelled.clone();
+        let flag = self.photo_transfer.screenshot.arm();
+        let cancelled = flag.clone();
         let task = cx.background_executor().spawn(async move {
             let _guard = PIXELS.lock().await;
             if cancelled.load(Ordering::Acquire) {
@@ -263,10 +361,9 @@ impl WindowShell {
         cx.spawn(async move |this, cx| {
             let saved = task.await.is_some();
             let _ = this.update(cx, |this, cx| {
-                if flag.load(Ordering::Acquire) {
+                if !this.photo_transfer.screenshot.complete(&flag) {
                     return;
                 }
-                this.photo_transfer.screenshot = None;
                 if epoch != this.app.privacy_epoch()
                     || generation != this.playback().load_generation()
                 {
@@ -299,6 +396,10 @@ impl WindowShell {
 
     pub(super) fn export_filtered_photos(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
+        if self.photo_transfer.export_cancelling() {
+            self.show_toast(loc.pick("正在取消复制…", "Cancelling copy…"), cx);
+            return;
+        }
         if self.photo_transfer.exporting() {
             self.show_toast(loc.pick("正在复制照片…", "Copying photos…"), cx);
             return;
@@ -328,8 +429,7 @@ impl WindowShell {
         let current = self.local_photo_identity();
         let epoch = self.app.privacy_epoch();
         let total = paths.len();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.photo_transfer.export = Some(flag.clone());
+        let (export_id, flag) = self.photo_transfer.begin_export();
         let cancelled = flag.clone();
         let selection = cx
             .background_executor()
@@ -337,34 +437,39 @@ impl WindowShell {
         self.show_toast(loc.pick("正在检查原图…", "Checking originals…"), cx);
         cx.spawn(async move |this, cx| {
             let selection = selection.await;
-            let report = async {
-                let selection = selection.ok()?;
+            let outcome = async {
+                let Ok(selection) = selection else {
+                    return ExportOutcome::Cancelled;
+                };
                 if flag.load(Ordering::Acquire) {
-                    return None;
+                    return ExportOutcome::Cancelled;
                 }
                 if selection.count() == 0 {
-                    return Some(CopyReport {
+                    return ExportOutcome::Finished(CopyReport {
                         failed: total,
                         ..CopyReport::default()
                     });
                 }
                 let folder = match destination {
                     Target::Desktop => {
-                        let receiver = this
-                            .update(cx, |_, cx| {
-                                cx.prompt_for_paths(PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some(loc.pick("复制到此文件夹", "Copy Here").into()),
-                                })
+                        let Ok(receiver) = this.update(cx, |_, cx| {
+                            cx.prompt_for_paths(PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: Some(loc.pick("复制到此文件夹", "Copy Here").into()),
                             })
-                            .ok()?;
+                        }) else {
+                            return ExportOutcome::Cancelled;
+                        };
                         match receiver.await {
-                            Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop()?,
-                            Ok(Ok(None)) => return None,
+                            Ok(Ok(Some(mut paths))) if paths.len() == 1 => match paths.pop() {
+                                Some(folder) => folder,
+                                None => return ExportOutcome::Cancelled,
+                            },
+                            Ok(Ok(None)) => return ExportOutcome::Cancelled,
                             _ => {
-                                return Some(CopyReport {
+                                return ExportOutcome::Finished(CopyReport {
                                     failed: total,
                                     ..CopyReport::default()
                                 });
@@ -375,41 +480,45 @@ impl WindowShell {
                     Target::Isolated { profile, .. } => profile.join("Export"),
                 };
                 if flag.load(Ordering::Acquire) {
-                    return None;
+                    return ExportOutcome::Cancelled;
                 }
-                this.update(cx, |this, cx| {
-                    this.show_toast(loc.pick("正在复制照片…", "Copying photos…"), cx)
-                })
-                .ok()?;
+                if this
+                    .update(cx, |this, cx| {
+                        this.show_toast(loc.pick("正在复制照片…", "Copying photos…"), cx)
+                    })
+                    .is_err()
+                {
+                    return ExportOutcome::Cancelled;
+                }
                 let cancelled = flag.clone();
-                Some(
-                    cx.background_executor()
-                        .spawn(async move { selection.copy_into(&folder, &cancelled) })
-                        .await,
-                )
+                let report = cx
+                    .background_executor()
+                    .spawn(async move { selection.copy_into(&folder, &cancelled) })
+                    .await;
+                ExportOutcome::Finished(report)
             }
             .await;
             let _ = this.update(cx, |this, cx| {
-                if this.app.privacy_epoch() != epoch
-                    || !this
-                        .photo_transfer
-                        .export
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &flag))
-                {
+                if this.app.privacy_epoch() != epoch {
                     return;
                 }
-                this.photo_transfer.export = None;
-                let Some(report) = report else {
-                    this.show_toast(loc.pick("已取消复制", "Copy cancelled"), cx);
+                let Some(was_cancelled) = this.photo_transfer.finish_export(export_id) else {
                     return;
                 };
-                let message = export_message(loc, &report, flag.load(Ordering::Acquire));
-                if report.failed == 0 {
-                    this.show_toast(message, cx);
-                } else {
-                    this.show_error_toast(message, cx);
+                match outcome {
+                    ExportOutcome::Cancelled => {
+                        this.show_toast(loc.pick("已取消复制", "Copy cancelled"), cx);
+                    }
+                    ExportOutcome::Finished(report) => {
+                        let message = export_message(loc, &report, was_cancelled);
+                        if report.failed == 0 {
+                            this.show_toast(message, cx);
+                        } else {
+                            this.show_error_toast(message, cx);
+                        }
+                    }
                 }
+                this.notify_ui(cx);
             });
         })
         .detach();
@@ -446,21 +555,39 @@ mod tests {
     fn photo_transfer_navigation_keeps_export_but_privacy_and_close_cancel_every_job() {
         let mut current = PhotoTransfer::default();
         let other = PhotoTransfer::default();
-        let single = Arc::new(AtomicBool::new(false));
-        let shot = Arc::new(AtomicBool::new(false));
-        let batch = Arc::new(AtomicBool::new(false));
-        current.clipboard = Some(single.clone());
-        current.screenshot = Some(shot.clone());
-        current.export = Some(batch.clone());
+        let single = current.clipboard.arm();
+        let shot = current.screenshot.arm();
+        let (export_id, batch) = current.begin_export();
         drop(other);
         assert!(!single.load(Ordering::Acquire));
+
+        // Window blur (`cancel_clipboard`) cancels clipboard only; screenshots survive.
+        current.cancel_clipboard();
+        assert!(single.load(Ordering::Acquire));
+        assert!(!shot.load(Ordering::Acquire));
+        assert!(current.exporting() && !current.export_cancelling());
+
+        // Media navigation (`cancel_current`) cancels screenshot too while export continues.
+        let single2 = current.clipboard.arm();
         current.cancel_current();
-        assert!(single.load(Ordering::Acquire) && shot.load(Ordering::Acquire));
+        assert!(single2.load(Ordering::Acquire) && shot.load(Ordering::Acquire));
         assert!(current.exporting() && !batch.load(Ordering::Acquire));
+
+        // User cancel transitions Running -> Cancelling until completion reports partial counts.
+        assert!(current.cancel_export());
+        assert!(!current.cancel_export());
+        assert!(current.exporting() && current.export_cancelling());
+        assert!(batch.load(Ordering::Acquire));
+        assert_eq!(current.finish_export(export_id), Some(true));
+        assert!(!current.exporting() && !current.export_cancelling());
+
+        // Privacy / clear drops export immediately so stale completion is ignored.
+        let (cleared_id, cleared) = current.begin_export();
         current.clear();
-        assert!(!current.exporting() && batch.load(Ordering::Acquire));
-        let late = Arc::new(AtomicBool::new(false));
-        current.export = Some(late.clone());
+        assert!(!current.exporting() && cleared.load(Ordering::Acquire));
+        assert_eq!(current.finish_export(cleared_id), None);
+
+        let (_, late) = current.begin_export();
         drop(current);
         assert!(late.load(Ordering::Acquire));
     }

@@ -115,21 +115,38 @@ pub(crate) fn decode_photo(
     }))
 }
 
-/// Straight RGBA in display order, already oriented and converted to sRGB.
-pub(crate) fn photo_from_rgba(image: image::RgbaImage) -> Option<Arc<PhotoPixels>> {
+pub(crate) enum PhotoAllocError {
+    /// Global resident surface budget is temporarily full; caller keeps untouched RGBA pixels.
+    BudgetExhausted(image::RgbaImage),
+    /// Invalid dimensions or native surface creation failure.
+    Failed,
+}
+
+fn try_photo_from_rgba_in(
+    counter: &'static AtomicU64,
+    image: image::RgbaImage,
+) -> Result<Arc<PhotoPixels>, PhotoAllocError> {
     let size = image.dimensions();
     if !(1..=8192).contains(&size.0) || !(1..=8192).contains(&size.1) {
-        return None;
+        return Err(PhotoAllocError::Failed);
     }
     let bytes = u64::from(size.0) * u64::from(size.1) * 4;
-    let mut data = image.into_raw();
-    if data.len() as u64 != bytes {
-        return None;
+    if image.as_raw().len() as u64 != bytes {
+        return Err(PhotoAllocError::Failed);
     }
-    let mut charge = Charge::reserve(&RESIDENT, bytes)?;
+    let reserve = forecast_bytes(size.0.max(size.1), Some(size)).max(bytes);
+    if !(1..=SINGLE_LIMIT).contains(&reserve) {
+        return Err(PhotoAllocError::Failed);
+    }
+    let Some(mut charge) = Charge::reserve(counter, reserve) else {
+        return Err(PhotoAllocError::BudgetExhausted(image));
+    };
+    let mut data = image.into_raw();
     premultiply_bgra(&mut data);
     #[cfg(target_os = "macos")]
-    let pixels = native::photo_from_bgra(size, &data)?;
+    let Some(pixels) = native::photo_from_bgra(size, &data) else {
+        return Err(PhotoAllocError::Failed);
+    };
     #[cfg(windows)]
     let pixels = native::PhotoPixels {
         source: size,
@@ -138,14 +155,29 @@ pub(crate) fn photo_from_rgba(image: image::RgbaImage) -> Option<Arc<PhotoPixels
         exif: iris_core::geometry::OrientationTransform::IDENTITY,
         bgra: data.into_boxed_slice(),
     };
-    charge.resize(pixels.bytes)?;
-    Some(Arc::new(PhotoPixels {
+    charge.resize(pixels.bytes).ok_or(PhotoAllocError::Failed)?;
+    Ok(Arc::new(PhotoPixels {
         pixels,
         preview: None,
         _charge: charge,
         #[cfg(windows)]
         source_id: Arc::new(()),
     }))
+}
+
+/// Straight RGBA in display order, already oriented and converted to sRGB.
+/// Reserves the global resident surface budget (including platform stride padding)
+/// before mutating or consuming `image`, so callers can retry under transient
+/// memory pressure without dropping or copying the decoded frame.
+pub(crate) fn try_photo_from_rgba(
+    image: image::RgbaImage,
+) -> Result<Arc<PhotoPixels>, PhotoAllocError> {
+    try_photo_from_rgba_in(&RESIDENT, image)
+}
+
+/// Straight RGBA in display order, already oriented and converted to sRGB.
+pub(crate) fn photo_from_rgba(image: image::RgbaImage) -> Option<Arc<PhotoPixels>> {
+    try_photo_from_rgba(image).ok()
 }
 
 /// Keep sensor dimensions for framing and the actual decoded pixel size
@@ -260,5 +292,28 @@ mod tests {
         assert!(Charge::reserve(&resident, SINGLE_LIMIT).is_some());
         drop(b);
         assert_eq!(resident.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn try_photo_from_rgba_returns_untouched_image_under_budget_exhaustion() {
+        static TEST_RESIDENT: AtomicU64 = AtomicU64::new(0);
+        let a = Charge::reserve(&TEST_RESIDENT, SINGLE_LIMIT).unwrap();
+        let b = Charge::reserve(&TEST_RESIDENT, SINGLE_LIMIT).unwrap();
+        let original = image::RgbaImage::from_raw(1, 1, vec![10, 20, 30, 128]).unwrap();
+        let returned = match try_photo_from_rgba_in(&TEST_RESIDENT, original.clone()) {
+            Err(PhotoAllocError::BudgetExhausted(img)) => img,
+            Ok(_) => panic!("expected BudgetExhausted when resident budget is full"),
+            Err(PhotoAllocError::Failed) => panic!("expected BudgetExhausted, got Failed"),
+        };
+        assert_eq!(returned.as_raw(), original.as_raw());
+        drop((a, b));
+        let surface = try_photo_from_rgba_in(&TEST_RESIDENT, returned)
+            .ok()
+            .expect("retry succeeds once budget frees");
+        assert_eq!(surface.size, (1, 1));
+        assert!(matches!(
+            try_photo_from_rgba_in(&TEST_RESIDENT, image::RgbaImage::new(8193, 1)),
+            Err(PhotoAllocError::Failed)
+        ));
     }
 }

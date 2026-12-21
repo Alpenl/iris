@@ -8,11 +8,72 @@
 //! - Both platforms: after forwarding, a per-profile advisory lock excludes competing
 //!   writers, including explicit CLI launches and isolated profiles.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// Process-global token-guarded single-instance resource slot.
+///
+/// Guarantees that any displaced or released resource is dropped **outside** the
+/// internal mutex so slow teardowns (such as Windows named-pipe listener shutdown)
+/// never block other callers or hold a global lock while sleeping.
+struct TokenSlot<T> {
+    next_token: AtomicU64,
+    inner: Mutex<Option<(u64, T)>>,
+}
+
+impl<T> TokenSlot<T> {
+    const fn new() -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn install(&self, value: T) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let displaced = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.replace((token, value))
+        };
+        drop(displaced);
+        token
+    }
+
+    fn release(&self) {
+        let held = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.take()
+        };
+        drop(held);
+    }
+
+    fn release_token(&self, token: u64) {
+        let held = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|(held_token, _)| *held_token == token)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(held);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn with_value_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_mut().map(|(_, value)| f(value))
+    }
+}
+
 mod lockfile {
     use std::fs::{File, OpenOptions, TryLockError};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, PoisonError};
+
+    use super::TokenSlot;
 
     /// Stable 0-byte sibling lockfile inside the active Iris data directory.
     ///
@@ -21,13 +82,7 @@ mod lockfile {
     /// so crashed instances never leave stale lockfiles blocking Safe Mode.
     pub(crate) const INSTANCE_LOCK_FILE_NAME: &str = ".iris-instance.lock";
 
-    struct PrimaryLockSlot {
-        token: u64,
-        _file: File,
-    }
-
-    static NEXT_LOCK_TOKEN: AtomicU64 = AtomicU64::new(1);
-    static PRIMARY_LOCK: Mutex<Option<PrimaryLockSlot>> = Mutex::new(None);
+    static PRIMARY_LOCK: TokenSlot<File> = TokenSlot::new();
 
     /// Holds an exclusive advisory OS lock on the instance lockfile.
     /// Dropping releases the lock immediately unless already released via
@@ -42,10 +97,7 @@ mod lockfile {
     impl Drop for InstanceLockGuard {
         fn drop(&mut self) {
             if let Some(token) = self.primary_token.take() {
-                let mut slot = PRIMARY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|held| held.token == token) {
-                    *slot = None;
-                }
+                PRIMARY_LOCK.release_token(token);
             }
         }
     }
@@ -112,9 +164,7 @@ mod lockfile {
     pub(super) fn acquire_primary_at(path: &Path) -> InstanceLockOutcome {
         match open_and_try_lock(path) {
             Ok(Some(file)) => {
-                let token = NEXT_LOCK_TOKEN.fetch_add(1, Ordering::Relaxed);
-                let mut slot = PRIMARY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-                *slot = Some(PrimaryLockSlot { token, _file: file });
+                let token = PRIMARY_LOCK.install(file);
                 InstanceLockOutcome::Acquired(InstanceLockGuard {
                     primary_token: Some(token),
                     #[cfg(test)]
@@ -135,8 +185,7 @@ mod lockfile {
     }
 
     pub(super) fn release_primary_lockfile() {
-        let mut slot = PRIMARY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = None;
+        PRIMARY_LOCK.release();
     }
 }
 
@@ -214,8 +263,9 @@ mod imp {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
     use std::ptr::null;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     use windows_sys::Win32::Foundation::{
@@ -231,6 +281,7 @@ mod imp {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 
+    use super::TokenSlot;
     use super::wire::{MAX_BATCH_UNITS, MAX_PATHS, MAX_UNITS, read_batch};
 
     pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -244,65 +295,78 @@ mod imp {
         pub(crate) deadline: Instant,
     }
 
-    struct PrimaryWindowsSlot {
-        token: u64,
-        _mutex: OwnedHandle,
-        pipe_stop: Option<(Arc<AtomicBool>, Arc<AtomicBool>, String)>,
+    struct PipeListener {
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        endpoint: String,
+        thread: Option<JoinHandle<()>>,
     }
 
-    impl Drop for PrimaryWindowsSlot {
-        fn drop(&mut self) {
-            if let Some((stop, done, endpoint)) = self.pipe_stop.take() {
-                stop.store(true, Ordering::Release);
-                // Wake the listener blocked in `ConnectNamedPipe` so it drops the
-                // `FILE_FLAG_FIRST_PIPE_INSTANCE` handle before `_mutex` closes.
-                let _ = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(SECURITY_SQOS_PRESENT)
-                    .open(&endpoint);
-                for _ in 0..50 {
-                    if done.load(Ordering::Acquire) {
-                        break;
+    impl PipeListener {
+        /// Stops the background listener and waits until its `FILE_FLAG_FIRST_PIPE_INSTANCE`
+        /// handle is closed and the worker thread exits, so a subsequent `relaunch_normal()`
+        /// never hits `ERROR_ACCESS_DENIED`.
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let deadline = Instant::now() + IO_TIMEOUT + Duration::from_millis(500);
+            let mut pipe_gone = false;
+            while !self.done.load(Ordering::Acquire) {
+                if !pipe_gone {
+                    match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(SECURITY_SQOS_PRESENT)
+                        .open(&self.endpoint)
+                    {
+                        Ok(conn) => drop(conn),
+                        Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                            pipe_gone = true;
+                        }
+                        Err(_) => {}
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
+                if self.done.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if self.done.load(Ordering::Acquire)
+                && let Some(handle) = self.thread.take()
+            {
+                let _ = handle.join();
             }
         }
     }
 
-    static NEXT_WINDOWS_TOKEN: AtomicU64 = AtomicU64::new(1);
-    static PRIMARY_WINDOWS_INSTANCE: Mutex<Option<PrimaryWindowsSlot>> = Mutex::new(None);
+    struct PrimaryWindowsSlot {
+        _mutex: OwnedHandle,
+        pipe: Option<PipeListener>,
+    }
+
+    impl Drop for PrimaryWindowsSlot {
+        fn drop(&mut self) {
+            // `Drop::drop` runs before struct fields are dropped, so the pipe
+            // listener finishes closing its handle before `_mutex` closes.
+            if let Some(mut pipe) = self.pipe.take() {
+                pipe.shutdown();
+            }
+        }
+    }
+
+    static PRIMARY_WINDOWS_INSTANCE: TokenSlot<PrimaryWindowsSlot> = TokenSlot::new();
 
     pub(super) fn release_primary_windows_instance() {
-        let mut slot = PRIMARY_WINDOWS_INSTANCE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = None;
+        PRIMARY_WINDOWS_INSTANCE.release();
     }
 
     /// Stops any active Windows single-instance IPC pipe listener while keeping the
     /// primary single-instance mutex held (used when the crash-loop prompt enters Safe Mode).
     pub(crate) fn stop_windows_ipc_listener() {
-        let pipe_stop = {
-            let mut slot = PRIMARY_WINDOWS_INSTANCE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            slot.as_mut().and_then(|held| held.pipe_stop.take())
-        };
-        if let Some((stop, done, endpoint)) = pipe_stop {
-            stop.store(true, Ordering::Release);
-            let _ = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(SECURITY_SQOS_PRESENT)
-                .open(&endpoint);
-            for _ in 0..50 {
-                if done.load(Ordering::Acquire) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        let pipe = PRIMARY_WINDOWS_INSTANCE
+            .with_value_mut(|held| held.pipe.take())
+            .flatten();
+        if let Some(mut pipe) = pipe {
+            pipe.shutdown();
         }
     }
 
@@ -318,18 +382,10 @@ mod imp {
             }
         }
 
-        fn register(
-            mutex: OwnedHandle,
-            pipe_stop: Option<(Arc<AtomicBool>, Arc<AtomicBool>, String)>,
-        ) -> Self {
-            let token = NEXT_WINDOWS_TOKEN.fetch_add(1, Ordering::Relaxed);
-            let mut slot = PRIMARY_WINDOWS_INSTANCE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *slot = Some(PrimaryWindowsSlot {
-                token,
+        fn register(mutex: OwnedHandle, pipe: Option<PipeListener>) -> Self {
+            let token = PRIMARY_WINDOWS_INSTANCE.install(PrimaryWindowsSlot {
                 _mutex: mutex,
-                pipe_stop,
+                pipe,
             });
             Self {
                 primary_token: Some(token),
@@ -340,12 +396,7 @@ mod imp {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Some(token) = self.primary_token.take() {
-                let mut slot = PRIMARY_WINDOWS_INSTANCE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if slot.as_ref().is_some_and(|held| held.token == token) {
-                    *slot = None;
-                }
+                PRIMARY_WINDOWS_INSTANCE.release_token(token);
             }
         }
     }
@@ -445,17 +496,24 @@ mod imp {
         let done = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_done = Arc::clone(&done);
-        if let Err(e) =
-            iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::SingleInstanceIpc, move || {
-                serve(pipe, session, opened, thread_stop, thread_done)
-            })
-        {
-            log::error!("starting file-open listener: {e}");
-            return InstanceOutcome::Rejected;
-        }
+        let handle = match iris_base::rt::spawn_thread(
+            iris_base::rt::ThreadRole::SingleInstanceIpc,
+            move || serve(pipe, session, opened, thread_stop, thread_done),
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                log::error!("starting file-open listener: {e}");
+                return InstanceOutcome::Rejected;
+            }
+        };
         InstanceOutcome::Primary(Guard::register(
             mutex,
-            Some((stop, done, endpoint.to_owned())),
+            Some(PipeListener {
+                stop,
+                done,
+                endpoint: endpoint.to_owned(),
+                thread: Some(handle),
+            }),
         ))
     }
 
@@ -525,6 +583,7 @@ mod imp {
         let mut io = PipeIo {
             pipe: &pipe,
             deadline,
+            stop: None,
         };
         io.write_all(&message)?;
         let mut reply = [0];
@@ -541,6 +600,14 @@ mod imp {
         }
     }
 
+    struct DoneGuard(Arc<AtomicBool>);
+
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     fn serve(
         pipe: File,
         session: u32,
@@ -548,14 +615,16 @@ mod imp {
         stop: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
     ) {
+        // Declare `_done` before `pipe` so `pipe` drops FIRST (releasing
+        // `FILE_FLAG_FIRST_PIPE_INSTANCE`) before `done` flips to `true`, even on unwind.
+        let _done = DoneGuard(done);
+        let pipe = pipe;
         while !stop.load(Ordering::Acquire) && !opened.is_closed() {
             if let Err(error) = serve_connection_inner(&pipe, session, &mut opened, Some(&stop)) {
                 log::error!("file-open pipe listener: {error}");
                 break;
             }
         }
-        drop(pipe);
-        done.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -592,12 +661,18 @@ mod imp {
             let _ = unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
             return Ok(());
         }
-        if connected && let Err(e) = handle_request(pipe, session, opened) {
+        if connected
+            && let Err(e) = handle_request(pipe, session, opened, stop)
+            && !stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             log::warn!("file-open message: {e}");
         }
         // SAFETY: `pipe` is a valid owned server pipe handle ready to disconnect before the next client.
         if unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
         }
         set_pipe_mode(pipe, PIPE_WAIT)
     }
@@ -606,6 +681,7 @@ mod imp {
         pipe: &File,
         session: u32,
         opened: &mut Sender<OpenRequest>,
+        stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
         let mut peer_session = u32::MAX;
         // SAFETY: `pipe` is a connected server pipe handle and `peer_session` is a valid out-pointer.
@@ -619,7 +695,11 @@ mod imp {
         }
         set_pipe_mode(pipe, PIPE_NOWAIT)?;
         let deadline = Instant::now() + IO_TIMEOUT;
-        let mut io = PipeIo { pipe, deadline };
+        let mut io = PipeIo {
+            pipe,
+            deadline,
+            stop,
+        };
         let paths = read_batch(&mut io, |units| PathBuf::from(OsString::from_wide(units)))?;
         let (ack, mut acknowledged) = oneshot::channel();
         let accepted = opened
@@ -630,6 +710,9 @@ mod imp {
             })
             .is_ok()
             && loop {
+                if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    break false;
+                }
                 match acknowledged.try_recv() {
                     Ok(Some(())) => break true,
                     Err(_) => break false,
@@ -638,6 +721,9 @@ mod imp {
                 }
             };
         drop(acknowledged);
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         // Reserve a short response window even if the UI took the whole deadline.
         io.deadline = Instant::now() + Duration::from_millis(100);
         let response = if accepted { ACCEPTED } else { REJECTED };
@@ -670,11 +756,18 @@ mod imp {
     struct PipeIo<'a> {
         pipe: &'a File,
         deadline: Instant,
+        stop: Option<&'a AtomicBool>,
     }
 
     impl PipeIo<'_> {
         fn transfer(&self, mut call: impl FnMut(*mut u32) -> i32) -> io::Result<usize> {
             loop {
+                if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "file-open pipe listener stopping",
+                    ));
+                }
                 if Instant::now() >= self.deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -776,9 +869,13 @@ mod tests {
         use super::super::imp::*;
         use futures::channel::mpsc::{self, Receiver, TryRecvError};
         use std::io;
-        use std::sync::mpsc as sync;
+        use std::sync::{Mutex, PoisonError, mpsc as sync};
         use std::thread;
         use std::time::{Duration, Instant};
+
+        // Both primary-claim tests share process-global `PRIMARY_WINDOWS_INSTANCE`
+        // and the singleton `SingleInstanceIpc` thread cap.
+        static PRIMARY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
         fn request_from(receiver: &mut Receiver<OpenRequest>) -> OpenRequest {
             let deadline = Instant::now() + IO_TIMEOUT;
@@ -837,6 +934,9 @@ mod tests {
 
         #[test]
         fn safe_mode_claim_returns_conflict_without_forwarding_or_touching_pipe() {
+            let _serial = PRIMARY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let session = session_id().unwrap();
             let pid = std::process::id();
             let mutex_name = format!(r"Local\Iris.Player.TestSafeMode.{pid}");
@@ -869,6 +969,49 @@ mod tests {
             let (tx3, _rx3) = mpsc::channel(1);
             let reclaimed = claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx3, true);
             assert!(matches!(reclaimed, InstanceOutcome::Primary(_)));
+            drop(primary);
+            drop(reclaimed);
+        }
+
+        #[test]
+        fn release_primary_waits_for_busy_pipe_listener_before_reclaim() {
+            let _serial = PRIMARY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let session = session_id().unwrap();
+            let pid = std::process::id();
+            let mutex_name = format!(r"Local\Iris.Player.TestRelaunchBusy.{pid}");
+            let endpoint = format!(r"\\.\pipe\iris-test-relaunch-busy-{pid}");
+            let (tx1, mut rx1) = mpsc::channel(1);
+            let primary =
+                match claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx1, false) {
+                    InstanceOutcome::Primary(guard) => guard,
+                    _ => panic!("expected primary claim"),
+                };
+
+            // Start a client forward whose OpenRequest is intentionally left unacknowledged,
+            // holding the listener inside `handle_request`.
+            let client_endpoint = endpoint.clone();
+            let client = thread::spawn(move || forward(&client_endpoint, session, &[]));
+            let _pending_request = request_from(&mut rx1);
+
+            let started = Instant::now();
+            release_primary_windows_instance();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "pipe shutdown should abort busy handle_request swiftly, took {elapsed:?}"
+            );
+
+            // Reclaiming immediately (like `relaunch_normal()`) must succeed with no
+            // `ERROR_ACCESS_DENIED` on `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+            let (tx2, _rx2) = mpsc::channel(1);
+            let reclaimed =
+                match claim_named_with_mode(&mutex_name, &endpoint, session, &[], tx2, false) {
+                    InstanceOutcome::Primary(guard) => guard,
+                    _ => panic!("expected immediate primary reclaim after release"),
+                };
+            let _ = client.join();
             drop(primary);
             drop(reclaimed);
         }

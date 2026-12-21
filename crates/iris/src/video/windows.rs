@@ -45,8 +45,8 @@ const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const VID_CAPTURE_TIMEOUT: Duration = Duration::from_millis(150);
 const MAX_TEXTURE_DIM: f64 = 16_384.;
 
-// A still can outlive the last mpv or window event. Keep the existing
-// minimized/error retry cadence, and let idle video continue to block.
+// A still can outlive the last mpv or window event. Keep the existing error
+// retry cadence, and let minimized, detached, and idle video block cleanly.
 fn render_timeout(retry: bool, photo: bool, elapsed: Duration) -> Option<Duration> {
     if retry {
         Some(Duration::from_millis(100))
@@ -209,7 +209,8 @@ impl RenderWorker {
 
     fn event_loop(&mut self, mut renderer: Renderer) {
         loop {
-            let photo_visible = renderer.photos.is_some();
+            let photo_visible =
+                renderer.photos.is_some() && renderer.visual_attached && !self.minimized;
             if !self.wait_for_wake(photo_visible) {
                 break;
             }
@@ -219,6 +220,8 @@ impl RenderWorker {
             }
             // SAFETY: `self.top_hwnd` is kept alive by `WinVideoSurface::host` until after worker join.
             self.minimized = unsafe { IsIconic(self.top_hwnd).as_bool() };
+            let photo_visible =
+                renderer.photos.is_some() && renderer.visual_attached && !self.minimized;
             self.refresh_monitor_profile(&layout, photo_visible);
             match self.draw_frame(&mut renderer, layout) {
                 Ok(()) => {
@@ -241,11 +244,8 @@ impl RenderWorker {
     }
 
     fn wait_for_wake(&self, photo_visible: bool) -> bool {
-        let Some(timeout) = render_timeout(
-            self.retry_frame || self.minimized,
-            photo_visible,
-            self.checked.elapsed(),
-        ) else {
+        let Some(timeout) = render_timeout(self.retry_frame, photo_visible, self.checked.elapsed())
+        else {
             return self.rx.recv().is_ok();
         };
         !matches!(
@@ -406,12 +406,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let host = crate::platform::WinVideoHost::attach(window, {
             let layout = layout.clone();
             let wake = wake.clone();
-            move |size| {
-                if layout
+            move |size, restored| {
+                let resized = layout
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .resize_client(size)
-                {
+                    .resize_client(size);
+                if resized || restored {
                     let _ = wake.try_send(());
                 }
             }

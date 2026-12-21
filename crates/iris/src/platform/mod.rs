@@ -6,8 +6,8 @@ mod photo;
 pub(crate) mod photo_transfer;
 mod preview;
 pub(crate) use photo::{
-    Charge as PhotoCharge, PhotoPixels, decode_photo, forecast_bytes as photo_forecast_bytes,
-    photo_from_rgba,
+    Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo,
+    forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,
 };
 pub(crate) use preview::{PreviewInfo, decode_preview};
 #[cfg(target_os = "macos")]
@@ -852,15 +852,15 @@ pub(crate) fn decode_remote_thumbnail(bytes: &[u8]) -> Option<Arc<RenderImage>> 
 }
 
 #[derive(Default)]
-struct WebpMetadata {
-    exif: std::ops::Range<usize>,
-    has_icc: bool,
+pub(crate) struct WebpMetadata {
+    pub(crate) exif: std::ops::Range<usize>,
+    pub(crate) has_icc: bool,
 }
 
 /// image 0.25 does not pass allocation limits to image-webp's metadata
 /// readers. Inspect only top-level RIFF headers, without copying payloads or
 /// trusting VP8X flags. Use the same caps as iris-core's WebP header probe.
-fn webp_metadata(
+pub(crate) fn webp_metadata(
     mut input: impl std::io::Read + std::io::Seek,
     length: u64,
 ) -> Option<WebpMetadata> {

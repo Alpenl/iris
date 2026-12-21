@@ -164,8 +164,12 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
     if window.is_fullscreen() {
         if let Some(h) = hwnd(window) {
             subclass::set_restore_maximized(h, false);
+            subclass::set_fullscreen_hint(h, false);
         }
         window.toggle_fullscreen();
+        if let Some(h) = hwnd(window) {
+            subclass::set_fullscreen_hint(h, window.is_fullscreen());
+        }
         return;
     }
     if let Some(hwnd) = hwnd(window) {
@@ -182,18 +186,24 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
 }
 
 pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
-    if !window.is_fullscreen()
-        && let Some(hwnd) = hwnd(window)
-        // SAFETY: `hwnd` is a live window owned by this UI thread.
-        && unsafe { IsZoomed(hwnd).as_bool() }
-    {
-        subclass::set_restore_maximized(hwnd, true);
-        // SAFETY: Restores the maximized window before GPUI transitions to borderless fullscreen.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+    let entering = !window.is_fullscreen();
+    if let Some(hwnd) = hwnd(window) {
+        if entering
+            // SAFETY: `hwnd` is a live window owned by this UI thread.
+            && unsafe { IsZoomed(hwnd).as_bool() }
+        {
+            subclass::set_restore_maximized(hwnd, true);
+            // SAFETY: Restores the maximized window before GPUI transitions to borderless fullscreen.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
         }
+        subclass::set_fullscreen_hint(hwnd, entering);
     }
     window.toggle_fullscreen();
+    if let Some(hwnd) = hwnd(window) {
+        subclass::set_fullscreen_hint(hwnd, window.is_fullscreen());
+    }
 }
 
 /// Moves a window to a specific Windows display. Iris fullscreen is a borderless
@@ -262,8 +272,12 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     }
     if let Some(h) = hwnd(window) {
         subclass::set_restore_maximized(h, false);
+        subclass::set_fullscreen_hint(h, false);
     }
     window.toggle_fullscreen();
+    if let Some(h) = hwnd(window) {
+        subclass::set_fullscreen_hint(h, window.is_fullscreen());
+    }
 }
 
 /// Prepares a main-thread closure that unmaximizes (if needed) and moves/resizes the Win32

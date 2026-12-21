@@ -260,14 +260,13 @@ impl WindowShell {
     ) -> bool {
         {
             let vp = self.active_mut();
-            vp.drag_origin = None;
-            vp.pending_win_drag_origin = None;
-            vp.pending_click_origin = None;
+            vp.clear_viewport_gestures();
             if stopped {
                 vp.image.reset();
             }
         }
         self.chrome.render.reset();
+        self.chrome.scrub.click_seq = self.chrome.scrub.click_seq.wrapping_add(1);
         self.chrome.scrub.reset_for_media_change();
         let modal_dismissed = self.trusted_modals.clear_media_scoped();
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
@@ -282,10 +281,15 @@ impl WindowShell {
     /// Synchronizes window-local chrome/thumbnail/annotation UI state after `AppModel` has
     /// already committed a media open.
     pub(super) fn on_media_opened_ui(&mut self, cx: &mut Context<Self>) {
-        if self.playback_view().kind() != Some(Kind::Photo) || self.gallery_open() {
-            self.catalog_ui.gallery.reset();
-        }
-        self.photos.peek = None;
+        let current_path = self.playback_view().current().map(Path::to_owned);
+        let can_open_gallery = self.can_open_gallery();
+        let queue_active = self.app.photo_queue_active();
+        self.catalog_ui.gallery.sync_for_media_open(
+            current_path.as_deref(),
+            can_open_gallery,
+            queue_active,
+        );
+        self.photos.discard_peek();
         if self.playback_view().native_photo_rotation().is_some() {
             self.catalog_ui.slideshow.photo_ready(Instant::now());
             self.schedule_sync_window_fit(cx);
@@ -320,7 +324,7 @@ impl WindowShell {
             platform::clear_os_recent_documents();
         }
         self.sync_viewport_effects(cx);
-        self.photos.reusable = !self.settings().privacy_mode;
+        self.photos.set_reusable(!self.settings().privacy_mode);
     }
 
     fn sync_photo_load_ui(&mut self, cx: &mut Context<Self>) {
@@ -331,6 +335,8 @@ impl WindowShell {
     }
 
     pub(super) fn on_media_open_failed_ui(&mut self, cx: &mut Context<Self>) {
+        self.photos.discard_peek();
+        self.photos.clear_pending_compare();
         let session = self.playback_view();
         let keep_visual =
             matches!(session.kind(), Some(Kind::Photo | Kind::Video)) && !session.is_failed();
@@ -369,9 +375,10 @@ impl WindowShell {
         match commit {
             MediaOpenCommit::StaleGeneration => return,
             MediaOpenCommit::PhotoRecovered => {
-                // Preserve the user's view and cache policy. In particular, a
-                // cleared history must not become reusable on a renderer change.
-                let reusable = self.photos.reusable && !self.settings().privacy_mode;
+                // Preserve the user's view, keep_view, direction, and cache policy.
+                // `sync_native_photo` releases only the rejected native plane without
+                // wiping album state; a cleared history stays non-reusable.
+                let reusable = self.photos.is_reusable() && !self.settings().privacy_mode;
                 self.chrome.render.reset();
                 self.sync_photo_load_ui(cx);
                 let before = self.active().image;
@@ -380,7 +387,7 @@ impl WindowShell {
                 if (before.zoom, before.pan) == (after.zoom, after.pan) {
                     self.apply_image_view(cx);
                 }
-                self.photos.reusable = reusable;
+                self.photos.set_reusable(reusable);
             }
             MediaOpenCommit::Opened {
                 queued_count,
@@ -424,7 +431,8 @@ impl WindowShell {
                 if self.playback().failed_photo().is_none() {
                     self.stop_slideshow();
                 } else {
-                    self.catalog_ui.gallery.hide_on_failed_open();
+                    let queue_active = self.app.photo_queue_active();
+                    self.catalog_ui.gallery.hide_on_failed_open(queue_active);
                     self.overlays.info_open = false;
                 }
                 if let Some(snapshot) = now_playing {
@@ -589,9 +597,15 @@ impl WindowShell {
         }
         self.overlays.close_menus();
         let generation = self.app.begin_local_open(Some(path.to_path_buf()));
-        let opening = opening.map(|(scope, task)| {
-            scope.attach(&mut self.photos);
-            task
+        let opening = opening.and_then(|(scope, task)| {
+            if selecting && self.active().video.borrow().is_some() {
+                scope.attach(&mut self.photos);
+                Some(task)
+            } else {
+                // Drop `LaunchDecode` immediately when there is no native video
+                // surface so we do not decode and install a plane that must fall back.
+                None
+            }
         });
         if coalesce {
             self.ensure_filmstrip_thumbnails(cx);
@@ -630,7 +644,8 @@ impl WindowShell {
                     .ok()
                     .filter(|_| selecting)
                     .and_then(|item| this.view_for_photo_turn(item));
-                let was_comparing = this.photos.comparing();
+                let was_comparing =
+                    this.photos.comparing() || this.photos.has_pending_compare(generation);
                 let commit = this.app.commit_prepared_local_open(
                     generation,
                     prepared,
@@ -642,7 +657,14 @@ impl WindowShell {
                     MediaOpenCommit::Opened { .. } | MediaOpenCommit::PhotoRecovered
                 );
                 if opened && let Some(frame) = decoded {
-                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
+                    this.install_native_photo(
+                        frame,
+                        !this.settings().privacy_mode,
+                        Some(generation),
+                        cx,
+                    );
+                } else if !opened {
+                    this.photos.clear_pending_compare();
                 }
                 this.finish_open_with_view(commit, view, cx);
                 if opened
@@ -662,6 +684,10 @@ impl WindowShell {
                     && !this.media_load_pending()
                 {
                     this.prefetch_photos(cx);
+                } else if this.playback_view().kind() == Some(Kind::Photo)
+                    && !this.media_load_pending()
+                {
+                    this.trim_photo_cache();
                 }
             });
         })
@@ -669,6 +695,7 @@ impl WindowShell {
     }
 
     fn open_multi_queue(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.end_photo_peek(None, cx);
         if self.settings().privacy_mode && !paths.is_empty() {
             platform::clear_os_recent_documents();
         }
@@ -699,9 +726,23 @@ impl WindowShell {
                 if matches!(commit, MediaOpenCommit::Opened { .. })
                     && let Some(frame) = decoded
                 {
-                    this.install_native_photo(frame, !this.settings().privacy_mode, cx);
+                    this.install_native_photo(
+                        frame,
+                        !this.settings().privacy_mode,
+                        Some(generation),
+                        cx,
+                    );
                 }
                 this.finish_media_open_commit(commit, cx);
+                if this.playback_view().native_photo_rotation().is_some()
+                    && !this.media_load_pending()
+                {
+                    this.prefetch_photos(cx);
+                } else if this.playback_view().kind() == Some(Kind::Photo)
+                    && !this.media_load_pending()
+                {
+                    this.trim_photo_cache();
+                }
             });
         })
         .detach();

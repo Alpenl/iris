@@ -144,6 +144,25 @@ pub(super) fn supports_display(profile: Option<&str>) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhotoDrawFailure {
+    /// Transient GPU device reset while display is sRGB: keep the pending photo
+    /// request intact so the rebuilt D3D11 device re-uploads it natively.
+    RecoverDevice,
+    /// Permanent photo failure or non-sRGB display fallback (device still healthy).
+    RejectAndContinue,
+    /// Non-sRGB display fallback that also observed a lost GPU device.
+    RejectAndRecoverDevice,
+}
+
+fn classify_photo_draw_error(srgb: bool, device_lost: bool) -> PhotoDrawFailure {
+    match (srgb, device_lost) {
+        (true, true) => PhotoDrawFailure::RecoverDevice,
+        (false, true) => PhotoDrawFailure::RejectAndRecoverDevice,
+        (_, false) => PhotoDrawFailure::RejectAndContinue,
+    }
+}
+
 pub(super) struct Scene {
     request: Weak<[PhotoPlane]>,
     rect: [f64; 4],
@@ -451,6 +470,11 @@ impl Renderer {
             match result {
                 Ok(()) => return Ok(Draw::Native),
                 Err(error) => {
+                    let failure =
+                        classify_photo_draw_error(srgb, is_device_lost(&error, &self._device));
+                    if failure == PhotoDrawFailure::RecoverDevice {
+                        return Err(error);
+                    }
                     if pending
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -466,7 +490,7 @@ impl Renderer {
                             photo_failed: true,
                         });
                     }
-                    if is_device_lost(&error, &self._device) {
+                    if failure == PhotoDrawFailure::RejectAndRecoverDevice {
                         return Err(error);
                     }
                 }
@@ -652,5 +676,25 @@ mod tests {
         let current = requests.planes.clone();
         requests.presented(&current);
         assert!(!requests.awaiting_present);
+    }
+
+    #[test]
+    fn device_lost_on_srgb_display_recovers_without_rejecting_native_photo() {
+        assert_eq!(
+            classify_photo_draw_error(true, true),
+            PhotoDrawFailure::RecoverDevice
+        );
+        assert_eq!(
+            classify_photo_draw_error(true, false),
+            PhotoDrawFailure::RejectAndContinue
+        );
+        assert_eq!(
+            classify_photo_draw_error(false, false),
+            PhotoDrawFailure::RejectAndContinue
+        );
+        assert_eq!(
+            classify_photo_draw_error(false, true),
+            PhotoDrawFailure::RejectAndRecoverDevice
+        );
     }
 }

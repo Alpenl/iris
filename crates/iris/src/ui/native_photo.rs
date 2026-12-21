@@ -17,7 +17,7 @@ use iris_core::library::Kind;
 use iris_core::player::Prepared;
 
 use super::WindowShell;
-use super::photo_controls::Reference;
+use super::photo_controls::{PhotoPeek, Reference};
 use crate::platform::{self, PhotoPixels};
 use crate::video::PhotoPlane;
 use iris_core::photo::{FileVersion, is_preview_format};
@@ -173,32 +173,129 @@ impl PhotoRequest {
     }
 }
 
-#[derive(Default)]
-pub(super) struct NativePhotos {
-    pub(super) background: Option<Arc<PhotoPixels>>,
-    pub(super) keep_view: bool,
-    pub(super) peek: Option<(String, ImageView)>,
-    pub(super) reference: Option<Reference>,
-    current: Option<Frame>,
+struct ActivePhoto {
+    frame: Frame,
     animation: Option<animation::Animation>,
-    // The displayed image survives clearing history, but must never become
-    // a cache entry or reference in a later privacy epoch.
-    pub(super) reusable: bool,
-    rejected: Option<Weak<PhotoPixels>>,
-    cached: VecDeque<Frame>,
-    scope: DecodeScope,
-    pub(super) direction: isize,
     requested: u32,
-    upgrading: bool,
+    rejected: Option<Weak<PhotoPixels>>,
+}
+
+impl ActivePhoto {
+    fn new(frame: Frame) -> Self {
+        Self {
+            frame,
+            animation: None,
+            requested: 0,
+            rejected: None,
+        }
+    }
+}
+
+#[derive(Default)]
+enum CompareState {
+    #[default]
+    Inactive,
+    /// Comparison pinned from photo A while target photo B is loading on `generation`.
+    Pending {
+        generation: u64,
+        reference: Reference,
+    },
+    /// Active side-by-side comparison showing pinned photo A beside active photo B.
+    Active(Reference),
+}
+
+impl CompareState {
+    fn reference(&self) -> Option<&Reference> {
+        match self {
+            Self::Active(pin) => Some(pin),
+            Self::Inactive | Self::Pending { .. } => None,
+        }
+    }
+
+    fn reference_mut(&mut self) -> Option<&mut Reference> {
+        match self {
+            Self::Active(pin) => Some(pin),
+            Self::Inactive | Self::Pending { .. } => None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn is_active_or_pending(&self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+
+    fn has_pending(&self, generation: u64) -> bool {
+        matches!(self, Self::Pending { generation: g, .. } if *g == generation)
+    }
+}
+
+#[derive(Default)]
+struct UpgradeState {
     // Identity of the current high-resolution upgrade. A foreground install
     // can retire an older worker while its decode is still running, and that
     // worker must not clear a newer request's in-flight marker.
-    upgrade_token: u64,
+    token: u64,
+    in_flight: bool,
+}
+
+impl UpgradeState {
+    fn invalidate(&mut self) {
+        self.token = self.token.wrapping_add(1);
+        self.in_flight = false;
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.token = self.token.wrapping_add(1);
+        self.in_flight = true;
+        self.token
+    }
+
+    fn complete(&mut self, token: u64) -> bool {
+        if self.token != token {
+            return false;
+        }
+        self.in_flight = false;
+        true
+    }
+}
+
+#[derive(Default)]
+struct StillCache {
+    frames: VecDeque<Frame>,
+    // The displayed image survives clearing history, but must never become
+    // a cache entry or reference in a later privacy epoch.
+    reusable: bool,
     hits: u64,
     misses: u64,
     cancelled: u64,
     discarded: u64,
     evicted: u64,
+}
+
+impl StillCache {
+    fn evict_all(&mut self) {
+        self.evicted += self.frames.len() as u64;
+        self.frames.clear();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NativePhotos {
+    /// Window-level backdrop cache derived from `photo_background` (survives `clear_viewer()`).
+    pub(super) background: Option<Arc<PhotoPixels>>,
+    /// Album-level view preservation across Native <-> mpv-fallback photo turns.
+    pub(super) keep_view: bool,
+    /// Album-level prefetch direction preserved across Native <-> mpv-fallback photo turns.
+    pub(super) direction: isize,
+    peek: Option<PhotoPeek>,
+    active: Option<ActivePhoto>,
+    compare: CompareState,
+    upgrade: UpgradeState,
+    cache: StillCache,
+    scope: DecodeScope,
 }
 
 impl Drop for NativePhotos {
@@ -208,48 +305,188 @@ impl Drop for NativePhotos {
 }
 
 impl NativePhotos {
+    pub(super) fn is_reusable(&self) -> bool {
+        self.cache.reusable
+    }
+
+    pub(super) fn set_reusable(&mut self, reusable: bool) {
+        self.cache.reusable = reusable;
+    }
+
+    pub(super) fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn current_frame(&self) -> Option<&Frame> {
+        self.active.as_ref().map(|a| &a.frame)
+    }
+
+    fn animation(&self) -> Option<&animation::Animation> {
+        self.active.as_ref().and_then(|a| a.animation.as_ref())
+    }
+
+    fn animation_mut(&mut self) -> Option<&mut animation::Animation> {
+        self.active.as_mut().and_then(|a| a.animation.as_mut())
+    }
+
+    fn set_animation(&mut self, animation: Option<animation::Animation>) {
+        if let Some(active) = &mut self.active {
+            active.animation = animation;
+        }
+    }
+
+    pub(super) fn stop_animation(&mut self) {
+        self.set_animation(None);
+    }
+
+    pub(super) fn pause_animation_timer(&mut self) {
+        if let Some(animation) = self.animation_mut() {
+            animation.pause_timer();
+        }
+    }
+
+    fn replace_active_pixels(&mut self, pixels: Arc<PhotoPixels>) -> bool {
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        active.frame.pixels = pixels;
+        true
+    }
+
+    pub(super) fn has_peek(&self) -> bool {
+        self.peek.is_some()
+    }
+
+    pub(super) fn set_peek(&mut self, peek: PhotoPeek) {
+        self.peek = Some(peek);
+    }
+
+    pub(super) fn discard_peek(&mut self) {
+        self.peek = None;
+    }
+
+    pub(super) fn take_peek_if(&mut self, key: Option<&str>) -> Option<PhotoPeek> {
+        let matches = self
+            .peek
+            .as_ref()
+            .is_some_and(|peek| key.is_none_or(|released| peek.matches_key_up(released)));
+        matches.then(|| self.peek.take()).flatten()
+    }
+
+    pub(super) fn reconcile_peek(
+        &mut self,
+        current: ImageView,
+        orientation: OrientationTransform,
+        viewport_snapshot: ([f64; 2], f64),
+    ) {
+        if let Some(peek) = &mut self.peek
+            && !peek.reconcile(current, orientation, viewport_snapshot)
+        {
+            self.peek = None;
+        }
+    }
+
     pub(super) fn pin(&self, orientation: Option<OrientationTransform>) -> Option<Reference> {
+        let frame = self.current_frame()?;
+        if frame.animated {
+            return None;
+        }
         Some(Reference {
-            frame: self.current.clone()?,
+            frame: frame.clone(),
             orientation: orientation?,
             requested: 0,
         })
     }
 
+    pub(super) fn stage_compare(&mut self, generation: u64, reference: Reference) {
+        self.compare = CompareState::Pending {
+            generation,
+            reference,
+        };
+    }
+
+    pub(super) fn clear_pending_compare(&mut self) {
+        if matches!(self.compare, CompareState::Pending { .. }) {
+            self.compare = CompareState::Inactive;
+        }
+    }
+
+    pub(super) fn exit_compare(&mut self) -> bool {
+        let was = self.compare.is_active_or_pending();
+        self.compare = CompareState::Inactive;
+        was
+    }
+
     pub(super) fn comparing(&self) -> bool {
-        self.reference.is_some()
+        self.compare.is_active()
+    }
+
+    pub(super) fn comparing_or_pending(&self) -> bool {
+        self.compare.is_active_or_pending()
+    }
+
+    pub(super) fn has_pending_compare(&self, generation: u64) -> bool {
+        self.compare.has_pending(generation)
     }
 
     pub(super) fn output_size(&self) -> Option<(i64, i64)> {
-        self.current
-            .as_ref()
+        self.current_frame()
             .map(|f| (f.pixels.size.0.into(), f.pixels.size.1.into()))
     }
 
-    pub(super) fn labels(&self) -> Option<[String; 2]> {
+    fn compare_labels_for(&self, current_path: Option<&Path>) -> Option<[String; 2]> {
+        let active = self.current_frame()?;
+        if current_path != Some(active.path.as_path()) {
+            return None;
+        }
         let name = |frame: &Frame| {
             frame
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().replace(['\r', '\n', '\t'], " "))
         };
-        Some([
-            name(&self.reference.as_ref()?.frame)?,
-            name(self.current.as_ref()?)?,
-        ])
+        Some([name(&self.compare.reference()?.frame)?, name(active)?])
     }
 
     // Cancel pending opens, upgrades and prefetches. The foreground stream
     // still owns the displayed frame until a replacement actually commits.
     pub(super) fn cancel(&mut self) {
-        if let Some(pin) = &mut self.reference {
+        self.clear_pending_compare();
+        if let Some(pin) = self.compare.reference_mut() {
             pin.requested = 0;
         }
         if self.scope.cancel() {
-            self.cancelled += 1;
+            self.cache.cancelled += 1;
         }
-        self.invalidate_upgrade();
-        self.requested = 0;
+        self.upgrade.invalidate();
+        if let Some(active) = &mut self.active {
+            active.requested = 0;
+        }
+    }
+
+    /// Releases the native GPU foreground plane when transitioning to an
+    /// mpv-fallback photo (HDR/ICC/remote/GPU-rejected) inside a photo session.
+    /// Always exits comparison, cancels upgrades, and drops the active native
+    /// plane while preserving album-scoped `keep_view`, `direction`, `reusable`,
+    /// and cached neighbour stills.
+    ///
+    /// Returns `true` if a native foreground plane was cleared (so the caller
+    /// should call `video.set_photos(&[])`).
+    pub(super) fn release_active_for_fallback(&mut self, current_path: Option<&Path>) -> bool {
+        self.compare = CompareState::Inactive;
+        self.upgrade.invalidate();
+        let Some(old) = self.active.take() else {
+            return false;
+        };
+        if self.cache.reusable
+            && !old.frame.animated
+            && current_path
+                .is_some_and(|cur| cur != old.frame.path && cur.parent() == old.frame.path.parent())
+        {
+            self.cache.frames.retain(|f| f.path != old.frame.path);
+            self.cache.frames.push_back(old.frame);
+        }
+        true
     }
 
     /// Resets all viewer-scoped photo state (current frame, animation, comparison pin,
@@ -257,21 +494,18 @@ impl NativePhotos {
     /// and cached/in-flight decodes). Leaves `background` untouched because it caches the
     /// renderer backdrop texture derived from the user's `photo_background` preference.
     pub(super) fn clear_viewer(&mut self) {
-        self.animation = None;
-        self.current = None;
+        self.active = None;
         self.keep_view = false;
         self.peek = None;
-        self.rejected = None;
         self.direction = 0;
         self.clear_history();
     }
 
     pub(super) fn clear_history(&mut self) {
-        self.reference = None;
-        self.reusable = false;
+        self.compare = CompareState::Inactive;
+        self.cache.reusable = false;
         self.cancel();
-        self.evicted += self.cached.len() as u64;
-        self.cached.clear();
+        self.cache.evict_all();
     }
 
     pub(super) fn request(&self, path: &Path) -> PhotoRequest {
@@ -283,11 +517,12 @@ impl NativePhotos {
         #[cfg(windows)]
         let path = key.as_local_path().unwrap_or(path);
         let cached = self
-            .cached
+            .cache
+            .frames
             .iter()
-            .chain(self.current.iter())
-            .chain(self.reference.iter().map(|pin| &pin.frame))
-            .find(|f| self.reusable && !f.animated && f.path == path)
+            .chain(self.current_frame())
+            .chain(self.compare.reference().map(|pin| &pin.frame))
+            .find(|f| self.cache.reusable && !f.animated && f.path == path)
             .cloned();
         PhotoRequest {
             cached,
@@ -295,57 +530,66 @@ impl NativePhotos {
         }
     }
 
-    pub(super) fn install(&mut self, (frame, hit): (Frame, bool), reusable: bool) {
-        self.animation = None;
-        self.invalidate_upgrade();
-        if hit {
-            self.hits += 1;
-        } else {
-            self.misses += 1;
-        }
-        if self
-            .reference
-            .as_ref()
-            .is_some_and(|pin| pin.frame.path.parent() != frame.path.parent())
-        {
-            self.reference = None;
-        }
-        self.cached.retain(|f| f.path != frame.path);
-        if let Some(old) = self.current.take()
-            && reusable
-            && self.reusable
-            && !old.animated
-            && old.path != frame.path
-            && self
-                .reference
-                .as_ref()
-                .is_none_or(|pin| pin.frame.path != old.path)
-        {
-            self.cached.push_back(old);
-        }
-        self.current = Some(frame);
-        self.reusable = reusable;
-        self.rejected = None;
-        self.requested = 0;
+    #[cfg(test)]
+    pub(super) fn install(&mut self, decoded: (Frame, bool), reusable: bool) {
+        self.install_for_generation(decoded, reusable, None);
     }
 
-    fn invalidate_upgrade(&mut self) {
-        self.upgrade_token = self.upgrade_token.wrapping_add(1);
-        self.upgrading = false;
+    pub(super) fn install_for_generation(
+        &mut self,
+        (frame, hit): (Frame, bool),
+        reusable: bool,
+        generation: Option<u64>,
+    ) {
+        self.upgrade.invalidate();
+        if hit {
+            self.cache.hits += 1;
+        } else {
+            self.cache.misses += 1;
+        }
+        let allow_compare = reusable && self.cache.reusable;
+        self.compare = match std::mem::take(&mut self.compare) {
+            CompareState::Inactive => CompareState::Inactive,
+            CompareState::Pending {
+                generation: pending_gen,
+                reference,
+            } if allow_compare
+                && generation == Some(pending_gen)
+                && reference.frame.path != frame.path
+                && reference.frame.path.parent() == frame.path.parent() =>
+            {
+                CompareState::Active(reference)
+            }
+            CompareState::Active(reference)
+                if allow_compare && reference.frame.path.parent() == frame.path.parent() =>
+            {
+                CompareState::Active(reference)
+            }
+            CompareState::Pending { .. } | CompareState::Active(_) => CompareState::Inactive,
+        };
+        self.cache.frames.retain(|f| f.path != frame.path);
+        if let Some(old) = self.active.take()
+            && reusable
+            && self.cache.reusable
+            && !old.frame.animated
+            && old.frame.path != frame.path
+            && self
+                .compare
+                .reference()
+                .is_none_or(|pin| pin.frame.path != old.frame.path)
+        {
+            self.cache.frames.push_back(old.frame);
+        }
+        self.active = Some(ActivePhoto::new(frame));
+        self.cache.reusable = reusable;
     }
 
     fn begin_upgrade(&mut self) -> u64 {
-        self.upgrade_token = self.upgrade_token.wrapping_add(1);
-        self.upgrading = true;
-        self.upgrade_token
+        self.upgrade.begin()
     }
 
     fn complete_upgrade(&mut self, token: u64) -> bool {
-        if self.upgrade_token != token {
-            return false;
-        }
-        self.upgrading = false;
-        true
+        self.upgrade.complete(token)
     }
 
     fn reset_upgrade_request(&mut self, pinned: bool) {
@@ -354,18 +598,19 @@ impl NativePhotos {
         // the old edge as an already-completed request. The comparison pane
         // owns a separate request marker from the current frame.
         if pinned {
-            if let Some(reference) = &mut self.reference {
+            if let Some(reference) = self.compare.reference_mut() {
                 reference.requested = 0;
             }
-        } else {
-            self.requested = 0;
+        } else if let Some(active) = &mut self.active {
+            active.requested = 0;
         }
     }
 
     fn cached_entries(&self) -> Vec<CachedPhotoEntry> {
-        self.cached
+        self.cache
+            .frames
             .iter()
-            .chain(self.current.iter())
+            .chain(self.current_frame())
             .enumerate()
             .map(|(index, f)| CachedPhotoEntry {
                 path: f.path.clone(),
@@ -379,19 +624,18 @@ impl NativePhotos {
     /// race to retain the same path twice. A path that became the visible
     /// frame or comparison reference no longer belongs in the neighbour cache.
     fn cache_prefetched(&mut self, frame: Frame) {
-        self.cached.retain(|old| old.path != frame.path);
+        self.cache.frames.retain(|old| old.path != frame.path);
         if self
-            .current
-            .as_ref()
+            .current_frame()
             .is_some_and(|current| current.path == frame.path)
             || self
-                .reference
-                .as_ref()
+                .compare
+                .reference()
                 .is_some_and(|reference| reference.frame.path == frame.path)
         {
             return;
         }
-        self.cached.push_back(frame);
+        self.cache.frames.push_back(frame);
     }
 }
 
@@ -423,10 +667,41 @@ fn desired_edge(plane: &PhotoPlane, backing: f64) -> u32 {
 }
 
 impl WindowShell {
+    pub(super) fn photo_orientation_transform(&self) -> OrientationTransform {
+        let session = self.playback_view();
+        let rotate_cw = session.native_photo_rotation().unwrap_or(0);
+        let (h, v) = session.display_flips();
+        let swapped = rotate_cw % 180 == 90;
+        OrientationTransform {
+            rotate_cw,
+            hflip: if swapped { v } else { h },
+            vflip: if swapped { h } else { v },
+        }
+        .normalized()
+    }
+
+    /// True when the active native photo comparison is valid for the currently
+    /// committed session item (never true over mpv fallback or loading covers).
+    pub(super) fn photo_comparing_active(&self) -> bool {
+        let session = self.playback_view();
+        self.photos.comparing()
+            && session.native_photo_rotation().is_some()
+            && self
+                .photos
+                .current_frame()
+                .is_some_and(|frame| session.current() == Some(frame.path.as_path()))
+    }
+
+    pub(super) fn photo_compare_labels(&self) -> Option<[String; 2]> {
+        let session = self.playback_view();
+        session.native_photo_rotation()?;
+        self.photos.compare_labels_for(session.current())
+    }
+
     pub(super) fn photo_plane(&self) -> Option<PhotoPlane> {
         let session = self.playback_view();
         let rotate_cw = session.native_photo_rotation()?;
-        let frame = self.photos.current.as_ref()?;
+        let frame = self.photos.current_frame()?;
         if session.current()? != frame.path {
             return None;
         }
@@ -440,7 +715,7 @@ impl WindowShell {
         .normalized();
         let ([w, h], _) = self.image_geometry();
         let clip = RectF64 {
-            x: if self.photos.comparing() { w } else { 0. },
+            x: if self.photo_comparing_active() { w } else { 0. },
             y: 0.,
             w,
             h,
@@ -456,7 +731,7 @@ impl WindowShell {
     }
 
     fn reference_plane(&self, active: &PhotoPlane) -> Option<PhotoPlane> {
-        let pin = self.photos.reference.as_ref()?;
+        let pin = self.photos.compare.reference()?;
         let clip = RectF64 {
             x: 0.,
             ..active.clip
@@ -490,30 +765,54 @@ impl WindowShell {
             return Some(loc.pick("内嵌预览", "Embedded preview"));
         }
         let scale = self.photo_backing_scale();
-        (!self.photos.upgrading
+        (!self.photos.upgrade.in_flight
             && (!covers_view(&plane, scale) || reference.is_some_and(|p| !covers_view(&p, scale))))
         .then_some(loc.pick("预览分辨率", "Preview resolution"))
     }
 
     pub(super) fn sync_native_photo(&mut self, cx: &mut Context<Self>) {
+        if self.catalog_ui.gallery.is_mounted_or_viewing() && !self.can_open_gallery() {
+            self.catalog_ui.gallery.reset();
+        }
         if self.playback_view().native_photo_rotation().is_none() {
-            if let Some(frame) = &self.photos.current {
-                // The first mpv still may not have populated its swapchain yet.
-                // Stop the stream immediately, but keep its final plane under the
-                // loading cover until the new still loads or fails. Animated
-                // frames never enter the still cache. Privacy clears immediately.
-                if frame.animated
-                    && self.photos.reusable
-                    && self.playback_view().photo_decode_pending()
-                    && !self.settings().privacy_mode
-                {
-                    self.photos.animation = None;
-                    return;
-                }
+            let (is_photo_session, current_path, decode_pending) = {
+                let session = self.playback_view();
+                (
+                    session.kind() == Some(Kind::Photo) || self.photo_open_failed(),
+                    session.current().map(Path::to_owned),
+                    session.photo_decode_pending(),
+                )
+            };
+            if !is_photo_session {
+                // Leaving photo playback for Video, Audio, or Stopped resets all
+                // viewer-scoped photo state even when the previous photo used mpv
+                // fallback (`active == None`).
+                let had_surface = self.photos.has_active();
                 self.photos.clear_viewer();
-                if let Some(video) = self.active().video.borrow_mut().as_mut() {
+                if had_surface && let Some(video) = self.active().video.borrow_mut().as_mut() {
                     video.set_photos(&[]);
                 }
+                return;
+            }
+            // Still inside a photo session (mpv-fallback or failed photo):
+            // always exit comparison, and preserve album-scoped `keep_view`,
+            // `direction`, `reusable`, and `cached` stills.
+            let was_comparing = self.photos.exit_compare();
+            let hold_animated_under_cover = !was_comparing
+                && self.photos.current_frame().is_some_and(|f| f.animated)
+                && self.photos.is_reusable()
+                && decode_pending
+                && !self.settings().privacy_mode;
+            if hold_animated_under_cover {
+                self.photos.stop_animation();
+                return;
+            }
+            if self
+                .photos
+                .release_active_for_fallback(current_path.as_deref())
+                && let Some(video) = self.active().video.borrow_mut().as_mut()
+            {
+                video.set_photos(&[]);
             }
             return;
         }
@@ -530,43 +829,49 @@ impl WindowShell {
                     Some(pin) => v.set_photos(&[pin.clone(), plane.clone()]),
                     None => v.set_photos(std::slice::from_ref(&plane)),
                 });
-        if self.media_load_pending() || self.photo_open_failed() {
+        if self.media_load_pending() || self.photo_surface_covered() {
+            self.photos.pause_animation_timer();
             return;
         }
         if !presented {
             // Stop producing distinct frames for a rejected surface. Otherwise
             // each could trigger another attempted fallback to mpv.
-            self.photos.animation = None;
+            self.photos.stop_animation();
             // Recovery can itself fail (for instance, the file was removed).
             // Never let a failed open schedule itself again for the same pixels.
             let rejected = Arc::downgrade(&plane.pixels);
-            if self
-                .photos
-                .rejected
-                .as_ref()
-                .is_none_or(|p| !Weak::ptr_eq(p, &rejected))
+            let should_fallback = if let Some(active) = &mut self.photos.active
+                && active
+                    .rejected
+                    .as_ref()
+                    .is_none_or(|p| !Weak::ptr_eq(p, &rejected))
             {
-                self.photos.rejected = Some(rejected);
+                active.rejected = Some(rejected);
+                true
+            } else {
+                false
+            };
+            if should_fallback {
                 self.fallback_photo_to_mpv(cx);
             }
             return;
         }
-        // A failed photo may have covered this stream until history was
-        // cleared. A parked frame resumes only when its viewer is visible.
+        // A failed photo, gallery, or hidden workbench may have covered this
+        // stream. A parked frame resumes only when its viewer is visible.
         self.schedule_next_frame(cx);
-        if self.photos.upgrading {
+        if self.photos.upgrade.in_flight {
             return;
         }
         let scale = self.photo_backing_scale();
         let edge = desired_edge(&plane, scale);
-        let Some(frame) = self.photos.current.as_ref() else {
+        let Some(active) = self.photos.active.as_mut() else {
             return;
         };
-        let (frame, edge, pinned) = if frame.pixels.preview.is_none()
-            && needs_upgrade(edge, frame.edge(), &mut self.photos.requested)
+        let (frame, edge, pinned) = if active.frame.pixels.preview.is_none()
+            && needs_upgrade(edge, active.frame.edge(), &mut active.requested)
         {
-            (frame, edge, false)
-        } else if let (Some(pin), Some(left)) = (&mut self.photos.reference, &reference) {
+            (&active.frame, edge, false)
+        } else if let (Some(pin), Some(left)) = (self.photos.compare.reference_mut(), &reference) {
             let edge = desired_edge(left, scale);
             if pin.frame.pixels.preview.is_some()
                 || !needs_upgrade(edge, pin.frame.edge(), &mut pin.requested)
@@ -585,8 +890,7 @@ impl WindowShell {
         if platform::photo_forecast_bytes(edge, Some(source)) >= DEFAULT_PHOTO_CACHE_BYTES {
             // Neighbours must yield to a large foreground request, even before
             // its new pixel allocation is reflected in the cache planner.
-            self.photos.evicted += self.photos.cached.len() as u64;
-            self.photos.cached.clear();
+            self.photos.cache.evict_all();
         }
         let generation = self.playback().load_generation();
         let scope = self.photos.scope.clone();
@@ -612,13 +916,23 @@ impl WindowShell {
                     this.photos.reset_upgrade_request(pinned);
                 }
                 if !scope.live() || !generation_current || !upgrade_current {
-                    this.photos.discarded += 1;
+                    this.photos.cache.discarded += 1;
+                    // If `load_generation` advanced (e.g., a failed plugin resolve)
+                    // without cancelling this scope, re-sync so a zoomed photo
+                    // immediately schedules a fresh upgrade instead of staying blurry.
+                    if upgrade_current && !generation_current && scope.live() {
+                        this.sync_native_photo(cx);
+                        this.notify_ui(cx);
+                    }
                     return;
                 }
                 let slot = if pinned {
-                    this.photos.reference.as_mut().map(|pin| &mut pin.frame)
+                    this.photos
+                        .compare
+                        .reference_mut()
+                        .map(|pin| &mut pin.frame)
                 } else {
-                    this.photos.current.as_mut()
+                    this.photos.active.as_mut().map(|a| &mut a.frame)
                 };
                 if let (Some(sharper), Some(cur)) = (result, slot)
                     && cur.path == sharper.path
@@ -635,24 +949,23 @@ impl WindowShell {
         .detach();
     }
 
-    fn trim_photo_cache(&mut self) -> Vec<PathBuf> {
+    pub(super) fn trim_photo_cache(&mut self) -> Vec<PathBuf> {
         let plan = self.catalog().photo_prefetch_plan(
             self.photos.direction,
             DEFAULT_PHOTO_CACHE_BYTES,
             &self.photos.cached_entries(),
         );
-        let old_len = self.photos.cached.len();
-        self.photos.cached.retain(|f| {
+        let old_len = self.photos.cache.frames.len();
+        self.photos.cache.frames.retain(|f| {
             !plan.evict.contains(&f.path) && plan.targets.iter().any(|slot| slot.path == f.path)
         });
-        self.photos.evicted += (old_len - self.photos.cached.len()) as u64;
+        self.photos.cache.evicted += (old_len - self.photos.cache.frames.len()) as u64;
         if self.settings().privacy_mode
-            || !self.photos.reusable
+            || !self.photos.is_reusable()
             || self.app.selected_photo_index().is_none()
             || self
                 .photos
-                .current
-                .as_ref()
+                .current_frame()
                 .is_none_or(|f| f.animated || f.pixels.bytes >= DEFAULT_PHOTO_CACHE_BYTES)
         {
             return vec![];
@@ -661,8 +974,8 @@ impl WindowShell {
             .into_iter()
             .filter(|slot| {
                 self.photos
-                    .reference
-                    .as_ref()
+                    .compare
+                    .reference()
                     .is_none_or(|pin| pin.frame.path != slot.path)
                     && slot.role != PhotoPrefetchRole::Current
                     && !is_preview_format(&slot.path)
@@ -701,7 +1014,7 @@ impl WindowShell {
                         || directory != this.catalog().dir_generation()
                         || this.settings().privacy_mode
                     {
-                        this.photos.discarded += 1;
+                        this.photos.cache.discarded += 1;
                         return false;
                     }
                     if let Some(frame) = result {
@@ -719,11 +1032,20 @@ impl WindowShell {
 }
 
 impl WindowShell {
+    /// True when the viewport's photo surface is visually occluded or detached
+    /// (failed-photo banner, open photo gallery, or hidden custom workbench page).
+    pub(super) fn photo_surface_covered(&self) -> bool {
+        self.photo_open_failed() || self.gallery_open() || self.active().is_hidden_for_workbench()
+    }
+
+    /// True when a loaded, non-failed photo has a valid decoded/presentable image
+    /// surface (native plane or mpv dimensions).
     pub(super) fn photo_ready(&self) -> bool {
         let session = self.playback_view();
         session.kind() == Some(Kind::Photo)
             && !self.media_load_pending()
             && session.state().loaded
+            && !session.is_failed()
             && !self.photo_open_failed()
             && if session.native_photo_rotation().is_some() {
                 self.photo_plane().is_some()
@@ -731,6 +1053,12 @@ impl WindowShell {
                 let (w, h) = session.state().video_size;
                 w > 0 && h > 0
             }
+    }
+
+    /// Single source of truth for direct photo viewport interactivity (zoom,
+    /// pinch, width-fit, peek, compare, clipboard copy).
+    pub(super) fn photo_interactive(&self) -> bool {
+        self.photo_ready() && !self.photo_surface_covered()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -749,7 +1077,7 @@ impl WindowShell {
         .then_some(committed);
         let selection = self.app.selected_photo_index();
         let native = session.native_photo_rotation().is_some();
-        let frame = self.photos.current.as_ref().filter(|_| native);
+        let frame = self.photos.current_frame().filter(|_| native);
         let stage = if self.media_load_pending() || session.photo_decode_pending() {
             "loading"
         } else if self.photo_open_failed() {
@@ -778,13 +1106,15 @@ impl WindowShell {
         };
         let bytes: u64 = self
             .photos
-            .cached
+            .cache
+            .frames
             .iter()
             .chain(frame)
             .chain(
                 self.photos
-                    .reference
-                    .iter()
+                    .compare
+                    .reference()
+                    .into_iter()
                     .map(|r| &r.frame)
                     .filter(|pin| frame.is_none_or(|cur| !Arc::ptr_eq(&pin.pixels, &cur.pixels))),
             )
@@ -820,31 +1150,31 @@ impl WindowShell {
                 PhotoBackground::Light => "light",
                 PhotoBackground::Checker => "checker",
             },
-            self.photos.upgrading,
+            self.photos.upgrade.in_flight,
             dims(frame.map(|f| f.pixels.source)),
             dims(frame.map(|f| f.pixels.size)),
             bytes,
-            self.photos.hits,
-            self.photos.misses,
-            self.photos.comparing(),
+            self.photos.cache.hits,
+            self.photos.cache.misses,
+            self.photo_comparing_active(),
             self.photos.keep_view,
-            self.photos.peek.is_some(),
+            self.photos.has_peek(),
             self.active().image.zoom,
             self.active().image.pan[0],
             self.active().image.pan[1],
             dims(
                 self.photos
-                    .reference
-                    .as_ref()
+                    .compare
+                    .reference()
                     .map(|pin| pin.frame.pixels.size)
             ),
             frame.is_some_and(|f| f.pixels.embedded_preview()),
             self.photo_animated(),
             self.photo_animation_paused(),
-            self.photos.animation.as_ref().map_or(0, |a| a.shown),
-            self.photos.cancelled,
-            self.photos.discarded,
-            self.photos.evicted
+            self.photos.animation().map_or(0, |a| a.shown),
+            self.photos.cache.cancelled,
+            self.photos.cache.discarded,
+            self.photos.cache.evicted
         )
     }
 }
@@ -854,38 +1184,46 @@ mod tests;
 
 #[cfg(test)]
 mod viewer_state_tests {
-    use super::NativePhotos;
+    use super::{ActivePhoto, Frame, NativePhotos};
+    use crate::ui::photo_controls::PhotoPeek;
     use iris_core::geometry::ImageView;
 
     #[test]
     fn clear_viewer_resets_all_viewer_scoped_fields() {
         let mut photos = NativePhotos::default();
         photos.keep_view = true;
-        photos.peek = Some(("z".into(), ImageView::default()));
+        photos.set_peek(PhotoPeek::test_stub("z", ImageView::default()));
         photos.direction = -1;
-        photos.reusable = true;
-        photos.requested = 2048;
-        photos.upgrading = true;
+        photos.cache.reusable = true;
+        photos.upgrade.in_flight = true;
         let bg = crate::video::photo_background_pixels(iris_core::photo::PhotoBackground::Dark)
             .ok()
             .flatten();
         photos.background = bg.clone();
-        if let Some(px) = &bg {
-            photos.rejected = Some(std::sync::Arc::downgrade(px));
-        }
+        let px = crate::platform::photo_from_rgba(image::RgbaImage::new(1, 1)).unwrap();
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/preview/plain.jxl");
+        photos.active = Some(ActivePhoto {
+            frame: Frame {
+                path: std::path::PathBuf::from("a.png"),
+                version: iris_core::photo::FileVersion::read(&sample).unwrap(),
+                pixels: px.clone(),
+                animated: false,
+            },
+            animation: None,
+            requested: 2048,
+            rejected: Some(std::sync::Arc::downgrade(&px)),
+        });
 
         photos.clear_viewer();
 
-        assert!(photos.current.is_none());
-        assert!(photos.animation.is_none());
-        assert!(photos.reference.is_none());
+        assert!(photos.active.is_none());
+        assert!(!photos.comparing());
         assert!(!photos.keep_view);
-        assert!(photos.peek.is_none());
-        assert!(photos.rejected.is_none());
+        assert!(!photos.has_peek());
         assert_eq!(photos.direction, 0);
-        assert!(!photos.reusable);
-        assert_eq!(photos.requested, 0);
-        assert!(!photos.upgrading);
+        assert!(!photos.is_reusable());
+        assert!(!photos.upgrade.in_flight);
         // Backdrop texture is a window-level preference cache, not viewer-scoped media state.
         assert_eq!(photos.background.is_some(), bg.is_some());
     }
