@@ -32,6 +32,14 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 struct TestDir(PathBuf);
 
 impl TestDir {
+    fn installer(&self) -> Installer {
+        Installer::new(
+            self.0.join("plugins-v2"),
+            self.0.join("plugin-v2-state"),
+            Ledger::default(),
+        )
+    }
+
     fn new(label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -232,24 +240,31 @@ fn install_user_archive(
     grants: Option<BTreeSet<Capability>>,
     previous: Option<(String, [u8; 32])>,
 ) -> crate::installation::Installed {
+    try_install_user_archive(installer, bytes, grants, previous).unwrap()
+}
+
+fn try_install_user_archive(
+    installer: &mut Installer,
+    bytes: &[u8],
+    grants: Option<BTreeSet<Capability>>,
+    previous: Option<(String, [u8; 32])>,
+) -> Result<crate::installation::Installed, ErrorCode> {
     let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
     let granted = grants.unwrap_or_else(|| pkg.manifest.permissions.iter().copied().collect());
     let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
         pkg.manifest.subtitle_transfer.as_ref(),
     )
     .unwrap();
-    installer
-        .install(
-            bytes,
-            Approval {
-                digest: pkg.digest,
-                grants: granted,
-                network: pkg.manifest.network,
-                subtitle_transfer,
-                previous,
-            },
-        )
-        .unwrap()
+    installer.install(
+        bytes,
+        Approval {
+            digest: pkg.digest,
+            grants: granted,
+            network: pkg.manifest.network,
+            subtitle_transfer,
+            previous,
+        },
+    )
 }
 
 fn safe_svg(label: &str) -> String {
@@ -367,7 +382,7 @@ fn declarative_workbench_archive(
 fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     let dir = TestDir::new("safe-mode");
     let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+    let mut installer = dir.installer();
 
     let manifest = serde_json::json!({
         "id": "vendor.safe",
@@ -468,14 +483,340 @@ fn safe_mode_zero_host_guarantee_annotations_inventory_and_uninstall() {
     normal.shutdown();
     let (late, _) = normal.open_window(&[], "dark");
     assert!(!late.is_connected());
-    assert_eq!(normal.control_stores_used(), 0);
+    wait(|| normal.is_ledger_empty());
+    assert_eq!(
+        normal.safe_mode_uninstall("vendor.safe", true),
+        Err(ErrorCode::BadState)
+    );
+    let ledger = normal.resources().unwrap().ledger;
+    for &kind in Resource::ALL {
+        let lease = ledger.reserve("outstanding", &[(kind, 1)]).unwrap();
+        assert!(!normal.is_ledger_empty(), "missed {kind:?}");
+        drop(lease);
+        assert!(normal.is_ledger_empty());
+    }
+}
+
+fn installation_storage(dir: &TestDir, record: &crate::installation::Installed) -> Storage {
+    Storage::new_with_staging(
+        dir.0.join("plugin-v2-state"),
+        record.installation_id.clone(),
+        record.digest,
+        CredentialVault::in_memory(),
+        Ledger::default(),
+        record.commit_state == UpdateCommitState::PendingFirstUse,
+    )
+    .unwrap()
+}
+
+fn staged_init(dir: &TestDir, installer: &mut Installer) -> (crate::installation::Installed, Id) {
+    let package = |version| {
+        declarative_workbench_archive("vendor.confirmed", version, "safe", Some(&noop_wasm()), &[])
+    };
+    let first = install_user_archive(installer, &package("1.0.0"), None, None);
+    let cancel = HttpCancel::default();
+    installation_storage(dir, &first)
+        .write_state("key", Some("v1"), &cancel)
+        .unwrap();
+    let candidate = install_user_archive(
+        installer,
+        &package("2.0.0"),
+        None,
+        Some((first.installation_id, first.digest)),
+    );
+    assert_eq!(candidate.commit_state, UpdateCommitState::PendingFirstUse);
+    let storage = installation_storage(dir, &candidate);
+    let revision = storage.write_state("key", Some("v2"), &cancel).unwrap();
+    storage.verify_staged().unwrap();
+    (candidate, revision)
+}
+
+#[test]
+fn in_place_upgrade_recovers_confirmed_init_before_changing_the_digest() {
+    let dir = TestDir::new("confirmed-upgrade");
+    let mut installer = dir.installer();
+    let (candidate, revision) = staged_init(&dir, &mut installer);
+    let confirmed = installer.confirm_update(&candidate).unwrap();
+    // A queued load with the old PendingFirstUse snapshot would discard the
+    // confirmed writes by reopening this same digest in staging mode.
+    assert!(matches!(
+        installer.load(&candidate),
+        Err(ErrorCode::StaleHandle)
+    ));
+    // Restart directly into an upgrade, without opening a v2 control store.
+    let package = declarative_workbench_archive(
+        &confirmed.plugin_id,
+        "3.0.0",
+        "safe",
+        Some(&noop_wasm()),
+        &[],
+    );
+    let third = install_user_archive(
+        &mut installer,
+        &package,
+        None,
+        Some((confirmed.installation_id, confirmed.digest)),
+    );
+    assert_eq!(third.commit_state, UpdateCommitState::PendingFirstUse);
+    assert_eq!(
+        installation_storage(&dir, &third)
+            .read_state("key", &HttpCancel::default())
+            .unwrap(),
+        (Some("v2".into()), revision)
+    );
+}
+
+#[test]
+fn upgrade_requires_the_base_of_a_confirmed_init_even_for_a_declarative_replacement() {
+    let dir = TestDir::new("confirmed-base");
+    let mut installer = dir.installer();
+    let (candidate, revision) = staged_init(&dir, &mut installer);
+    let confirmed = installer.confirm_update(&candidate).unwrap();
+    let state_dir = dir.0.join("plugin-v2-state");
+    let state = state_dir.join(format!("{}.json", confirmed.installation_id));
+    let base = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let package = declarative_workbench_archive(&confirmed.plugin_id, "3.0.0", "safe", None, &[]);
+    let previous = Some((confirmed.installation_id.clone(), confirmed.digest));
+    assert_eq!(
+        try_install_user_archive(&mut installer, &package, None, previous.clone()),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert!(!state.exists());
+    assert!(has_any_staged_state_file(
+        &state_dir,
+        &confirmed.installation_id
+    ));
+    assert_eq!(
+        installer.record(&confirmed.plugin_id).unwrap().as_ref(),
+        Some(&confirmed)
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.0.join("plugins-v2/objects"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    std::fs::write(&state, base).unwrap();
+    let third = install_user_archive(&mut installer, &package, None, previous);
+    assert_eq!(third.commit_state, UpdateCommitState::Confirmed);
+    assert_eq!(
+        installation_storage(&dir, &third)
+            .read_state("key", &HttpCancel::default())
+            .unwrap(),
+        (Some("v2".into()), revision)
+    );
+}
+
+#[test]
+fn superseding_an_unconfirmed_init_and_rolling_back_keep_only_the_last_confirmed_state() {
+    let dir = TestDir::new("pending-upgrade");
+    let mut installer = dir.installer();
+    let (candidate, _) = staged_init(&dir, &mut installer);
+    let package = declarative_workbench_archive(
+        &candidate.plugin_id,
+        "3.0.0",
+        "safe",
+        Some(&noop_wasm()),
+        &[],
+    );
+    let previous = Some((candidate.installation_id.clone(), candidate.digest));
+    let objects = dir.0.join("plugins-v2/objects");
+    let saved = dir.0.join("saved");
+    std::fs::rename(&objects, &saved).unwrap();
+    std::fs::write(&objects, b"blocked").unwrap();
+    assert_eq!(
+        try_install_user_archive(&mut installer, &package, None, previous.clone()),
+        Err(ErrorCode::IoError)
+    );
+    assert!(has_any_staged_state_file(
+        &dir.0.join("plugin-v2-state"),
+        &candidate.installation_id
+    ));
+    std::fs::remove_file(&objects).unwrap();
+    std::fs::rename(saved, objects).unwrap();
+    let third = install_user_archive(&mut installer, &package, None, previous);
+    let cancel = HttpCancel::default();
+    let storage = installation_storage(&dir, &third);
+    assert_eq!(
+        storage.read_state("key", &cancel).unwrap(),
+        (Some("v1".into()), Id(1))
+    );
+    storage.write_state("key", Some("v3"), &cancel).unwrap();
+    // A late store open for v2 must not unlink the pending v3 file either.
+    drop(installation_storage(&dir, &candidate));
+    assert_eq!(
+        installer.rollback_failed_update(&candidate),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert_eq!(
+        storage.read_state("key", &cancel).unwrap(),
+        (Some("v3".into()), Id(2))
+    );
+    let original = installer.rollback_failed_update(&third).unwrap().unwrap();
+    assert!(!has_any_staged_state_file(
+        &dir.0.join("plugin-v2-state"),
+        &original.installation_id
+    ));
+    assert_eq!(
+        installation_storage(&dir, &original)
+            .read_state("key", &cancel)
+            .unwrap(),
+        (Some("v1".into()), Id(1))
+    );
+}
+
+#[test]
+fn safe_mode_uninstall_recovers_confirmed_init_before_reinstalling_a_different_digest() {
+    let dir = TestDir::new("safe-confirmed-reinstall");
+    let mut installer = dir.installer();
+    let (candidate, revision) = staged_init(&dir, &mut installer);
+    let confirmed = installer.confirm_update(&candidate).unwrap();
+    // Simulate a crash after the install record was confirmed but before
+    // commit_staged. Safe Mode opens no control store to finish that commit.
+    let id = &confirmed.plugin_id;
+    let cancel = HttpCancel::default();
+    let state_dir = dir.0.join("plugin-v2-state");
+    assert!(has_any_staged_state_file(
+        &state_dir,
+        &confirmed.installation_id
+    ));
+    let host = PluginHost::open_safe_mode(Some(dir.0.clone()));
+    let state = state_dir.join(format!("{}.json", confirmed.installation_id));
+    let base = std::fs::read(&state).unwrap();
+    std::fs::write(&state, b"unreadable").unwrap();
+    assert!(host.safe_mode_uninstall(id, false).is_err());
+    assert_eq!(std::fs::read(&state).unwrap(), b"unreadable");
+    assert!(has_any_staged_state_file(
+        &state_dir,
+        &confirmed.installation_id
+    ));
+    assert_eq!(installer.record(id).unwrap(), Some(confirmed.clone()));
+    assert!(installer.archived(id).unwrap().is_none());
+    std::fs::write(&state, base).unwrap();
+    host.safe_mode_uninstall(id, false).unwrap();
+    assert!(!has_any_staged_state_file(
+        &state_dir,
+        &confirmed.installation_id
+    ));
+    let archived = installer.archived(id).unwrap().unwrap();
+    let restored = install_user_archive(
+        &mut installer,
+        &declarative_workbench_archive(id, "3.0.0", "safe", Some(&noop_wasm()), &[]),
+        None,
+        Some((archived.installation_id, archived.digest)),
+    );
+    assert_eq!(restored.installation_id, confirmed.installation_id);
+    assert_ne!(restored.digest, confirmed.digest);
+    assert_eq!(
+        installation_storage(&dir, &restored)
+            .read_state("key", &cancel)
+            .unwrap(),
+        (Some("v2".into()), revision)
+    );
+    assert!(!has_any_staged_state_file(
+        &state_dir,
+        &restored.installation_id
+    ));
+    assert_eq!(host.telemetry().guest_entry_calls, 0);
+}
+
+#[test]
+fn safe_mode_uninstall_preserves_identity_for_reinstall_and_retries_failed_wipes() {
+    let dir = TestDir::new("safe-uninstall");
+    let root = dir.0.join("plugins-v2");
+    let mut installer = dir.installer();
+    let id = "vendor.recovery";
+    let original_package = declarative_workbench_archive(id, "1.0.0", "safe", None, &[]);
+    let first = install_user_archive(&mut installer, &original_package, None, None);
+    let state_dir = dir.0.join("plugin-v2-state");
+    let state = state_dir.join(format!("{}.json", first.installation_id));
+    let cancel = HttpCancel::default();
+    let revision = installation_storage(&dir, &first)
+        .write_state("key", Some("preserved"), &cancel)
+        .unwrap();
+    let original = std::fs::read(&state).unwrap();
+    let archive = declarative_workbench_archive(id, "2.0.0", "safe", Some(&noop_wasm()), &[]);
+    let installed = install_user_archive(
+        &mut installer,
+        &archive,
+        None,
+        Some((first.installation_id, first.digest)),
+    );
+    assert_eq!(installed.commit_state, UpdateCommitState::PendingFirstUse);
+    // Simulate a crash after init wrote staged data but before confirmation.
+    installation_storage(&dir, &installed)
+        .write_state("key", Some("not-confirmed"), &cancel)
+        .unwrap();
+    let host = PluginHost::open_safe_mode(Some(dir.0.clone()));
+
+    // The Safe Mode UI promises to preserve data. Reinstallation must be
+    // able to offer that exact identity, even after repairing a corrupt marker.
+    let marker = root.join("archived").join(format!("{id}.json"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"damaged").unwrap();
+    assert!(host.safe_mode_uninstall(id, false).is_err());
+    assert_eq!(std::fs::read(&marker).unwrap(), b"damaged");
+    assert_eq!(installer.record(id).unwrap().as_ref(), Some(&installed));
+    assert!(installer.load(&installed).is_ok());
+    std::fs::remove_file(marker).unwrap();
+    host.safe_mode_uninstall(id, false).unwrap();
+    assert!(installer.record(id).unwrap().is_none());
+    let archived = installer.archived(id).unwrap().unwrap();
+    assert_eq!(archived.installation_id, installed.installation_id);
+    assert_eq!(archived.digest, installed.digest);
+    let restored = install_user_archive(
+        &mut installer,
+        &archive,
+        None,
+        Some((archived.installation_id, archived.digest)),
+    );
+    assert_eq!(restored.installation_id, installed.installation_id);
+    assert_eq!(
+        installation_storage(&dir, &restored)
+            .read_state("key", &cancel)
+            .unwrap(),
+        (Some("preserved".into()), revision)
+    );
+
+    let temp = dir.0.join("plugin-v2-temp").join(&restored.installation_id);
+    std::fs::create_dir_all(&temp).unwrap();
+    let lock = iris_core::fs_util::lock_file(&state.with_extension("lock")).unwrap();
+    assert_eq!(
+        host.safe_mode_uninstall(id, true),
+        Err(ErrorCode::Backpressure)
+    );
+    assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
+    assert_eq!(std::fs::read(&state).unwrap(), original);
+    drop(lock);
+    let origins = state_dir
+        .join("origins")
+        .join(format!("{}.lock", restored.installation_id));
+    let lock = iris_core::fs_util::lock_file(&origins).unwrap();
+    assert_eq!(
+        host.safe_mode_uninstall(id, true),
+        Err(ErrorCode::Backpressure)
+    );
+    assert_eq!(std::fs::read(&state).unwrap(), original);
+    assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
+    drop(lock);
+    let summary = state.with_extension("summaries.json");
+    std::fs::create_dir(&summary).unwrap();
+    assert_eq!(host.safe_mode_uninstall(id, true), Err(ErrorCode::IoError));
+    assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
+    std::fs::remove_dir(&summary).unwrap();
+    host.safe_mode_uninstall(id, true).unwrap();
+    assert!(!state.exists() && !temp.exists());
+    assert!(installer.record(id).unwrap().is_none());
+    assert!(installer.archived(id).unwrap().is_none());
+    assert_eq!(host.telemetry().guest_entry_calls, 0);
 }
 
 #[test]
 fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_window_activation() {
     let dir = TestDir::new("lazy-50");
-    let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root, Ledger::default());
+    let mut installer = dir.installer();
 
     let wasm = noop_wasm();
     for idx in 0..50 {
@@ -657,14 +998,13 @@ fn fifty_enabled_wasm_plugins_discover_statically_with_zero_wasm_and_coalesce_wi
     win_b.shutdown();
     drop((win_a, win_b));
     host.shutdown();
-    wait(|| host.host_bytes_used() == 0 && host.control_stores_used() == 0);
+    wait(|| host.is_ledger_empty());
 }
 
 #[test]
 fn dependency_driven_standby_reclaim_module_cache_hit_and_stream_preservation() {
     let dir = TestDir::new("standby");
-    let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root, Ledger::default());
+    let mut installer = dir.installer();
 
     let manifest = serde_json::json!({
         "id": "vendor.standby",
@@ -789,7 +1129,7 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
     let plugins_root = dir.0.join("plugins-v2");
     let state_dir = dir.0.join("plugin-v2-state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+    let mut installer = dir.installer();
 
     // 1. Attributable init-trap plugin (`vendor.trap`): 2 strikes -> persisted FaultSuspended.
     let trap_manifest_v1 = serde_json::json!({
@@ -1176,8 +1516,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
 
     // 2. Content-addressed versioned assets NEVER cross-contaminate across plugins or digests.
     let dir = TestDir::new("assets-summaries-regions");
-    let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root, Ledger::default());
+    let mut installer = dir.installer();
 
     let asset_a_v1 =
         declarative_workbench_archive("vendor.asset_a", "1.0.0", "asset-a-v1", None, &[]);
@@ -1438,7 +1777,16 @@ fn safe_mode_hardening_vault_flag_and_previous_good_path_traversal_guard() {
             .record_error,
         Some(ErrorCode::InvalidArgument)
     );
-    iso_safe.safe_mode_uninstall("vendor.evil", true).unwrap();
+    for delete_data in [false, true] {
+        assert_eq!(
+            iso_safe.safe_mode_uninstall("vendor.evil", delete_data),
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            std::fs::read(installed_dir.join("vendor.evil.json")).unwrap(),
+            serde_json::to_vec(&tampered).unwrap()
+        );
+    }
     assert!(
         victim.exists(),
         "tampered previous_good.object must NEVER delete files outside validated objects"
@@ -1501,7 +1849,7 @@ fn bundle_validation_rejects_message_key_without_locales() {
 #[test]
 fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     let dir = TestDir::new("read-chapters-only");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = dir.installer();
 
     let region_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetWorkbenchRegion {
@@ -1637,7 +1985,7 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
 #[test]
 fn lazy_webdav_style_async_init_registers_sources_before_browse() {
     let dir = TestDir::new("async-webdav-wake");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = dir.installer();
 
     let task_json = serde_json::to_string(&Task::StateRead {
         key: "servers".into(),
@@ -1798,7 +2146,7 @@ fn lazy_webdav_style_async_init_registers_sources_before_browse() {
 #[test]
 fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
     let dir = TestDir::new("standby-hardening");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = dir.installer();
 
     let modal_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::OpenModal {
@@ -1927,7 +2275,7 @@ fn standby_ticks_do_not_reset_ttl_and_modal_task_auth_prevent_eviction() {
 #[test]
 fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
     let dir = TestDir::new("seek-and-disable");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = dir.installer();
 
     let toast_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::ShowToast {
@@ -2013,7 +2361,7 @@ fn seek_during_lazy_compile_and_disable_cancels_pending_requests() {
 fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_rollback() {
     let dir = TestDir::new("fault-fail-closed");
     let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+    let mut installer = dir.installer();
 
     // 1. Corrupt `faults/<inst_id>.json` must fail CLOSED as FaultSuspended and preserve file on disk.
     let ok_manifest = serde_json::json!({
@@ -2127,8 +2475,7 @@ fn fault_store_corruption_fails_closed_and_init_non_global_command_triggers_roll
 #[test]
 fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_secrets() {
     let dir = TestDir::new("rollback-net-and-staged");
-    let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root, Ledger::default());
+    let mut installer = dir.installer();
 
     let make_net_pkg = |ver: &str, net: NetworkDeclaration| {
         let manifest = serde_json::json!({
@@ -2320,6 +2667,8 @@ fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_sec
         .unwrap();
     assert_eq!(s3_staged.verify_staged(), Err(ErrorCode::StaleHandle));
     assert_eq!(s3_staged.commit_staged(), Err(ErrorCode::StaleHandle));
+    Storage::recover_staged_file(&state_dir, &inst, [0x03; 32], true).unwrap();
+    assert!(!has_any_staged_state_file(&state_dir, &inst));
     assert_eq!(
         recovered.read_state("k", &cancel).unwrap().0.as_deref(),
         Some("v2-newer")
@@ -2330,7 +2679,7 @@ fn rollback_refuses_widening_network_declaration_and_staged_storage_protects_sec
 fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninstall() {
     let dir = TestDir::new("asset-gate-pending-uninstall");
     let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+    let mut installer = dir.installer();
 
     let v1_bytes = declarative_workbench_archive(
         "vendor.asset_life",
@@ -2397,7 +2746,7 @@ fn host_load_package_asset_rejects_previous_good_during_pending_and_after_uninst
 fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_restart() {
     let dir = TestDir::new("corrupt-pending-rollback");
     let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root.clone(), Ledger::default());
+    let mut installer = dir.installer();
 
     let make_wasm_pkg = |id: &str, version: &str| {
         let manifest = serde_json::json!({
@@ -2511,8 +2860,7 @@ fn corrupt_pending_first_use_archive_records_digest_fault_and_rolls_back_on_rest
 #[test]
 fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
     let dir = TestDir::new("rollback-preserves-summaries");
-    let plugins_root = dir.0.join("plugins-v2");
-    let mut installer = Installer::new(plugins_root, Ledger::default());
+    let mut installer = dir.installer();
 
     let pub_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::PublishSourceSummaries {

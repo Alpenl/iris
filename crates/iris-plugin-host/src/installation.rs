@@ -28,13 +28,13 @@ use iris_api::v2::{
 };
 use iris_core::bounded_json::decode;
 pub(crate) use review::Review;
+pub(crate) use safe_mode::read_safe_mode_inventory_in;
 pub use safe_mode::{SafeModeInventory, SafeModePluginRecord};
-pub(crate) use safe_mode::{read_safe_mode_inventory_in, safe_mode_uninstall_in};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -42,6 +42,55 @@ use std::{
 pub(crate) use summaries::SourceSummaryStore;
 
 const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Both normal and Safe Mode removal keep the installation record until
+/// every requested cleanup has succeeded, so a partial wipe can be retried.
+pub(crate) fn remove_installation_data(
+    state_dir: &Path,
+    temp_dir: &Path,
+    vault: Option<&iris_core::vault::CredentialVault>,
+    installation_id: &str,
+) -> Result<(), ErrorCode> {
+    if !valid_identity(installation_id) {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    fn removed(result: std::io::Result<()>) -> Result<(), ErrorCode> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(ErrorCode::IoError),
+        }
+    }
+    let lock = |path: &Path| {
+        iris_core::fs_util::lock_file(&path.with_extension("lock")).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::Backpressure
+            } else {
+                ErrorCode::IoError
+            }
+        })
+    };
+    // Take both locks in state -> origins order before the first deletion.
+    let filename = format!("{installation_id}.json");
+    let state = state_dir.join(&filename);
+    let origins = state_dir.join("origins").join(&filename);
+    let state_guard = lock(&state)?;
+    let origins_guard = lock(&origins)?;
+    crate::storage::remove_staged_files_locked(state_dir, installation_id)?;
+    SourceSummaryStore::invalidate(state_dir, installation_id)?;
+    removed(std::fs::remove_file(&state))?;
+    removed(std::fs::remove_file(&origins))?;
+    drop((origins_guard, state_guard));
+    removed(std::fs::remove_file(origins.with_extension("lock")))?;
+    removed(std::fs::remove_file(state.with_extension("lock")))?;
+    removed(std::fs::remove_dir_all(temp_dir.join(installation_id)))?;
+    if let Some(vault) = vault {
+        vault
+            .delete_scope(&format!("plugin-v2.{installation_id}"))
+            .map_err(|_| ErrorCode::IoError)?;
+    }
+    Ok(())
+}
 
 /// Update verification state for an installed plugin package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +196,7 @@ pub(crate) struct Approval {
 #[derive(Clone)]
 pub(crate) struct Installer {
     root: PathBuf,
+    state_directory: PathBuf,
     ledger: Ledger,
     bundled: BTreeMap<String, [u8; 32]>,
 }
@@ -164,22 +214,20 @@ pub(crate) struct InstallationEntry {
     pub assets: Option<PackageAssetMap>,
 }
 impl Installer {
-    pub(crate) fn new(root: PathBuf, ledger: Ledger) -> Self {
-        Self {
-            root,
-            ledger,
-            bundled: BTreeMap::new(),
-        }
+    pub(crate) fn new(root: PathBuf, state_directory: PathBuf, ledger: Ledger) -> Self {
+        Self::with_bundled(root, state_directory, ledger, BTreeMap::new())
     }
     /// The index is embedded by the host distribution, never read from a user
     /// package or installation record. User installation still uses User provenance.
     pub(crate) fn with_bundled(
         root: PathBuf,
+        state_directory: PathBuf,
         ledger: Ledger,
         bundled: BTreeMap<String, [u8; 32]>,
     ) -> Self {
         Self {
             root,
+            state_directory,
             ledger,
             bundled,
         }
@@ -235,7 +283,18 @@ impl Installer {
     }
 
     pub(crate) fn is_bundled(&self, id: &str) -> bool {
-        self.bundled.contains_key(id) || id.to_ascii_lowercase().starts_with("iris.")
+        self.bundled.contains_key(id) || iris_api::is_reserved_official_id(id)
+    }
+
+    /// Call under install.lock, while the verified record can still authorize
+    /// the last init. A replacement or archive may no longer carry its digest.
+    fn recover_init_state(&self, current: &Installed) -> Result<(), ErrorCode> {
+        crate::storage::Storage::recover_staged_file(
+            &self.state_directory,
+            &current.installation_id,
+            current.digest,
+            current.commit_state == UpdateCommitState::Confirmed,
+        )
     }
 
     pub(crate) fn archived(&self, id: &str) -> Result<Option<ArchivedIdentity>, ErrorCode> {
@@ -243,16 +302,9 @@ impl Installer {
             return Err(ErrorCode::InvalidArgument);
         }
         let path = self.root.join("archived").join(format!("{id}.json"));
-        let file = match iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(ErrorCode::IoError),
+        let Some(bytes) = crate::storage::read_state_bytes(&path, MESSAGE_LIMIT)? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(MESSAGE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ErrorCode::IoError)?;
         let record: ArchivedIdentity = decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
         if record.plugin_id != id || !valid_identity(&record.installation_id) {
             return Err(ErrorCode::InvalidArgument);
@@ -296,21 +348,22 @@ impl Installer {
             return Err(ErrorCode::StaleHandle);
         }
         let archived = state.archived;
-        let marker = ArchivedIdentity {
-            plugin_id: current.plugin_id,
-            installation_id: current.installation_id,
-            digest: current.digest,
-        };
         let archived_path = self.root.join("archived").join(format!("{id}.json"));
         if keep_identity {
+            self.recover_init_state(&current)?;
             if archived.is_none() {
+                let marker = ArchivedIdentity {
+                    plugin_id: current.plugin_id,
+                    installation_id: current.installation_id,
+                    digest: current.digest,
+                };
                 let json = serde_json::to_vec(&marker).map_err(|_| ErrorCode::Internal)?;
                 iris_core::fs_util::atomic_write_private(&archived_path, &json)
                     .map_err(|_| ErrorCode::IoError)?;
             }
         } else {
-            remove_data(&marker.installation_id)?;
-            let _ = FaultStore::new(&self.root).remove_installation(&marker.installation_id);
+            remove_data(&current.installation_id)?;
+            FaultStore::new(&self.root).remove_installation(&current.installation_id)?;
             if archived.is_some() {
                 std::fs::remove_file(&archived_path).map_err(|_| ErrorCode::IoError)?;
             }
@@ -492,16 +545,22 @@ impl Installer {
             if state.current.is_some() && state.archived.is_some() {
                 std::fs::remove_file(&archive_path).map_err(|_| ErrorCode::IoError)?;
             }
-            // Keep the old identity available for retry if a requested purge
-            // fails. Do this only after staging and syncing the new record.
-            let mut cleanup = obsolete.map(|id| (id, remove_data));
+            // Resolve the prior identity only after syncing the new package
+            // and record. A staging failure must leave a live init untouched.
+            let mut cleanup = Some(|| match (obsolete, &state.current) {
+                (Some(id), _) => remove_data(id),
+                (None, Some(current)) if current.digest != record.digest => {
+                    self.recover_init_state(current)
+                }
+                _ => Ok(()),
+            });
             let mut cleanup_error = None;
             iris_core::fs_util::atomic_write_private_checked(&record_path, &json, || {
-                if let Some((id, purge)) = cleanup.take()
-                    && let Err(error) = purge(id)
+                if let Some(cleanup) = cleanup.take()
+                    && let Err(error) = cleanup()
                 {
                     cleanup_error = Some(error);
-                    return Err(std::io::Error::other("plugin data removal failed"));
+                    return Err(std::io::Error::other("plugin state transition failed"));
                 }
                 Ok(())
             })
@@ -627,6 +686,8 @@ impl Installer {
         if current.commit_state != UpdateCommitState::PendingFirstUse {
             return Ok(None);
         }
+        // A late failure notification must never discard another update's writes.
+        self.recover_init_state(&current)?;
         let Some(prev) = current.previous_good.as_deref() else {
             return Ok(None);
         };
@@ -738,20 +799,21 @@ impl Installer {
     }
 
     pub(crate) fn record(&self, id: &str) -> Result<Option<Installed>, ErrorCode> {
+        Self::read_record_in(&self.root, id, self.is_bundled(id))
+    }
+
+    fn read_record_in(
+        root: &Path,
+        id: &str,
+        bundled: bool,
+    ) -> Result<Option<Installed>, ErrorCode> {
         if !iris_api::is_valid_id(id) {
             return Err(ErrorCode::InvalidArgument);
         }
-        let path = self.root.join("installed").join(format!("{id}.json"));
-        let file = match iris_core::fs_util::retry_sharing_violation(|| std::fs::File::open(&path))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(ErrorCode::IoError),
+        let path = root.join("installed").join(format!("{id}.json"));
+        let Some(bytes) = crate::storage::read_state_bytes(&path, MESSAGE_LIMIT)? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(MESSAGE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ErrorCode::IoError)?;
         let record: Installed = decode(&bytes, MESSAGE_LIMIT).map_err(json_error)?;
         if record.plugin_id != id
             || !valid_identity(&record.installation_id)
@@ -771,7 +833,7 @@ impl Installer {
                     || prev
                         .github
                         .as_ref()
-                        .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+                        .is_some_and(|gh| !gh.validate() || bundled)
                     || prev.subtitle_transfer.as_ref().is_some_and(|st| {
                         crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
                     })
@@ -779,7 +841,7 @@ impl Installer {
             || record
                 .github
                 .as_ref()
-                .is_some_and(|gh| !gh.validate() || self.is_bundled(id))
+                .is_some_and(|gh| !gh.validate() || bundled)
             || record.subtitle_transfer.as_ref().is_some_and(|st| {
                 crate::url_resolver::canonicalize_subtitle_transfer_spec(st).is_err()
             })
@@ -793,7 +855,9 @@ impl Installer {
         let current = self
             .record(&record.plugin_id)?
             .ok_or(ErrorCode::StaleHandle)?;
-        if !current.same_security_binding(record) {
+        // Control::load chooses the storage mode from this snapshot. A queued
+        // pending load must never reopen a now-confirmed init as speculative.
+        if !current.same_security_binding(record) || current.commit_state != record.commit_state {
             return Err(ErrorCode::StaleHandle);
         }
         let _memory = self.ledger.reserve(

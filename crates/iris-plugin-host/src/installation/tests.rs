@@ -1,7 +1,11 @@
 use super::*;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 impl Installer {
+    pub(crate) fn for_test_dir(root: &Path, ledger: Ledger) -> Self {
+        Self::new(root.join("packages"), root.join("state"), ledger)
+    }
+
     pub(crate) fn install(
         &mut self,
         bytes: &[u8],
@@ -80,6 +84,7 @@ fn bundled_names_require_the_host_index_at_install_and_reload() {
     let digest = bundled_digest(&bytes);
     let mut installer = Installer::with_bundled(
         root.clone(),
+        root.join("state"),
         Ledger::default(),
         BTreeMap::from([("iris.fixture".into(), digest)]),
     );
@@ -97,7 +102,7 @@ fn bundled_names_require_the_host_index_at_install_and_reload() {
     let installed = installer.install_bundled(&bytes, approve()).unwrap();
     assert!(installer.load(&installed).is_ok());
     assert!(
-        Installer::new(root.clone(), Ledger::default())
+        Installer::new(root.clone(), root.join("state"), Ledger::default())
             .load(&installed)
             .is_err()
     );
@@ -134,7 +139,7 @@ fn locked_installation_does_not_replace_existing_record() {
         "iris-v2-install-lock-{}",
         random_identity().unwrap()
     ));
-    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let mut installer = Installer::new(root.clone(), root.join("state"), Ledger::default());
     let bytes = archive("");
     let installed = installer.install(&bytes, approval(&bytes)).unwrap();
     let lock = iris_core::fs_util::lock_file_with_timeout(
@@ -176,7 +181,7 @@ fn approval(bytes: &[u8]) -> Approval {
 #[test]
 fn failed_update_retains_old_record_and_reinstall_has_new_identity() {
     let root = std::env::temp_dir().join(format!("iris-v2-install-{}", random_identity().unwrap()));
-    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let mut installer = Installer::new(root.clone(), root.join("state"), Ledger::default());
     let original = archive("");
     let first = installer.install(&original, approval(&original)).unwrap();
     let changed = archive(r#", "permissions":["net_http"]"#);
@@ -210,6 +215,7 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
     let digest = bundled_digest(&bundled_bytes);
     let mut installer = Installer::with_bundled(
         root.clone(),
+        root.join("state"),
         Ledger::default(),
         BTreeMap::from([("iris.fixture".into(), digest)]),
     );
@@ -259,7 +265,7 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
         installer.uninstall(&user, true, |_| panic!("retained cleanup")),
         Err(ErrorCode::IoError)
     );
-    let reopened = Installer::new(root.clone(), Ledger::default());
+    let reopened = Installer::new(root.clone(), root.join("state"), Ledger::default());
     assert_eq!(
         reopened.record("community.removable").unwrap().as_ref(),
         Some(&user)
@@ -306,6 +312,23 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
         Some(&fresh)
     );
     let path = root.join("installed/community.removable.json");
+    #[cfg(unix)]
+    {
+        let target = root.join("saved.json");
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(
+            installer.uninstall(&fresh, false, |_| panic!("linked record cleanup")),
+            Err(ErrorCode::IoError)
+        );
+        assert!(path.is_symlink() && target.is_file());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(&path, vec![b' '; MESSAGE_LIMIT + 1]).unwrap();
+    assert_eq!(
+        installer.record(&fresh.plugin_id),
+        Err(ErrorCode::QuotaExceeded)
+    );
     std::fs::write(&path, b"not-json").unwrap();
     assert!(
         installer
@@ -321,7 +344,7 @@ fn uninstall_retains_retryable_identity_and_protects_corrupt_or_bundled_records(
 fn overwrite_purges_only_the_superseded_identity_and_upgrade_prunes_the_old_object() {
     let root =
         std::env::temp_dir().join(format!("iris-v2-supersede-{}", random_identity().unwrap()));
-    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let mut installer = Installer::new(root.clone(), root.join("state"), Ledger::default());
     let v1_bytes = archive(r#", "description":"v1""#);
     let v1 = installer.install(&v1_bytes, approval(&v1_bytes)).unwrap();
     let v1_obj = root.join("objects").join(&v1.object);
@@ -388,7 +411,7 @@ fn retrying_pending_candidate_preserves_rollback_until_first_use() {
         "iris-v2-pending-retry-{}",
         random_identity().unwrap()
     ));
-    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let mut installer = Installer::new(root.clone(), root.join("state"), Ledger::default());
     let v1_bytes = archive(r#", "description":"v1""#);
     let v1 = installer.install(&v1_bytes, approval(&v1_bytes)).unwrap();
     let v1_obj = root.join("objects").join(&v1.object);
@@ -424,7 +447,7 @@ fn subtitle_transfer_approval_rollback_subset_and_fail_closed_disk_validation() 
         "iris-v2-sub-transfer-{}",
         random_identity().unwrap()
     ));
-    let mut installer = Installer::new(root.clone(), Ledger::default());
+    let mut installer = Installer::new(root.clone(), root.join("state"), Ledger::default());
 
     let host_ep = |eps: &[&str], limit: Option<u32>| SubtitleTransferSpec {
         mode: SubtitleTransferMode::HostMediated,

@@ -16,7 +16,6 @@ use crate::{
     pool::WorkPool,
     requests::RequestTicket,
     runtime::Control,
-    storage::Storage,
 };
 use iris_api::v2::{
     Capability, ErrorCode, Generation, HostEvent, Id, SourceEntrySummary, source::PlaybackSnapshot,
@@ -854,10 +853,6 @@ impl Worker {
             if pending_first_use && suspended {
                 // 1st attributable failure of an update candidate: discard staged state
                 // and safely revert to `previous_good` if still compliant and data-safe.
-                let _ = Storage::discard_staged_files(
-                    &self.config.runtime.state_directory,
-                    &record.installation_id,
-                );
                 self.shared
                     .assets
                     .invalidate_version(&record.installation_id, record.digest);

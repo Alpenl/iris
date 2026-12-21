@@ -677,7 +677,11 @@ fn subtitle_transfer_exfiltration_firewall_and_local_only_delivery() {
 
     // 2. End-to-end LocalOnly translation produces 1 independent translated subtitle attachment.
     let dir = TestDir::new("local-only");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = Installer::new(
+        dir.0.join("plugins-v2"),
+        dir.0.join("plugin-v2-state"),
+        Ledger::default(),
+    );
     let manifest = serde_json::json!({
         "id": "vendor.local_tr",
         "name": "Local Translator",
@@ -784,7 +788,11 @@ fn subtitle_transfer_host_mediated_loopback_pinning_seek_tolerance_and_all_revoc
     let url_b = "https://translate-b.example.com/translate".to_owned();
 
     let dir = TestDir::new("host-mediated");
-    let mut installer = Installer::new(dir.0.join("plugins-v2"), Ledger::default());
+    let mut installer = Installer::new(
+        dir.0.join("plugins-v2"),
+        dir.0.join("plugin-v2-state"),
+        Ledger::default(),
+    );
     let manifest = serde_json::json!({
         "id": "vendor.remote_tr",
         "name": "Remote Translator",

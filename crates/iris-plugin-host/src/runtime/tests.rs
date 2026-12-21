@@ -67,7 +67,7 @@ impl Fixture {
             vault: CredentialVault::in_memory(),
             wake: Arc::new(|| {}),
         };
-        let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let bytes = package(reply, grants.clone(), fields);
         let digest = Package::from_zip(&bytes, Provenance::User).unwrap().digest;
         let installed = installer
@@ -525,7 +525,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
             vault: CredentialVault::in_memory(),
             wake: Arc::new(|| {}),
         };
-        let mut installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let mut installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let mut manifest = serde_json::json!({
             "id": format!("fixture.api_{suffix}"),
             "name": "ApiGate",
@@ -608,7 +608,7 @@ fn control_load_rejects_incompatible_api_version_with_diagnostic() {
         vault: CredentialVault::in_memory(),
         wake: Arc::new(|| {}),
     };
-    let installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let legacy_manifest = serde_json::json!({
         "id": "fixture.legacy_presets",
         "name": "Legacy Preset Plugin",
@@ -751,7 +751,7 @@ fn active_streams_count_includes_websocket_tcp_and_http_ledger_handles() {
     let root = std::env::temp_dir().join(format!("iris-v2-active-handles-{}", next_id().unwrap()));
     std::fs::create_dir_all(&root).unwrap();
     let resources = Resources::new().unwrap();
-    let installer = Installer::new(root.join("packages"), resources.ledger.clone());
+    let installer = Installer::for_test_dir(&root, resources.ledger.clone());
     let setup = Setup {
         resources: resources.clone(),
         state_directory: root.join("state"),

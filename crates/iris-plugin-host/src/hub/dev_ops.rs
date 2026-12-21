@@ -334,7 +334,11 @@ mod tests {
         ));
         let dev_dir = root.join("dev-src");
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+        let installer = Installer::new(
+            root.join("plugins"),
+            root.join("state"),
+            resources.ledger.clone(),
+        );
         let setup = Setup {
             resources,
             state_directory: root.join("state"),
@@ -431,7 +435,11 @@ mod tests {
         ));
         let dev_dir = root.join("dev-src");
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+        let installer = Installer::new(
+            root.join("plugins"),
+            root.join("state"),
+            resources.ledger.clone(),
+        );
         let setup = Setup {
             resources: resources.clone(),
             state_directory: root.join("state"),

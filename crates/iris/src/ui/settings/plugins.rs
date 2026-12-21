@@ -336,8 +336,9 @@ fn render_safe_mode_plugin_row(
     let mono_font = ThemeFonts::of(cx).mono;
     let display_name = rec.name.as_deref().unwrap_or(&rec.plugin_id).to_owned();
     let damaged = rec.record_error.is_some();
+    let can_uninstall = !rec.bundled && !damaged;
     let confirming_uninstall =
-        !rec.bundled && m.is_confirming_parts(&["safe-uninstall:", &rec.plugin_id]);
+        can_uninstall && m.is_confirming_parts(&["safe-uninstall:", &rec.plugin_id]);
 
     let status_pill = if disabled_next {
         badge_pill(s_ws::safe_mode_disabled_next_badge(loc), true, t, cx)
@@ -386,7 +387,7 @@ fn render_safe_mode_plugin_row(
         .into_any_element()
     };
 
-    let uninstall_el: Option<AnyElement> = (!rec.bundled).then(|| {
+    let uninstall_el: Option<AnyElement> = can_uninstall.then(|| {
         let pid_uninstall = rec.plugin_id.clone();
         let name_uninstall = display_name.clone();
         let btn_label = if confirming_uninstall {

@@ -76,7 +76,7 @@ impl Fixture {
             super::super::instance::next_id().unwrap()
         ));
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.join("packages"), resources.ledger.clone());
+        let installer = Installer::for_test_dir(&root, resources.ledger.clone());
         let setup = Setup {
             resources: resources.clone(),
             state_directory: root.join("state"),
@@ -835,7 +835,7 @@ fn corrupt_archive_blocks_both_review_and_commit_without_consuming_the_original(
 }
 
 #[test]
-fn uninstall_partial_wipe_reports_failure_and_retries_the_same_identity() {
+fn uninstall_blocked_on_origins_preserves_state_and_retries_the_same_identity() {
     let mut f = Fixture::new();
     let id = "test.retry";
     let record = f.install(id);
@@ -874,7 +874,9 @@ fn uninstall_partial_wipe_reports_failure_and_retries_the_same_identity() {
         })
     });
     assert_eq!(f.installer.record(id).unwrap().as_ref(), Some(&record));
-    assert!(!state.exists() && origins.exists() && temp.exists());
+    assert_eq!(std::fs::read(&state).unwrap(), b"{}");
+    assert_eq!(std::fs::read(&origins).unwrap(), b"{}");
+    assert!(temp.exists());
     assert_eq!(
         f.setup.vault.get_secret(&scope, "session").as_deref(),
         Some("saved")
@@ -1173,6 +1175,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     .unwrap();
     let i1 = Installer::with_bundled(
         f.root.join("packages"),
+        f.setup.state_directory.clone(),
         f.resources.ledger.clone(),
         b1.pins(),
     );
@@ -1198,6 +1201,7 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     .unwrap();
     let i2 = Installer::with_bundled(
         f.root.join("packages"),
+        f.setup.state_directory.clone(),
         f.resources.ledger.clone(),
         b2.pins(),
     );

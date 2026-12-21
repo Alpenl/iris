@@ -137,8 +137,12 @@ pub fn open_host_with_bundled_package(
         .map_err(|_| ErrorCode::Internal)?;
     let index = BTreeMap::from([(plugin_id.to_owned(), digest)]);
     let package = Package::from_zip(package_bytes, Provenance::Bundled(&index))?;
-    let mut installer =
-        Installer::with_bundled(data_dir.join("packages"), resources.ledger.clone(), index);
+    let mut installer = Installer::with_bundled(
+        data_dir.join("packages"),
+        data_dir.join("state"),
+        resources.ledger.clone(),
+        index,
+    );
     let subtitle_transfer = crate::url_resolver::canonicalize_optional_subtitle_transfer(
         package.manifest.subtitle_transfer.as_ref(),
     )?;

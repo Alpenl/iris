@@ -9,7 +9,7 @@ use super::{
     diagnostics::{PluginLifecycleSnapshot, PluginLifecycleTelemetry},
     hub::{Client, Config, Hub},
     installation::{
-        Installer, SafeModeInventory, read_safe_mode_inventory_in, safe_mode_uninstall_in,
+        Installer, SafeModeInventory, read_safe_mode_inventory_in, remove_installation_data,
     },
     ledger::{Ledger, Resource},
     runtime::{Resources, Setup},
@@ -31,7 +31,6 @@ enum HostMode {
     Normal {
         resources: Result<Resources, ErrorCode>,
         hub: Mutex<Option<Hub>>,
-        data_dir: Option<PathBuf>,
         plugins_dir: Option<PathBuf>,
         shutdown: AtomicBool,
     },
@@ -56,7 +55,6 @@ impl PluginHost {
     pub fn open_default(disabled: &[String]) -> Self {
         let telemetry = Arc::new(PluginLifecycleTelemetry::default());
         let disabled_set: BTreeSet<String> = disabled.iter().cloned().collect();
-        let data_dir = iris_core::fs_util::data_dir();
         let pkg_dir = plugins_dir();
         match Resources::with_telemetry(telemetry.clone()) {
             Ok(resources) => {
@@ -65,7 +63,6 @@ impl PluginHost {
                     mode: HostMode::Normal {
                         resources: Ok(resources),
                         hub: Mutex::new(hub),
-                        data_dir,
                         plugins_dir: pkg_dir,
                         shutdown: AtomicBool::new(false),
                     },
@@ -76,7 +73,6 @@ impl PluginHost {
                 mode: HostMode::Normal {
                     resources: Err(error),
                     hub: Mutex::new(None),
-                    data_dir,
                     plugins_dir: pkg_dir,
                     shutdown: AtomicBool::new(false),
                 },
@@ -109,7 +105,6 @@ impl PluginHost {
             mode: HostMode::Normal {
                 resources: Ok(resources),
                 hub: Mutex::new(Some(hub)),
-                data_dir: Some(data_dir.to_path_buf()),
                 plugins_dir: Some(pkg_dir),
                 shutdown: AtomicBool::new(false),
             },
@@ -158,7 +153,6 @@ impl PluginHost {
             mode: HostMode::Normal {
                 resources: Ok(resources),
                 hub: Mutex::new(Some(hub)),
-                data_dir: None,
                 plugins_dir: None,
                 shutdown: AtomicBool::new(false),
             },
@@ -225,7 +219,7 @@ impl PluginHost {
         }
     }
 
-    /// Returns `true` when all dynamic memory, task, temp-file, stream, relay, and track reservations are zero.
+    /// Checks every resource in a single snapshot, including control and stream stores.
     pub fn is_ledger_empty(&self) -> bool {
         let ledger = match &self.mode {
             HostMode::Normal {
@@ -237,17 +231,7 @@ impl PluginHost {
             } => return true,
             HostMode::SafeMode { ledger, .. } => ledger,
         };
-        [
-            Resource::HostBytes,
-            Resource::Task,
-            Resource::TempBytes,
-            Resource::PlaybackSession,
-            Resource::RelayWorker,
-            Resource::EnhancementTrack,
-            Resource::Handle,
-        ]
-        .into_iter()
-        .all(|res| ledger.used(None, res) == 0)
+        ledger.is_empty()
     }
 
     /// Loads an immutable package asset strictly addressed by
@@ -293,37 +277,34 @@ impl PluginHost {
     /// Safely uninstalls a user plugin record and its immutable archive object
     /// without spawning `Hub`, `RuntimeEngine`, or Wasm.
     pub fn safe_mode_uninstall(&self, plugin_id: &str, delete_data: bool) -> Result<(), ErrorCode> {
-        let (data_dir, pkg_dir, use_system_vault) = match &self.mode {
-            HostMode::SafeMode {
-                data_dir,
-                plugins_dir,
-                use_system_vault,
-                ..
-            } => (
-                data_dir.as_deref(),
-                plugins_dir.as_deref(),
-                *use_system_vault,
-            ),
-            HostMode::Normal {
-                data_dir,
-                plugins_dir,
-                hub,
-                ..
-            } => {
-                // Only allow direct safe-mode disk uninstall when Hub is not active.
-                if hub.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                    return Err(ErrorCode::BadState);
-                }
-                (data_dir.as_deref(), plugins_dir.as_deref(), false)
-            }
+        let HostMode::SafeMode {
+            data_dir,
+            plugins_dir,
+            use_system_vault,
+            ledger,
+        } = &self.mode
+        else {
+            return Err(ErrorCode::BadState);
         };
-        let pkg_dir = pkg_dir.ok_or(ErrorCode::IoError)?;
-        let state_dir = data_dir
-            .map(|d| d.join("plugin-v2-state"))
-            .unwrap_or_else(|| pkg_dir.with_file_name("plugin-v2-state"));
-        let vault =
-            (delete_data && use_system_vault).then(iris_core::vault::CredentialVault::system);
-        safe_mode_uninstall_in(pkg_dir, &state_dir, vault.as_ref(), plugin_id, delete_data)
+        let root = plugins_dir.as_ref().ok_or(ErrorCode::IoError)?;
+        let data = data_dir.as_ref().ok_or(ErrorCode::IoError)?;
+        let state_dir = data.join("plugin-v2-state");
+        let installer = Installer::new(root.clone(), state_dir.clone(), ledger.clone());
+        if installer.is_bundled(plugin_id) {
+            return Err(ErrorCode::Denied);
+        }
+        for dir in [root.clone(), root.join("installed")] {
+            if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+                return Err(ErrorCode::IoError);
+            }
+        }
+        // As in normal mode, pin a validated record and recheck it under the
+        // install lock before touching the archive, state or credentials.
+        let record = installer.record(plugin_id)?.ok_or(ErrorCode::StaleHandle)?;
+        installer.uninstall(&record, !delete_data, |id| {
+            let vault = use_system_vault.then(iris_core::vault::CredentialVault::system);
+            remove_installation_data(&state_dir, &data.join("plugin-v2-temp"), vault.as_ref(), id)
+        })
     }
 
     pub fn open_window(
@@ -444,20 +425,22 @@ fn make_hub_in(
     disabled: BTreeSet<String>,
     include_bundled: bool,
 ) -> Result<Hub, ErrorCode> {
-    let (installer, bootstrap) = if include_bundled {
-        let bootstrap = super::official::Bootstrap::embedded()?;
-        let installer =
-            Installer::with_bundled(packages, resources.ledger.clone(), bootstrap.pins());
-        (installer, Some(bootstrap))
-    } else {
-        (Installer::new(packages, resources.ledger.clone()), None)
-    };
+    let state_directory = root.join("plugin-v2-state");
+    let bootstrap = include_bundled
+        .then(super::official::Bootstrap::embedded)
+        .transpose()?;
+    let installer = Installer::with_bundled(
+        packages,
+        state_directory.clone(),
+        resources.ledger.clone(),
+        bootstrap.as_ref().map(|b| b.pins()).unwrap_or_default(),
+    );
     Hub::new(Config {
         installer,
         bootstrap,
         runtime: Setup {
             resources: resources.clone(),
-            state_directory: root.join("plugin-v2-state"),
+            state_directory,
             temporary_directory: root.join("plugin-v2-temp"),
             vault,
             wake: Arc::new(|| {}),

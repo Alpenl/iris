@@ -12,7 +12,6 @@ use crate::{
     instance::{Blob, next_id},
     ledger::{Reservation, Resource},
     runtime::{Control, Resources, Setup},
-    storage::Storage,
     subtitle_transfer::ExecutedSubtitleTransfer,
 };
 use iris_api::v2::{Capability, ErrorCode, HostEvent, Id};
@@ -1115,37 +1114,12 @@ pub(super) fn remove_installation_data(
     setup: &Setup,
     installation_id: &str,
 ) -> Result<(), ErrorCode> {
-    fn removed(result: std::io::Result<()>) -> Result<(), ErrorCode> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(ErrorCode::IoError),
-        }
-    }
-    let origins = setup.state_directory.join("origins");
-    for dir in [&setup.state_directory, &origins] {
-        let path = dir.join(format!("{installation_id}.json"));
-        let lock_path = path.with_extension("lock");
-        let guard = iris_core::fs_util::lock_file(&lock_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                ErrorCode::Backpressure
-            } else {
-                ErrorCode::IoError
-            }
-        })?;
-        removed(std::fs::remove_file(path))?;
-        drop(guard);
-        removed(std::fs::remove_file(lock_path))?;
-    }
-    let _ = Storage::discard_staged_files(&setup.state_directory, installation_id);
-    let _ = SourceSummaryStore::invalidate(&setup.state_directory, installation_id);
-    removed(std::fs::remove_dir_all(
-        setup.temporary_directory.join(installation_id),
-    ))?;
-    setup
-        .vault
-        .delete_scope(&format!("plugin-v2.{installation_id}"))
-        .map_err(|_| ErrorCode::IoError)
+    crate::installation::remove_installation_data(
+        &setup.state_directory,
+        &setup.temporary_directory,
+        Some(&setup.vault),
+        installation_id,
+    )
 }
 pub(super) fn guarded<T>(f: impl FnOnce() -> Result<T, ErrorCode>) -> Result<T, ErrorCode> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(ErrorCode::Internal))

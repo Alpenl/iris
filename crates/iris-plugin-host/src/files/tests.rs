@@ -370,7 +370,7 @@ fn multiple_plugin_hosts_run_isolated_artifact_cleanup_workers_without_residue()
 
     let make_host = |res: &Resources, root: &PathBuf| {
         let hub = Hub::new(HubConfig {
-            installer: Installer::new(root.join("pkgs"), res.ledger.clone()),
+            installer: Installer::new(root.join("pkgs"), root.join("state"), res.ledger.clone()),
             bootstrap: None,
             runtime: Setup {
                 resources: res.clone(),

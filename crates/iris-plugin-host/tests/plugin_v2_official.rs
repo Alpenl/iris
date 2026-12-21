@@ -75,7 +75,7 @@ impl Fixture {
 
     fn shutdown(self) {
         self.host.shutdown();
-        wait(|| self.host.host_bytes_used() == 0);
+        wait(|| self.host.is_ledger_empty());
     }
 }
 

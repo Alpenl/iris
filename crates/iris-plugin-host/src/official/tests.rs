@@ -152,6 +152,7 @@ fn official_package_matches_current_api_version_and_identifies_which_side_must_u
         Bootstrap::custom(vec![("iris.guides".into(), "1.0.0".into(), bytes.clone())]).unwrap();
     let installer = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         bootstrap.pins(),
     );
@@ -202,6 +203,7 @@ fn bootstrap_preserves_identity_and_reconstructs_missing_object() {
     .unwrap();
     let installer = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         bootstrap.pins(),
     );
@@ -270,6 +272,7 @@ fn expanded_official_upgrade_surfaces_review_and_upgrades_in_place() {
     let b1 = Bootstrap::custom(vec![("iris.expand".into(), "1".into(), v1_bytes)]).unwrap();
     let i1 = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         b1.pins(),
     );
@@ -293,6 +296,7 @@ fn expanded_official_upgrade_surfaces_review_and_upgrades_in_place() {
     let b2 = Bootstrap::custom(vec![("iris.expand".into(), "2".into(), v2_bytes)]).unwrap();
     let mut i2 = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         b2.pins(),
     );
@@ -381,6 +385,7 @@ fn official_upgrade_escalates_when_subtitle_transfer_changes() {
     let b1 = Bootstrap::custom(vec![("iris.subdemo".into(), "1.0.0".into(), v1_bytes)]).unwrap();
     let i1 = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         b1.pins(),
     );
@@ -407,6 +412,7 @@ fn official_upgrade_escalates_when_subtitle_transfer_changes() {
     let b2 = Bootstrap::custom(vec![("iris.subdemo".into(), "2.0.0".into(), v2_bytes)]).unwrap();
     let i2 = Installer::with_bundled(
         fixture.root.join("packages"),
+        fixture.setup.state_directory.clone(),
         fixture.setup.resources.ledger.clone(),
         b2.pins(),
     );

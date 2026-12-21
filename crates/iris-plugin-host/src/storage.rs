@@ -57,7 +57,7 @@ pub(crate) struct Storage {
     path: PathBuf,
     staged_path: PathBuf,
     staged_mode: AtomicBool,
-    base_revision: Option<Id>,
+    base_revision: Id,
     vault: CredentialVault,
     ledger: Ledger,
     serial: Arc<serial::Serial>,
@@ -86,39 +86,15 @@ impl Storage {
         }
         let digest_hex = hex(&digest);
         let path = root.join(format!("{installation}.json"));
-        let staged_filename = format!("{installation}.staged.{digest_hex}.json");
-        let staged_path = root.join(&staged_filename);
-        let mut base_revision = Some(Id(0));
+        let staged_path = staged_state_path(&root, &installation, &digest_hex);
+        let mut base_revision = Id(0);
 
-        if root.try_exists().map_err(|_| ErrorCode::IoError)? {
+        if !staged {
+            Self::recover_staged_file(&root, &installation, digest, true)?;
+        } else if root.try_exists().map_err(|_| ErrorCode::IoError)? {
             let _lock = lock_state(&path.with_extension("lock"))?;
-            if staged {
-                remove_staged_files_locked(&root, &installation, None)?;
-                base_revision = read_record_from_path(&path, &installation)
-                    .ok()
-                    .map(|rec| rec.revision);
-            } else {
-                // Confirmed-mode open crash recovery: if a prior process committed
-                // `installed/<id>.json` -> `Confirmed` for this exact digest and
-                // crashed before promoting `<inst>.staged.<digest>.json`, promote now.
-                if let Some(staged_rec) =
-                    read_staged_from_path(&staged_path, &installation, &digest_hex)?
-                {
-                    let confirmed = read_record_from_path(&path, &installation)?;
-                    if confirmed.revision == staged_rec.base_revision {
-                        let bytes = bounded_json::encode(&staged_rec.record, STATE_BYTES)
-                            .map_err(json_error)?;
-                        fs_util::atomic_write_private(&path, bytes)
-                            .map_err(|_| ErrorCode::IoError)?;
-                    }
-                    if let Err(err) = std::fs::remove_file(&staged_path)
-                        && err.kind() != ErrorKind::NotFound
-                    {
-                        return Err(ErrorCode::IoError);
-                    }
-                }
-                remove_staged_files_locked(&root, &installation, None)?;
-            }
+            base_revision = read_record_from_path(&path, &installation)?.revision;
+            remove_staged_file(&staged_path)?;
         }
         Ok(Self {
             owner: installation,
@@ -174,27 +150,46 @@ impl Storage {
             let bytes =
                 bounded_json::encode(&staged_rec.record, STATE_BYTES).map_err(json_error)?;
             fs_util::atomic_write_private(&self.path, bytes).map_err(|_| ErrorCode::IoError)?;
-            if let Err(err) = std::fs::remove_file(&self.staged_path)
-                && err.kind() != ErrorKind::NotFound
-            {
-                return Err(ErrorCode::IoError);
-            }
+            remove_staged_file(&self.staged_path)?;
         }
         self.staged_mode.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Discards all staged candidate init state files (`<inst_id>.staged.*.json`)
-    /// under `<inst_id>.lock` without touching the confirmed state file (`<inst_id>.json`).
-    pub(crate) fn discard_staged_files(root: &Path, installation: &str) -> Result<(), ErrorCode> {
+    /// Finish a confirmed init interrupted between confirm_update and commit_staged.
+    /// A rejected or unconfirmed candidate can discard only its own writes.
+    pub(crate) fn recover_staged_file(
+        root: &Path,
+        installation: &str,
+        digest: [u8; 32],
+        confirmed: bool,
+    ) -> Result<(), ErrorCode> {
         if !valid_identity(installation) {
             return Err(ErrorCode::InvalidArgument);
         }
         if !root.try_exists().map_err(|_| ErrorCode::IoError)? {
             return Ok(());
         }
-        let _lock = lock_state(&root.join(format!("{installation}.lock")))?;
-        remove_staged_files_locked(root, installation, None)
+        let path = root.join(format!("{installation}.json"));
+        let _lock = lock_state(&path.with_extension("lock"))?;
+        let digest_hex = hex(&digest);
+        let staged_path = staged_state_path(root, installation, &digest_hex);
+        if confirmed
+            && let Some(staged) = read_staged_from_path(&staged_path, installation, &digest_hex)?
+        {
+            let revision = read_record_from_path(&path, installation)?.revision;
+            // A newer revision wins, including a commit interrupted before
+            // unlink. A missing or older base cannot prove the commit succeeded.
+            if revision < staged.base_revision {
+                return Err(ErrorCode::StaleHandle);
+            }
+            if revision == staged.base_revision {
+                let bytes =
+                    bounded_json::encode(&staged.record, STATE_BYTES).map_err(json_error)?;
+                fs_util::atomic_write_private(&path, bytes).map_err(|_| ErrorCode::IoError)?;
+            }
+        }
+        remove_staged_file(&staged_path)
     }
 
     pub(crate) fn owner(&self) -> &str {
@@ -303,12 +298,11 @@ impl Storage {
         let bytes = bounded_json::encode(&record, STATE_BYTES).map_err(json_error)?;
         check(cancel)?;
         if self.staged_mode.load(Ordering::Acquire) {
-            let base_revision = self.base_revision.ok_or(ErrorCode::IoError)?;
             let staged_rec = StagedRecord {
                 schema: 1,
                 installation: self.owner.clone(),
                 digest: self.digest_hex.clone(),
-                base_revision,
+                base_revision: self.base_revision,
                 record,
             };
             let staged_bytes =
@@ -326,6 +320,10 @@ impl Storage {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn staged_state_path(root: &Path, installation: &str, digest_hex: &str) -> PathBuf {
+    root.join(format!("{installation}.staged.{digest_hex}.json"))
 }
 
 fn lock_state(lock_path: &Path) -> Result<std::fs::File, ErrorCode> {
@@ -348,7 +346,7 @@ fn validate_record(record: &Record, owner: &str) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-fn read_state_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, ErrorCode> {
+pub(crate) fn read_state_bytes(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, ErrorCode> {
     fs_util::read_regular_file_bounded(path, limit).map_err(|err| match err.kind() {
         ErrorKind::InvalidData => ErrorCode::QuotaExceeded,
         _ => ErrorCode::IoError,
@@ -379,18 +377,27 @@ fn read_staged_from_path(
     };
     let staged: StagedRecord =
         bounded_json::decode(&bytes, STAGED_STATE_BYTES).map_err(json_error)?;
-    if staged.schema != 1 || staged.installation != owner || staged.digest != digest_hex {
+    if staged.schema != 1
+        || staged.installation != owner
+        || staged.digest != digest_hex
+        || staged.record.revision <= staged.base_revision
+    {
         return Err(ErrorCode::InvalidArgument);
     }
     validate_record(&staged.record, owner)?;
     Ok(Some(staged))
 }
 
-fn remove_staged_files_locked(
-    root: &Path,
-    installation: &str,
-    keep_filename: Option<&str>,
-) -> Result<(), ErrorCode> {
+fn remove_staged_file(path: &Path) -> Result<(), ErrorCode> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ErrorCode::IoError),
+    }
+}
+
+/// Only a full wipe may remove every digest. The caller holds the state lock.
+pub(crate) fn remove_staged_files_locked(root: &Path, installation: &str) -> Result<(), ErrorCode> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -404,15 +411,9 @@ fn remove_staged_files_locked(
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if keep_filename == Some(name) {
-            continue;
-        }
         let is_staged = name == legacy || (name.starts_with(&prefix) && name.ends_with(".json"));
-        if is_staged
-            && let Err(err) = std::fs::remove_file(entry.path())
-            && err.kind() != ErrorKind::NotFound
-        {
-            return Err(ErrorCode::IoError);
+        if is_staged {
+            remove_staged_file(&entry.path())?;
         }
     }
     Ok(())

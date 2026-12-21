@@ -14,7 +14,7 @@ impl Rig {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let resources = Resources::new().unwrap();
-        let installer = Installer::new(root.clone(), resources.ledger.clone());
+        let installer = Installer::new(root.clone(), root.join("state"), resources.ledger.clone());
         Self {
             installer,
             resources,

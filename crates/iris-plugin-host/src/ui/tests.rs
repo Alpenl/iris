@@ -197,7 +197,7 @@ fn retained_thumbnail_releases_lease_on_none_and_holds_until_drop_on_some() {
 fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations() {
     let dir = TestDir::new("bounded-poll");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     // Emit 40 `TogglePlayback` commands in one guest response (> POLL_ACTION_LIMIT = 32).
     let reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
@@ -285,7 +285,7 @@ fn bounded_poll_enforces_action_limits_rearms_wake_and_drops_stale_generations()
 fn window_session_registers_and_clears_active_stream_on_open_failure_switch_stop_and_close() {
     let dir = TestDir::new("stream-lifecycle");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let timeline_reply = serde_json::to_string(&iris_api::v2::Reply::Ok {
         ok: vec![iris_api::v2::HostCommand::SetTimelineMeta {
@@ -951,7 +951,7 @@ fn non_selected_set_theme_is_not_dirty_and_selected_clear_does_not_fallback_to_m
 
     let dir = TestDir::new("theme-slot-isolation");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let theme_a0 = UiThemeSpec {
         name: Some("Alpha Manifest".into()),
@@ -1142,7 +1142,7 @@ fn multi_plugin_ui_slots_aggregate_themes_toolbars_status_and_overlays_determini
 
     let dir = TestDir::new("multi-plugin-ui-slots");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let theme_1 = UiThemeSpec {
         name: Some("Theme One".into()),
@@ -1356,7 +1356,7 @@ fn set_statuses_and_clear_all_overlays_detect_opaque_cover_without_flagging_beni
 
     let dir = TestDir::new("p2-statuses-overlays");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let install_approved = |installer: &mut Installer, bytes: &[u8]| {
         let pkg = Package::from_zip(bytes, Provenance::User).unwrap();
@@ -1526,7 +1526,11 @@ fn opaque_overlay_plugin_ids_detects_polyline_tiled_stacked_and_timed_vector_cov
 
     let dir = TestDir::new("opaque-escape-net-all");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("plugins"), resources.ledger.clone());
+    let mut installer = Installer::new(
+        dir.0.join("plugins"),
+        dir.0.join("state"),
+        resources.ledger.clone(),
+    );
 
     let filled_poly = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::SetOverlay {
@@ -1781,7 +1785,7 @@ fn plugin_presets_support_declarative_manifest_runtime_override_and_user_initiat
 
     let dir = TestDir::new("plugin-presets-slots");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let decl_preset = PresetSpec {
         name: "Zen Mode".into(),
@@ -2010,7 +2014,7 @@ fn grant_annotations_reports_exact_uri_count_in_selection_granted_event() {
 
     let dir = TestDir::new("grant-annotations-count");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let reply = serde_json::to_string(&Reply::Ok {
         ok: vec![HostCommand::ShowToast {
@@ -2115,7 +2119,7 @@ fn api_0_0_2_modal_actions_conditional_widgets_provider_short_name_and_structure
 
     let dir = TestDir::new("api-0-0-2-e2e");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
 
     let modal_initial = PluginModal {
         id: "conn.add".into(),
@@ -2427,7 +2431,7 @@ fn overlay_revocation_survives_bank_lock_contention_during_same_id_reload() {
 
     let dir = TestDir::new("overlay-revocation-contention");
     let resources = Resources::new().unwrap();
-    let mut installer = Installer::new(dir.0.join("packages"), resources.ledger.clone());
+    let mut installer = Installer::for_test_dir(&dir.0, resources.ledger.clone());
     let noop = serde_json::to_string(&Reply::<HostCommand>::Ok { ok: Vec::new() }).unwrap();
     let pkg = build_plugin_zip_with_theme(
         "test.ov_reload",

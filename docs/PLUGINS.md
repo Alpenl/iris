@@ -143,6 +143,8 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 普通启动和安全模式共用当前配置目录的实例锁。第二个进程无法获得锁时会在读取启动健康记录和恢复设置前退出。Windows 上普通打开请求仍优先交给现有实例，安全模式请求不转发。
 
+安全模式界面的卸载会保留数据。它和普通卸载共用安装记录校验，先保存恢复身份，再移除安装包。若候选版本尚未完成首次初始化，保留已确认数据并丢弃该候选的暂存写入。用户重装时可明确选择恢复原身份及其状态和凭据。安装记录损坏时，界面保留禁用入口，隐藏卸载按钮。恢复身份损坏或写入失败时，卸载中止并保留原安装。
+
 **按需懒激活与运行依赖透明化**：常规启动与目录扫描仅执行静态包发现（解析 `plugin.json`、预校验 `ValidatedWorkbenchBundle` 与加载不透明 `SourceEntrySummary`），不触发任何 Wasm 编译或实例化；纯声明式主题/预设/工作台进入 `DeclarativeApplied`，未使用的 Wasm 插件保持 `Dormant`。首次用户交互（命令、数据源浏览、URL 匹配、工作台区域请求、字幕翻译）按需唤醒目标插件，多窗口并发请求合并为单次加载。宿主在 `PluginInfo.runtime_state` 向 UI 透明呈现结构化状态：`DeclarativeApplied` / `Dormant` / `Loading` / `Running { reasons }`（列出精确存活原因与计数 `RuntimeReason::{ActiveUi(usize), Streaming(usize), InFlightRequests(usize), BackgroundTasks(usize)}`） / `Standby { since_ms }` / `FaultSuspended { consecutive_init_failures, last_error }` / `SecurityBlocked { code }` / `Disabled`。当全部活跃依赖归零后，控制面进入 `Standby` 并在宿主固定不可配置的 `STANDBY_TTL = 30s` 到期后自动回收 `ControlStore`（保留已编译 `Module` 缓存以加速再唤醒）；任何活跃 `StreamSession` 或媒体增强附件存在时绝不触发回收。
 
 只有工具栏、状态栏等动态入口的 Wasm 插件，可以从插件详情页选择“在此窗口启动”。其他窗口已经运行同一个插件时，本窗口首次操作仍需建立自己的会话。一次性请求完成后，宿主按存活的界面、任务、授权等依赖判断是否进入待机。安装记录有效但无法验证插件包时，保留安装身份供修复审核，禁止激活。

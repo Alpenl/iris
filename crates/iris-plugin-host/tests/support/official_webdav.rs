@@ -306,11 +306,31 @@ fn official_webdav_wasm_requires_host_consent_and_preserves_sources_across_reope
         await_page(&mut browser, request).entries[0].id,
         "/movie.mp4"
     );
-    assert_eq!(
-        fetch_loopback_body(&other.stream.root_url().unwrap(), 4096),
-        bytes
+    // The standard run checks both relays once. For a soak run keep the
+    // same two streams open past standby expiry, without reactivating either.
+    let duration = std::env::var_os("IRIS_V2_WEBDAV_SOAK_SECONDS")
+        .map_or(Duration::ZERO, |seconds| {
+            Duration::from_secs(seconds.to_str().unwrap().parse().unwrap())
+        });
+    let started = Instant::now();
+    let mut rounds = 0;
+    loop {
+        assert_eq!(
+            fetch_loopback_body(&other.stream.root_url().unwrap(), 4096),
+            bytes
+        );
+        assert_eq!(fetch_loopback_body(&playback.url, 4096), bytes);
+        assert_eq!(fixture.host.control_stores_used(), 1);
+        rounds += 1;
+        if started.elapsed() >= duration {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!(
+        "WebDAV dual relay: {rounds} reads per window in {:?}",
+        started.elapsed()
     );
-    assert_eq!(fetch_loopback_body(&playback.url, 4096), bytes);
     drop(browser);
     wait(|| other.stream.is_cancelled());
     drop(other);

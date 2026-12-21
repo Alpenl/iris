@@ -262,7 +262,11 @@ mod tests {
                 .join(format!("iris-dev-sideload-{}", random_identity().unwrap()));
             std::fs::create_dir_all(&root).unwrap();
             let resources = Resources::new().unwrap();
-            let installer = Installer::new(root.join("plugins"), resources.ledger.clone());
+            let installer = Installer::new(
+                root.join("plugins"),
+                root.join("state"),
+                resources.ledger.clone(),
+            );
             Self {
                 installer,
                 resources,
