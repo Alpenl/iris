@@ -366,8 +366,14 @@ mod tests {
         // Reserved Windows stem in assets is rejected by validate_path.
         let bad_path = rig.dir("bad-path");
         write_dev_plugin(&bad_path, "vendor.badpath", "0.1.0", &[], None, 1);
-        std::fs::create_dir_all(bad_path.join("assets")).unwrap();
-        std::fs::write(bad_path.join("assets/CON.txt"), b"x").unwrap();
+        // On Windows 10 an ordinary CON.txt path can write to the console
+        // without creating a directory entry. Canonicalize the existing
+        // parent to obtain a verbatim path before appending the reserved name.
+        let assets = bad_path.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let reserved = assets.canonicalize().unwrap().join("CON.txt");
+        std::fs::write(&reserved, b"x").unwrap();
+        assert!(reserved.is_file());
         assert!(matches!(
             Package::from_dev_dir(&bad_path),
             Err(ErrorCode::InvalidArgument)
