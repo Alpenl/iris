@@ -581,7 +581,7 @@ fn ab_loop_failure_snapshot_and_event_batch_coalescing_preserve_invariants() {
             MpvOp::cmd_async(&["set", "mute", "no"]),
             MpvOp::SetPropertyF64Async {
                 name: "volume".into(),
-                value: 65.0,
+                value: crate::player::ui_volume_to_mpv(65.0),
             },
         ]
     );
@@ -1097,10 +1097,27 @@ fn direct_remote_live_derivation_and_optimistic_volume_sub_delay_seek_reduce_cle
             MpvOp::cmd_async(&["set", "mute", "no"]),
             MpvOp::SetPropertyF64Async {
                 name: "volume".into(),
-                value: 42.5,
+                value: crate::player::ui_volume_to_mpv(42.5),
             },
         ]
     );
+    // 4a. Volume curve maps 0..=100% linearly in amplitude (20% -> ~58.48 mpv volume -> -14 dB)
+    //     and round-trips mpv property echoes back to UI volume without drift (#314).
+    let mpv_20 = crate::player::ui_volume_to_mpv(20.0);
+    assert!((mpv_20 - 58.480_354_764).abs() < 1e-6);
+    assert!(((mpv_20 / 100.0).powi(3) - 0.20).abs() < 1e-12);
+    assert_eq!(crate::player::mpv_volume_to_ui(mpv_20), 20.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(0.0), 0.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(0.0), 0.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(100.0), 100.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(100.0), 100.0);
+    assert_eq!(crate::player::ui_volume_to_mpv(200.0), 200.0);
+    assert_eq!(crate::player::mpv_volume_to_ui(200.0), 200.0);
+    let _ = machine.reduce_event(
+        &SessionEvent::Volume(crate::player::mpv_volume_to_ui(mpv_20)),
+        EnhancementView::default(),
+    );
+    assert_eq!(machine.state.volume, 20.0);
     assert!(
         machine
             .reduce_pure_command(&Command::SetVolume(f64::NAN))

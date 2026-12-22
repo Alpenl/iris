@@ -484,6 +484,16 @@ pub fn format_video_codec_label(raw_codec: &str) -> Option<String> {
     }
 }
 
+/// Compact video codec badge for narrow titlebars (`H.264`, `HEVC`, `AV1`, `VP9`, etc.) (#311).
+pub fn format_video_codec_badge(raw_codec: &str) -> Option<String> {
+    let label = format_video_codec_label(raw_codec)?;
+    Some(match label.as_str() {
+        "H.265 (HEVC)" => "HEVC".into(),
+        "H.266 (VVC)" => "VVC".into(),
+        _ => label,
+    })
+}
+
 /// Normalizes a raw mpv audio codec identifier (`audio-codec-name`) into a concise display label.
 pub fn format_audio_codec_label(raw_codec: &str) -> Option<String> {
     let trimmed = raw_codec.trim();

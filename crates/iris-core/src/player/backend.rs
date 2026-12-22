@@ -168,6 +168,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         (prop::SPEED, "speed", Format::Double),
         (prop::VIDEO_W, "video-out-params/dw", Format::Int),
         (prop::VIDEO_H, "video-out-params/dh", Format::Int),
+        (prop::VIDEO_FORMAT, "video-format", Format::Str),
         (prop::HWDEC, "hwdec-current", Format::Str),
         (prop::SUB_VISIBLE, "sub-visibility", Format::Flag),
         (prop::EOF, "eof-reached", Format::Flag),

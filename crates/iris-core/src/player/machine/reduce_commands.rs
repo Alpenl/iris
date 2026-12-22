@@ -9,7 +9,9 @@ use crate::library::Kind;
 use crate::player::machine::{
     MAX_PENDING_SCREENSHOTS, MediaSourceState, MpvOp, PendingScreenshot, PlayerMachine,
 };
-use crate::player::model::{AspectMode, Command, PlayerActionError, sanitize_audio_device};
+use crate::player::model::{
+    AspectMode, Command, PlayerActionError, sanitize_audio_device, ui_volume_to_mpv,
+};
 use crate::player::mpv_path;
 use crate::settings::{
     AssOverride, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BORDER_SIZE,
@@ -362,7 +364,7 @@ impl PlayerMachine {
         }
         ops.push(MpvOp::SetPropertyF64Async {
             name: "volume".into(),
-            value: clamped,
+            value: ui_volume_to_mpv(clamped),
         });
         ops
     }

@@ -653,6 +653,7 @@ impl PlayerMachine {
         self.state.time_pos = 0.;
         self.state.duration = 0.;
         self.state.video_size = (0, 0);
+        self.state.video_codec.clear();
         self.state.rotation = 0;
         self.state.tracks.clear();
         self.state.chapters.clear();

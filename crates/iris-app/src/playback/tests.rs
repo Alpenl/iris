@@ -1259,6 +1259,17 @@ fn media_keys_sleep_preventer_and_media_info_badges_follow_session_state() {
         ctrl.media_info().as_deref(),
         Some("1920×1080 · 硬解 d3d11va")
     );
+    ctrl.session_mut().state.video_codec = "h264".into();
+    assert_eq!(
+        ctrl.media_info().as_deref(),
+        Some("1920×1080 · H.264 · 硬解 d3d11va")
+    );
+    ctrl.session_mut().state.video_codec = "hevc".into();
+    assert_eq!(
+        ctrl.media_info().as_deref(),
+        Some("1920×1080 · HEVC · 硬解 d3d11va")
+    );
+    ctrl.session_mut().state.video_codec.clear();
     assert!(should_prevent_display_sleep(
         Some(Kind::Video),
         ctrl.session().is_loaded(),

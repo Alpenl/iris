@@ -17,7 +17,7 @@ use crate::player::inspect::{audio_devices_or_auto, parse_audio_device_list_json
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 
 use super::super::ScopedStream;
-use super::super::model::{SessionEvent, SessionUpdate, bound_sub_text};
+use super::super::model::{SessionEvent, SessionUpdate, bound_sub_text, mpv_volume_to_ui};
 use super::super::recovery::VideoRecoveryHandle;
 use super::super::relay::Service;
 use super::super::scoped;
@@ -301,6 +301,7 @@ pub(super) mod prop {
     pub const SUB_POS: u64 = 29;
     pub const SEEKABLE: u64 = 30;
     pub const SUB_TEXT: u64 = 31;
+    pub const VIDEO_FORMAT: u64 = 32;
 }
 
 pub(in crate::player) struct EventPump {
@@ -824,13 +825,15 @@ impl SessionEvent {
                 (prop::TIME_POS, Value::None) => Self::Position(0.),
                 (prop::DURATION, Value::Double(v)) => Self::Duration(v),
                 (prop::PAUSE, Value::Flag(v)) => Self::Paused(v),
-                (prop::VOLUME, Value::Double(v)) => Self::Volume(v),
+                (prop::VOLUME, Value::Double(v)) => Self::Volume(mpv_volume_to_ui(v)),
                 (prop::MUTE, Value::Flag(v)) => Self::Muted(v),
                 (prop::SPEED, Value::Double(v)) => Self::Speed(v),
                 (prop::VIDEO_W, Value::Int(v)) => Self::Width(v),
                 (prop::VIDEO_H, Value::Int(v)) => Self::Height(v),
                 (prop::HWDEC, Value::Str(v)) => Self::Hardware(v),
                 (prop::HWDEC, Value::None) => Self::Hardware(String::new()),
+                (prop::VIDEO_FORMAT, Value::Str(v)) => Self::VideoCodec(v),
+                (prop::VIDEO_FORMAT, Value::None) => Self::VideoCodec(String::new()),
                 (prop::SUB_VISIBLE, Value::Flag(v)) => Self::Subtitles(v),
                 (prop::SUB, Value::Str(v)) => Self::SubtitleTrack(v),
                 (prop::SUB, Value::None) => Self::SubtitleTrack(String::new()),

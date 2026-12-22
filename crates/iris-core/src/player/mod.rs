@@ -40,14 +40,14 @@ use iris_base::net::http_client::{origin_headers, validate_stream_url};
 pub use enhance::ExternalTrack;
 pub use inspect::{
     PhotoFormat, PlaybackSnapshotInput, format_audio_codec_label, format_container_label,
-    format_photo_label, format_video_codec_label,
+    format_photo_label, format_video_codec_badge, format_video_codec_label,
 };
 pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time, step_speed,
-    step_speed_by_cents,
+    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time,
+    mpv_volume_to_ui, step_speed, step_speed_by_cents, ui_volume_to_mpv,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{

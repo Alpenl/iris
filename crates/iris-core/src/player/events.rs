@@ -360,6 +360,20 @@ impl Session {
         if let Ok(hw) = self.mpv.get_property_string("hwdec-current") {
             self.machine.state.hwdec = hw;
         }
+        if let Some(codec) = self
+            .mpv
+            .get_property_string("video-format")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.mpv
+                    .get_property_string("video-codec")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            self.machine.state.video_codec = codec;
+        }
     }
 
     fn reconcile_retired_luts_after_overflow(&mut self) {
@@ -473,7 +487,7 @@ impl Session {
         }
         if let Some(v) = f64_prop("volume") {
             let max = self.machine.state.max_volume.max(DEFAULT_MAX_VOLUME);
-            self.machine.state.volume = v.clamp(0., max);
+            self.machine.state.volume = super::model::mpv_volume_to_ui(v).clamp(0., max);
         }
         if let Some(v) = flag_prop("mute") {
             self.machine.state.muted = v;

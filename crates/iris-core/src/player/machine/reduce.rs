@@ -213,6 +213,7 @@ impl PlayerMachine {
             SessionEvent::Width(_) => {}
             SessionEvent::Height(v) if *v > 0 => self.state.video_size.1 = *v,
             SessionEvent::Height(_) => {}
+            SessionEvent::VideoCodec(v) => self.state.video_codec.clone_from(v),
             SessionEvent::Hardware(v) => self.state.hwdec.clone_from(v),
             SessionEvent::Subtitles(v) => self.state.subs_visible = *v,
             SessionEvent::SubtitleTrack(v) => {
@@ -369,6 +370,7 @@ fn property_coalesce_slot(event: &SessionEvent) -> Option<u8> {
         SessionEvent::AudioDelay(_) => Some(23),
         SessionEvent::Seekable(_) => Some(24),
         SessionEvent::SubTextChanged(_) => Some(25),
+        SessionEvent::VideoCodec(_) => Some(26),
         // Lifecycle barriers (`Loaded`, `Ended`, `Paused`, `Seek`, `CommandReply`,
         // `Hardware`, `Audio`, `SubtitleTrack`, `Reconfigured`, `QueueOverflow`, `Error`)
         // preserve exact ordering and are never coalesced across.

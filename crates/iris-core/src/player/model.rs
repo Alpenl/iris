@@ -18,6 +18,39 @@ pub const SPEED_STEPS: &[f64] = &[
     MIN_SPEED, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, MAX_SPEED,
 ];
 
+/// Converts an Iris UI/setting volume percentage (`0..=200`) to mpv's `volume` property (#314).
+///
+/// mpv applies cubic amplitude gain `(mpv_volume / 100)^3`, which makes `20%` roughly `-42 dB`
+/// (far quieter than HTML5/browser players' `-14 dB`). Mapping `0..=100%` via cube root
+/// `100 * cbrt(p / 100)` yields linear amplitude gain aligned with mainstream players while
+/// keeping `100..=200%` mapped 1:1 to preserve mpv's full `+18 dB` boost headroom.
+pub fn ui_volume_to_mpv(ui_volume: f64) -> f64 {
+    if !ui_volume.is_finite() || ui_volume <= 0.0 {
+        0.0
+    } else if ui_volume < DEFAULT_MAX_VOLUME {
+        DEFAULT_MAX_VOLUME * (ui_volume / DEFAULT_MAX_VOLUME).cbrt()
+    } else {
+        ui_volume
+    }
+}
+
+/// Inverse of [`ui_volume_to_mpv`]: converts mpv's `volume` property back to Iris UI percentage.
+pub fn mpv_volume_to_ui(mpv_volume: f64) -> f64 {
+    if !mpv_volume.is_finite() || mpv_volume <= 0.0 {
+        0.0
+    } else if mpv_volume < DEFAULT_MAX_VOLUME {
+        let ui = DEFAULT_MAX_VOLUME * (mpv_volume / DEFAULT_MAX_VOLUME).powi(3);
+        let rounded = ui.round();
+        if (ui - rounded).abs() < 1e-6 {
+            rounded
+        } else {
+            ui
+        }
+    } else {
+        mpv_volume
+    }
+}
+
 pub fn step_speed(current: f64, dir: isize) -> f64 {
     if dir > 0 {
         SPEED_STEPS
@@ -333,6 +366,7 @@ pub enum SessionEvent {
     Speed(f64),
     Width(i64),
     Height(i64),
+    VideoCodec(String),
     Hardware(String),
     Subtitles(bool),
     SubtitleTrack(String),
@@ -383,6 +417,7 @@ pub struct PlaybackState {
     pub muted: bool,
     pub speed: f64,
     pub video_size: (i64, i64),
+    pub video_codec: String,
     pub hwdec: String,
     pub subs_visible: bool,
     pub secondary_subs_visible: bool,
@@ -429,6 +464,7 @@ impl Default for PlaybackState {
             muted: false,
             speed: 1.,
             video_size: (0, 0),
+            video_codec: String::new(),
             hwdec: String::new(),
             subs_visible: true,
             secondary_subs_visible: true,

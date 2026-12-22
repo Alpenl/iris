@@ -772,6 +772,10 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
         match kind {
             Kind::Video => {
+                if let Some(codec) = iris_core::player::format_video_codec_badge(&st.video_codec) {
+                    push_sep(&mut out);
+                    out.push_str(&codec);
+                }
                 push_sep(&mut out);
                 crate::i18n::write_hwdec_badge(self.locale, &st.hwdec, &mut out);
             }
