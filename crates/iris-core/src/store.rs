@@ -60,6 +60,22 @@ fn record_matches_progress(old: Option<Record>, (pos, dur): (f64, f64)) -> bool 
     })
 }
 
+fn tsv_f64_eq(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if (a - b).abs() > 0.0011 {
+        return false;
+    }
+    format!("{a:.3}") == format!("{b:.3}")
+}
+
+fn records_serialize_equal(a: Record, b: Record) -> bool {
+    a.favorite == b.favorite
+        && tsv_f64_eq(a.position, b.position)
+        && tsv_f64_eq(a.duration, b.duration)
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordEdit {
     favorite: Option<bool>,
@@ -153,7 +169,7 @@ impl ProgressFlush {
             record.duration = duration;
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
-            } else if old != Some(record) {
+            } else if !old.is_some_and(|prev| records_serialize_equal(prev, record)) {
                 records.insert(key.clone(), record);
                 changed = true;
             }
@@ -192,6 +208,16 @@ impl RecordEdit {
             self.progress_before = Some(before);
         }
         self.progress = Some(after);
+    }
+
+    fn is_progress_noop(&self) -> bool {
+        let (Some(before), Some((pos, dur))) = (self.progress_before, self.progress) else {
+            return false;
+        };
+        match before {
+            None => tsv_f64_eq(pos, 0.) && tsv_f64_eq(dur, 0.),
+            Some((old_pos, old_dur)) => tsv_f64_eq(old_pos, pos) && tsv_f64_eq(old_dur, dur),
+        }
     }
 
     fn matches_progress(&self, old: Option<Record>) -> bool {
@@ -289,6 +315,27 @@ impl RecordsStore {
                 if !entry.contains(&prog) {
                     entry.push(prog);
                 }
+            }
+        }
+    }
+
+    fn has_in_flight_for(&self, key: &str) -> bool {
+        self.active_flush
+            .as_ref()
+            .is_some_and(|active| active.sent.contains_key(key))
+            || self.prior_in_flight.contains_key(key)
+    }
+
+    fn record_progress_edit(&mut self, key: &str, before: Option<(f64, f64)>, after: (f64, f64)) {
+        let in_flight = self.has_in_flight_for(key);
+        let edit = self.edits.entry(key.to_owned()).or_default();
+        edit.remember_progress(before, after);
+        if !in_flight && edit.is_progress_noop() {
+            if edit.favorite.is_none() {
+                self.edits.remove(key);
+            } else {
+                edit.progress = None;
+                edit.progress_before = None;
             }
         }
     }
@@ -759,7 +806,7 @@ impl Store {
             }
             if record == Record::default() {
                 changed |= records.remove(key).is_some();
-            } else if old != Some(record) {
+            } else if !old.is_some_and(|prev| records_serialize_equal(prev, record)) {
                 records.insert(key.clone(), record);
                 changed = true;
             }
@@ -939,11 +986,7 @@ impl Store {
                 return false;
             }
             self.abort_in_flight_flush();
-            self.records
-                .edits
-                .entry(key.clone())
-                .or_default()
-                .remember_progress(before, (0., 0.));
+            self.records.record_progress_edit(&key, before, (0., 0.));
             if r.favorite {
                 self.records.set(
                     key,
@@ -973,10 +1016,7 @@ impl Store {
             return false;
         }
         self.records
-            .edits
-            .entry(key.clone())
-            .or_default()
-            .remember_progress(before, (next_pos, duration));
+            .record_progress_edit(&key, before, (next_pos, duration));
         self.records.set(
             key,
             Record {

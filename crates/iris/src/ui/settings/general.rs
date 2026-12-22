@@ -149,6 +149,7 @@ fn reveal_path_row(
     btn_id: &'static str,
     title: &'static str,
     target: Option<PathBuf>,
+    flush_logs: bool,
     loc: UiLocale,
     t: ThemeTokens,
     cx: &App,
@@ -177,6 +178,9 @@ fn reveal_path_row(
                     d.child(
                         bordered_button(btn_id, reveal_in_file_manager_label(loc), false, t)
                             .on_click(move |_, _, cx| {
+                                if flush_logs {
+                                    logging::flush();
+                                }
                                 if p.exists() {
                                     cx.reveal_path(&p);
                                 } else if let Some(parent) = p.parent() {
@@ -242,7 +246,7 @@ fn data_section(
         .into_iter()
         .filter_map(|(id, title, path, status)| {
             let path = path?;
-            let row = reveal_path_row(id, title, Some(path), loc, t, cx);
+            let row = reveal_path_row(id, title, Some(path), true, loc, t, cx);
             let notice = s_str::log_write_notice(loc, status);
             Some(row.when_some(notice, |row, message| {
                 let active = status.is_none_or(|s| s.last_write_failed);
@@ -330,6 +334,7 @@ fn data_section(
                     "reveal-cfg",
                     s_str::config_dir_title(loc),
                     settings_path(),
+                    false,
                     loc,
                     t,
                     cx,

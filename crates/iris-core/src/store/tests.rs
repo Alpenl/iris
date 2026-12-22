@@ -1238,3 +1238,78 @@ fn clear_progress_aborts_in_flight_before_locking_and_in_memory_clear_drops_in_f
         super::ProgressFlushOutcome::Cancelled
     );
 }
+
+#[test]
+fn reverted_or_sub_millisecond_identical_progress_edits_do_not_rewrite_records_tsv() {
+    let dir = TestDir::new("store-skip-noop-writes");
+    let clip = MediaUri::parse("https://example.test/movie.mkv");
+    let key = hex_str(&clip.to_uri_string());
+    let path = dir.join("records.tsv");
+    // Use 4-decimal formatting as a sentinel: `read_records` accepts it without `needs_rewrite`,
+    // whereas `write_records` would rewrite it to 3 decimals (`42.123\t120.456`).
+    let sentinel = format!("{key}\t0\t42.1230\t120.4560\n");
+    std::fs::write(&path, &sentinel).unwrap();
+
+    let mut store = Store::load_from_dir(dir.path());
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 1. Seek away and back to an equivalent millisecond position before any flush -> edit cancels out.
+    assert!(store.remember(&clip, 80.0, 120.456, false));
+    assert!(store.is_dirty());
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(!store.is_dirty());
+    assert!(store.prepare_progress_flush().is_none());
+    store.save();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 2. Unsaved new-item progress followed by EOF before any flush -> cancels out without dirtying.
+    let short_clip = MediaUri::parse("https://example.test/short.mkv");
+    assert!(store.remember(&short_clip, 15.0, 60.0, false));
+    assert!(store.is_dirty());
+    assert!(store.remember(&short_clip, 60.0, 60.0, true));
+    assert!(!store.is_dirty());
+    assert!(store.prepare_progress_flush().is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 3. Even when a flush commits an edit whose serialized `{:.3}` matches disk (e.g. after an
+    //    aborted in-flight flush that cancelled before writing), `ProgressFlush::commit` and
+    //    `sync_records` both skip `write_records`.
+    assert!(store.remember(&clip, 85.0, 120.456, false));
+    let aborted = store.prepare_progress_flush().unwrap();
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save(); // aborts `aborted` without committing due to lock contention
+    drop(lock);
+    assert_eq!(
+        aborted.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
+
+    // Returning to `42.1234` while `clip` is in `active_flush` keeps the edit so a real
+    // racing commit would be rolled back, yet because disk still holds `42.1230` (`42.123`),
+    // committing the flush detects serialized equality and skips rewriting `records.tsv`.
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(store.is_dirty());
+    let flush = store.prepare_progress_flush().unwrap();
+    let receipt = flush.run();
+    assert!(receipt.is_committed());
+    store.finish_progress_flush(receipt);
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+
+    // 4. Synchronous `save()` (`sync_records`) likewise skips `write_records` on identical `{:.3}`.
+    assert!(store.remember(&clip, 90.0, 120.456, false));
+    let aborted_sync = store.prepare_progress_flush().unwrap();
+    let lock = fs_util::lock_file(&dir.join("records.lock")).unwrap();
+    store.save();
+    drop(lock);
+    assert_eq!(
+        aborted_sync.run().outcome,
+        super::ProgressFlushOutcome::Cancelled
+    );
+    assert!(store.remember(&clip, 42.1234, 120.4561, false));
+    assert!(store.is_dirty());
+    store.save();
+    assert!(!store.is_dirty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+}

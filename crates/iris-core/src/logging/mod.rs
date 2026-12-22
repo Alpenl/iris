@@ -20,7 +20,7 @@ pub(crate) use redact::record_secret_value;
 pub use redact::{redact_json, redact_text, register_sensitive_keys, url_host};
 pub use writer::LogWriteStatus;
 
-use event::global_bus;
+use event::{EventBus, global_bus};
 use writer::{DEFAULT_MAX_BACKUPS, DEFAULT_MAX_FILE_BYTES, RotatingFile};
 
 static TEXT_LOG: OnceLock<Arc<RotatingFile>> = OnceLock::new();
@@ -37,6 +37,20 @@ fn format_log_line(
 ) -> String {
     let body = redact_text(&args.to_string());
     format!("[{timestamp} {level:<5} {target}] {body}\n")
+}
+
+fn emit_session_start(bus: &EventBus, text_log_ready: bool, events_ready: bool) {
+    bus.emit(
+        EventLevel::Info,
+        "app",
+        "session_start",
+        json!({
+            "text_log_ready": text_log_ready,
+            "events_log_ready": events_ready,
+            "schema": EVENT_SCHEMA_VERSION,
+        }),
+    );
+    bus.flush();
 }
 
 /// Ephemeral random 128-bit hex identifier for the current process session.
@@ -160,16 +174,7 @@ pub fn init() {
         let _ = builder.try_init();
         install_panic_hook();
 
-        event(
-            EventLevel::Info,
-            "app",
-            "session_start",
-            json!({
-                "text_log_ready": text_log_ready,
-                "events_log_ready": events_ready,
-                "schema": EVENT_SCHEMA_VERSION,
-            }),
-        );
+        emit_session_start(global_bus(), text_log_ready, events_ready);
     });
 }
 

@@ -753,3 +753,55 @@ fn privacy_guard_holds_progress_and_suppression_for_active_private_media() {
     assert!(!rig.catalog.store().playback_progress_suppressed());
     assert!(rig.catalog.record_progress(prog, true, false, false));
 }
+
+#[test]
+fn periodic_flush_is_noop_while_paused_or_position_unchanged() {
+    let mut rig = CatalogRig::new("catalog-paused-noop-flush");
+    let clip = rig.dir.0.join("paused.mkv");
+    std::fs::write(&clip, b"video").unwrap();
+    let t0 = rig.catalog.last_save();
+    let initial = Some(PlayerProgress::Local {
+        path: clip.clone(),
+        pos: 42.0,
+        dur: 120.0,
+        eof: false,
+    });
+
+    let first = rig
+        .catalog
+        .maybe_periodic_flush(initial.clone(), true, false, false, t0 + SAVE_EVERY)
+        .expect("initial progress flushes once");
+    let receipt = first.run();
+    assert!(receipt.succeeded());
+    assert!(rig.catalog.complete_store_flush(receipt).is_none());
+    assert!(!rig.catalog.store().is_dirty());
+
+    let records_path = rig.data_dir().join("records.tsv");
+    let saved = std::fs::read_to_string(&records_path).unwrap();
+
+    // Repeated periodic ticks while paused (identical position) or within the 0.25s deadband
+    // must not schedule any flush or touch `records.tsv`.
+    assert!(
+        rig.catalog
+            .maybe_periodic_flush(initial, true, false, false, t0 + SAVE_EVERY * 2)
+            .is_none()
+    );
+    assert!(
+        rig.catalog
+            .maybe_periodic_flush(
+                Some(PlayerProgress::Local {
+                    path: clip,
+                    pos: 42.15,
+                    dur: 120.0,
+                    eof: false,
+                }),
+                true,
+                false,
+                false,
+                t0 + SAVE_EVERY * 3,
+            )
+            .is_none()
+    );
+    assert!(!rig.catalog.store().is_dirty());
+    assert_eq!(std::fs::read_to_string(&records_path).unwrap(), saved);
+}

@@ -88,6 +88,186 @@ impl Drop for DispatchTimer {
 pub(super) const HOOK_LOAD: u64 = 1;
 pub(super) const HOOK_PRELOADED: u64 = 2;
 const EVENT_WAIT_TIMEOUT_SECS: f64 = 0.1;
+const MPV_LOG_COOLDOWN: Duration = Duration::from_secs(5);
+const MPV_LOG_MAX_TRACKED: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MpvLogSummary {
+    mapped: log::Level,
+    prefix: String,
+    level: String,
+    detail: String,
+    suppressed: u32,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct MpvLogEmission {
+    summaries: Vec<MpvLogSummary>,
+    overflow_suppressed: u32,
+    emit_current: Option<u32>,
+}
+
+struct TrackedMpvLog {
+    mapped: log::Level,
+    prefix: String,
+    level: String,
+    detail: String,
+    last_emitted: Instant,
+    suppressed: u32,
+}
+
+#[derive(Default)]
+struct MpvLogLimiter {
+    entries: Vec<TrackedMpvLog>,
+    overflow_window_start: Option<Instant>,
+    overflow_suppressed: u32,
+}
+
+impl MpvLogLimiter {
+    fn drain_expired(
+        &mut self,
+        now: Instant,
+        keep_key: Option<(&str, &str, &str)>,
+        out: &mut MpvLogEmission,
+    ) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            let is_kept = keep_key.is_some_and(|(p, l, d)| {
+                self.entries[i].prefix == p
+                    && self.entries[i].level == l
+                    && self.entries[i].detail == d
+            });
+            if !is_kept
+                && now.saturating_duration_since(self.entries[i].last_emitted) >= MPV_LOG_COOLDOWN
+            {
+                let expired = self.entries.swap_remove(i);
+                if expired.suppressed > 0 {
+                    out.summaries.push(MpvLogSummary {
+                        mapped: expired.mapped,
+                        prefix: expired.prefix,
+                        level: expired.level,
+                        detail: expired.detail,
+                        suppressed: expired.suppressed,
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.overflow_suppressed > 0
+            && self
+                .overflow_window_start
+                .is_some_and(|t| now.saturating_duration_since(t) >= MPV_LOG_COOLDOWN)
+        {
+            out.overflow_suppressed = std::mem::take(&mut self.overflow_suppressed);
+            self.overflow_window_start = None;
+        }
+    }
+
+    fn record(
+        &mut self,
+        prefix: &str,
+        level: &str,
+        detail: &str,
+        mapped: log::Level,
+        now: Instant,
+    ) -> MpvLogEmission {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.prefix == prefix && e.level == level && e.detail == detail)
+            && now.saturating_duration_since(entry.last_emitted) < MPV_LOG_COOLDOWN
+        {
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            return MpvLogEmission::default();
+        }
+
+        let mut out = MpvLogEmission::default();
+        self.drain_expired(now, Some((prefix, level, detail)), &mut out);
+
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.prefix == prefix && e.level == level && e.detail == detail)
+        {
+            let suppressed = std::mem::take(&mut entry.suppressed);
+            entry.last_emitted = now;
+            out.emit_current = Some(suppressed);
+            return out;
+        }
+
+        if self.entries.len() < MPV_LOG_MAX_TRACKED {
+            self.entries.push(TrackedMpvLog {
+                mapped,
+                prefix: prefix.to_owned(),
+                level: level.to_owned(),
+                detail: detail.to_owned(),
+                last_emitted: now,
+                suppressed: 0,
+            });
+            out.emit_current = Some(0);
+        } else {
+            self.overflow_window_start.get_or_insert(now);
+            self.overflow_suppressed = self.overflow_suppressed.saturating_add(1);
+        }
+        out
+    }
+
+    fn drain_suppressed(&mut self) -> MpvLogEmission {
+        let mut out = MpvLogEmission::default();
+        for entry in self.entries.drain(..) {
+            if entry.suppressed > 0 {
+                out.summaries.push(MpvLogSummary {
+                    mapped: entry.mapped,
+                    prefix: entry.prefix,
+                    level: entry.level,
+                    detail: entry.detail,
+                    suppressed: entry.suppressed,
+                });
+            }
+        }
+        out.overflow_suppressed = std::mem::take(&mut self.overflow_suppressed);
+        self.overflow_window_start = None;
+        out
+    }
+}
+
+fn emit_mpv_log_emission(
+    emission: MpvLogEmission,
+    current: Option<(log::Level, &str, &str, &str)>,
+) {
+    for summary in emission.summaries {
+        log::log!(
+            target: "iris::mpv",
+            summary.mapped,
+            "{}/{}: {} ({} suppressed)",
+            summary.prefix,
+            summary.level,
+            summary.detail,
+            summary.suppressed,
+        );
+    }
+    if emission.overflow_suppressed > 0 {
+        log::warn!(
+            target: "iris::mpv",
+            "mpv log rate limit: {} additional messages suppressed",
+            emission.overflow_suppressed,
+        );
+    }
+    if let (Some(suppressed), Some((mapped, prefix, level, detail))) =
+        (emission.emit_current, current)
+    {
+        if suppressed > 0 {
+            log::log!(
+                target: "iris::mpv",
+                mapped,
+                "{prefix}/{level}: {detail} ({suppressed} suppressed)",
+            );
+        } else {
+            log::log!(target: "iris::mpv", mapped, "{prefix}/{level}: {detail}");
+        }
+    }
+}
 
 pub(super) mod prop {
     pub const TIME_POS: u64 = 1;
@@ -317,6 +497,7 @@ struct PumpLoop {
     hls: bool,
     restricted: bool,
     pending_hooks: VecDeque<PendingLoadHook>,
+    log_limiter: MpvLogLimiter,
     last_decode_burst: Option<Instant>,
     suppressed_decode_errors: u32,
 }
@@ -341,6 +522,7 @@ impl PumpLoop {
                 });
             }
         }
+        emit_mpv_log_emission(self.log_limiter.drain_suppressed(), None);
         cancel_pending_hooks(&self.mpv, &mut self.pending_hooks, &mut self.hls);
     }
 
@@ -550,7 +732,9 @@ impl PumpLoop {
             "info" => log::Level::Info,
             _ => log::Level::Debug,
         };
-        log::log!(target: "iris::mpv", mapped, "{prefix}/{level}: {detail}");
+        let now = Instant::now();
+        let emission = self.log_limiter.record(prefix, level, &detail, mapped, now);
+        emit_mpv_log_emission(emission, Some((mapped, prefix, level, &detail)));
         if prefix == "vd" && detail.contains("Attempting next decoding method") {
             logging::event(
                 EventLevel::Warn,
@@ -563,10 +747,9 @@ impl PumpLoop {
         if !(matches!(prefix, "vd" | "vo" | "d3d11") || (prefix == "ffmpeg" && level == "error")) {
             return;
         }
-        let now = Instant::now();
         let due = self
             .last_decode_burst
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+            .is_none_or(|t| now.duration_since(t) >= MPV_LOG_COOLDOWN);
         if due {
             let skipped = std::mem::take(&mut self.suppressed_decode_errors);
             self.last_decode_burst = Some(now);
@@ -614,6 +797,7 @@ pub(in crate::player) fn spawn_event_pump(
         hls: false,
         restricted: false,
         pending_hooks: VecDeque::new(),
+        log_limiter: MpvLogLimiter::default(),
         last_decode_burst: None,
         suppressed_decode_errors: 0,
     };
@@ -852,6 +1036,168 @@ mod timing_tests {
             Some(SessionEvent::SubTextChanged(Some(
                 "first\nsecond\tline".into()
             )))
+        );
+    }
+
+    #[test]
+    fn mpv_log_limiter_preserves_first_and_distinct_messages_and_summarizes_repeats() {
+        let mut limiter = MpvLogLimiter::default();
+        let t0 = Instant::now();
+
+        // First occurrence emits immediately with zero suppressed count.
+        let first = limiter.record("vd", "warn", "frame drop", log::Level::Warn, t0);
+        assert_eq!(first.emit_current, Some(0));
+        assert!(first.summaries.is_empty());
+        assert_eq!(first.overflow_suppressed, 0);
+
+        // Identical repeats inside the cooldown window are suppressed.
+        for ms in [100, 500, 4999] {
+            let repeat = limiter.record(
+                "vd",
+                "warn",
+                "frame drop",
+                log::Level::Warn,
+                t0 + Duration::from_millis(ms),
+            );
+            assert_eq!(repeat, MpvLogEmission::default());
+        }
+
+        // Distinct message (different detail or escalated level) emits immediately.
+        let distinct = limiter.record(
+            "ao",
+            "error",
+            "audio underrun",
+            log::Level::Error,
+            t0 + Duration::from_millis(600),
+        );
+        assert_eq!(distinct.emit_current, Some(0));
+        let escalated = limiter.record(
+            "vd",
+            "error",
+            "frame drop",
+            log::Level::Error,
+            t0 + Duration::from_millis(700),
+        );
+        assert_eq!(escalated.emit_current, Some(0));
+
+        // Alternating repeats of distinct keys stay suppressed independently.
+        assert_eq!(
+            limiter.record(
+                "ao",
+                "error",
+                "audio underrun",
+                log::Level::Error,
+                t0 + Duration::from_millis(800),
+            ),
+            MpvLogEmission::default()
+        );
+        assert_eq!(
+            limiter.record(
+                "vd",
+                "warn",
+                "frame drop",
+                log::Level::Warn,
+                t0 + Duration::from_millis(900),
+            ),
+            MpvLogEmission::default()
+        );
+
+        // Once cooldown elapses, the repeating message emits with its exact suppressed count.
+        let resumed = limiter.record(
+            "vd",
+            "warn",
+            "frame drop",
+            log::Level::Warn,
+            t0 + MPV_LOG_COOLDOWN,
+        );
+        assert_eq!(resumed.emit_current, Some(4));
+        assert!(resumed.summaries.is_empty());
+
+        // When another key expires without recurring, its suppressed count is emitted as a summary.
+        let later = limiter.record(
+            "ffmpeg",
+            "error",
+            "corrupt packet",
+            log::Level::Error,
+            t0 + MPV_LOG_COOLDOWN + Duration::from_millis(700),
+        );
+        assert_eq!(later.emit_current, Some(0));
+        assert_eq!(
+            later.summaries,
+            vec![MpvLogSummary {
+                mapped: log::Level::Error,
+                prefix: "ao".into(),
+                level: "error".into(),
+                detail: "audio underrun".into(),
+                suppressed: 1,
+            }]
+        );
+
+        // Shutdown drain emits nothing if nothing new was suppressed.
+        assert_eq!(limiter.drain_suppressed(), MpvLogEmission::default());
+    }
+
+    #[test]
+    fn mpv_log_limiter_caps_distinct_message_storms_and_drains_on_shutdown() {
+        let mut limiter = MpvLogLimiter::default();
+        let t0 = Instant::now();
+
+        for i in 0..MPV_LOG_MAX_TRACKED {
+            let emitted = limiter.record(
+                "ffmpeg",
+                "warn",
+                &format!("unique warning {i}"),
+                log::Level::Warn,
+                t0,
+            );
+            assert_eq!(emitted.emit_current, Some(0));
+        }
+
+        // Distinct messages beyond the per-window cap are suppressed into the overflow counter.
+        for i in 0..5 {
+            let dropped = limiter.record(
+                "ffmpeg",
+                "warn",
+                &format!("storm warning {i}"),
+                log::Level::Warn,
+                t0 + Duration::from_millis(100),
+            );
+            assert_eq!(dropped, MpvLogEmission::default());
+        }
+
+        // After cooldown elapses, overflow summary is reported and new messages emit again.
+        let after = limiter.record(
+            "ffmpeg",
+            "warn",
+            "post-storm warning",
+            log::Level::Warn,
+            t0 + MPV_LOG_COOLDOWN + Duration::from_millis(200),
+        );
+        assert_eq!(after.overflow_suppressed, 5);
+        assert_eq!(after.emit_current, Some(0));
+
+        // Repeat once before shutdown and confirm drain_suppressed flushes the pending count.
+        assert_eq!(
+            limiter.record(
+                "ffmpeg",
+                "warn",
+                "post-storm warning",
+                log::Level::Warn,
+                t0 + MPV_LOG_COOLDOWN + Duration::from_millis(300),
+            ),
+            MpvLogEmission::default()
+        );
+        let drained = limiter.drain_suppressed();
+        assert_eq!(drained.overflow_suppressed, 0);
+        assert_eq!(
+            drained.summaries,
+            vec![MpvLogSummary {
+                mapped: log::Level::Warn,
+                prefix: "ffmpeg".into(),
+                level: "warn".into(),
+                detail: "post-storm warning".into(),
+                suppressed: 1,
+            }]
         );
     }
 }
