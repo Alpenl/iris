@@ -2,6 +2,18 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.55] — 2026-12-22
+
+- Replace the Windows PowerShell update swap script with a native Rust swap helper for faster, self-contained updates.
+- Dock the `Standard` + `Always` bottom control bar below the video viewport so controls stay visible without covering video content.
+- Fix `Shift` + mouse wheel shortcuts on Windows and macOS when the system remaps shifted vertical scrolling to horizontal deltas.
+- Add opt-in hold-`→` temporary playback speed boost (`2×`, `2.5×`, `3×`) alongside an unbound-by-default `hold_speed_boost` shortcut.
+- Surface dormant plugin source summaries (including saved WebDAV servers) immediately in Browse Home, the sidebar, and the command palette, and queue early plugin commands while plugins finish loading at startup.
+- Add opt-in windowed edge-hover sidebar reveal with a 180 ms dwell debounce.
+- Eliminate the 1 px transparent gap below the bottom control bar at fractional DPI scaling (such as 125%).
+- Reduce playback disk I/O with event-driven progress persistence, local in-memory read-ahead caching, rate-limited mpv warnings, buffered log writes, and skipped no-op record rewrites.
+- Harden UI overlay stacking, modal guards, focus and drag teardown, D3D11/Win32/photo/plugin state machines, and official plugin state handling.
+
 ## [v0.0.54] — 2026-12-21
 
 - Unify modal stacking order so Enter, Escape, and focus handling stay locked to the visible top dialog or prompt.
