@@ -1,13 +1,14 @@
-//! Media details & playback stats inspector overlay (`I` / `⌘I`).
+//! Media details card (`I` / `⌘I`) and transparent on-screen Stats HUD (`Shift+I` / `⇧I`).
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, rgba,
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
 use iris_core::photo::ExifSummary;
+use iris_core::player::{MediaStats, PhotoFormat, format_photo_label};
 use iris_core::settings::Side;
 
 use super::WindowShell;
@@ -17,44 +18,44 @@ use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 const MAX_PANEL_WIDTH: f32 = 330.;
+const MAX_STATS_HUD_WIDTH: f32 = 460.;
+const STATS_HUD_SCRIM: u32 = 0x090A0D6E;
+const STATS_HUD_LABEL: u32 = 0xC9D1D9CC;
+const STATS_HUD_VALUE: u32 = 0xF5F7FAFF;
 
-// A demuxer like jpeg_pipe identifies the format. Generic image2 and MOV
-// containers do not, so only name the encoding when the codec is all we know.
 fn photo_format(
     loc: UiLocale,
     file_format: &str,
     codec: &str,
 ) -> Option<(&'static str, &'static str)> {
-    let demuxer = file_format.trim().to_ascii_lowercase();
-    let name = match demuxer.strip_suffix("_pipe").unwrap_or(&demuxer) {
-        "jpeg" | "jpg" => "JPEG",
-        "png" => "PNG",
-        "apng" => "APNG",
-        "jxl" => "JPEG XL",
-        "dng" => "DNG",
-        "cr2" => "Canon CR2",
-        "arw" => "Sony ARW",
-        "nef" => "Nikon NEF",
-        "gif" => "GIF",
-        "webp" => "WebP",
-        "tiff" | "tif" => "TIFF",
-        "bmp" => "BMP",
-        "heic" => "HEIC",
-        "heif" => "HEIF",
-        "avif" => "AVIF",
-        _ => {
-            let encoding = match codec.trim().to_ascii_lowercase().as_str() {
-                "av1" | "alliance for open media av1" => "AV1",
-                "hevc" | "hevc (high efficiency video coding)" => "HEVC",
-                "mjpeg" | "motion jpeg" => "Motion JPEG",
-                "png" | "png (portable network graphics) image" => "PNG",
-                "webp" | "webp image" => "WebP",
-                _ => return None,
-            };
-            return Some((loc.pick("图像编码", "Image Codec"), encoding));
-        }
-    };
-    Some((loc.pick("格式", "Format"), name))
+    match format_photo_label(file_format, codec)? {
+        PhotoFormat::Container(name) => Some((loc.pick("格式", "Format"), name)),
+        PhotoFormat::Codec(encoding) => Some((loc.pick("图像编码", "Image Codec"), encoding)),
+    }
+}
+
+fn format_video_bitrate(bps: f64) -> String {
+    if bps >= 1_000_000. {
+        format!("{:.2} Mbps", bps / 1_000_000.)
+    } else {
+        format!("{:.0} kbps", bps / 1_000.)
+    }
+}
+
+fn format_dropped_frames(
+    loc: UiLocale,
+    vo_drops: Option<i64>,
+    decoder_drops: Option<i64>,
+) -> Option<String> {
+    if vo_drops.is_none() && decoder_drops.is_none() {
+        return None;
+    }
+    let vo = vo_drops.unwrap_or(0).max(0);
+    let dec = decoder_drops.unwrap_or(0).max(0);
+    Some(match loc {
+        UiLocale::ZhHans => format!("VO {vo} / 解码 {dec}"),
+        UiLocale::En => format!("VO {vo} / Decoder {dec}"),
+    })
 }
 
 fn reduced_photo_preview((w, h): (i64, i64), (pw, ph): (i64, i64)) -> bool {
@@ -173,19 +174,18 @@ struct InfoPanelData {
     has_cached: bool,
 }
 
-fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
-    let cached = m.playback().cached_stats();
-    let stats = cached.cloned().unwrap_or_default();
-    let kind = m.playback_view().kind();
+fn build_media_info_rows(
+    stats: &MediaStats,
+    kind: Option<Kind>,
+    resolution: (i64, i64),
+    chapters: usize,
+    is_local: bool,
+    loc: UiLocale,
+) -> Vec<(&'static str, String)> {
     let is_photo = kind == Some(Kind::Photo);
-    let mut exif_rows = Vec::new();
-    let video_color = stats.video_color_summary_text();
-    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
     let mut rows: Vec<(&'static str, String)> = Vec::new();
 
-    if !stats.file_name.is_empty()
-        && (!is_photo
-            || show_photo_filename(&stats.file_name, m.playback_view().current().is_some()))
+    if !stats.file_name.is_empty() && (!is_photo || show_photo_filename(&stats.file_name, is_local))
     {
         rows.push((loc.pick("文件", "File"), stats.file_name.clone()));
     }
@@ -196,61 +196,82 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
         if let Some((label, format)) = photo_format(loc, &stats.file_format, &stats.video_codec) {
             rows.push((label, format.into()));
         }
-    } else if !stats.file_format.is_empty() {
-        rows.push((loc.pick("容器", "Container"), stats.file_format.clone()));
+    } else if let Some(container) = stats.container_label() {
+        rows.push((loc.pick("容器", "Container"), container));
     }
+    let (w, h) = resolution;
+    if w > 0 && h > 0 && kind != Some(Kind::Audio) {
+        let res_label = if is_photo {
+            photo_resolution(w, h)
+        } else {
+            format!("{w} × {h}")
+        };
+        rows.push((loc.pick("分辨率", "Resolution"), res_label));
+    }
+
+    match kind {
+        Some(Kind::Video) => {
+            append_video_info_rows(
+                &mut rows,
+                stats,
+                chapters,
+                stats.video_color_summary_text(),
+                loc,
+            );
+        }
+        Some(Kind::Audio) => {
+            append_audio_info_rows(&mut rows, stats, loc);
+        }
+        Some(Kind::Photo) | None => {}
+    }
+    rows
+}
+
+fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
+    let cached = m.playback().cached_stats();
+    let stats = cached.cloned().unwrap_or_default();
+    let kind = m.playback_view().kind();
+    let is_photo = kind == Some(Kind::Photo);
+    let mut exif_rows = Vec::new();
+    let video_hdr = kind == Some(Kind::Video) && stats.is_video_hdr();
     let photo_size = is_photo
         .then(|| m.playback_view().display_size())
         .filter(|&(w, h)| w > 0 && h > 0);
     let (w, h) = photo_size
         .or(stats.resolution.filter(|&(w, h)| w > 0 && h > 0))
         .unwrap_or_else(|| m.playback_view().display_size());
-    if w > 0 && h > 0 && kind != Some(Kind::Audio) {
-        let resolution = if is_photo {
-            photo_resolution(w, h)
-        } else {
-            format!("{w} × {h}")
-        };
-        rows.push((loc.pick("分辨率", "Resolution"), resolution));
-    }
+    let chapters = m.playback_view().state().chapters.len();
+    let is_local = m.playback_view().current().is_some();
+    let mut rows = build_media_info_rows(&stats, kind, (w, h), chapters, is_local, loc);
 
-    match kind {
-        Some(Kind::Video) => {
-            append_video_info_rows(&mut rows, m, &stats, video_color, loc);
+    if is_photo {
+        if reduced_photo_preview(
+            (w, h),
+            m.photos
+                .output_size()
+                .unwrap_or(m.playback_view().state().video_size),
+        ) {
+            rows.push((
+                loc.pick("显示", "Display"),
+                loc.pick(
+                    "缩小预览 · 按原图尺寸缩放",
+                    "Reduced preview · Zoom uses original dimensions",
+                )
+                .into(),
+            ));
         }
-        Some(Kind::Audio) => {
-            append_audio_info_rows(&mut rows, &stats, loc);
-        }
-        Some(Kind::Photo) => {
-            if reduced_photo_preview(
-                (w, h),
-                m.photos
-                    .output_size()
-                    .unwrap_or(m.playback_view().state().video_size),
-            ) {
-                rows.push((
-                    loc.pick("显示", "Display"),
-                    loc.pick(
-                        "缩小预览 · 按原图尺寸缩放",
-                        "Reduced preview · Zoom uses original dimensions",
-                    )
+        if cached.is_some() {
+            rows.push((
+                loc.pick("色彩空间", "Color Space"),
+                stats
+                    .photo_colour
+                    .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
                     .into(),
-                ));
-            }
-            if cached.is_some() {
-                rows.push((
-                    loc.pick("色彩空间", "Color Space"),
-                    stats
-                        .photo_colour
-                        .unwrap_or_else(|| loc.pick("sRGB (默认)", "sRGB (Default)"))
-                        .into(),
-                ));
-            }
-            if let Some(exif) = stats.photo_exif {
-                exif_rows = photo_exif_rows(loc, exif);
-            }
+            ));
         }
-        None => {}
+        if let Some(exif) = stats.photo_exif {
+            exif_rows = photo_exif_rows(loc, exif);
+        }
     }
 
     InfoPanelData {
@@ -264,16 +285,13 @@ fn collect_info_panel_data(m: &WindowShell, loc: UiLocale) -> InfoPanelData {
 
 fn append_video_info_rows(
     rows: &mut Vec<(&'static str, String)>,
-    m: &WindowShell,
-    stats: &iris_core::player::MediaStats,
+    stats: &MediaStats,
+    chapters: usize,
     video_color: Option<String>,
     loc: UiLocale,
 ) {
-    if !stats.video_codec.is_empty() {
-        rows.push((
-            loc.pick("视频编码", "Video Codec"),
-            stats.video_codec.clone(),
-        ));
+    if let Some(codec) = stats.video_codec_label() {
+        rows.push((loc.pick("视频编码", "Video Codec"), codec));
     }
     if !stats.pixel_format.is_empty() {
         rows.push((
@@ -284,13 +302,22 @@ fn append_video_info_rows(
     if let Some(color) = video_color {
         rows.push((loc.pick("色彩 / 动态范围", "Color / HDR"), color));
     }
-    if let Some(fps) = stats.video_fps.filter(|v| *v > 0.) {
+    if let Some(fps) = stats.video_fps.filter(|v| v.is_finite() && *v > 0.) {
         rows.push((loc.pick("帧率", "Frame Rate"), format!("{fps:.2} fps")));
     }
-    if let Some(br) = stats.video_bitrate.filter(|v| *v > 0.) {
+    if let Some(br) = stats
+        .video_stream_bitrate
+        .filter(|v| v.is_finite() && *v > 0.)
+    {
         rows.push((
             loc.pick("视频码率", "Video Bitrate"),
-            format!("{:.2} Mbps", br / 1_000_000.),
+            format_video_bitrate(br),
+        ));
+    }
+    if let Some(br) = stats.video_bitrate.filter(|v| v.is_finite() && *v > 0.) {
+        rows.push((
+            loc.pick("实时码率", "Live Bitrate"),
+            format_video_bitrate(br),
         ));
     }
     rows.push((
@@ -304,11 +331,12 @@ fn append_video_info_rows(
             }
         },
     ));
-    if let Some(drops) = stats.dropped_frames {
-        rows.push((loc.pick("丢帧", "Dropped Frames"), drops.to_string()));
+    if let Some(drops) =
+        format_dropped_frames(loc, stats.dropped_frames, stats.decoder_dropped_frames)
+    {
+        rows.push((loc.pick("丢帧", "Dropped Frames"), drops));
     }
-    if !stats.audio_codec.is_empty() {
-        let mut audio = stats.audio_codec.to_ascii_uppercase();
+    if let Some(mut audio) = stats.audio_codec_label() {
         if !stats.audio_channels.is_empty() {
             audio.push_str(&format!(" · {}", stats.audio_channels));
         }
@@ -317,7 +345,6 @@ fn append_video_info_rows(
         }
         rows.push((loc.pick("音频", "Audio"), audio));
     }
-    let chapters = m.playback_view().state().chapters.len();
     if chapters > 0 {
         let ch_val = match loc {
             UiLocale::ZhHans => format!("{chapters} 个"),
@@ -329,14 +356,11 @@ fn append_video_info_rows(
 
 fn append_audio_info_rows(
     rows: &mut Vec<(&'static str, String)>,
-    stats: &iris_core::player::MediaStats,
+    stats: &MediaStats,
     loc: UiLocale,
 ) {
-    if !stats.audio_codec.is_empty() {
-        rows.push((
-            loc.pick("音频编码", "Audio Codec"),
-            stats.audio_codec.to_ascii_uppercase(),
-        ));
+    if let Some(codec) = stats.audio_codec_label() {
+        rows.push((loc.pick("音频编码", "Audio Codec"), codec));
     }
     if !stats.audio_channels.is_empty() {
         rows.push((loc.pick("声道", "Channels"), stats.audio_channels.clone()));
@@ -347,7 +371,7 @@ fn append_audio_info_rows(
             format!("{:.1} kHz", sr as f64 / 1000.),
         ));
     }
-    if let Some(br) = stats.audio_bitrate.filter(|v| *v > 0.) {
+    if let Some(br) = stats.audio_bitrate.filter(|v| v.is_finite() && *v > 0.) {
         rows.push((
             loc.pick("码率", "Bitrate"),
             format!("{:.0} kbps", br / 1000.),
@@ -359,6 +383,7 @@ struct InfoPanelGeometry {
     side_margin: f32,
     top: f32,
     panel_w: f32,
+    hud_max_w: f32,
     max_h: f32,
 }
 
@@ -398,15 +423,16 @@ fn compute_info_panel_geometry(
         bottom_reserve += 52.;
     }
     let top = pres.inspector_top(fullscreen, &t);
-    let panel_w = (video_w - side_margin * 2.)
-        .clamp(140., MAX_PANEL_WIDTH)
-        .min(video_w);
+    let avail_w = (video_w - side_margin * 2.).max(0.);
+    let panel_w = avail_w.clamp(140., MAX_PANEL_WIDTH).min(video_w);
+    let hud_max_w = avail_w.clamp(160., MAX_STATS_HUD_WIDTH).min(video_w);
     let upper_h = (video_h - top - 4.).max(80.);
     let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
     InfoPanelGeometry {
         side_margin,
         top,
         panel_w,
+        hud_max_w,
         max_h,
     }
 }
@@ -579,6 +605,61 @@ pub(super) fn render_info_overlay(
     }
 }
 
+/// Renders a lightweight, non-interactive, click-through top-left text-only stats HUD
+/// directly over the media viewport, sharing the single-source `MediaStats` formatter.
+pub(super) fn render_stats_hud_overlay(
+    model: &Entity<WindowShell>,
+    fullscreen: bool,
+    window: &Window,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let t = ThemeTokens::of(cx);
+    let mono_font = ThemeFonts::of(cx).mono;
+    let data = collect_info_panel_data(m, loc);
+    if data.rows.is_empty() {
+        return None;
+    }
+    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+    let label_color = rgba(STATS_HUD_LABEL);
+    let value_color = rgba(STATS_HUD_VALUE);
+
+    // Intentionally omit `.occlude()`, mouse listeners, and scroll handlers so all
+    // clicks, drags, right-clicks, and wheel events pass straight through to `#video`.
+    Some(
+        vstack(3.)
+            .absolute()
+            .top(px(geom.top))
+            .left(px(geom.side_margin))
+            .max_w(px(geom.hud_max_w))
+            .max_h(px(geom.max_h))
+            .overflow_hidden()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(t.radius_md)
+            .bg(rgba(STATS_HUD_SCRIM))
+            .font_family(mono_font)
+            .text_size(t.text_xs)
+            .children(data.rows.into_iter().map(move |(key, value)| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(label_color)
+                            .child(key),
+                    )
+                    .child(ellipsis_text(value).text_color(value_color))
+            })),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -707,5 +788,102 @@ mod tests {
         }
         assert!(!stack_photo_details(260., 12.));
         assert!(stack_photo_details(260., 15.));
+    }
+
+    #[test]
+    fn video_info_rows_normalize_container_codec_bitrate_split_and_drop_split() {
+        use super::{build_media_info_rows, format_dropped_frames, format_video_bitrate};
+        use iris_core::library::Kind;
+        use iris_core::player::MediaStats;
+
+        assert_eq!(format_video_bitrate(47_600_000.), "47.60 Mbps");
+        assert_eq!(format_video_bitrate(850_000.), "850 kbps");
+
+        let mp4_stats = MediaStats {
+            file_name: "NARAKA  BLADEPOINT 2024.10.24 - 14.27.26.01.mp4".into(),
+            file_size: 534 * 1024 * 1024,
+            file_format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            resolution: Some((1920, 1080)),
+            video_codec: "h264".into(),
+            video_fps: Some(60.0),
+            video_stream_bitrate: Some(47_600_000.),
+            video_bitrate: Some(50_870_000.),
+            pixel_format: "d3d11".into(),
+            video_primaries: "bt.601-625".into(),
+            video_gamma: "bt.1886".into(),
+            hwdec: "d3d11va".into(),
+            dropped_frames: Some(12),
+            decoder_dropped_frames: Some(0),
+            audio_codec: "aac".into(),
+            audio_channels: "stereo".into(),
+            audio_sample_rate: Some(48_000),
+            ..Default::default()
+        };
+
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let rows =
+                build_media_info_rows(&mp4_stats, Some(Kind::Video), (1920, 1080), 0, true, loc);
+            let get = |zh: &'static str, en: &'static str| {
+                let key = loc.pick(zh, en);
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("容器", "Container"), Some("MP4"));
+            assert_eq!(get("视频编码", "Video Codec"), Some("H.264"));
+            assert_eq!(get("视频码率", "Video Bitrate"), Some("47.60 Mbps"));
+            assert_eq!(get("实时码率", "Live Bitrate"), Some("50.87 Mbps"));
+            assert_eq!(
+                get("丢帧", "Dropped Frames"),
+                Some(loc.pick("VO 12 / 解码 0", "VO 12 / Decoder 0"))
+            );
+            assert_eq!(get("音频", "Audio"), Some("AAC · stereo · 48.0 kHz"));
+        }
+
+        // MKV without static container track bitrate must label live packet bitrate explicitly
+        // as Live Bitrate (never generic Video Bitrate).
+        let mkv_stats = MediaStats {
+            file_name: "movie.mkv".into(),
+            file_format: "matroska,webm".into(),
+            video_codec: "hevc".into(),
+            video_stream_bitrate: None,
+            video_bitrate: Some(12_340_000.),
+            dropped_frames: Some(0),
+            decoder_dropped_frames: Some(0),
+            audio_codec: "opus".into(),
+            audio_channels: "5.1".into(),
+            audio_sample_rate: Some(48_000),
+            ..Default::default()
+        };
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let rows =
+                build_media_info_rows(&mkv_stats, Some(Kind::Video), (3840, 2160), 2, true, loc);
+            let get = |zh: &'static str, en: &'static str| {
+                let key = loc.pick(zh, en);
+                rows.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("容器", "Container"), Some("MKV"));
+            assert_eq!(get("视频编码", "Video Codec"), Some("H.265 (HEVC)"));
+            assert_eq!(get("视频码率", "Video Bitrate"), None);
+            assert_eq!(get("实时码率", "Live Bitrate"), Some("12.34 Mbps"));
+            assert_eq!(
+                get("丢帧", "Dropped Frames"),
+                Some(loc.pick("VO 0 / 解码 0", "VO 0 / Decoder 0"))
+            );
+            assert_eq!(get("音频", "Audio"), Some("Opus · 5.1 · 48.0 kHz"));
+        }
+
+        // Dropped frames omitted when neither VO nor decoder counter is available.
+        assert_eq!(format_dropped_frames(UiLocale::ZhHans, None, None), None);
+        assert_eq!(
+            format_dropped_frames(UiLocale::ZhHans, Some(3), Some(2)).as_deref(),
+            Some("VO 3 / 解码 2")
+        );
+        assert_eq!(
+            format_dropped_frames(UiLocale::En, Some(-1), Some(4)).as_deref(),
+            Some("VO 0 / Decoder 4")
+        );
     }
 }

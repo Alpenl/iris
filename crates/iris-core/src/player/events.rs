@@ -214,7 +214,10 @@ impl Session {
                 MpvOp::LogLoaded => {
                     let video_codec = self
                         .mpv
-                        .get_property_string("video-codec")
+                        .get_property_string("video-format")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| self.mpv.get_property_string("video-codec").ok())
                         .unwrap_or_default();
                     let audio_codec = self
                         .mpv

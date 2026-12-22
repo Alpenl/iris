@@ -169,7 +169,7 @@ impl WindowShell {
             }
             self.stop_slideshow();
             self.photos.pause_animation_timer();
-            self.overlays.info_open = false;
+            self.overlays.close_stats_overlays();
             self.overlays.close_menus();
             let paths = self.app.filtered_local_photos();
             let anchor = self.app.photo_selection_path().map(Path::to_owned);

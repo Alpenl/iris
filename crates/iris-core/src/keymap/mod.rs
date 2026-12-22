@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 89);
+        assert_eq!(ACTIONS.len(), 90);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -1651,5 +1651,34 @@ mod tests {
         assert!(km.reset_binding("hold_speed_boost"));
         assert_eq!(km.effective_key("hold_speed_boost"), "");
         assert!(!km.is_overridden("hold_speed_boost"));
+    }
+
+    #[test]
+    fn toggle_stats_hud_binds_shift_i_with_zero_conflicts_across_all_schemes() {
+        let entry = find_action("toggle_stats_hud").expect("toggle_stats_hud action registered");
+        assert_eq!(entry.category, super::ActionCategory::Window);
+        assert_eq!(entry.context, "Viewport");
+        assert_eq!(entry.scope_mask(), 0b1111);
+        for &scheme in KeymapScheme::ALL {
+            assert_eq!(entry.key_for_scheme(scheme), "shift-i");
+            let km = Keymap {
+                scheme,
+                ..Keymap::default()
+            };
+            assert_eq!(km.effective_key("toggle_stats_hud"), "shift-i");
+            for is_macos in [true, false] {
+                assert_eq!(
+                    km.find_conflict_for_os(entry.context, "shift-i", entry.id, is_macos),
+                    None,
+                    "toggle_stats_hud conflict in {scheme:?} (macos={is_macos})"
+                );
+                assert_eq!(
+                    entry.gpui_contexts_for_os("shift-i", is_macos),
+                    &["Viewport"]
+                );
+            }
+        }
+        assert_eq!(format_keystroke_display("shift-i", false), "Shift+I");
+        assert_eq!(format_keystroke_display("shift-i", true), "⇧I");
     }
 }

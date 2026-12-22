@@ -38,7 +38,10 @@ use crate::settings::Settings;
 use iris_base::net::http_client::{origin_headers, validate_stream_url};
 
 pub use enhance::ExternalTrack;
-pub use inspect::PlaybackSnapshotInput;
+pub use inspect::{
+    PhotoFormat, PlaybackSnapshotInput, format_audio_codec_label, format_container_label,
+    format_photo_label, format_video_codec_label,
+};
 pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,

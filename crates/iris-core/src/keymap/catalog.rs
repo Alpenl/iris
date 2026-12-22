@@ -717,6 +717,15 @@ pub const ACTIONS: &[ActionEntry] = &[
     ),
     act("toggle_info", C_WIN, CTX_VP, "i", "i", "tab", "i"),
     act(
+        "toggle_stats_hud",
+        C_WIN,
+        CTX_VP,
+        "shift-i",
+        "shift-i",
+        "shift-i",
+        "shift-i",
+    ),
+    act(
         "open_palette",
         C_WIN,
         CTX_WS,

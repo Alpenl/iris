@@ -271,6 +271,9 @@ pub struct MediaStats {
     pub resolution: Option<(i64, i64)>,
     pub video_codec: String,
     pub video_fps: Option<f64>,
+    /// Static container/stream average video bitrate (`current-tracks/video/demux-bitrate`, bps).
+    pub video_stream_bitrate: Option<f64>,
+    /// Live dynamic video packet bitrate (`video-bitrate`, bps).
     pub video_bitrate: Option<f64>,
     pub pixel_format: String,
     pub video_primaries: String,
@@ -278,7 +281,10 @@ pub struct MediaStats {
     pub video_sig_peak: Option<f64>,
     pub video_colormatrix: String,
     pub hwdec: String,
+    /// Video output (presentation) dropped frames (`frame-drop-count`).
     pub dropped_frames: Option<i64>,
+    /// Decoder dropped frames (`decoder-frame-drop-count`).
+    pub decoder_dropped_frames: Option<i64>,
     pub audio_codec: String,
     pub audio_channels: String,
     pub audio_sample_rate: Option<i64>,
