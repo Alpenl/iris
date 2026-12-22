@@ -1278,7 +1278,8 @@ impl WindowManager {
 
         // Background windows first (flush Store progress only; do not overwrite settings.conf).
         for win in windows.iter().skip(1) {
-            let updated = win.handle.update(cx, |iris, _, cx| {
+            let updated = win.handle.update(cx, |iris, window, cx| {
+                crate::platform::hide_window_for_close(window);
                 iris.shell_entity()
                     .update(cx, |shell, _| shell.shutdown_with_persist(false));
             });
@@ -1294,6 +1295,7 @@ impl WindowManager {
             let updated = mru.handle.update(cx, |iris, window, cx| {
                 iris.shell_entity().update(cx, |shell, cx| {
                     shell.snapshot_window_state(window, cx);
+                    crate::platform::hide_window_for_close(window);
                     shell.shutdown_with_persist(true);
                 });
             });

@@ -1071,6 +1071,9 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
     window.zoom_window();
 }
 
+/// No-op on macOS; Windows cloaks its DWM composition tree before video teardown (#312).
+pub(crate) fn hide_window_for_close(_window: &gpui::Window) {}
+
 pub(crate) fn toggle_fullscreen(window: &gpui::Window, always_on_top: bool) {
     if !window.is_fullscreen() {
         sync_window_aspect_lock(window, None);

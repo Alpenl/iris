@@ -6,9 +6,12 @@ use std::sync::atomic::AtomicUsize;
 use gpui::DisplayId;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow,
+    Graphics::{
+        Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute},
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromWindow,
+        },
     },
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
@@ -455,6 +458,34 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
 
 pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     toggle_maximize(window);
+}
+
+/// Atomically cloaks the top-level Win32 window via DWM immediately before synchronous
+/// video-surface and mpv teardown so the video frame and window chrome vanish together in
+/// one composition frame instead of leaving a brief empty frame on screen (#312).
+///
+/// Uses `DWMWA_CLOAK` + `DwmFlush()` rather than `ShowWindow(SW_HIDE)` because cloaking
+/// emits no synchronous `WM_ACTIVATE`/`WM_WINDOWPOSCHANGED` messages that could re-enter
+/// GPUI callbacks while closing (`on_window_should_close` / `close_window`).
+pub(crate) fn hide_window_for_close(window: &gpui::Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    let cloak: u32 = 1;
+    // SAFETY: `hwnd` is a live main-thread window borrowed from `window`; `cloak` is a 4-byte
+    // Win32 `BOOL` (`TRUE`) whose exact byte size is passed to `DwmSetWindowAttribute`.
+    unsafe {
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+        {
+            let _ = DwmFlush();
+        }
+    }
 }
 
 #[cfg(test)]

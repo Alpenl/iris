@@ -36,10 +36,10 @@ pub(crate) use subclass::{
 pub(crate) use synth::{snapshot_window, synth_key_up, synth_mouse, window_visibility};
 pub(super) use wic::decode_thumbnail_wic;
 pub(crate) use window_ops::{
-    SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized, is_cursor_inside_window,
-    prepare_move_window_to_display, prepare_set_window_bounds, set_always_on_top,
-    set_cursor_hidden, sync_fullscreen_shell, titlebar_double_click, toggle_fullscreen,
-    toggle_maximize,
+    SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized, hide_window_for_close,
+    is_cursor_inside_window, prepare_move_window_to_display, prepare_set_window_bounds,
+    set_always_on_top, set_cursor_hidden, sync_fullscreen_shell, titlebar_double_click,
+    toggle_fullscreen, toggle_maximize,
 };
 
 #[link(name = "user32")]

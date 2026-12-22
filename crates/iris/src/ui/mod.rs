@@ -641,6 +641,7 @@ impl WindowShell {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
                 this.snapshot_window_state(window, cx);
+                platform::hide_window_for_close(window);
                 this.shutdown_with_persist(true);
             });
             cx.defer(move |cx| {
@@ -1386,6 +1387,7 @@ impl WindowShell {
     /// shutdown and closes only this window. GPUI reports the actual removal.
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_window_state(window, cx);
+        platform::hide_window_for_close(window);
         self.shutdown_with_persist(true);
         let wid = self.window_id;
         cx.defer(move |cx| {
