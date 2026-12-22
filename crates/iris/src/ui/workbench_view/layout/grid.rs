@@ -71,7 +71,7 @@ pub(super) fn render_list(
             ViewBinding::SourceEntries => {
                 let Some(visit) = m.app.catalog_visits().active_visit() else {
                     return div()
-                        .id(SharedString::from(format!("wb-list-empty-{}", spec.id)))
+                        .id(ctx.rctx.element_id("list-empty", spec.id))
                         .flex_1()
                         .p(px(16.))
                         .text_size(t.text_sm)
@@ -132,10 +132,7 @@ pub(super) fn render_list(
     let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
 
     div()
-        .id(SharedString::from(format!(
-            "wb-list-{}-{}",
-            ctx.rctx.workbench_instance_id.0, spec.id
-        )))
+        .id(ctx.rctx.element_id("list", spec.id))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
@@ -282,7 +279,7 @@ pub(super) fn render_grid(
         } else {
             let Some(visit) = m.app.catalog_visits().active_visit() else {
                 return div()
-                    .id(SharedString::from(format!("wb-grid-empty-{}", spec.id)))
+                    .id(ctx.rctx.element_id("grid-empty", spec.id))
                     .flex_1()
                     .p(px(16.))
                     .text_size(t.text_sm)
@@ -397,10 +394,7 @@ pub(super) fn render_grid(
     let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
 
     div()
-        .id(SharedString::from(format!(
-            "wb-grid-{}-{}",
-            ctx.rctx.workbench_instance_id.0, spec.id
-        )))
+        .id(ctx.rctx.element_id("grid", spec.id))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))

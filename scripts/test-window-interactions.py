@@ -28,6 +28,7 @@ import time
 
 SCRIPTS = Path(__file__).resolve().parent
 ui = runpy.run_path(str(SCRIPTS / "plugin-ui-harness.py"))
+subtitle_fixtures = runpy.run_path(str(SCRIPTS / "tests" / "subtitle_fixtures.py"))
 IrisHarnessSession = ui["IrisHarnessSession"]
 MOD = "cmd" if sys.platform == "darwin" else "ctrl"
 DURATION = 100
@@ -1433,6 +1434,349 @@ def check_workbench_windows(session, examples, movie):
                 fullscreen_roundtrip=True, lyrics_closed=True, last_window_exit=True)
 
 
+def check_workbench_subtitle(session, examples, movie):
+    """Contract 3 E2E: deep-cinema + component_slots + subtitle-translator + LocalOnly submit."""
+    cinema_id = "example.deep-cinema"
+    remote_id = "example.subtitle-translator"
+    slot_id = subtitle_fixtures["SLOT_PLUGIN_ID"]
+    local_id = subtitle_fixtures["LOCAL_TRANSLATOR_PLUGIN_ID"]
+    local_label = subtitle_fixtures["LOCAL_TRANSLATOR_LABEL"]
+    local_disclosure = subtitle_fixtures["LOCAL_TRANSLATOR_DISCLOSURE"]
+    remote_endpoint = "https://translate-a.example.invalid/v1/translate"
+    secret_line = "IRIS-E2E-SUBTITLE-PLAINTEXT-SENTINEL-90731"
+
+    def state():
+        return json.loads(reply(session, "workbench-subtitle"))
+
+    def find_button(snap, *, plugin_id, node_id, in_slot):
+        for btn in snap["buttons"]:
+            if (btn["plugin_id"] == plugin_id and btn["id"] == node_id
+                    and btn["in_slot"] == in_slot and btn["bounds"]):
+                return btn
+        return None
+
+    def zero_wasm(counters):
+        return (counters["compiles"] == 0 and counters["instances"] == 0
+                and counters["calls"] == 0 and counters["active"] == 0
+                and counters["standby"] == 0)
+
+    def dormant_wasm(counters):
+        # Package review validates Wasm before install approval, so `compiles`
+        # may be non-zero in the install session while runtime stays Dormant.
+        return (counters["instances"] == 0 and counters["calls"] == 0
+                and counters["active"] == 0 and counters["standby"] == 0)
+
+    def assert_no_plaintext_leaked():
+        for path in [session.log_path, *(session.private_dir / "logs").glob("*")]:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                check(secret_line not in text, f"subtitle plaintext leaked to {path.name}")
+
+    # Capture built-in "graphite" theme hex before switching the window to "daylight"
+    # so fixed-theme modal isolation is checked against the live host theme palette.
+    show_test_window(session)
+    session.resize(1140, 720)
+    graphite = state()
+    graphite_colors = (graphite["window_theme_bg"], graphite["window_panel_bg"])
+    check(reply(session, "set_theme daylight") == "daylight ok", "switch to daylight theme")
+    daylight = wait(
+        state,
+        lambda s: (s["window_theme_bg"], s["window_panel_bg"]) != graphite_colors,
+        "daylight window theme tokens",
+    )
+
+    # Stage isolated media files (with sidecar SRT for sub_video, none for other_video)
+    # and pure-Python temp-dir plugin fixtures (never touching Resources/Plugins/).
+    fixtures_dir = session.private_dir / "subtitle-fixtures"
+    slot_pkg = subtitle_fixtures["build_component_slot_fixture"](fixtures_dir)
+    local_pkg = subtitle_fixtures["build_local_only_translator_fixture"](fixtures_dir)
+
+    sub_dir = session.private_dir / "subtitle-media"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    sub_video = sub_dir / "clip-sub.mp4"
+    shutil.copyfile(movie, sub_video)
+    (sub_dir / "clip-sub.en.srt").write_text(
+        f"1\n00:00:00,500 --> 00:00:04,500\n{secret_line}\n",
+        encoding="utf-8",
+    )
+    other_dir = session.private_dir / "other-media"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    other_video = other_dir / "clip-other.mp4"
+    shutil.copyfile(movie, other_video)
+
+    # 1. Install declarative deep-cinema + component_slots plugin (zero Wasm executed).
+    session.install_dev_plugin((examples / f"{cinema_id}.irisplugin").resolve(), expected_plugin_id=cinema_id)
+    session.install_dev_plugin(slot_pkg, expected_plugin_id=slot_id)
+    check(zero_wasm(plugin_counters(session)), "declarative install must execute zero Wasm")
+
+    # 2. Enter deep-cinema (approve first-entry consent) and open local video with SRT.
+    reply(session, f"workbench open {cinema_id}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "cinema consent")
+    key(session, "enter")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{cinema_id} false 1", "cinema active")
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause subtitle clip")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "subtitle clip paused")
+
+    # 3. Verify player page, readable SRT track, disabled translate buttons before any
+    # translator is installed, and compact inline mounting of the media.tools slot.
+    ready = wait(state, lambda s: (
+        s["active_workbench"] == cinema_id
+        and s["page"] == "player"
+        and any(t["external"] and t["is_text_codec"] and t["readable"] and t["selected"]
+                for t in s["subtitle_tracks"])
+        and find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False) is not None
+        and find_button(s, plugin_id=slot_id, node_id="transport", in_slot=True) is not None
+        and find_button(s, plugin_id=slot_id, node_id="slot-translate", in_slot=True) is not None
+    ), "deep-cinema player with SRT track and mounted media.tools component slot")
+    source_track = next(
+        t for t in ready["subtitle_tracks"]
+        if t["external"] and t["is_text_codec"] and t["readable"] and t["selected"]
+    )
+    translate_btn = find_button(ready, plugin_id=cinema_id, node_id="translate", in_slot=False)
+    cinema_transport = find_button(ready, plugin_id=cinema_id, node_id="transport", in_slot=False)
+    slot_transport = find_button(ready, plugin_id=slot_id, node_id="transport", in_slot=True)
+    slot_translate = find_button(ready, plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    check(cinema_transport is not None, "deep-cinema transport button missing")
+    check(translate_btn["disabled"] and slot_translate["disabled"],
+          "translate buttons must be disabled before installing any translator")
+    check(not slot_transport["disabled"], "slot transport button should be enabled")
+    # Inline component slot must stay compact beside deep-cinema controls (not w_full).
+    check(slot_transport["bounds"]["w"] < 300
+          and slot_transport["bounds"]["x"] >= translate_btn["bounds"]["x"] + translate_btn["bounds"]["w"] - 1,
+          f"component slot layout overlapped or stretched: {slot_transport} vs {translate_btn}")
+
+    # Clicking the mounted component-slot button must toggle real playback cleanly.
+    for expected in ("no", "yes"):
+        click(session, slot_transport["bounds"])
+        wait(lambda: session.get_prop("pause"), lambda p: p == expected,
+             f"slot transport click -> pause={expected}")
+
+    # Clicking disabled translate button must NOT open a modal.
+    click(session, translate_btn["bounds"])
+    check(state()["modal"] is None, "disabled translate button opened a modal")
+
+    # 4. Install HostMediated example.subtitle-translator (stays Dormant: 0 instances/calls).
+    session.install_dev_plugin((examples / f"{remote_id}.irisplugin").resolve(), expected_plugin_id=remote_id)
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"subtitle-translator must stay Dormant on install: {counters}")
+    enabled_snap = wait(state, lambda s: (
+        any(tr["plugin_id"] == remote_id for tr in s["translators"])
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+        and (sb := find_button(s, plugin_id=slot_id, node_id="slot-translate", in_slot=True)) is not None
+        and not sb["disabled"]
+    ), "translate buttons enabled after installing subtitle-translator")
+    translate_btn = find_button(enabled_snap, plugin_id=cinema_id, node_id="translate", in_slot=False)
+
+    # 5. Click deep-cinema's translate button -> verify fixed-theme "graphite" modal,
+    # endpoint & disclosure, single-route selection, required target_lang, and Esc cancel.
+    click(session, translate_btn["bounds"])
+    modal_snap = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["theme_window_bg"] is not None
+        and s["modal"]["cancel_bounds"] is not None
+        and s["modal"]["submit_bounds"] is not None
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "host-trusted subtitle transfer modal")
+    modal = modal_snap["modal"]
+    check((modal["theme_window_bg"], modal["theme_panel"]) == graphite_colors,
+          f"modal did not use fixed graphite theme: {modal['theme_window_bg']} vs {graphite_colors}")
+    check(modal["theme_window_bg"] != daylight["window_theme_bg"],
+          "fixed graphite modal matched active daylight window theme")
+    check(modal["track_id"] == source_track["id"] and modal["track_revision"] == source_track["revision"],
+          f"modal track binding mismatch: {modal} vs {source_track}")
+    check(len(modal["routes"]) == 1 and modal["selected"] == 0, modal["routes"])
+    route0 = modal["routes"][0]
+    check(route0["plugin_id"] == remote_id
+          and route0["mode"] == "host_mediated"
+          and route0["destination"] == remote_endpoint
+          and route0["disclosure"] and "translate-a.example.invalid" in route0["disclosure"],
+          f"unexpected HostMediated route disclosure: {route0}")
+    check(modal["target_lang"] is None and not modal["can_submit"],
+          "modal must require explicit target language before submit")
+
+    # Pressing Enter before picking a target language must NOT submit or close the modal.
+    key(session, "enter")
+    after_empty_enter = state()
+    check(after_empty_enter["modal"] is not None and not after_empty_enter["modal"]["can_submit"],
+          "Enter without target_lang dismissed or submitted modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"Enter without target_lang woke translator: {counters}")
+
+    # Select target language, then cancel with Escape -> 0 transfers, 0 Wasm calls.
+    zh_chip = next(lang for lang in modal["languages"] if lang["code"] == "zh-Hans")
+    click(session, zh_chip["bounds"])
+    wait(state, lambda s: (
+        s["modal"] is not None and s["modal"]["target_lang"] == "zh-Hans" and s["modal"]["can_submit"]
+    ), "target_lang zh-Hans selected")
+    key(session, "escape")
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"], "modal dismissed by Escape")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"cancelled modal must execute 0 Wasm calls: {counters}")
+
+    # 6. Click Cancel button from modal opened via component slot -> 0 transfers, 0 Wasm calls;
+    # then Stale-context guard A: reopen via component slot, select language, switch media ->
+    # automatically dismisses the stale modal with 0 transfers.
+    slot_btn = find_button(state(), plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    click(session, slot_btn["bounds"])
+    modal_cancel = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"] and s["modal"]["cancel_bounds"] is not None
+    ), "subtitle modal opened via component slot for cancel button")["modal"]
+    click(session, modal_cancel["cancel_bounds"])
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"],
+         "modal dismissed by Cancel button")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"Cancel button click woke translator: {counters}")
+
+    slot_btn = find_button(state(), plugin_id=slot_id, node_id="slot-translate", in_slot=True)
+    click(session, slot_btn["bounds"])
+    modal_slot = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"]
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "subtitle modal opened via component slot")["modal"]
+    click(session, next(lang["bounds"] for lang in modal_slot["languages"] if lang["code"] == "zh-Hans"))
+    wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "slot modal armed")
+    session.open_and_wait(other_video)
+    check(session.pause_playback(), "pause other clip")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "other clip paused")
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"],
+         "media switch dismissed stale subtitle modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"media switch guard leaked transfer: {counters}")
+
+    # 7. Stale-context guard B: open sub_video again, open modal, select language, then
+    # exit workbench -> modal is dismissed with 0 transfers.
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause sub clip before workbench exit guard")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "sub clip paused again")
+    ready2 = wait(state, lambda s: (
+        s["page"] == "player"
+        and not s["modal_scene"]
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+    ), "translate button ready for workbench exit guard")
+    click(session, find_button(ready2, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
+    modal_wb = wait(state, lambda s: (
+        s["modal"] is not None and s["modal_scene"]
+        and any(lang["code"] == "zh-Hans" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "subtitle modal before workbench exit")["modal"]
+    click(session, next(lang["bounds"] for lang in modal_wb["languages"] if lang["code"] == "zh-Hans"))
+    wait(state, lambda s: s["modal"] is not None and s["modal"]["can_submit"], "modal armed before exit")
+    reply(session, "workbench exit")
+    wait(state, lambda s: s["active_workbench"] is None and s["modal"] is None and not s["modal_scene"],
+         "workbench exit dismissed stale subtitle modal")
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"workbench exit guard leaked transfer: {counters}")
+
+    # 8. Real end-to-end confirm/submit flow via safe LocalOnly fixture (never weakening
+    # HostMediated HTTPS/pinned-endpoint checks): re-enter deep-cinema (already consented),
+    # install test.local-translator, verify 2 routes -> selected is None, select LocalOnly
+    # route + target language "ja", click Submit, and verify independent translated track!
+    reply(session, f"workbench open {cinema_id}")
+    wait(lambda: reply(session, "workbench"), lambda v: v == f"{cinema_id} false 1",
+         "re-enter consented cinema workbench")
+    session.open_and_wait(sub_video)
+    check(session.pause_playback(), "pause sub clip for LocalOnly submit")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "sub clip paused for submit")
+    session.install_dev_plugin(local_pkg, expected_plugin_id=local_id)
+    counters = plugin_counters(session)
+    check(dormant_wasm(counters), f"LocalOnly translator must stay Dormant until submit: {counters}")
+
+    two_route_ready = wait(state, lambda s: (
+        s["page"] == "player"
+        and len(s["translators"]) == 2
+        and (tb := find_button(s, plugin_id=cinema_id, node_id="translate", in_slot=False)) is not None
+        and not tb["disabled"]
+    ), "two subtitle translators ready")
+    before_tracks = list(two_route_ready["subtitle_tracks"])
+    before_ids = {t["id"] for t in before_tracks}
+    click(session, find_button(two_route_ready, plugin_id=cinema_id, node_id="translate", in_slot=False)["bounds"])
+    multi_modal = wait(state, lambda s: (
+        s["modal"] is not None
+        and len(s["modal"]["routes"]) == 2
+        and all(r["bounds"] for r in s["modal"]["routes"])
+        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
+        and s["modal"]["submit_bounds"] is not None
+    ), "multi-route subtitle modal")["modal"]
+    # Security invariant: when 2+ routes exist, host NEVER pre-selects a translator!
+    check(multi_modal["selected"] is None and not multi_modal["can_submit"],
+          f"multi-route modal pre-selected a route: {multi_modal}")
+    local_route = next(r for r in multi_modal["routes"] if r["plugin_id"] == local_id)
+    check(local_route["mode"] == "local_only"
+          and local_route["destination"] is None
+          and local_route["disclosure"] == local_disclosure,
+          f"unexpected LocalOnly route metadata: {local_route}")
+
+    # Pick LocalOnly route (wait for painted reflow with summary card; still cannot submit).
+    click(session, local_route["bounds"])
+    after_route = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["selected"] == local_route["index"]
+        and any(r["index"] == local_route["index"] and r["painted_selected"]
+                for r in s["modal"]["routes"])
+        and any(lang["code"] == "ja" and lang["bounds"] for lang in s["modal"]["languages"])
+    ), "LocalOnly route painted selected")["modal"]
+    check(not after_route["can_submit"] and not after_route["submit_painted_enabled"],
+          "submit enabled before choosing target_lang")
+
+    # Pick target language "ja", wait for painted enabled Submit button, then click Submit.
+    ja_chip = next(lang for lang in after_route["languages"] if lang["code"] == "ja")
+    click(session, ja_chip["bounds"])
+    armed = wait(state, lambda s: (
+        s["modal"] is not None
+        and s["modal"]["selected"] == local_route["index"]
+        and s["modal"]["target_lang"] == "ja"
+        and s["modal"]["can_submit"]
+        and s["modal"]["submit_painted_enabled"]
+        and s["modal"]["submit_bounds"] is not None
+    ), "LocalOnly route + ja target painted armed")["modal"]
+    click(session, armed["submit_bounds"])
+
+    # Wait for modal close, on-demand Wasm activation of ONLY the chosen LocalOnly translator,
+    # and independent translated subtitle track attachment alongside the original track.
+    wait(state, lambda s: s["modal"] is None and not s["modal_scene"], "modal closed after submit")
+    counters_after = wait(
+        lambda: plugin_counters(session),
+        lambda c: c["instances"] == 1 and c["calls"] >= 1,
+        "LocalOnly translator on-demand execution",
+        timeout=30,
+        interval=0.05,
+    )
+    attached = wait(state, lambda s: any(
+        t["id"] not in before_ids and t["lang"] == "ja" and local_label in t["title"]
+        for t in s["subtitle_tracks"]
+    ), "independent translated subtitle track attached", timeout=15, interval=0.05)
+    new_tracks = [t for t in attached["subtitle_tracks"] if t["id"] not in before_ids]
+    check(len(new_tracks) == 1, f"expected 1 translated track, got {new_tracks}")
+    check(any(t["id"] == source_track["id"] for t in attached["subtitle_tracks"]),
+          "original source subtitle track was replaced instead of preserved")
+    assert_no_plaintext_leaked()
+
+    reply(session, "workbench exit")
+    wait(state, lambda s: s["active_workbench"] is None, "clean exit from deep-cinema")
+    return {
+        "fixed_graphite_modal": True,
+        "component_slot_mounted": True,
+        "component_slot_toggle_playback": True,
+        "disabled_without_translator": True,
+        "host_mediated_endpoint_disclosed": remote_endpoint,
+        "escape_cancel_zero_transfers": True,
+        "cancel_button_zero_transfers": True,
+        "media_switch_dismissed_stale_modal": True,
+        "workbench_exit_dismissed_stale_modal": True,
+        "multi_route_unselected_by_default": True,
+        "local_only_submit_attached_track": {
+            "id": new_tracks[0]["id"],
+            "lang": new_tracks[0]["lang"],
+            "title": new_tracks[0]["title"],
+            "total_sub_tracks": len(attached["subtitle_tracks"]),
+        },
+        "translator_counters": counters_after,
+        "plaintext_leaked": False,
+    }
+
+
 def check_workbench_suite(binary, examples, movie):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
@@ -1442,7 +1786,7 @@ def check_workbench_suite(binary, examples, movie):
             shutil.copyfile(movie, clip)
         else:
             make_movie(clip, "color=c=red:")
-        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "windows"):
+        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "windows"):
             print(f"Checking workbench {case}", flush=True)
             if case == "recovery":
                 results[case] = check_startup_recovery(binary)
@@ -1453,6 +1797,8 @@ def check_workbench_suite(binary, examples, movie):
                     focus_test_window(session)
                     if case == "windows":
                         results[case] = check_workbench_windows(session, examples, clip)
+                    elif case == "subtitle":
+                        results[case] = check_workbench_subtitle(session, examples, clip)
                     else:
                         fixture = examples / f"example.{case}.irisplugin"
                         local = session.private_dir / clip.name
@@ -1467,29 +1813,46 @@ def check_workbench_suite(binary, examples, movie):
     return results
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
     mode.add_argument("--workbench-suite", type=Path, metavar="EXAMPLES", help="Run all desktop workbench contracts")
-    parser.add_argument("--movie", type=Path, help="Use the prebuilt 100-second red clip for --workbench-suite")
+    mode.add_argument("--workbench-subtitle", type=Path, metavar="EXAMPLES", help="Run Contract 3 multi-plugin cinema + component slot + subtitle translation E2E")
+    parser.add_argument("--movie", type=Path, help="Use a prebuilt clip for --workbench-suite or --workbench-subtitle")
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.sweep < 0 or args.covers < 0:
         parser.error("pass counts must be nonnegative")
+    if args.movie and not (args.workbench_suite or args.workbench_subtitle):
+        parser.error("--movie requires --workbench-suite or --workbench-subtitle")
+    return args
+
+
+def main():
+    args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
     if args.workbench_suite:
         report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
         return write_report(report, args.output_report)
-    if args.movie:
-        parser.error("--movie requires --workbench-suite")
+    if args.workbench_subtitle:
+        with tempfile.TemporaryDirectory(prefix="iris-workbench-subtitle-") as folder:
+            clip = Path(folder) / "clip.mp4"
+            if args.movie:
+                shutil.copyfile(args.movie, clip)
+            else:
+                make_movie(clip, "color=c=red:")
+            with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
+                report = check_workbench_subtitle(session, args.workbench_subtitle.resolve(), clip)
+                close_last_window(session, "workbench/subtitle")
+        return write_report(report, args.output_report)
     if args.plugin_lifecycle:
         return write_report(check_plugin_lifecycle(args.bin.resolve(), args.plugin_lifecycle), args.output_report)
     if args.inline_focus:

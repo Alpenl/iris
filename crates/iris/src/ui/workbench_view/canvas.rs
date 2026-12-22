@@ -470,11 +470,7 @@ pub(super) fn render_canvas(
     .inset_0()
     .size_full();
 
-    let elem_id = SharedString::from(format!(
-        "wb-canvas-{}-{}",
-        wb_id.0,
-        spec.node_id.unwrap_or("root")
-    ));
+    let elem_id = rctx.element_id("canvas", spec.node_id.unwrap_or("root"));
 
     div()
         .id(elem_id)
@@ -590,6 +586,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             let range_ctx = RangeOverlayCtx {
                 wb_id: ctx.rctx.workbench_instance_id,
                 media: ctx.shell.plugins().generation().media,
+                slot_scope: ctx.rctx.slot_scope.as_deref(),
                 node_id: id,
                 step: *step,
                 display_secs: ctx.playback.display_secs,
@@ -733,11 +730,10 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
             let top_rel = ((cy_l - sz * 0.7) / lh).clamp(0.0, 0.95);
             ctx.overlay_elements.push(
                 div()
-                    .id(SharedString::from(format!(
-                        "wb-canvas-text-{}-{}-{idx}",
-                        ctx.rctx.workbench_instance_id.0,
-                        id.as_deref().unwrap_or("t")
-                    )))
+                    .id(ctx.rctx.element_id(
+                        "canvas-text",
+                        &format!("{}-{idx}", id.as_deref().unwrap_or("t")),
+                    ))
                     .absolute()
                     .left(relative(left_rel))
                     .top(relative(top_rel))
@@ -821,8 +817,11 @@ fn push_decor_node_paint_op(decor: &DecorNode, t: ThemeTokens, out: &mut Vec<Can
 
 // GPUI hashes the element path into the AccessKit node id. Reusing it after
 // a media change would route an old native slider to the new seek handler.
-fn range_element_id(wb_id: Id, media: Id, node_id: &str) -> SharedString {
-    format!("wb-range-{}-{}-{node_id}", wb_id.0, media.0).into()
+fn range_element_id(wb_id: Id, media: Id, slot_scope: Option<&str>, node_id: &str) -> SharedString {
+    match slot_scope {
+        Some(scope) => format!("wb-range-{}-{}-slot-{scope}-{node_id}", wb_id.0, media.0).into(),
+        None => format!("wb-range-{}-{}-{node_id}", wb_id.0, media.0).into(),
+    }
 }
 
 /// AccessKit's Windows RangeValue provider sends absolute seconds. macOS
@@ -880,6 +879,7 @@ fn range_input(
 struct RangeOverlayCtx<'a> {
     wb_id: Id,
     media: Id,
+    slot_scope: Option<&'a str>,
     node_id: &'a str,
     step: f64,
     display_secs: f64,
@@ -914,7 +914,12 @@ fn render_canvas_arc_range_overlay(
     let id_down = range.node_id.to_owned();
 
     div()
-        .id(range_element_id(wb_id, media, range.node_id))
+        .id(range_element_id(
+            wb_id,
+            media,
+            range.slot_scope,
+            range.node_id,
+        ))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -1012,7 +1017,12 @@ fn render_canvas_bar_range_overlay(
     let weak_bar_capture = model.downgrade();
 
     div()
-        .id(range_element_id(wb_id, media, range.node_id))
+        .id(range_element_id(
+            wb_id,
+            media,
+            range.slot_scope,
+            range.node_id,
+        ))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -1239,7 +1249,6 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
     let shared_tx = ctx.shared_transform.clone();
     let t = rctx.tokens;
     let [lw, lh] = ctx.canvas_size;
-    let wb_id = rctx.workbench_instance_id;
     let action = spec.action;
 
     let label_text = spec
@@ -1287,7 +1296,7 @@ fn render_canvas_button(ctx: &CanvasCollectCtx<'_>, spec: &CanvasButtonSpec<'_>)
         None => (0.35, 0.35, 0.3, 0.3, false, 6.0, None),
     };
 
-    let elem_id = SharedString::from(format!("wb-btn-{}-{}", wb_id.0, spec.node_id));
+    let elem_id = rctx.element_id("btn", spec.node_id);
     let mut btn = div()
         .id(elem_id)
         .absolute()

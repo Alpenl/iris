@@ -576,6 +576,8 @@ fn render_subtitle_transfer_modal(
     let loc = chrome.loc;
     let t = chrome.tokens;
     let mono_font = &chrome.mono_font;
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let probes = model.read(cx).workbench_ui.probes.clone();
     let mut body = vstack(10.)
         .w_full()
         .min_w(px(0.))
@@ -596,6 +598,22 @@ fn render_subtitle_transfer_modal(
             ),
             t,
         ));
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    {
+        let colors_slot = probes.modal_colors.clone();
+        let window_bg_hex = crate::theme::rgba_to_hex(t.window_bg);
+        let panel_hex = crate::theme::rgba_to_hex(t.panel);
+        body = body.child(
+            gpui::canvas(
+                move |_, _, _| {
+                    *colors_slot.borrow_mut() = Some((window_bg_hex.clone(), panel_hex.clone()));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size(px(0.)),
+        );
+    }
     for (i, route) in sub.routes.iter().enumerate() {
         let selected = sub.selected == Some(i);
         let expected = route.clone();
@@ -604,44 +622,90 @@ fn render_subtitle_transfer_modal(
             .clone()
             .unwrap_or_else(|| loc.pick("仅本地", "Local only").to_owned());
         let label = format!("{} ({})", route.name, route.plugin_id);
-        body =
-            body.child(
-                surface_card(5., t)
-                    .min_w(px(0.))
-                    .child(chip_button(("translator", i), label, selected, t).on_click(
-                        model_listener(model, move |this, _, _, cx| {
-                            if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
-                                && prompt.routes.get(i) == Some(&expected)
-                            {
-                                prompt.selected = Some(i);
-                                this.notify_ui(cx);
-                            }
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .text_size(t.text_sm)
-                            .text_color(t.text)
-                            .child(destination),
-                    ),
-            );
+        let route_chip = chip_button(("translator", i), label, selected, t);
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let route_chip = {
+            let routes_slot = probes.modal_routes.clone();
+            route_chip.relative().child(
+                gpui::canvas(
+                    move |rect, window, _| {
+                        let bounds = rect.intersect(&window.content_mask().bounds);
+                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                            routes_slot.borrow_mut().push(super::super::ModalChipProbe {
+                                key: i,
+                                selected,
+                                bounds,
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+        };
+        body = body.child(
+            surface_card(5., t)
+                .min_w(px(0.))
+                .child(
+                    route_chip.on_click(model_listener(model, move |this, _, _, cx| {
+                        if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut()
+                            && prompt.routes.get(i) == Some(&expected)
+                        {
+                            prompt.selected = Some(i);
+                            this.notify_ui(cx);
+                        }
+                    })),
+                )
+                .child(
+                    div()
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .child(destination),
+                ),
+        );
     }
     let mut languages = hstack(5.).flex_wrap().w_full();
     for (code, label) in TARGET_LANGUAGES {
-        languages = languages.child(
-            chip_button(
-                SharedString::from(format!("translate-{code}")),
-                label,
-                sub.target_lang == Some(code),
-                t,
+        let lang_selected = sub.target_lang == Some(code);
+        let lang_chip = chip_button(
+            SharedString::from(format!("translate-{code}")),
+            label,
+            lang_selected,
+            t,
+        );
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let lang_chip = {
+            let langs_slot = probes.modal_languages.clone();
+            lang_chip.relative().child(
+                gpui::canvas(
+                    move |rect, window, _| {
+                        let bounds = rect.intersect(&window.content_mask().bounds);
+                        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                            langs_slot.borrow_mut().push(super::super::ModalChipProbe {
+                                key: code,
+                                selected: lang_selected,
+                                bounds,
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
             )
-            .on_click(model_listener(model, move |this, _, _, cx| {
+        };
+        languages = languages.child(lang_chip.on_click(model_listener(
+            model,
+            move |this, _, _, cx| {
                 if let Some(prompt) = this.trusted_modals.subtitle_transfer_mut() {
                     prompt.target_lang = Some(code);
                     this.notify_ui(cx);
                 }
-            })),
-        );
+            },
+        )));
     }
     body = body
         .child(section_label(
@@ -712,23 +776,21 @@ fn render_subtitle_transfer_modal(
         Rc::new(|this, window, cx| this.cancel_subtitle_transfer_prompt(window, cx));
     let confirm: ModalCallback<WindowShell> =
         Rc::new(|this, window, cx| this.confirm_subtitle_transfer_prompt(window, cx));
-    modal_shell(
-        model,
-        ModalShellSpec::dialog(
-            "host-subtitle-transfer-consent",
-            super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
-            chrome.width,
-            chrome.max_height,
-            super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
-            super::super::super::strings::settings::workspace::subtitle_transfer_confirm_btn(loc),
-            body.into_any_element(),
-            cancel,
-            confirm,
-        )
-        .with_submit_busy(!sub.can_submit()),
-        t,
-        cx,
+    let spec = ModalShellSpec::dialog(
+        "host-subtitle-transfer-consent",
+        super::super::super::strings::settings::workspace::subtitle_transfer_consent_title(loc),
+        chrome.width,
+        chrome.max_height,
+        super::super::super::strings::settings::workspace::subtitle_transfer_cancel_btn(loc),
+        super::super::super::strings::settings::workspace::subtitle_transfer_confirm_btn(loc),
+        body.into_any_element(),
+        cancel,
+        confirm,
     )
+    .with_submit_busy(!sub.can_submit());
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let spec = spec.with_footer_probes(probes.modal_cancel, probes.modal_submit);
+    modal_shell(model, spec, t, cx)
 }
 
 fn render_automation_conflict_modal(

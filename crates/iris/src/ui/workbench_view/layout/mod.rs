@@ -60,6 +60,24 @@ impl<'a> LayoutNodeCtx<'a> {
         }
     }
 
+    /// Derives a root layout context for a mounted component slot view (`fill_parent: false`)
+    /// so slot `Flow` roots size to their own controls instead of stretching across a toolbar row.
+    pub(super) fn slot(
+        model: &'a Entity<WindowShell>,
+        rctx: &'a WorkbenchRenderCtx,
+        allocated_w: f32,
+        allocated_h: f32,
+    ) -> Self {
+        Self {
+            model,
+            rctx,
+            item: None,
+            fill_parent: false,
+            allocated_w,
+            allocated_h,
+        }
+    }
+
     pub(super) fn child(&self, fill_parent: bool, allocated_w: f32, allocated_h: f32) -> Self {
         Self {
             fill_parent,
@@ -255,10 +273,7 @@ pub(super) fn render_view_node(
         ViewNode::Viewport { id } => {
             // Embeds the window's single Viewport WITHOUT creating a new Session.
             div()
-                .id(SharedString::from(format!(
-                    "wb-viewport-{}-{id}",
-                    ctx.rctx.workbench_instance_id.0
-                )))
+                .id(ctx.rctx.element_id("viewport", id))
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -510,7 +525,7 @@ fn render_slot(
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
 ) -> AnyElement {
-    if ctx.rctx.in_slot {
+    if ctx.rctx.in_slot() {
         return div()
             .id(SharedString::from(format!("wb-slot-nested-{id}")))
             .into_any_element();
@@ -548,14 +563,17 @@ fn render_slot(
         let Some(doc) = slot_bundle.component_slot_views.get(&slot_view_id).cloned() else {
             continue;
         };
-        let Some(slot_ctx) = ctx
-            .rctx
-            .enter_slot(slot_pid.clone(), slot_digest_hex, slot_bundle)
-        else {
+        let Some(slot_ctx) = ctx.rctx.enter_slot(
+            id,
+            slot_pid.clone(),
+            &slot_view_id,
+            slot_digest_hex,
+            slot_bundle,
+        ) else {
             continue;
         };
         let node_el = render_view_node(
-            &LayoutNodeCtx::root(ctx.model, &slot_ctx, ctx.allocated_w, ctx.allocated_h),
+            &LayoutNodeCtx::slot(ctx.model, &slot_ctx, ctx.allocated_w, ctx.allocated_h),
             &doc.root,
             window,
             cx,
@@ -659,17 +677,51 @@ mod tests {
             active_locale: "en".into(),
             system_locale: None,
             tokens: ThemeTokens::resolve("graphite", None),
-            in_slot: false,
+            slot_scope: None,
             render_viewport: None,
         };
         let slot_ctx = root_ctx
-            .enter_slot("plugin.slot".into(), "11".repeat(32), Arc::clone(&bundle))
+            .enter_slot(
+                "tools",
+                "plugin.slot".into(),
+                "quick_tools",
+                "11".repeat(32),
+                Arc::clone(&bundle),
+            )
             .expect("top-level view may enter a component slot");
-        assert!(slot_ctx.in_slot);
+        assert!(slot_ctx.in_slot());
+        // Slot element and button IDs must never collide with host workbench or sibling slots.
+        assert_ne!(
+            root_ctx.element_id("btn", "translate"),
+            slot_ctx.element_id("btn", "translate")
+        );
+        assert_ne!(
+            root_ctx.scoped_node_id("translate"),
+            slot_ctx.scoped_node_id("translate")
+        );
+        let sibling_slot_ctx = root_ctx
+            .enter_slot(
+                "tools",
+                "plugin.slot".into(),
+                "extra_tools",
+                "11".repeat(32),
+                Arc::clone(&bundle),
+            )
+            .expect("second slot from same plugin may enter cleanly");
+        assert_ne!(
+            slot_ctx.element_id("flow", "root"),
+            sibling_slot_ctx.element_id("flow", "root")
+        );
         // Re-entering any slot from within a slot view must be rejected to prevent recursion.
         assert!(
             slot_ctx
-                .enter_slot("plugin.slot".into(), "11".repeat(32), bundle)
+                .enter_slot(
+                    "tools",
+                    "plugin.slot".into(),
+                    "nested",
+                    "11".repeat(32),
+                    bundle
+                )
                 .is_none()
         );
     }

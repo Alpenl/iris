@@ -1786,6 +1786,8 @@ impl Render for IrisWindow {
         let recorder_focused = m.text_inputs.recorder_focus.is_focused(window);
         let recording = !m.has_trusted_modal() && m.overlays.is_recording(recorder_focused);
         let probes_reset = m.chrome.probes.clone();
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        let wb_probes_reset = m.workbench_ui.probes.clone();
 
         let mut root_ctx = build_root_key_context(
             recording,
@@ -1919,7 +1921,11 @@ impl Render for IrisWindow {
             // suppression (which drops trackpad pinch right after keyboard shortcuts or over HUDs).
             .child(
                 canvas(
-                    move |_, _, _| probes_reset.reset_frame_anchors(),
+                    move |_, _, _| {
+                        probes_reset.reset_frame_anchors();
+                        #[cfg(any(debug_assertions, feature = "devtools"))]
+                        wb_probes_reset.reset_frame();
+                    },
                     move |_, _, window, _| {
                         // Scrims occlude sibling hitboxes and native drag release may be outside
                         // the client area. Both still belong to the window pointer state machine.

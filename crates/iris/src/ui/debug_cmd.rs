@@ -14,6 +14,9 @@ use iris_core::settings::{DockStyle, WindowFrame};
 
 use super::WindowShell;
 use super::chrome::{PluginButtonProbe, TitlebarState};
+use super::workbench_view::{
+    SubtitleTransferPromptState, WorkbenchButtonProbe, WorkbenchDevtoolsProbes,
+};
 use crate::platform;
 use crate::theme::{BUILTIN_THEMES, ThemeTokens, rgba_to_hex};
 
@@ -155,6 +158,225 @@ fn to_plugin_buttons<'a>(buttons: &'a [PluginButtonProbe]) -> Vec<DebugToolbarBu
             bounds: to_debug_rect(Some(button.bounds)),
         })
         .collect()
+}
+
+fn opt_json_string(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".to_owned(), debug_json_string)
+}
+
+const fn subtitle_transfer_mode_str(mode: iris_api::v2::SubtitleTransferMode) -> &'static str {
+    match mode {
+        iris_api::v2::SubtitleTransferMode::LocalOnly => "local_only",
+        iris_api::v2::SubtitleTransferMode::HostMediated => "host_mediated",
+    }
+}
+
+struct WorkbenchSubtitleTrackJson<'a> {
+    id: i64,
+    title: &'a str,
+    lang: &'a str,
+    codec: &'a str,
+    selected: bool,
+    external: bool,
+    is_text_codec: bool,
+    readable: bool,
+    revision: Option<u64>,
+}
+
+struct WorkbenchSubtitleJsonInput<'a> {
+    active_workbench: Option<&'a str>,
+    workbench_instance_id: Option<u64>,
+    page: Option<&'a str>,
+    window_tokens: ThemeTokens,
+    translators: Vec<(&'a str, &'a iris_api::v2::SubtitleTransferSpec)>,
+    component_slots: Vec<(&'a str, &'a str, &'a str)>,
+    subtitle_tracks: Vec<WorkbenchSubtitleTrackJson<'a>>,
+    modal: Option<&'a SubtitleTransferPromptState>,
+    probes: &'a WorkbenchDevtoolsProbes,
+}
+
+fn format_workbench_subtitle_json(input: &WorkbenchSubtitleJsonInput<'_>) -> String {
+    let translators = input
+        .translators
+        .iter()
+        .map(|(pid, spec)| {
+            let endpoints = spec
+                .endpoints
+                .iter()
+                .map(|ep| debug_json_string(ep))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"plugin_id":{},"mode":"{}","endpoints":[{}],"disclosure":{}}}"#,
+                debug_json_string(pid),
+                subtitle_transfer_mode_str(spec.mode),
+                endpoints,
+                opt_json_string(spec.disclosure.as_deref()),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let component_slots = input
+        .component_slots
+        .iter()
+        .map(|(pid, id, slot_kind)| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"slot_kind":{}}}"#,
+                debug_json_string(pid),
+                debug_json_string(id),
+                debug_json_string(slot_kind),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let buttons = input
+        .probes
+        .buttons
+        .borrow()
+        .iter()
+        .map(|button: &WorkbenchButtonProbe| {
+            format!(
+                r#"{{"plugin_id":{},"id":{},"action":{},"in_slot":{},"disabled":{},"bounds":{}}}"#,
+                debug_json_string(&button.plugin_id),
+                debug_json_string(&button.node_id),
+                debug_json_string(button.action),
+                button.in_slot,
+                button.disabled,
+                json_bounds(Some(button.bounds)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // Never include `external_path` or subtitle plaintext in diagnostic JSON.
+    let subtitle_tracks = input
+        .subtitle_tracks
+        .iter()
+        .map(|track| {
+            let revision = track
+                .revision
+                .map_or_else(|| "null".to_owned(), |rev| rev.to_string());
+            format!(
+                concat!(
+                    r#"{{"id":{},"title":{},"lang":{},"codec":{},"selected":{},"#,
+                    r#""external":{},"is_text_codec":{},"readable":{},"revision":{}}}"#
+                ),
+                track.id,
+                debug_json_string(track.title),
+                debug_json_string(track.lang),
+                debug_json_string(track.codec),
+                track.selected,
+                track.external,
+                track.is_text_codec,
+                track.readable,
+                revision,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let modal = match input.modal {
+        Some(sub) => {
+            let colors = input.probes.modal_colors.borrow();
+            let (theme_window_bg, theme_panel) = match colors.as_ref() {
+                Some((bg, panel)) => (debug_json_string(bg), debug_json_string(panel)),
+                None => ("null".to_owned(), "null".to_owned()),
+            };
+            let route_bounds = input.probes.modal_routes.borrow();
+            let routes = sub
+                .routes()
+                .iter()
+                .enumerate()
+                .map(|(i, route)| {
+                    let probe = route_bounds.iter().find(|chip| chip.key == i);
+                    format!(
+                        concat!(
+                            r#"{{"index":{},"plugin_id":{},"mode":"{}","destination":{},"#,
+                            r#""disclosure":{},"selected":{},"painted_selected":{},"bounds":{}}}"#
+                        ),
+                        i,
+                        debug_json_string(&route.plugin_id),
+                        subtitle_transfer_mode_str(route.mode),
+                        opt_json_string(route.destination.as_deref()),
+                        opt_json_string(route.disclosure.as_deref()),
+                        sub.selected_index() == Some(i),
+                        probe.is_some_and(|chip| chip.selected),
+                        json_bounds(probe.map(|chip| chip.bounds)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let languages = input
+                .probes
+                .modal_languages
+                .borrow()
+                .iter()
+                .map(|chip| {
+                    format!(
+                        r#"{{"code":{},"selected":{},"painted_selected":{},"bounds":{}}}"#,
+                        debug_json_string(chip.key),
+                        sub.target_lang() == Some(chip.key),
+                        chip.selected,
+                        json_bounds(Some(chip.bounds)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let selected = sub
+                .selected_index()
+                .map_or_else(|| "null".to_owned(), |idx| idx.to_string());
+            let wb_id = sub
+                .workbench_instance_id
+                .map_or_else(|| "null".to_owned(), |id| id.0.to_string());
+            let submit_probe = input.probes.modal_submit.get();
+            format!(
+                concat!(
+                    r#"{{"track_id":{},"track_revision":{},"track_label":{},"#,
+                    r#""source_lang":{},"target_lang":{},"selected":{},"can_submit":{},"#,
+                    r#""workbench_instance_id":{},"theme_window_bg":{},"theme_panel":{},"#,
+                    r#""routes":[{}],"languages":[{}],"cancel_bounds":{},"submit_bounds":{},"#,
+                    r#""submit_painted_enabled":{}}}"#
+                ),
+                sub.track.id,
+                sub.track_revision,
+                debug_json_string(&sub.track_label),
+                opt_json_string(sub.source_lang.as_deref()),
+                opt_json_string(sub.target_lang()),
+                selected,
+                sub.can_submit(),
+                wb_id,
+                theme_window_bg,
+                theme_panel,
+                routes,
+                languages,
+                json_bounds(input.probes.modal_cancel.get()),
+                json_bounds(submit_probe.map(|state| state.bounds)),
+                submit_probe.is_some_and(|state| state.enabled),
+            )
+        }
+        None => "null".to_owned(),
+    };
+    let wb_id = input
+        .workbench_instance_id
+        .map_or_else(|| "null".to_owned(), |id| id.to_string());
+    let modal_scene = input.probes.modal_colors.borrow().is_some();
+    format!(
+        concat!(
+            r#"{{"active_workbench":{},"workbench_instance_id":{},"page":{},"#,
+            r#""window_theme_bg":{},"window_panel_bg":{},"#,
+            r#""translators":[{}],"component_slots":[{}],"buttons":[{}],"#,
+            r#""subtitle_tracks":[{}],"modal_scene":{},"modal":{}}}"#
+        ),
+        opt_json_string(input.active_workbench),
+        wb_id,
+        opt_json_string(input.page),
+        debug_json_string(&rgba_to_hex(input.window_tokens.window_bg)),
+        debug_json_string(&rgba_to_hex(input.window_tokens.panel)),
+        translators,
+        component_slots,
+        buttons,
+        subtitle_tracks,
+        modal_scene,
+        modal,
+    )
 }
 
 struct UiJsonInput<'a> {
@@ -913,6 +1135,57 @@ impl WindowShell {
                     self.workbench_ui.seek_dispatches
                 );
             }
+            "workbench-subtitle" => {
+                let wb = self.app.active_custom_workbench();
+                let translators = self
+                    .app
+                    .subtitle_translators()
+                    .into_iter()
+                    .map(|(pid, _, spec)| (pid, spec))
+                    .collect();
+                let component_slots = self
+                    .app
+                    .component_slots(None)
+                    .into_iter()
+                    .map(|(pid, spec, _)| (pid, spec.id.as_str(), spec.slot_kind.as_str()))
+                    .collect();
+                let readable = self.app.readable_subtitle_tracks();
+                let tracks = self
+                    .playback_view()
+                    .tracks_of(iris_core::player::TrackKind::Sub);
+                let subtitle_tracks = tracks
+                    .iter()
+                    .map(|track| {
+                        let rev = readable
+                            .iter()
+                            .find(|r| r.track.id == track.id)
+                            .map(|r| r.content_revision);
+                        WorkbenchSubtitleTrackJson {
+                            id: track.id,
+                            title: &track.title,
+                            lang: &track.lang,
+                            codec: &track.codec,
+                            selected: track.selected,
+                            external: track.external,
+                            is_text_codec: track.is_text_codec,
+                            readable: rev.is_some(),
+                            revision: rev,
+                        }
+                    })
+                    .collect();
+                let json = format_workbench_subtitle_json(&WorkbenchSubtitleJsonInput {
+                    active_workbench: wb.map(|w| w.plugin_id.as_str()),
+                    workbench_instance_id: wb.map(|w| w.workbench_instance_id.0),
+                    page: wb.and_then(|w| w.pages.current_page_id()),
+                    window_tokens: ThemeTokens::of(cx),
+                    translators,
+                    component_slots,
+                    subtitle_tracks,
+                    modal: self.trusted_modals.subtitle_transfer(),
+                    probes: &self.workbench_ui.probes,
+                });
+                eprintln!("[iris/control] workbench-subtitle {json}");
+            }
             "workbench" => {
                 // Route through the real modal and action checks. The harness must
                 // approve a new installation using a separate interactive key event.
@@ -1248,5 +1521,95 @@ mod tests {
         assert!(min_json.contains("\"frame_toggle\":null"));
         assert!(min_json.contains("\"effective_sidebar_width\":240.0"));
         assert!(min_json.contains("\"app_menu\":null"));
+    }
+
+    #[test]
+    fn workbench_subtitle_json_is_single_line_redacts_paths_and_resets_probes() {
+        use super::super::kit::modal::ModalSubmitState;
+        use super::super::workbench_view::{
+            ModalChipProbe, SubtitleTransferPromptState, WorkbenchButtonProbe,
+            WorkbenchDevtoolsProbes,
+        };
+        use super::{
+            WorkbenchSubtitleJsonInput, WorkbenchSubtitleTrackJson, format_workbench_subtitle_json,
+        };
+
+        let probes = WorkbenchDevtoolsProbes::default();
+        let rect = Bounds::new(point(px(12.), px(34.)), size(px(88.), px(28.)));
+        probes.buttons.borrow_mut().push(WorkbenchButtonProbe {
+            plugin_id: "test.slot".into(),
+            node_id: "slot-btn".into(),
+            action: "toggle_playback",
+            in_slot: true,
+            disabled: false,
+            bounds: rect,
+        });
+        *probes.modal_colors.borrow_mut() = Some(("#111317".into(), "#191c22".into()));
+        probes.modal_routes.borrow_mut().push(ModalChipProbe {
+            key: 0,
+            selected: true,
+            bounds: rect,
+        });
+        probes.modal_languages.borrow_mut().push(ModalChipProbe {
+            key: "zh-Hans",
+            selected: true,
+            bounds: rect,
+        });
+        probes.modal_cancel.set(Some(rect));
+        probes.modal_submit.set(Some(ModalSubmitState {
+            bounds: rect,
+            enabled: true,
+        }));
+
+        let mut prompt = SubtitleTransferPromptState::test_for_plugin("test.local-translator");
+        prompt.track.external_path = Some("/secret/private/movie.en.srt".into());
+        prompt.track_label = "English · SRT".into();
+        let spec = iris_api::v2::SubtitleTransferSpec {
+            mode: iris_api::v2::SubtitleTransferMode::LocalOnly,
+            endpoints: Vec::new(),
+            max_payload_bytes: Some(65536),
+            disclosure: Some("Local only\nno network".into()),
+        };
+
+        let json = format_workbench_subtitle_json(&WorkbenchSubtitleJsonInput {
+            active_workbench: Some("example.deep-cinema"),
+            workbench_instance_id: Some(3),
+            page: Some("player"),
+            window_tokens: ThemeTokens::resolve("daylight", None),
+            translators: vec![("test.local-translator", &spec)],
+            component_slots: vec![("test.slot", "quick_tools", "media.tools")],
+            subtitle_tracks: vec![WorkbenchSubtitleTrackJson {
+                id: 1,
+                title: "English",
+                lang: "en",
+                codec: "subrip",
+                selected: true,
+                external: true,
+                is_text_codec: true,
+                readable: true,
+                revision: Some(2),
+            }],
+            modal: Some(&prompt),
+            probes: &probes,
+        });
+
+        assert!(!json.contains('\n'));
+        assert!(!json.contains("/secret/private/movie.en.srt"));
+        assert!(json.contains(r#""active_workbench":"example.deep-cinema""#));
+        assert!(json.contains(r#""page":"player""#));
+        assert!(json.contains(r#""in_slot":true"#));
+        assert!(json.contains(r##""theme_window_bg":"#111317""##));
+        assert!(json.contains(r#""modal_scene":true"#));
+        assert!(json.contains(r#""mode":"local_only""#));
+        assert!(json.contains(r#""code":"zh-Hans","selected":true,"painted_selected":true"#));
+        assert!(json.contains(r#""submit_painted_enabled":true"#));
+
+        probes.reset_frame();
+        assert!(probes.buttons.borrow().is_empty());
+        assert!(probes.modal_colors.borrow().is_none());
+        assert!(probes.modal_routes.borrow().is_empty());
+        assert!(probes.modal_languages.borrow().is_empty());
+        assert!(probes.modal_cancel.get().is_none());
+        assert!(probes.modal_submit.get().is_none());
     }
 }

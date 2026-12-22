@@ -74,20 +74,35 @@ pub(in crate::ui) struct SubtitleTransferPromptState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct TranslationRoute {
-    pub(super) plugin_id: String,
-    pub(super) name: String,
+pub(in crate::ui) struct TranslationRoute {
+    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) name: String,
     pub(super) installation_id: String,
     pub(super) digest: [u8; 32],
     pub(super) max_bytes: usize,
-    pub(super) mode: SubtitleTransferMode,
-    pub(super) destination: Option<String>,
-    pub(super) disclosure: Option<String>,
+    pub(in crate::ui) mode: SubtitleTransferMode,
+    pub(in crate::ui) destination: Option<String>,
+    pub(in crate::ui) disclosure: Option<String>,
 }
 
 impl SubtitleTransferPromptState {
     pub(super) fn route(&self) -> Option<&TranslationRoute> {
         self.routes.get(self.selected?)
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn routes(&self) -> &[TranslationRoute] {
+        &self.routes
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn selected_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) fn target_lang(&self) -> Option<&'static str> {
+        self.target_lang
     }
 
     pub(in crate::ui) fn involves_any(&self, mut pred: impl FnMut(&str) -> bool) -> bool {
@@ -139,8 +154,51 @@ impl SubtitleTransferPromptState {
         }
     }
 
-    pub(super) fn can_submit(&self) -> bool {
+    pub(in crate::ui) fn can_submit(&self) -> bool {
         self.route().is_some() && self.target_lang.is_some()
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct WorkbenchButtonProbe {
+    pub(in crate::ui) plugin_id: String,
+    pub(in crate::ui) node_id: String,
+    pub(in crate::ui) action: &'static str,
+    pub(in crate::ui) in_slot: bool,
+    pub(in crate::ui) disabled: bool,
+    pub(in crate::ui) bounds: gpui::Bounds<Pixels>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::ui) struct ModalChipProbe<K> {
+    pub(in crate::ui) key: K,
+    pub(in crate::ui) selected: bool,
+    pub(in crate::ui) bounds: gpui::Bounds<Pixels>,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+#[derive(Clone, Default)]
+pub(in crate::ui) struct WorkbenchDevtoolsProbes {
+    pub(in crate::ui) buttons: std::rc::Rc<std::cell::RefCell<Vec<WorkbenchButtonProbe>>>,
+    pub(in crate::ui) modal_colors: std::rc::Rc<std::cell::RefCell<Option<(String, String)>>>,
+    pub(in crate::ui) modal_routes: std::rc::Rc<std::cell::RefCell<Vec<ModalChipProbe<usize>>>>,
+    pub(in crate::ui) modal_languages:
+        std::rc::Rc<std::cell::RefCell<Vec<ModalChipProbe<&'static str>>>>,
+    pub(in crate::ui) modal_cancel: super::kit::modal::ModalBoundsProbe,
+    pub(in crate::ui) modal_submit: super::kit::modal::ModalSubmitProbe,
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+impl WorkbenchDevtoolsProbes {
+    pub(in crate::ui) fn reset_frame(&self) {
+        self.buttons.borrow_mut().clear();
+        *self.modal_colors.borrow_mut() = None;
+        self.modal_routes.borrow_mut().clear();
+        self.modal_languages.borrow_mut().clear();
+        self.modal_cancel.set(None);
+        self.modal_submit.set(None);
     }
 }
 
@@ -152,6 +210,8 @@ pub(in crate::ui) struct WorkbenchUiState {
     pub(in crate::ui) seek_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) arc_geometry: std::rc::Rc<Cell<Option<[f32; 5]>>>,
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    pub(in crate::ui) probes: WorkbenchDevtoolsProbes,
     pub(in crate::ui) startup_settled_notified: bool,
     pub(in crate::ui) entry_menu: Option<EntryMenu>,
     pub(in crate::ui) last_pre_enter_normal_size: Option<(u32, u32)>,
@@ -195,6 +255,11 @@ impl WorkbenchUiState {
     }
 
     pub(in crate::ui) fn reset_on_exit(&mut self) {
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        {
+            self.arc_geometry.set(None);
+            self.probes.reset_frame();
+        }
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
         self.last_region_sync = None;
@@ -256,22 +321,29 @@ pub(super) struct WorkbenchRenderCtx {
     pub(super) active_locale: String,
     pub(super) system_locale: Option<String>,
     pub(super) tokens: ThemeTokens,
-    pub(super) in_slot: bool,
+    pub(super) slot_scope: Option<String>,
     pub(super) render_viewport: Option<ViewportRenderer>,
 }
 
 impl WorkbenchRenderCtx {
+    pub(super) fn in_slot(&self) -> bool {
+        self.slot_scope.is_some()
+    }
+
     /// Derives a child context for rendering a component slot view.
     /// Returns `None` if already inside a component slot, enforcing non-reentrant slot expansion.
     pub(super) fn enter_slot(
         &self,
+        slot_id: &str,
         plugin_id: String,
+        slot_view_id: &str,
         digest_hex: String,
         bundle: Arc<ValidatedWorkbenchBundle>,
     ) -> Option<Self> {
-        if self.in_slot {
+        if self.slot_scope.is_some() {
             return None;
         }
+        let scope = format!("{slot_id}:{plugin_id}:{slot_view_id}");
         Some(Self {
             plugin_id,
             digest_hex,
@@ -280,9 +352,31 @@ impl WorkbenchRenderCtx {
             active_locale: self.active_locale.clone(),
             system_locale: self.system_locale.clone(),
             tokens: self.tokens,
-            in_slot: true,
+            slot_scope: Some(scope),
             render_viewport: self.render_viewport,
         })
+    }
+
+    /// Allocates a collision-free GPUI element ID scoped by workbench instance and,
+    /// when inside a component slot, by `(slot_id, plugin_id, slot_view_id)`.
+    pub(super) fn element_id(&self, kind: &str, node_id: &str) -> SharedString {
+        match self.slot_scope.as_deref() {
+            Some(scope) => format!(
+                "wb-{kind}-{}-slot-{scope}-{node_id}",
+                self.workbench_instance_id.0
+            )
+            .into(),
+            None => format!("wb-{kind}-{}-{node_id}", self.workbench_instance_id.0).into(),
+        }
+    }
+
+    /// Returns a slot-scoped button node ID so button press/release polarity can never
+    /// cross between the host workbench and a mounted component slot with the same `id`.
+    pub(super) fn scoped_node_id(&self, node_id: &str) -> String {
+        match self.slot_scope.as_deref() {
+            Some(scope) => format!("slot:{scope}:{node_id}"),
+            None => node_id.to_owned(),
+        }
     }
 }
 
@@ -568,8 +662,9 @@ where
     let t = rctx.tokens;
     let wb_id = rctx.workbench_instance_id;
     let action = spec.action;
-    let id_down = spec.node_id.to_owned();
-    let id_up = spec.node_id.to_owned();
+    let scoped_id = rctx.scoped_node_id(spec.node_id);
+    let id_down = scoped_id.clone();
+    let id_up = scoped_id;
     let target_down = spec.target.map(str::to_owned);
     let target_up = spec.target.map(str::to_owned);
     let target_key = spec.target.map(str::to_owned);
@@ -782,7 +877,7 @@ pub(in crate::ui) fn render_custom_workbench(
             active_locale: wb.active_locale.clone(),
             system_locale: crate::platform::system_locale_tag(),
             tokens: t,
-            in_slot: false,
+            slot_scope: None,
             render_viewport: Some(render_viewport),
         };
         (

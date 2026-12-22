@@ -96,11 +96,7 @@ pub(super) fn render_flow(
     });
 
     let mut container = div()
-        .id(SharedString::from(format!(
-            "wb-flow-{}-{}",
-            ctx.rctx.workbench_instance_id.0,
-            spec.id.unwrap_or("flow")
-        )))
+        .id(ctx.rctx.element_id("flow", spec.id.unwrap_or("flow")))
         .min_w(px(0.))
         .min_h(px(0.))
         .flex()
@@ -388,11 +384,7 @@ pub(super) fn render_pages(
     };
 
     div()
-        .id(SharedString::from(format!(
-            "wb-pages-{}-{}",
-            ctx.rctx.workbench_instance_id.0,
-            spec.id.unwrap_or("pages")
-        )))
+        .id(ctx.rctx.element_id("pages", spec.id.unwrap_or("pages")))
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
@@ -438,7 +430,6 @@ pub(super) fn render_flow_button(
     let rctx = ctx.rctx;
     let item = ctx.item;
     let t = rctx.tokens;
-    let wb_id = rctx.workbench_instance_id;
     let (label_text, icon_uri, disabled, thumb_img, need_thumb_fetch) = {
         let shell = model.read(cx);
         let text = spec
@@ -514,10 +505,7 @@ pub(super) fn render_flow_button(
                 .map(|sid| format!("-{sid}"))
         })
         .unwrap_or_default();
-    let elem_id = SharedString::from(format!(
-        "wb-btn-{}-{}{item_key_suffix}",
-        wb_id.0, spec.node_id
-    ));
+    let elem_id = rctx.element_id("btn", &format!("{}{item_key_suffix}", spec.node_id));
 
     let mut btn = div()
         .id(elem_id)
@@ -611,7 +599,57 @@ pub(super) fn render_flow_button(
         btn = attach_flow_button_handlers(btn, model, rctx, spec, item);
     }
 
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    {
+        let probes = model.read(cx).workbench_ui.probes.buttons.clone();
+        let plugin_id = rctx.plugin_id.clone();
+        let node_id = spec.node_id.to_owned();
+        let action = view_action_wire_name(spec.action);
+        let in_slot = rctx.in_slot();
+        btn = btn.relative().child(
+            gpui::canvas(
+                move |rect, window, _| {
+                    let bounds = rect.intersect(&window.content_mask().bounds);
+                    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                        probes
+                            .borrow_mut()
+                            .push(super::super::WorkbenchButtonProbe {
+                                plugin_id,
+                                node_id,
+                                action,
+                                in_slot,
+                                disabled,
+                                bounds,
+                            });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        );
+    }
+
     btn.into_any_element()
+}
+
+#[cfg(any(debug_assertions, feature = "devtools"))]
+const fn view_action_wire_name(action: ViewAction) -> &'static str {
+    match action {
+        ViewAction::SeekAbsolute => "seek_absolute",
+        ViewAction::TogglePlayback => "toggle_playback",
+        ViewAction::ToggleFullscreen => "toggle_fullscreen",
+        ViewAction::OpenAuxiliary => "open_auxiliary",
+        ViewAction::BrowseSource => "browse_source",
+        ViewAction::OpenEntry => "open_entry",
+        ViewAction::PlayEntry => "play_entry",
+        ViewAction::EntryActions => "entry_actions",
+        ViewAction::ChooseSubtitle => "choose_subtitle",
+        ViewAction::TranslateTrack => "translate_track",
+        ViewAction::NavigateBack => "navigate_back",
+        ViewAction::NavigateTo => "navigate_to",
+    }
 }
 
 fn attach_flow_button_handlers(
@@ -662,11 +700,7 @@ pub(super) fn render_text_node(
     let fg = resolve_view_color(spec.foreground, t.text, t);
     let sz = spec.font_size.unwrap_or(14.0);
     let mut el = div()
-        .id(SharedString::from(format!(
-            "wb-text-{}-{}",
-            ctx.rctx.workbench_instance_id.0,
-            spec.id.unwrap_or("t")
-        )))
+        .id(ctx.rctx.element_id("text", spec.id.unwrap_or("t")))
         .min_w(px(0.))
         .text_size(px(sz))
         .text_color(fg);
