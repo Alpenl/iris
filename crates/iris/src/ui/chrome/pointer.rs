@@ -354,9 +354,8 @@ impl WindowShell {
         if b.size.width <= px(0.) {
             return;
         }
-        let vol = ((((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64)
-            * self.settings().max_volume())
-        .round();
+        let ratio = ((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64;
+        let vol = crate::ui::controls::volume_from_bar_ratio(ratio, self.settings().max_volume());
         let out = self.app.playback_mut().set_volume(vol, Instant::now());
         self.apply_playback_action(out, cx);
         self.notify_ui(cx);

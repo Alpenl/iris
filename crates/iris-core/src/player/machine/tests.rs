@@ -732,29 +732,61 @@ fn dual_subtitles_audio_delay_sub_pos_volume_boost_and_pitch_correction_reduce_c
     assert_eq!(machine.state.sub_pos, 0);
     assert_eq!(sp_ops_2, vec![MpvOp::cmd_async(&["set", "sub-pos", "0"])]);
 
-    // 4. Softvol volume boost expands max_volume to 150% and clamps back to 100% on disable.
+    // 4. Softvol volume boost expands max_volume to 200% and clamps back to 100% on disable.
     let boost_on = machine
         .reduce_pure_command(&Command::SetVolumeBoost(true))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.max_volume, 150.0);
+    assert_eq!(machine.state.max_volume, crate::settings::BOOST_MAX_VOLUME);
     assert_eq!(
         boost_on,
-        vec![MpvOp::cmd_async(&["set", "volume-max", "150"])]
+        vec![MpvOp::cmd_async(&["set", "volume-max", "200"])]
     );
     machine.state.volume = 100.0;
     let boosted_vol = machine
-        .reduce_pure_command(&Command::VolumeBy(40.0))
+        .reduce_pure_command(&Command::VolumeBy(85.0))
         .unwrap()
         .unwrap();
-    assert_eq!(machine.state.volume, 140.0);
+    assert_eq!(machine.state.volume, 185.0);
     assert_eq!(
         boosted_vol,
         vec![MpvOp::SetPropertyF64Async {
             name: "volume".into(),
-            value: 140.0,
+            value: 185.0,
         }]
     );
+    let clamped_boost = machine
+        .reduce_pure_command(&Command::SetVolume(260.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 200.0);
+    assert_eq!(
+        clamped_boost,
+        vec![MpvOp::SetPropertyF64Async {
+            name: "volume".into(),
+            value: 200.0,
+        }]
+    );
+    // Resetting to 100% while muted and boosted clears mute and restores 100% cleanly.
+    machine.state.muted = true;
+    let reset_from_boost_muted = machine
+        .reduce_pure_command(&Command::SetVolume(100.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(machine.state.volume, 100.0);
+    assert!(!machine.state.muted);
+    assert_eq!(
+        reset_from_boost_muted,
+        vec![
+            MpvOp::cmd_async(&["set", "mute", "no"]),
+            MpvOp::SetPropertyF64Async {
+                name: "volume".into(),
+                value: 100.0,
+            },
+        ]
+    );
+    // Re-boost above 100% before disabling so disable clamps back down to 100%.
+    machine.state.volume = 185.0;
     let boost_off = machine
         .reduce_pure_command(&Command::SetVolumeBoost(false))
         .unwrap()
@@ -1294,7 +1326,7 @@ fn scoped_pending_chapters_promote_on_loaded_enforce_cap_and_survive_opening_err
 fn backend_property_events_keep_numeric_state_finite_and_bounded() {
     let mut machine = PlayerMachine::new(CommandReceipts::new());
     machine.state.volume = 42.0;
-    machine.state.max_volume = 150.0;
+    machine.state.max_volume = crate::settings::BOOST_MAX_VOLUME;
     machine.state.speed = 1.0;
     machine.state.video_size = (640, 360);
     machine.state.sub_delay = 2.0;
@@ -1305,7 +1337,7 @@ fn backend_property_events_keep_numeric_state_finite_and_bounded() {
     machine.reduce_event(&SessionEvent::Volume(f64::NAN), EnhancementView::default());
     assert_eq!(machine.state.volume, 42.0);
     machine.reduce_event(&SessionEvent::Volume(999.0), EnhancementView::default());
-    assert_eq!(machine.state.volume, 150.0);
+    assert_eq!(machine.state.volume, crate::settings::BOOST_MAX_VOLUME);
     machine.reduce_event(
         &SessionEvent::Speed(f64::INFINITY),
         EnhancementView::default(),

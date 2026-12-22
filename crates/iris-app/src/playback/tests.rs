@@ -16,8 +16,8 @@ use iris_core::player::{
     SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, OnEof, PhotoDefault, Settings,
-    VideoEqProfile,
+    AssOverride, AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME,
+    DeinterlaceMode, OnEof, PhotoDefault, Settings, VideoEqProfile,
 };
 
 use super::{
@@ -313,8 +313,8 @@ impl SessionPort for FakeSession {
                 ));
             }
             Command::SetVolume(v) => {
-                self.state.volume = *v;
-                if *v > 0. && self.state.muted {
+                self.state.volume = v.clamp(0., self.state.max_volume.max(DEFAULT_MAX_VOLUME));
+                if self.state.volume > 0. && self.state.muted {
                     self.state.muted = false;
                 }
                 self.commands.push(format!("SetVolume({v})"));
@@ -369,7 +369,14 @@ impl SessionPort for FakeSession {
                 self.commands.push(format!("AudioDelayBy({d:.2})"));
             }
             Command::SetVolumeBoost(en) => {
-                self.state.max_volume = if *en { 150. } else { 100. };
+                self.state.max_volume = if *en {
+                    BOOST_MAX_VOLUME
+                } else {
+                    DEFAULT_MAX_VOLUME
+                };
+                if !*en && self.state.volume > DEFAULT_MAX_VOLUME {
+                    self.state.volume = DEFAULT_MAX_VOLUME;
+                }
                 self.commands.push(format!("SetVolumeBoost({en})"));
             }
             Command::SetAudioPitchCorrection(en) => {
@@ -1422,8 +1429,10 @@ fn dual_subtitles_audio_delay_sub_pos_and_audio_fidelity_actions_work_end_to_end
     );
     assert_eq!(ctrl.set_sub_pos(85).osd.as_deref(), Some("字幕位置 · 85%"));
 
-    assert!(ctrl.set_volume_boost(true).error.is_none());
-    assert_eq!(ctrl.session().state().max_volume, 150.0);
+    let boost_on = ctrl.set_volume_boost(true);
+    assert!(boost_on.error.is_none());
+    assert_eq!(boost_on.osd.as_deref(), Some("音量增益 · 200%"));
+    assert_eq!(ctrl.session().state().max_volume, BOOST_MAX_VOLUME);
     assert!(ctrl.set_audio_pitch_correction(false).error.is_none());
     assert_eq!(
         ctrl.session().commands,
@@ -3798,4 +3807,42 @@ fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_spee
     );
     let _ = ctrl.on_speed_boost_key_up("right");
     assert_eq!(ctrl.session().state().speed, 1.75);
+}
+
+#[test]
+fn reset_volume_restores_100_when_muted_quiet_or_boosted_and_emits_osd() {
+    assert_eq!(BOOST_MAX_VOLUME, 200.0);
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    // 1. Boosted above 100% -> reset_volume restores 100% cleanly without losing boost ceiling.
+    assert!(ctrl.set_volume_boost(true).error.is_none());
+    assert_eq!(ctrl.session().state().max_volume, BOOST_MAX_VOLUME);
+    assert!(ctrl.set_volume(175.0, t0).error.is_none());
+    assert_eq!(ctrl.session().state().volume, 175.0);
+    let from_boost = ctrl.reset_volume();
+    assert!(from_boost.error.is_none());
+    assert_eq!(from_boost.osd.as_deref(), Some("音量 · 100%"));
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!ctrl.session().state().muted);
+    assert!(ctrl.deferred_osd.volume.is_none());
+
+    // 2. Muted at low volume -> reset_volume both unmutes and restores 100%.
+    assert!(ctrl.set_volume(25.0, t0).error.is_none());
+    ctrl.session_mut().state.muted = true;
+    ctrl.set_locale(UiLocale::En);
+    let from_muted = ctrl.reset_volume();
+    assert!(from_muted.error.is_none());
+    assert_eq!(from_muted.osd.as_deref(), Some("Volume · 100%"));
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!ctrl.session().state().muted);
+
+    // 3. Disabling volume boost clamps any >100% volume back to 100% and reports Off OSD.
+    assert!(ctrl.set_volume(195.0, t0).error.is_none());
+    assert_eq!(ctrl.session().state().volume, 195.0);
+    let boost_off = ctrl.set_volume_boost(false);
+    assert!(boost_off.error.is_none());
+    assert_eq!(boost_off.osd.as_deref(), Some("Volume Boost · Off"));
+    assert_eq!(ctrl.session().state().max_volume, DEFAULT_MAX_VOLUME);
+    assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
 }

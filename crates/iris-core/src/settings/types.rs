@@ -45,7 +45,7 @@ pub fn sub_back_color_hex(opacity_percent: u8) -> String {
 }
 
 pub const DEFAULT_MAX_VOLUME: f64 = 100.0;
-pub const BOOST_MAX_VOLUME: f64 = 150.0;
+pub const BOOST_MAX_VOLUME: f64 = 200.0;
 
 pub const DEFAULT_FULLSCREEN_HIDE_MS: u64 = 2000;
 pub const MIN_FULLSCREEN_HIDE_MS: u64 = 1000;

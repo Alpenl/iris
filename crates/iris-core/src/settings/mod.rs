@@ -151,7 +151,7 @@ pub struct Settings {
     pub osd_anchor: OsdAnchor,
     /// Preferred audio output device name (`"auto"` by default).
     pub audio_device: String,
-    /// Allow software volume gain up to 150% (`mpv volume-max`).
+    /// Allow software volume gain up to 200% (`mpv volume-max`).
     pub volume_boost: bool,
     /// Preserve audio pitch when playback speed is not 1.0x (`mpv audio-pitch-correction`).
     pub audio_pitch_correction: bool,
@@ -284,7 +284,7 @@ impl SettingsLoad {
 }
 
 impl Settings {
-    /// Maximum allowed playback volume (`150.0` when `volume_boost` is enabled, otherwise `100.0`).
+    /// Maximum allowed playback volume (`200.0` when `volume_boost` is enabled, otherwise `100.0`).
     pub const fn max_volume(&self) -> f64 {
         if self.volume_boost {
             BOOST_MAX_VOLUME
@@ -714,10 +714,11 @@ fn saved_window_pos(s: &Settings) -> Option<(f32, f32)> {
 mod tests {
     use super::{
         AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
-        ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
-        DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS, FitWindowToVideoPreference,
-        HoldSpeedBoostRate, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
-        MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
+        BOOST_MAX_VOLUME, ConfEnum, DEFAULT_MAX_VOLUME, DEFAULT_SUB_BACK_OPACITY,
+        DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
+        DockStyle, FIELDS, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
+        MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
+        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
         MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
         PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
         SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
@@ -811,7 +812,7 @@ mod tests {
             window_y: Some(140.),
             window_maximized: true,
             window_fullscreen: false,
-            volume: Some(135.),
+            volume: Some(180.),
             speed: Some(1.5),
             remember_speed: false,
             on_eof: OnEof::Next,
@@ -883,7 +884,7 @@ mod tests {
              sub_font = PingFang\u{202E}SC\x07\nsub_ass_override = scale\n\
              deinterlace = no\naudio_channels = mono\naudio_eq_preset = late_night\n\
              video_eq_brightness = 999\nvideo_eq_contrast = -999\nvideo_eq_saturation = 13\nvideo_eq_gamma = -7\n\
-             screenshot_format = jpg\nvolume = 180\ntheme_id =   \naudio_device = \n\
+             screenshot_format = jpg\nvolume = 250\ntheme_id =   \naudio_device = \n\
              locale = zh-hans\nui_size = xlarge\nunknown_key = ignored\n",
         )
         .unwrap();
@@ -939,8 +940,17 @@ mod tests {
             DEFAULT_SUB_BACK_OPACITY
         );
         assert_eq!(MIN_SUB_SHADOW_OFFSET, 0.0);
-        assert_eq!(Settings::default().max_volume(), 100.0);
-        assert_eq!(custom.max_volume(), 150.0);
+        assert_eq!(Settings::default().max_volume(), DEFAULT_MAX_VOLUME);
+        assert_eq!(custom.max_volume(), BOOST_MAX_VOLUME);
+        assert_eq!(BOOST_MAX_VOLUME, 200.0);
+        assert_eq!(
+            Settings::parse_conf_text("volume = 200\n").unwrap().volume,
+            Some(200.0)
+        );
+        assert_eq!(
+            Settings::parse_conf_text("volume = 201\n").unwrap().volume,
+            None
+        );
 
         // Verify serde snake_case serialization for preset-shared & sidebar enums.
         let json = serde_json::to_string(&(

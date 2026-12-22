@@ -22,6 +22,7 @@ pub(in crate::ui) enum PopoverAction {
     ToggleSubtitles,
     SelectSubtitle(i64),
     LoadExternalSubtitle,
+    ToggleVolumeBoost,
     SelectAudioTrack(i64),
     SelectAudioDevice {
         name: String,
@@ -124,6 +125,12 @@ impl WindowShell {
                 self.dismiss_popover(cx);
                 self.notify_ui(cx);
                 self.prompt_load_subtitles(cx);
+            }
+            PopoverAction::ToggleVolumeBoost => {
+                let (out, wb) = self.app.toggle_volume_boost();
+                self.apply_playback_action(out, cx);
+                self.apply_workbench_changes(wb, None, cx);
+                self.notify_ui(cx);
             }
             PopoverAction::SelectAudioTrack(id) => {
                 let out = self.app.playback_mut().select_audio(id);

@@ -11,9 +11,9 @@ use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, HoldSpeedBoostRate,
-    MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SPEED, MIN_SUB_POS,
-    Settings, VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
+    HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ,
+    MIN_SPEED, MIN_SUB_POS, Settings, VideoEqProfile,
 };
 
 use super::ports::{
@@ -396,6 +396,19 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             let next = self.session.state().volume;
             self.remember_nonzero_volume(next);
             self.deferred_osd.volume = Some(now);
+        }
+        out
+    }
+
+    /// Resets playback volume to `100%` (unmuting if muted) and announces via immediate OSD.
+    pub fn reset_volume(&mut self) -> PlaybackActionOutcome {
+        let prev = self.session.state().volume;
+        self.remember_nonzero_volume(prev);
+        self.deferred_osd.volume = None;
+        let osd = self.locale.pick("音量 · 100%", "Volume · 100%");
+        let out = self.execute_with_osd(Command::SetVolume(DEFAULT_MAX_VOLUME), Some(osd.into()));
+        if out.error.is_none() {
+            self.remember_nonzero_volume(self.session.state().volume);
         }
         out
     }
@@ -978,7 +991,15 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_volume_boost(&mut self, enable: bool) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::SetVolumeBoost(enable), None)
+        let osd = if enable {
+            let prefix = self.locale.pick("音量增益", "Volume Boost");
+            format!("{prefix} · {:.0}%", BOOST_MAX_VOLUME)
+        } else {
+            self.locale
+                .pick("音量增益 · 关闭", "Volume Boost · Off")
+                .into()
+        };
+        self.execute_with_osd(Command::SetVolumeBoost(enable), Some(osd))
     }
 
     pub fn set_audio_pitch_correction(&mut self, enable: bool) -> PlaybackActionOutcome {

@@ -275,7 +275,7 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         sub_view: Some(SettingsSubView::Tracks(TracksView::Audio)),
         title_zh: "声道输出、音效均衡、音量增益与音频输出设备",
         title_en: "Audio Channels, EQ Presets, Volume Boost & Output Device",
-        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 音量 增益 150 音调 audio device channels eq volume boost 150 pitch",
+        keywords: "音频 输出 设备 扬声器 耳机 声道 均衡 音量 增益 200 音调 audio device channels eq volume boost 200 pitch",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Shortcuts,

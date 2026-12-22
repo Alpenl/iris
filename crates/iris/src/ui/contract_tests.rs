@@ -1531,15 +1531,15 @@ fn settings_form_visibility_search_badges_and_escape_cleanup_prevent_focus_deadl
     );
 
     // 3. Global Settings Search shows `Tab › Sub-tab` badges, includes new keywords
-    //    (volume/150, png/jpeg/webp), routes Startup Window State to General -> Basic,
+    //    (volume/200, png/jpeg/webp), routes Startup Window State to General -> Basic,
     //    and excludes deleted live toggles.
-    let vol_hits = matching_settings_entries(UiLocale::En, "volume 150");
+    let vol_hits = matching_settings_entries(UiLocale::En, "volume 200");
     assert!(
         vol_hits
             .iter()
             .any(|(tab, _, badge)| *tab == SettingsTab::Tracks
                 && badge == "Subtitles & Audio › Audio"),
-        "expected volume 150 hit in Subtitles & Audio › Audio: {vol_hits:?}"
+        "expected volume 200 hit in Subtitles & Audio › Audio: {vol_hits:?}"
     );
     let shot_hits = matching_settings_entries(UiLocale::En, "webp");
     assert!(

@@ -372,11 +372,8 @@ impl PlayerMachine {
             DEFAULT_MAX_VOLUME
         };
         self.state.max_volume = max_vol;
-        let mut ops = vec![MpvOp::cmd_async(&[
-            "set",
-            "volume-max",
-            if enable { "150" } else { "100" },
-        ])];
+        let max_vol_str = format!("{max_vol:.0}");
+        let mut ops = vec![MpvOp::cmd_async(&["set", "volume-max", &max_vol_str])];
         if !enable && self.state.volume > DEFAULT_MAX_VOLUME {
             self.state.volume = DEFAULT_MAX_VOLUME;
             ops.push(MpvOp::SetPropertyF64Async {

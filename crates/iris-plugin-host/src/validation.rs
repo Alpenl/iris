@@ -330,7 +330,7 @@ fn validate_playback_command(command: &HostCommand) -> Result<(), ErrorCode> {
             iris_core::settings::MIN_SPEED,
             iris_core::settings::MAX_SPEED,
         ),
-        SetVolume { volume } => finite(*volume, 0., 150.),
+        SetVolume { volume } => finite(*volume, 0., iris_core::settings::BOOST_MAX_VOLUME),
         SetAbLoop { start, end } => {
             finite(*start, 0., 7. * 86400.)?;
             finite(*end, 0., 7. * 86400.)?;
@@ -988,10 +988,17 @@ mod tests {
     }
 
     #[test]
-    fn p2_command_and_timer_bounds_allow_volume_150_250ms_timer_and_eight_statuses() {
-        assert_eq!(command(&HostCommand::SetVolume { volume: 150.0 }), Ok(()));
+    fn p2_command_and_timer_bounds_allow_boost_max_volume_250ms_timer_and_eight_statuses() {
         assert_eq!(
-            command(&HostCommand::SetVolume { volume: 150.5 }),
+            command(&HostCommand::SetVolume {
+                volume: iris_core::settings::BOOST_MAX_VOLUME,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            command(&HostCommand::SetVolume {
+                volume: iris_core::settings::BOOST_MAX_VOLUME + 0.5,
+            }),
             Err(ErrorCode::InvalidArgument)
         );
         assert_eq!(command(&HostCommand::SeekPercent { percent: 50.0 }), Ok(()));

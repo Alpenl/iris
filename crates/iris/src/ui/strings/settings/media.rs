@@ -626,10 +626,10 @@ pub(in crate::ui) const fn sub_pos_copy(loc: UiLocale) -> (&'static str, &'stati
 
 pub(in crate::ui) const fn volume_boost_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
-        loc.pick("音量增益放大至 150%", "Boost Volume Up to 150%"),
+        loc.pick("音量增益放大至 200%", "Boost Volume Up to 200%"),
         loc.pick(
-            "开启软件增益以提升低音量片源响度（可能引入轻微削波失真）",
-            "Enable software amplification for quiet sources (may introduce mild clipping)",
+            "开启软件增益以提升低音量片源响度（超过 100% 可能引入轻微削波失真）",
+            "Enable software amplification for quiet sources (above 100% may introduce mild clipping)",
         ),
     )
 }

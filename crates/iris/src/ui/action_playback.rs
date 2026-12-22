@@ -320,6 +320,13 @@ impl WindowShell {
         }
     }
 
+    pub(in crate::ui) fn reset_volume(&mut self, cx: &mut Context<Self>) {
+        self.chrome.scrub.dragging_volume = false;
+        let out = self.app.playback_mut().reset_volume();
+        self.apply_playback_action(out, cx);
+        self.notify_ui(cx);
+    }
+
     pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
         let out = self.app.playback_mut().toggle_mute();
         self.apply_playback_action(out, cx);

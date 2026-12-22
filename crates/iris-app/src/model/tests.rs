@@ -215,8 +215,26 @@ impl SessionPort for MockAppSession {
                 format!("SetAspect({asp:?})")
             }
             Command::SetVolume(vol) => {
-                self.state.volume = *vol;
+                let max = self
+                    .state
+                    .max_volume
+                    .max(iris_core::settings::DEFAULT_MAX_VOLUME);
+                self.state.volume = vol.clamp(0., max);
+                if self.state.volume > 0. && self.state.muted {
+                    self.state.muted = false;
+                }
                 format!("SetVolume({vol:.1})")
+            }
+            Command::SetVolumeBoost(en) => {
+                self.state.max_volume = if *en {
+                    iris_core::settings::BOOST_MAX_VOLUME
+                } else {
+                    iris_core::settings::DEFAULT_MAX_VOLUME
+                };
+                if !*en && self.state.volume > iris_core::settings::DEFAULT_MAX_VOLUME {
+                    self.state.volume = iris_core::settings::DEFAULT_MAX_VOLUME;
+                }
+                format!("SetVolumeBoost({en})")
             }
             Command::SetLoop(on) => {
                 self.state.loop_file = *on;
@@ -4404,4 +4422,44 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
         reloaded.hold_speed_boost_rate,
         HoldSpeedBoostRate::TwoPointFive
     );
+}
+
+#[test]
+fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disable() {
+    use iris_core::settings::{BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, Settings};
+
+    assert_eq!(BOOST_MAX_VOLUME, 200.0);
+    let dir = TempAppDir::new("volume-boost-toggle");
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    assert!(!app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
+
+    // 1. Toggling on persists `volume_boost = true` and expands mpv ceiling to 200%.
+    let (on_out, on_wb) = app.toggle_volume_boost();
+    assert!(on_out.error.is_none());
+    assert!(on_wb.changed);
+    assert!(app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), BOOST_MAX_VOLUME);
+    assert_eq!(
+        app.playback().session().state().max_volume,
+        BOOST_MAX_VOLUME
+    );
+    assert!(Settings::load_from(&settings_file).volume_boost);
+
+    // 2. Volume can now exceed 150% up to 200%, and clamps at 200%.
+    assert!(app.playback_mut().set_volume(180.0, now).error.is_none());
+    assert_eq!(app.playback().session().state().volume, 180.0);
+    assert!(app.playback_mut().set_volume(240.0, now).error.is_none());
+    assert_eq!(app.playback().session().state().volume, BOOST_MAX_VOLUME);
+
+    // 3. Toggling off persists `volume_boost = false` and clamps volume back to 100%.
+    let (off_out, off_wb) = app.toggle_volume_boost();
+    assert!(off_out.error.is_none());
+    assert!(off_wb.changed);
+    assert!(!app.settings().volume_boost);
+    assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
+    assert_eq!(app.playback().session().state().volume, DEFAULT_MAX_VOLUME);
+    assert!(!Settings::load_from(&settings_file).volume_boost);
 }
