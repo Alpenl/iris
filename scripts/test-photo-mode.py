@@ -237,14 +237,14 @@ def exercise(s, folder, panorama):
         wait(lambda: s.media_is_ready(path), bool, f"expected media {path.name}")
         return path.name
 
-    def sample(name, size):
+    def sample(name, size, fallback=False):
         # Check the physical canvas independently of the percentage label.
-        # Native images are painted on the GPUI surface. Only the very tall
-        # panorama uses the fallback renderer and its output dimensions.
+        # Native images are painted on the GPUI surface; fallback panoramas use
+        # mpv's output surface dimensions.
         state = reply(s, "state")
         rect, width = video_rect(state), window_width(state)
         check(rect and width, "missing photo viewport")
-        if name == "panorama":
+        if fallback:
             surface = [int(s.get_prop(f"osd-{axis}") or 0) for axis in ("width", "height")]
         else:
             snapshot = s.private_dir / f"surface-{name}.png"
@@ -254,7 +254,7 @@ def exercise(s, folder, panorama):
 
         def read():
             view = interaction(s)
-            if name == "panorama":
+            if fallback:
                 check(view["photo_stage"] == "fallback", "expected the oversized photo fallback")
                 zoom = float(s.get_prop("video-zoom") or "nan")
             else:
@@ -376,17 +376,36 @@ def exercise(s, folder, panorama):
     frames.append(rendered_card(s, d))
     observed["frames"] = frames
 
+    panorama_fallback = False
     for name, path, size in (("tiny", folder / "15.png", (32, 32)),
                              ("panorama", panorama, PANORAMA)):
         s.open_and_wait(path)
         opened(path)
+        fallback = False
         if name == "panorama":
-            wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "panorama dimensions")
+            # Windows WIC decodes bounded 400×40000 panoramas natively downscaled to <=8192px,
+            # while macOS falls back to mpv. Support both without relaxing dimension checks.
+            view = wait(
+                lambda: interaction(s),
+                lambda v: v["photo_stage"] == "fallback" or (
+                    v["photo_native"] and v["photo_source_size"] == list(size) and not v["photo_upgrading"]
+                ),
+                "panorama decode stage",
+            )
+            fallback = not view["photo_native"]
+            panorama_fallback = fallback
+            if fallback:
+                wait(lambda: s.get_prop("video-params/h"), lambda v: v == str(size[1]), "panorama dimensions")
         key(s, "space")
-        observed[name] = sample(name, size)
-    observed["preview_width"], observed["preview_height"] = wait(
-        lambda: tuple(int(s.get_prop(f"video-out-params/{axis}") or 0) for axis in ("dw", "dh")),
-        lambda size: panorama_preview(*size), "downscaled panorama display dimensions")
+        observed[name] = sample(name, size, fallback=fallback)
+    if panorama_fallback:
+        observed["preview_width"], observed["preview_height"] = wait(
+            lambda: tuple(int(s.get_prop(f"video-out-params/{axis}") or 0) for axis in ("dw", "dh")),
+            lambda size: panorama_preview(*size), "downscaled panorama display dimensions")
+    else:
+        observed["preview_width"], observed["preview_height"] = wait(
+            lambda: tuple(interaction(s)["photo_output_size"] or (0, 0)),
+            lambda size: panorama_preview(*size), "downscaled panorama display dimensions")
     key(s, "g")
     check("filmstrip=true" in s.query_ui_line(), "single photo changed the global strip preference")
     return observed

@@ -171,6 +171,21 @@ pub(super) struct Scene {
     uploads: Vec<(Weak<PhotoPixels>, IDCompositionSurface)>,
 }
 
+/// Returns true when the 2×2 linear transform maps source pixels 1:1 onto physical
+/// device pixels along cardinal axes (unrotated, flipped, or 90°/270° rotated).
+fn is_unit_axis_aligned(a0: [f32; 2], a1: [f32; 2]) -> bool {
+    const EPS: f32 = 1e-3;
+    let normal = (a0[0].abs() - 1.0).abs() <= EPS
+        && a0[1].abs() <= EPS
+        && a1[0].abs() <= EPS
+        && (a1[1].abs() - 1.0).abs() <= EPS;
+    let rotated = a0[0].abs() <= EPS
+        && (a0[1].abs() - 1.0).abs() <= EPS
+        && (a1[0].abs() - 1.0).abs() <= EPS
+        && a1[1].abs() <= EPS;
+    normal || rotated
+}
+
 /// DComp multiplies a row vector by a 3×2 matrix. Map the origin and both basis
 /// vectors through EXIF first, then through the user transform in display space.
 fn matrix(
@@ -191,11 +206,17 @@ fn matrix(
     let origin = map(0., 0.);
     let axis =
         |pt: [f64; 2], n: u32| std::array::from_fn(|i| ((pt[i] - origin[i]) / f64::from(n)) as f32);
-    let result = [
-        axis(map(1., 0.), size.0),
-        axis(map(0., 1.), size.1),
-        origin.map(|v| v as f32),
-    ];
+    let a0 = axis(map(1., 0.), size.0);
+    let a1 = axis(map(0., 1.), size.1);
+    // At 1:1 physical scale under fractional DPI (e.g. 175% with odd viewport height),
+    // a centered even-sized image lands on a half-pixel offset (e.g. -986.5) and causes
+    // DComp linear filtering to blur 1px details. Snap 1:1 origin to whole physical pixels.
+    let snapped_origin = if is_unit_axis_aligned(a0, a1) {
+        origin.map(|v| v.round() as f32)
+    } else {
+        origin.map(|v| v as f32)
+    };
+    let result = [a0, a1, snapped_origin];
     result
         .iter()
         .flatten()
@@ -536,6 +557,32 @@ mod tests {
         assert_eq!(result, [[0., 56.25], [150., 0.], [-37.5, 15.]]);
         assert!(matrix((0, 2), exif, flip, RECT, 1.).is_none());
         assert!(matrix((2, 2), exif, flip, RECT, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn photo_matrix_snaps_centered_1to1_origin_to_whole_physical_pixels_under_fractional_dpi() {
+        // 4096×3072 centered at 1:1 in a 175% DPI viewport with odd physical height 1099px:
+        // physical origin_y = (1099 - 3072) / 2 = -986.5 would blur 1px horizontal bars.
+        let scale = 1.75;
+        let rect = RectF64 {
+            x: (1680.0 - 4096.0) / (2.0 * scale),
+            y: (1099.0 - 3072.0) / (2.0 * scale),
+            w: 4096.0 / scale,
+            h: 3072.0 / scale,
+        };
+        let result = matrix(
+            (4096, 3072),
+            OrientationTransform::IDENTITY,
+            OrientationTransform::IDENTITY,
+            rect,
+            scale,
+        )
+        .unwrap();
+        assert_eq!(result[0], [1.0, 0.0]);
+        assert_eq!(result[1], [0.0, 1.0]);
+        assert_eq!(result[2][0].fract(), 0.0);
+        assert_eq!(result[2][1].fract(), 0.0);
+        assert_eq!(result[2], [-1208.0, -986.0]);
     }
 
     #[test]
