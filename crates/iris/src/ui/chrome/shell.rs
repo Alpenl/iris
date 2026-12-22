@@ -25,10 +25,11 @@ pub(in crate::ui) enum TitlebarState {
 pub(in crate::ui) enum DockState {
     /// No active media (or suppressed by custom workbench, photo gallery, or bottom drawer).
     Hidden,
-    /// Flex-docked sibling below `#video` (`DockStyle::Standard` + `TimelineVisibility::Always`),
-    /// reserving layout height so media scales above the bar with zero overlap in windowed & fullscreen.
+    /// Flex-docked sibling below `#video` (`DockStyle::Standard` + `TimelineVisibility::Always`
+    /// while windowed), reserving layout height so media scales above the bar with zero overlap.
+    /// In fullscreen, the dock switches to [`DockState::Overlay`] so video fills the screen.
     Docked,
-    /// Overlaid on top of `#video` (`DockStyle::Floating`, or `TimelineVisibility::Auto`/`Never`).
+    /// Overlaid on top of `#video` (fullscreen, `DockStyle::Floating`, or `TimelineVisibility::Auto`/`Never`).
     Overlay,
 }
 
@@ -123,18 +124,20 @@ pub(in crate::ui) fn resolve_floating_dock_geometry(
 /// Single-source-of-truth placement rule for the bottom playback bar:
 /// - Hidden on empty home state or when suppressed by a custom plugin workbench, photo gallery,
 ///   or bottom sidebar drawer.
-/// - Flex-docked below `#video` iff `DockStyle::Standard` AND `TimelineVisibility::Always`
-///   (in both windowed and fullscreen modes).
-/// - Overlaid on `#video` for `DockStyle::Floating` (any visibility) and
-///   `TimelineVisibility::Auto`/`Never` (any dock style).
+/// - Flex-docked below `#video` iff windowed AND `DockStyle::Standard` AND
+///   `TimelineVisibility::Always`.
+/// - Overlaid on `#video` in fullscreen (auto-hide on bottom-edge hover), for
+///   `DockStyle::Floating` (any visibility), and for `TimelineVisibility::Auto`/`Never`.
 pub(in crate::ui) const fn resolve_dock_state(
     shell: EffectiveShellConfig,
+    fullscreen: bool,
     has_media: bool,
     dock_suppressed: bool,
 ) -> DockState {
     if !has_media || dock_suppressed {
         DockState::Hidden
-    } else if matches!(shell.dock_style, DockStyle::Standard)
+    } else if !fullscreen
+        && matches!(shell.dock_style, DockStyle::Standard)
         && matches!(shell.timeline_visibility, TimelineVisibility::Always)
     {
         DockState::Docked
@@ -163,7 +166,7 @@ pub(in crate::ui) fn resolve_shell_presentation(
     } else {
         TitlebarState::Docked
     };
-    let dock = resolve_dock_state(shell, has_media, dock_suppressed);
+    let dock = resolve_dock_state(shell, fullscreen, has_media, dock_suppressed);
     let floating_dock = if dock == DockState::Docked {
         FloatingDockGeometry::EDGE_FLUSH
     } else {
@@ -174,7 +177,7 @@ pub(in crate::ui) fn resolve_shell_presentation(
         dock,
         has_media,
         floating_dock,
-        viewport_drag_window: !fullscreen && shell.frame == WindowFrame::Frameless,
+        viewport_drag_window: !fullscreen,
         hide_dividers: shell.hide_dividers,
     }
 }
@@ -248,7 +251,7 @@ impl WindowShell {
     }
 
     /// True when the bottom control bar is mounted as a flex-docked sibling below `#video`
-    /// (`DockStyle::Standard` + `TimelineVisibility::Always` with active media, outside
+    /// (windowed `DockStyle::Standard` + `TimelineVisibility::Always` with active media, outside
     /// custom workbenches, photo gallery, and bottom drawer).
     pub(in crate::ui) fn dock_is_flow_docked(&self) -> bool {
         self.shell_presentation().dock == DockState::Docked
@@ -261,8 +264,9 @@ impl WindowShell {
             DockState::Docked => self.playback_view().kind(),
             DockState::Overlay => self.playback_view().kind().filter(|_| {
                 self.chrome.dock_revealed
-                    || self.effective_shell_config().timeline_visibility
-                        == TimelineVisibility::Always
+                    || (!self.is_fullscreen()
+                        && self.effective_shell_config().timeline_visibility
+                            == TimelineVisibility::Always)
             }),
         }
     }
@@ -552,7 +556,7 @@ mod tests {
                                 TitlebarState::Docked
                             }
                         );
-                        assert_eq!(pres.viewport_drag_window, frame == WindowFrame::Frameless);
+                        assert!(pres.viewport_drag_window);
                         assert_eq!(pres.has_media, media);
                         assert_eq!(pres.floating_dock.capsule, dock == DockStyle::Floating);
                         assert_eq!(
@@ -685,7 +689,8 @@ mod tests {
                                 for dock_suppressed in [false, true] {
                                     let expected = if !has_media || dock_suppressed {
                                         DockState::Hidden
-                                    } else if dock_style == DockStyle::Standard
+                                    } else if !fullscreen
+                                        && dock_style == DockStyle::Standard
                                         && vis == TimelineVisibility::Always
                                     {
                                         DockState::Docked
@@ -693,7 +698,12 @@ mod tests {
                                         DockState::Overlay
                                     };
                                     assert_eq!(
-                                        resolve_dock_state(config, has_media, dock_suppressed),
+                                        resolve_dock_state(
+                                            config,
+                                            fullscreen,
+                                            has_media,
+                                            dock_suppressed
+                                        ),
                                         expected,
                                         "frame={frame:?} dock={dock_style:?} vis={vis:?} fs={fullscreen} media={has_media} sup={dock_suppressed}"
                                     );

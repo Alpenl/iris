@@ -16,7 +16,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows_sys::Win32::System::Ole::{CF_DIBV5, CF_HDROP};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP};
 
 use super::{PhotoPixels, hwnd};
 use crate::platform::photo_transfer::{Target, encode};
@@ -93,6 +93,7 @@ impl Drop for Global {
 }
 
 const HEADER: usize = 124;
+const DIB_HEADER: usize = 40;
 
 /// BITMAPV5HEADER followed directly by straight BGRA rows, top first. Alpha
 /// has an explicit mask. The sRGB declaration needs no private colour profile.
@@ -122,6 +123,41 @@ fn dibv5(dst: &mut [u8], image: &RgbaImage) {
     }
 }
 
+/// Classic bottom-up 32bpp `BI_RGB` `BITMAPINFOHEADER` (`CF_DIB`) for broad
+/// compatibility with Windows 11 Clipboard History (`Win+V`) and GDI apps that
+/// reject or mis-synthesize top-down `BI_BITFIELDS` `CF_DIBV5` payloads (#313).
+fn dib(dst: &mut [u8], image: &RgbaImage) {
+    let (w, h) = image.dimensions();
+    dst[..DIB_HEADER].fill(0);
+    for (offset, value) in [
+        (0, DIB_HEADER as u32),
+        (4, w),
+        (8, h),
+        (12, 1 | (32 << 16)),
+        (16, 0),
+        (20, image.len() as u32),
+    ] {
+        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let row_len = w as usize;
+    let (pixels, _) = dst[DIB_HEADER..].as_chunks_mut::<4>();
+    for y in 0..h as usize {
+        let src_y = h as usize - 1 - y;
+        let dst_row = &mut pixels[y * row_len..(y + 1) * row_len];
+        for (x, dest) in dst_row.iter_mut().enumerate() {
+            let [r, g, b, a] = image.get_pixel(x as u32, src_y as u32).0;
+            if a == 255 {
+                *dest = [b, g, r, 255];
+            } else {
+                let alpha = u32::from(a);
+                let blend =
+                    |c: u8| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                *dest = [blend(b), blend(g), blend(r), 255];
+            }
+        }
+    }
+}
+
 fn drop_files(path: &Path) -> Option<Vec<u8>> {
     let wide: Vec<_> = path.as_os_str().encode_wide().collect();
     if !path.is_absolute() || wide.contains(&0) {
@@ -146,8 +182,13 @@ impl ClipboardData {
         }
         let png = encode(image, ScreenshotFormat::Png)?;
         let png = Global::new(png.len(), |dst| dst.copy_from_slice(&png))?;
-        let dib = Global::new(HEADER + image.len(), |dst| dibv5(dst, image))?;
-        Some(Self(vec![(format, png), (CF_DIBV5.into(), dib)]))
+        let dib_v5 = Global::new(HEADER + image.len(), |dst| dibv5(dst, image))?;
+        let dib_std = Global::new(DIB_HEADER + image.len(), |dst| dib(dst, image))?;
+        Some(Self(vec![
+            (format, png),
+            (CF_DIBV5.into(), dib_v5),
+            (CF_DIB.into(), dib_std),
+        ]))
     }
 
     pub(crate) fn file(path: &Path) -> Option<Self> {
@@ -232,8 +273,22 @@ mod tests {
             (field(40), field(52), field(56)),
             (0xff0000, 0xff000000, 0x73524742)
         );
-        assert_eq!((field(112), field(116)), (0, 0));
+        assert_eq!(field(112), 0);
+        assert_eq!(field(116), 0);
         assert_eq!(&data[HEADER..], [0, 255, 255, 128, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn photo_transfer_cf_dib_is_bottom_up_bi_rgb_and_preserves_opaque_pixels() {
+        let image = RgbaImage::from_raw(1, 2, vec![255, 0, 0, 255, 0, 0, 255, 128]).unwrap();
+        let mut data = [0xab; DIB_HEADER + 8];
+        dib(&mut data, &image);
+        let field = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        assert_eq!((field(0), field(4), field(8) as i32), (40, 1, 2));
+        assert_eq!((field(12), field(16), field(20)), (32 << 16 | 1, 0, 8));
+        // Bottom row (y=1: blue @ 50% alpha blended over white -> [127, 127, 255]) comes first,
+        // then top row (y=0: opaque red -> BGRA [0, 0, 255, 255]).
+        assert_eq!(&data[DIB_HEADER..], [255, 127, 127, 255, 0, 0, 255, 255]);
     }
 
     #[test]

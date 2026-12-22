@@ -435,6 +435,13 @@ pub(in crate::ui) const fn screenshot_copy_clipboard_copy(
     )
 }
 
+pub(in crate::ui) const fn screenshot_copy_clipboard_privacy_hint(loc: UiLocale) -> &'static str {
+    loc.pick(
+        "无痕模式已开启，截图仅保存到磁盘，暂不写入系统剪贴板",
+        "Privacy Mode is active; screenshots save to disk without writing to the clipboard",
+    )
+}
+
 pub(in crate::ui) const fn screenshot_format_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("截图保存格式", "Screenshot Format"),

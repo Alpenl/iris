@@ -7,13 +7,18 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-        MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    Graphics::{
+        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
+            MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+            MonitorFromWindow, ScreenToClient,
+        },
     },
     UI::{
-        Input::Touch::{
-            CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
+        Input::{
+            KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT},
+            Touch::{CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO},
         },
         WindowsAndMessaging::*,
     },
@@ -647,6 +652,215 @@ unsafe fn handle_wm_getminmaxinfo(hwnd: HWND, key: isize, lparam: LPARAM) {
     }
 }
 
+/// Invisible DWM drop-shadow/resize frame margins (`visible - outer`, clamped `>= 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrameInsets {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl FrameInsets {
+    fn from_outer_and_visible(outer: RECT, visible: RECT) -> Self {
+        Self {
+            left: (visible.left - outer.left).max(0),
+            top: (visible.top - outer.top).max(0),
+            right: (outer.right - visible.right).max(0),
+            bottom: (outer.bottom - visible.bottom).max(0),
+        }
+    }
+}
+
+/// Magnetic edge-snap distance in logical pixels (scaled by window DPI).
+const WINDOW_SNAP_THRESHOLD_LOGICAL_PX: f64 = 12.0;
+
+/// Snaps a dragged window's visible edges to the active monitor work area and visible
+/// sibling Iris windows when within `threshold` physical pixels, preserving exact size (#310).
+fn snap_window_rect(
+    proposed: RECT,
+    insets: FrameInsets,
+    work: RECT,
+    siblings: &[RECT],
+    threshold: i32,
+) -> RECT {
+    if threshold <= 0 || proposed.right <= proposed.left || proposed.bottom <= proposed.top {
+        return proposed;
+    }
+    let vis_left = proposed.left + insets.left;
+    let vis_top = proposed.top + insets.top;
+    let vis_right = proposed.right - insets.right;
+    let vis_bottom = proposed.bottom - insets.bottom;
+    if vis_right <= vis_left || vis_bottom <= vis_top {
+        return proposed;
+    }
+
+    let mut best_dx: Option<i32> = None;
+    let mut best_dy: Option<i32> = None;
+    let consider = |best: &mut Option<i32>, delta: i32| {
+        if delta.abs() <= threshold && best.is_none_or(|cur| delta.abs() < cur.abs()) {
+            *best = Some(delta);
+        }
+    };
+
+    // Active monitor work-area edges (taskbar-aware).
+    consider(&mut best_dx, work.left - vis_left);
+    consider(&mut best_dx, work.right - vis_right);
+    consider(&mut best_dy, work.top - vis_top);
+    consider(&mut best_dy, work.bottom - vis_bottom);
+
+    // Adjacent visible sibling Iris windows (dock side-by-side or align corners).
+    for sib in siblings {
+        if sib.right <= sib.left || sib.bottom <= sib.top {
+            continue;
+        }
+        let y_near = vis_bottom + threshold >= sib.top && vis_top - threshold <= sib.bottom;
+        if y_near {
+            consider(&mut best_dx, sib.right - vis_left);
+            consider(&mut best_dx, sib.left - vis_right);
+            consider(&mut best_dx, sib.left - vis_left);
+            consider(&mut best_dx, sib.right - vis_right);
+        }
+        let x_near = vis_right + threshold >= sib.left && vis_left - threshold <= sib.right;
+        if x_near {
+            consider(&mut best_dy, sib.bottom - vis_top);
+            consider(&mut best_dy, sib.top - vis_bottom);
+            consider(&mut best_dy, sib.top - vis_top);
+            consider(&mut best_dy, sib.bottom - vis_bottom);
+        }
+    }
+
+    let dx = best_dx.unwrap_or(0);
+    let dy = best_dy.unwrap_or(0);
+    RECT {
+        left: proposed.left + dx,
+        top: proposed.top + dy,
+        right: proposed.right + dx,
+        bottom: proposed.bottom + dy,
+    }
+}
+
+/// Queries the visible DWM extended frame bounds of `hwnd`, falling back to `GetWindowRect`.
+///
+/// # Safety
+/// `hwnd` must be a valid live Win32 window handle on its UI thread.
+unsafe fn visible_frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut vis = RECT::default();
+    // SAFETY: Caller guarantees `hwnd` is live; `vis` is valid writable stack storage.
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut vis).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if ok && vis.right > vis.left && vis.bottom > vis.top {
+        return Some(vis);
+    }
+    let mut outer = RECT::default();
+    // SAFETY: Caller guarantees `hwnd` is live; `outer` is valid writable stack storage.
+    if unsafe { GetWindowRect(hwnd, &mut outer).is_ok() }
+        && outer.right > outer.left
+        && outer.bottom > outer.top
+    {
+        Some(outer)
+    } else {
+        None
+    }
+}
+
+/// Applies magnetic edge snapping during interactive Win32 window drags (`WM_MOVING`).
+/// Hold Shift while dragging to temporarily bypass snapping (#310).
+///
+/// # Safety
+/// Caller invokes this from `WM_MOVING` on `hwnd`'s UI thread with a valid writable `RECT*` in `lparam`.
+unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
+    // SAFETY: Caller guarantees `WM_MOVING` on `hwnd`'s UI thread with valid `RECT*` when non-zero.
+    unsafe {
+        if lparam.0 == 0 || IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        // Holding Shift temporarily disables snapping for pixel-precise placement.
+        if (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+            return false;
+        }
+        let (is_fullscreen, sibling_keys) = {
+            let guard = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(st) = guard.get(&key) else {
+                return false;
+            };
+            let siblings: Vec<isize> = guard
+                .iter()
+                .filter_map(|(&other_key, other)| {
+                    (other_key != key && !other.minimized && !other.is_fullscreen)
+                        .then_some(other_key)
+                })
+                .collect();
+            (st.is_fullscreen, siblings)
+        };
+        if is_fullscreen {
+            return false;
+        }
+
+        let rect_ptr = lparam.0 as *mut RECT;
+        let proposed = *rect_ptr;
+
+        let mut outer = RECT::default();
+        let insets = if GetWindowRect(hwnd, &mut outer).is_ok()
+            && let Some(vis) = visible_frame_rect(hwnd)
+        {
+            FrameInsets::from_outer_and_visible(outer, vis)
+        } else {
+            FrameInsets::default()
+        };
+
+        let mut cursor = POINT::default();
+        let monitor = if GetCursorPos(&mut cursor).is_ok() {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)
+        };
+        if monitor.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return false;
+        }
+
+        let mut siblings = Vec::with_capacity(sibling_keys.len());
+        for sib_key in sibling_keys {
+            let sib_hwnd = HWND(sib_key as *mut _);
+            if IsWindow(Some(sib_hwnd)).as_bool()
+                && IsWindowVisible(sib_hwnd).as_bool()
+                && !IsIconic(sib_hwnd).as_bool()
+                && let Some(sib_vis) = visible_frame_rect(sib_hwnd)
+            {
+                siblings.push(sib_vis);
+            }
+        }
+
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let threshold = (WINDOW_SNAP_THRESHOLD_LOGICAL_PX * f64::from(dpi) / 96.0)
+            .round()
+            .max(8.0) as i32;
+        let snapped = snap_window_rect(proposed, insets, mi.rcWork, &siblings, threshold);
+        if snapped != proposed {
+            *rect_ptr = snapped;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 unsafe fn handle_wm_sizing(hwnd: HWND, key: isize, wparam: WPARAM, lparam: LPARAM) -> bool {
     // SAFETY: Caller invokes this from `WM_SIZING` on `hwnd`'s UI thread; non-null `lparam`
     // points to Win32's writable drag-rect `RECT` for the duration of this message.
@@ -918,6 +1132,19 @@ unsafe extern "system" fn window_subclass_wndproc(
             }
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_MOVING => {
+            // SAFETY: `WM_MOVING` supplies a writable `RECT*` in `lparam` when non-zero; panics are caught.
+            let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_moving(hwnd, key, lparam)
+            }))
+            .unwrap_or(false);
+            if handled {
+                LRESULT(1)
+            } else {
+                // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
+                unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+            }
         }
         WM_SIZING => {
             // Mark the native live-resize gesture before evaluating the aspect
@@ -1702,5 +1929,97 @@ mod tests {
             assert_eq!(st.scale_factor, 1.5);
             assert!(rects_equal(st.last_dpi_rect.unwrap(), normal_suggested));
         });
+    }
+
+    #[test]
+    fn snap_window_rect_aligns_visible_edges_to_work_area_and_siblings_without_resizing() {
+        use super::{FrameInsets, snap_window_rect};
+
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let insets = FrameInsets {
+            left: 7,
+            top: 0,
+            right: 7,
+            bottom: 7,
+        };
+
+        // Near top-left corner within 12px threshold -> snaps flush to visible work-area edges.
+        let near_tl = RECT {
+            left: 2, // visible left = 9 (within 12px of 0)
+            top: 10, // visible top = 10 (within 12px of 0)
+            right: 816,
+            bottom: 617,
+        };
+        let snapped_tl = snap_window_rect(near_tl, insets, work, &[], 12);
+        assert_eq!(snapped_tl.left + insets.left, work.left);
+        assert_eq!(snapped_tl.top + insets.top, work.top);
+        assert_eq!(
+            snapped_tl.right - snapped_tl.left,
+            near_tl.right - near_tl.left
+        );
+        assert_eq!(
+            snapped_tl.bottom - snapped_tl.top,
+            near_tl.bottom - near_tl.top
+        );
+
+        // Near bottom-right corner -> snaps visible right/bottom flush to work-area right/bottom.
+        let near_br = RECT {
+            left: 1105,
+            top: 430,
+            right: 1918,  // visible right = 1911 (9px from 1920)
+            bottom: 1039, // visible bottom = 1032 (8px from 1040)
+        };
+        let snapped_br = snap_window_rect(near_br, insets, work, &[], 12);
+        assert_eq!(snapped_br.right - insets.right, work.right);
+        assert_eq!(snapped_br.bottom - insets.bottom, work.bottom);
+        assert_eq!(
+            snapped_br.right - snapped_br.left,
+            near_br.right - near_br.left
+        );
+        assert_eq!(
+            snapped_br.bottom - snapped_br.top,
+            near_br.bottom - near_br.top
+        );
+
+        // Outside threshold -> completely unchanged.
+        let mid = RECT {
+            left: 300,
+            top: 200,
+            right: 1100,
+            bottom: 800,
+        };
+        assert_eq!(snap_window_rect(mid, insets, work, &[], 12), mid);
+
+        // Dock next to a sibling Iris window and align top edges; ignore non-overlapping distant sibling.
+        let sibling = RECT {
+            left: 100,
+            top: 150,
+            right: 700,
+            bottom: 650,
+        };
+        let far_sibling = RECT {
+            left: 100,
+            top: 850,
+            right: 705,
+            bottom: 1000,
+        };
+        let near_sib = RECT {
+            left: 701, // visible left = 708 (8px right of sibling.right=700)
+            top: 156,  // visible top = 156 (6px below sibling.top=150)
+            right: 1415,
+            bottom: 690, // visible bottom = 683 (33px below sibling.bottom=650)
+        };
+        let snapped_sib = snap_window_rect(near_sib, insets, work, &[far_sibling, sibling], 12);
+        assert_eq!(snapped_sib.left + insets.left, sibling.right);
+        assert_eq!(snapped_sib.top + insets.top, sibling.top);
+        assert_eq!(
+            snapped_sib.right - snapped_sib.left,
+            near_sib.right - near_sib.left
+        );
     }
 }

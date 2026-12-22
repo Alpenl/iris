@@ -385,7 +385,11 @@ fn render_video_page(
         ))
         .child(setting_row(
             clip_t,
-            clip_h,
+            if s.privacy_mode {
+                s_media::screenshot_copy_clipboard_privacy_hint(loc)
+            } else {
+                clip_h
+            },
             toggle(
                 "set-shot-copy-clipboard",
                 s.screenshot_copy_clipboard,

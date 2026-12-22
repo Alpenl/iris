@@ -340,6 +340,10 @@ impl WindowShell {
     }
 
     pub(super) fn adjust_volume_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let at_default_ceiling = delta > 0.0
+            && !self.settings().volume_boost
+            && !self.playback_view().state().muted
+            && self.playback_view().state().volume >= iris_core::settings::DEFAULT_MAX_VOLUME - 0.5;
         if let Err(error) = self
             .app
             .playback_mut()
@@ -347,6 +351,15 @@ impl WindowShell {
         {
             let prefix = self.ui_locale().pick("操作失败", "Action failed");
             self.show_toast(format!("{prefix} · {error}"), cx);
+        } else if at_default_ceiling {
+            let loc = self.ui_locale();
+            self.show_osd(
+                loc.pick(
+                    "音量 · 100%（音频菜单可开启 200% 增益）",
+                    "Volume · 100% (enable 200% boost in Audio menu)",
+                ),
+                cx,
+            );
         }
     }
 

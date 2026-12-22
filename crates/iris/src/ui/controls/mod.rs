@@ -361,10 +361,17 @@ pub(super) fn render_volume(
                     .h(t.control_h_md)
                     .cursor_pointer()
                     .tooltip(tip(
-                        loc.pick(
-                            "音量 · 点击或拖动调节，右键恢复 100%",
-                            "Volume · Click or drag to adjust, right-click for 100%",
-                        ),
+                        if max_vol <= DEFAULT_MAX_VOLUME {
+                            loc.pick(
+                                "音量 · 点击或拖动调节，右键恢复 100%（音频菜单可开启 200% 增益）",
+                                "Volume · Click or drag, right-click for 100% (enable 200% boost in Audio menu)",
+                            )
+                        } else {
+                            loc.pick(
+                                "音量 · 点击或拖动调节，右键恢复 100%",
+                                "Volume · Click or drag to adjust, right-click for 100%",
+                            )
+                        },
                         vol_hint.clone(),
                     ))
                     .on_mouse_down(

@@ -1585,8 +1585,9 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let dock_pinned = self.effective_shell_config().timeline_visibility
-            == iris_core::settings::TimelineVisibility::Always;
+        let dock_pinned = !self.is_fullscreen()
+            && self.effective_shell_config().timeline_visibility
+                == iris_core::settings::TimelineVisibility::Always;
         let mut desired_wait: Option<Duration> = None;
         let mut want = |wait: Duration| {
             desired_wait = Some(match desired_wait {

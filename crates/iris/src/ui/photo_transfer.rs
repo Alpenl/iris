@@ -86,6 +86,7 @@ enum ExportOutcome {
 enum ScreenshotClipboardOutcome {
     Copied,
     Disabled,
+    PrivacyBlocked,
     Skipped,
 }
 
@@ -100,6 +101,10 @@ fn screenshot_saved_toast(
             "Screenshot saved and copied to clipboard",
         ),
         ScreenshotClipboardOutcome::Disabled => loc.pick("截图已保存", "Screenshot saved"),
+        ScreenshotClipboardOutcome::PrivacyBlocked => loc.pick(
+            "截图已保存（无痕模式未写入剪贴板）",
+            "Screenshot saved (clipboard paused in Privacy Mode)",
+        ),
         ScreenshotClipboardOutcome::Skipped => loc.pick(
             "截图已保存（未复制到剪贴板）",
             "Screenshot saved (clipboard skipped)",
@@ -396,12 +401,14 @@ impl WindowShell {
             if let Some((_, flag)) = pending.clipboard {
                 let _ = self.photo_transfer.clipboard.complete(&flag);
             }
+            let outcome =
+                if self.settings().privacy_mode && self.settings().screenshot_copy_clipboard {
+                    ScreenshotClipboardOutcome::PrivacyBlocked
+                } else {
+                    ScreenshotClipboardOutcome::Disabled
+                };
             self.show_toast(
-                screenshot_saved_toast(
-                    loc,
-                    file_name.as_deref(),
-                    ScreenshotClipboardOutcome::Disabled,
-                ),
+                screenshot_saved_toast(loc, file_name.as_deref(), outcome),
                 cx,
             );
             return;
@@ -859,6 +866,7 @@ mod tests {
         for outcome in [
             ScreenshotClipboardOutcome::Copied,
             ScreenshotClipboardOutcome::Disabled,
+            ScreenshotClipboardOutcome::PrivacyBlocked,
             ScreenshotClipboardOutcome::Skipped,
         ] {
             let en_photo = screenshot_saved_toast(UiLocale::En, None, outcome);
@@ -884,6 +892,22 @@ mod tests {
         assert_eq!(
             screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Disabled),
             "Screenshot saved"
+        );
+        assert_eq!(
+            screenshot_saved_toast(
+                UiLocale::En,
+                None,
+                ScreenshotClipboardOutcome::PrivacyBlocked
+            ),
+            "Screenshot saved (clipboard paused in Privacy Mode)"
+        );
+        assert_eq!(
+            screenshot_saved_toast(
+                UiLocale::ZhHans,
+                None,
+                ScreenshotClipboardOutcome::PrivacyBlocked
+            ),
+            "截图已保存（无痕模式未写入剪贴板）"
         );
         assert_eq!(
             screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Skipped),
