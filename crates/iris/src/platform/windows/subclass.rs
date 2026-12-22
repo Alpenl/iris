@@ -8,7 +8,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+        ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+        MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ScreenToClient,
     },
     UI::{
         Input::Touch::{
@@ -18,20 +19,33 @@ use windows::Win32::{
     },
 };
 
-use super::{GetDpiForWindow, GetSystemMetricsForDpi, appearance, hwnd};
+use super::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, appearance, hwnd};
 use crate::platform::{TouchZoom, WindowAspectLock};
 
 type ClientResize = Arc<dyn Fn((u32, u32), bool) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FullscreenRestoreRect {
+    rect: RECT,
+    dpi: u32,
+}
 
 struct WinWindowState {
     resize: ClientResize,
     prev_wndproc: WNDPROC,
     prev_wndproc_raw: isize,
     scale_factor: f64,
+    last_monitor: isize,
+    move_msg_gen: u64,
+    size_msg_gen: u64,
+    in_dpi_changed: bool,
+    in_fullscreen_monitor_snap: bool,
     is_fullscreen: bool,
     minimized: bool,
     restore_maximized: bool,
     live_resize: bool,
+    fullscreen_restore_rect: Option<FullscreenRestoreRect>,
+    exiting_fullscreen_restore: Option<FullscreenRestoreRect>,
     aspect_lock: Option<WindowAspectLock>,
     touch_zoom: Option<TouchZoom>,
 }
@@ -59,16 +73,59 @@ pub(super) fn is_fullscreen_or_live_resize(hwnd: HWND) -> bool {
         .is_some_and(|st| st.is_fullscreen || st.live_resize)
 }
 
-/// Updates the subclass fullscreen flag synchronously before `window.toggle_fullscreen()`
-/// so re-entrant `WM_GETMINMAXINFO` uses the target presentation without clamping to `rcWork`.
-pub(super) fn set_fullscreen_hint(hwnd: HWND, fullscreen: bool) {
+pub(super) fn is_fullscreen(hwnd: HWND) -> Option<bool> {
+    let key = hwnd.0 as isize;
+    WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .map(|st| st.is_fullscreen)
+}
+
+/// Arms fullscreen state synchronously before `window.toggle_fullscreen()` enters fullscreen,
+/// capturing the pre-fullscreen outer rect and DPI so a later exit from a different-DPI monitor
+/// does not double-scale GPUI's saved `StyleAndBounds` rect, and so `WM_GETMINMAXINFO` /
+/// `WM_DPICHANGED` keep target monitor bounds without clamping to `rcWork`.
+pub(super) fn begin_fullscreen_enter(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is a live main-thread window; `rect` is writable stack storage.
+    let saved = unsafe {
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            Some(FullscreenRestoreRect {
+                rect,
+                dpi: GetDpiForWindow(hwnd),
+            })
+        } else {
+            None
+        }
+    };
     let key = hwnd.0 as isize;
     if let Some(st) = WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_mut(&key)
     {
-        st.is_fullscreen = fullscreen;
+        st.is_fullscreen = true;
+        st.fullscreen_restore_rect = saved;
+        st.exiting_fullscreen_restore = None;
+    }
+}
+
+/// Marks fullscreen exit synchronously before `window.toggle_fullscreen()` restores the window,
+/// transferring the pre-fullscreen restore rect so any cross-DPI `WM_DPICHANGED` during restore
+/// preserves the original physical dimensions instead of re-scaling them.
+pub(super) fn begin_fullscreen_exit(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    if let Some(st) = WIN_WINDOW_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(&key)
+    {
+        st.is_fullscreen = false;
+        st.exiting_fullscreen_restore = st.fullscreen_restore_rect.take();
     }
 }
 
@@ -80,13 +137,436 @@ pub(super) fn update_fullscreen_state(hwnd: HWND, fullscreen: bool) -> bool {
     if let Some(st) = guard.get_mut(&key) {
         st.is_fullscreen = fullscreen;
         if fullscreen {
+            st.exiting_fullscreen_restore = None;
             false
         } else {
+            st.fullscreen_restore_rect = None;
+            // Preserve `exiting_fullscreen_restore` here: GPUI's `observe_window_bounds` calls
+            // `sync_fullscreen_shell(false)` synchronously during the exit `SetWindowPos`'s
+            // `WM_MOVE`/`WM_SIZE`, before Win32 delivers the trailing `WM_DPICHANGED`.
+            // `handle_wm_dpichanged` verifies it against the live window rect and consumes it,
+            // and `WM_ENTERSIZEMOVE`/`WM_SIZING` clear it on any subsequent user gesture.
             std::mem::take(&mut st.restore_maximized)
         }
     } else {
         false
     }
+}
+
+fn rects_equal(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MonitorCandidate {
+    rect: RECT,
+    dpi: Option<u32>,
+}
+
+fn monitor_rect(monitor: HMONITOR) -> Option<RECT> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mi` is stack-allocated and initialized with `cbSize`.
+    unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() }.then_some(mi.rcMonitor)
+}
+
+fn monitor_candidate(monitor: HMONITOR) -> Option<MonitorCandidate> {
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+    let rect = monitor_rect(monitor)?;
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: `monitor` was validated by `GetMonitorInfoW`; `dpi_x` and `dpi_y` are stack storage.
+    let dpi = (unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        >= 0
+        && dpi_x > 0)
+        .then_some(dpi_x);
+    Some(MonitorCandidate { rect, dpi })
+}
+
+/// Resolves the destination monitor's `rcMonitor` during fullscreen `WM_DPICHANGED`, matching
+/// against `new_dpi` so a scaled `suggested_rect` that spills >50% onto an adjacent larger
+/// low-DPI monitor (e.g. 4K@100% -> 1080p@200%) cannot bounce the window back.
+fn select_dpi_changed_monitor_rect(
+    new_dpi: u32,
+    window_monitor: Option<MonitorCandidate>,
+    suggested_rect_monitor: Option<MonitorCandidate>,
+    suggested_origin_monitor: Option<MonitorCandidate>,
+) -> Option<RECT> {
+    let matches_dpi = |candidate: Option<MonitorCandidate>| -> Option<RECT> {
+        let candidate = candidate?;
+        (new_dpi > 0 && candidate.dpi == Some(new_dpi)).then_some(candidate.rect)
+    };
+    matches_dpi(window_monitor)
+        .or_else(|| matches_dpi(suggested_rect_monitor))
+        .or_else(|| matches_dpi(suggested_origin_monitor))
+        .or_else(|| suggested_rect_monitor.map(|c| c.rect))
+        .or_else(|| suggested_origin_monitor.map(|c| c.rect))
+        .or_else(|| window_monitor.map(|c| c.rect))
+}
+
+fn scale_restore_rect(rect: RECT, saved_dpi: u32, target_dpi: u32) -> RECT {
+    if saved_dpi == 0 || target_dpi == 0 || saved_dpi == target_dpi {
+        return rect;
+    }
+    let ratio = f64::from(target_dpi) / f64::from(saved_dpi);
+    let w = (f64::from((rect.right - rect.left).max(1)) * ratio)
+        .round()
+        .max(1.0) as i32;
+    let h = (f64::from((rect.bottom - rect.top).max(1)) * ratio)
+        .round()
+        .max(1.0) as i32;
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left.saturating_add(w),
+        bottom: rect.top.saturating_add(h),
+    }
+}
+
+fn resolve_dpi_changed_rect(
+    is_fullscreen: bool,
+    is_iconic: bool,
+    target_monitor_rect: Option<RECT>,
+    exiting_restore: Option<FullscreenRestoreRect>,
+    current_window_rect: Option<RECT>,
+    new_dpi: u32,
+) -> Option<RECT> {
+    if is_iconic {
+        return None;
+    }
+    if is_fullscreen {
+        return target_monitor_rect;
+    }
+    exiting_restore
+        .filter(|saved| current_window_rect.is_some_and(|current| rects_equal(current, saved.rect)))
+        .map(|saved| scale_restore_rect(saved.rect, saved.dpi, new_dpi))
+}
+
+fn pack_signed_lparam(x: i32, y: i32) -> LPARAM {
+    let lo = (x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16) as u16 as usize;
+    let hi = (y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16) as u16 as usize;
+    LPARAM(((hi << 16) | lo) as isize)
+}
+
+fn pack_unsigned_lparam(w: i32, h: i32) -> LPARAM {
+    let lo = w.clamp(0, i32::from(u16::MAX)) as u16 as usize;
+    let hi = h.clamp(0, i32::from(u16::MAX)) as u16 as usize;
+    LPARAM(((hi << 16) | lo) as isize)
+}
+
+unsafe fn sync_monitor_change(hwnd: HWND, key: isize, prev: WNDPROC) -> Option<(HMONITOR, bool)> {
+    // SAFETY: `hwnd` is a live window handle on its UI thread.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let raw = monitor.0 as isize;
+    let changed = {
+        let mut guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_mut(&key)?;
+        if state.last_monitor == raw {
+            false
+        } else {
+            state.last_monitor = raw;
+            true
+        }
+    };
+    if changed {
+        // `gpui_platform_windows 0.3.0`'s `handle_move_msg` only refreshes `state.display`
+        // when the logical center (which can still use the old scale before `WM_DPICHANGED`)
+        // leaves the previous monitor's logical bounds. Forwarding `WM_DISPLAYCHANGE` refreshes
+        // `state.display` directly from `MonitorFromWindow` without resizing the HWND.
+        // SAFETY: Forwards `WM_DISPLAYCHANGE` to the previous `WNDPROC` recorded during subclassing.
+        unsafe {
+            let _ = CallWindowProcW(prev, hwnd, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
+        }
+    }
+    Some((monitor, changed))
+}
+
+unsafe fn handle_wm_windowposchanged_post(hwnd: HWND, key: isize, prev: WNDPROC) {
+    // SAFETY: `hwnd` is a live window on its UI thread and no `WIN_WINDOW_STATES` lock is held.
+    let Some((monitor, monitor_changed)) = (unsafe { sync_monitor_change(hwnd, key, prev) }) else {
+        return;
+    };
+    if !monitor_changed {
+        return;
+    }
+    let should_snap = {
+        let guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key).is_some_and(|state| {
+            state.is_fullscreen && !state.in_fullscreen_monitor_snap && !state.in_dpi_changed
+        })
+    };
+    // SAFETY: `hwnd` is live on its UI thread; `wr` is stack storage.
+    if !should_snap || unsafe { IsIconic(hwnd).as_bool() } {
+        return;
+    }
+    let Some(mon) = monitor_rect(monitor) else {
+        return;
+    };
+    let mut wr = RECT::default();
+    // SAFETY: `GetWindowRect` writes to stack storage for a live window.
+    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() || rects_equal(wr, mon) {
+        return;
+    }
+    {
+        let mut guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(state) = guard.get_mut(&key) else {
+            return;
+        };
+        if state.in_fullscreen_monitor_snap {
+            return;
+        }
+        state.in_fullscreen_monitor_snap = true;
+    }
+    struct SnapGuard(isize);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&self.0)
+            {
+                state.in_fullscreen_monitor_snap = false;
+            }
+        }
+    }
+    let _guard = SnapGuard(key);
+    // OS shortcuts like `Win+Shift+Left/Right` between same-DPI monitors with different
+    // resolutions move the borderless fullscreen HWND without resizing it to the destination
+    // monitor. Snap it to `rcMonitor` so fullscreen always fills the new display.
+    // SAFETY: `hwnd` is live on its UI thread and no `WIN_WINDOW_STATES` lock is held.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            mon.left,
+            mon.top,
+            (mon.right - mon.left).max(1),
+            (mon.bottom - mon.top).max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Compensates for three `gpui_platform_windows 0.3.0` (`events.rs::handle_dpi_changed_msg`)
+/// platform gaps when crossing displays with different DPIs:
+/// 1. Its non-maximized branch calls `SetWindowPos(suggested_rect)` assuming Win32 always emits
+///    a nested `WM_SIZE` / `WM_MOVE`. When `SetWindowPos` already placed the HWND at the target
+///    monitor rect, Win32 delivers `WM_DPICHANGED` *after* `WM_SIZE` (computed at the old DPI)
+///    with a matching `suggested_rect`, so the nested `SetWindowPos` is a no-op and GPUI's
+///    `logical_size`, `origin`, and `Window::viewport_size`/`scale_factor` stay stale.
+/// 2. Fullscreen windows fall into the non-maximized branch rather than matching `is_maximized`,
+///    so OS moves (`Win+Shift+Left/Right`) or live DPI changes apply `suggested_rect` instead of
+///    the destination monitor's `rcMonitor`.
+/// 3. Exiting fullscreen back to a different-DPI monitor causes Win32 to scale GPUI's saved
+///    `StyleAndBounds` restore rect a second time.
+unsafe fn handle_wm_dpichanged(
+    hwnd: HWND,
+    key: isize,
+    prev: WNDPROC,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let new_dpi = (wparam.0 & 0xffff) as u32;
+    let enter = {
+        let mut guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get_mut(&key).and_then(|state| {
+            if state.in_dpi_changed {
+                return None;
+            }
+            state.in_dpi_changed = true;
+            if new_dpi > 0 {
+                state.scale_factor = f64::from(new_dpi) / 96.0;
+            }
+            Some((state.is_fullscreen, state.exiting_fullscreen_restore.take()))
+        })
+    };
+    let Some((is_fullscreen, exiting_restore)) = enter else {
+        // SAFETY: Re-entrant `WM_DPICHANGED` or unregistered HWND forwards directly to `prev`.
+        return unsafe { CallWindowProcW(prev, hwnd, WM_DPICHANGED, wparam, lparam) };
+    };
+    struct DpiGuard(isize);
+    impl Drop for DpiGuard {
+        fn drop(&mut self) {
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&self.0)
+            {
+                state.in_dpi_changed = false;
+            }
+        }
+    }
+    let _guard = DpiGuard(key);
+
+    // SAFETY: `hwnd` is a live window on its UI thread.
+    let is_iconic = unsafe { IsIconic(hwnd).as_bool() };
+    let target_monitor_rect = if is_fullscreen && !is_iconic {
+        // SAFETY: `hwnd` is live on its UI thread; `lparam` points to Win32's `const RECT`
+        // for `WM_DPICHANGED` when non-zero.
+        let (window_mon, suggested_rect_mon, suggested_origin_mon) = unsafe {
+            if lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                let win_m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                let rect_m = MonitorFromRect(&suggested, MONITOR_DEFAULTTONULL);
+                let origin_m = MonitorFromPoint(
+                    POINT {
+                        x: suggested.left,
+                        y: suggested.top,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                );
+                (
+                    monitor_candidate(win_m),
+                    monitor_candidate(rect_m),
+                    monitor_candidate(origin_m),
+                )
+            } else {
+                let win_m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                (monitor_candidate(win_m), None, None)
+            }
+        };
+        select_dpi_changed_monitor_rect(
+            new_dpi,
+            window_mon,
+            suggested_rect_mon,
+            suggested_origin_mon,
+        )
+    } else {
+        None
+    };
+    let current_window_rect = if !is_fullscreen && !is_iconic && exiting_restore.is_some() {
+        let mut rc = RECT::default();
+        // SAFETY: `hwnd` is a live window on its UI thread; `rc` is stack storage.
+        unsafe { GetWindowRect(hwnd, &mut rc) }
+            .is_ok()
+            .then_some(rc)
+    } else {
+        None
+    };
+    let override_rect = resolve_dpi_changed_rect(
+        is_fullscreen,
+        is_iconic,
+        target_monitor_rect,
+        exiting_restore,
+        current_window_rect,
+        new_dpi,
+    );
+    let has_exiting_restore = !is_fullscreen && override_rect.is_some();
+    if has_exiting_restore && !is_iconic {
+        // Win32 has already switched `GetDpiForWindow(hwnd)` to `new_dpi` upon entering
+        // `WM_DPICHANGED`. Refresh non-client frame metrics *before* snapshotting
+        // `(before_move, before_size)` and forwarding to `prev`, so `gpui_platform_windows`'s
+        // `border_offset.update(handle)` reads the new DPI's `GetClientRect` even when its
+        // follow-up `SetWindowPos(pre_fs)` is a no-op, and synthetic `WM_SIZE` still runs at
+        // the updated scale factor afterwards.
+        // SAFETY: `hwnd` is live on its UI thread; only refreshes non-client frame metrics.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    let (before_move, before_size) = {
+        let guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match guard.get(&key) {
+            Some(state) => (state.move_msg_gen, state.size_msg_gen),
+            // SAFETY: Unregistered HWND forwards directly to `prev`.
+            None => return unsafe { CallWindowProcW(prev, hwnd, WM_DPICHANGED, wparam, lparam) },
+        }
+    };
+    let effective_lparam = match override_rect.as_ref() {
+        Some(rect) => LPARAM(std::ptr::from_ref(rect) as isize),
+        None => lparam,
+    };
+    // SAFETY: `override_rect` stays alive on the stack for the entire `CallWindowProcW` call.
+    let res = unsafe { CallWindowProcW(prev, hwnd, WM_DPICHANGED, wparam, effective_lparam) };
+
+    // SAFETY: `hwnd` is live on its UI thread and no `WIN_WINDOW_STATES` lock is held.
+    unsafe {
+        let _ = sync_monitor_change(hwnd, key, prev);
+    }
+
+    let (after_move, after_size) = {
+        let guard = WIN_WINDOW_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match guard.get(&key) {
+            Some(state) => (state.move_msg_gen, state.size_msg_gen),
+            None => return res,
+        }
+    };
+
+    // SAFETY: `hwnd` is live on its UI thread; `cli` and `origin` are stack storage.
+    if !unsafe { IsIconic(hwnd).as_bool() } {
+        if after_size == before_size {
+            let mut cli = RECT::default();
+            // SAFETY: Forwarding `WM_SIZE` directly to `prev` recomputes `logical_size` with the
+            // updated `scale_factor` and delivers `bounds_changed` to GPUI without re-entering
+            // `SetWindowPos`.
+            if unsafe { GetClientRect(hwnd, &mut cli) }.is_ok() {
+                let w = cli.right - cli.left;
+                let h = cli.bottom - cli.top;
+                if w > 0 && h > 0 {
+                    let kind = if unsafe { IsZoomed(hwnd).as_bool() } {
+                        SIZE_MAXIMIZED
+                    } else {
+                        SIZE_RESTORED
+                    };
+                    unsafe {
+                        let _ = CallWindowProcW(
+                            prev,
+                            hwnd,
+                            WM_SIZE,
+                            WPARAM(kind as usize),
+                            pack_unsigned_lparam(w, h),
+                        );
+                    }
+                }
+            }
+        }
+        if after_move == before_move {
+            let mut origin = POINT::default();
+            // SAFETY: `ClientToScreen` maps client `(0, 0)` to screen coordinates matching Win32
+            // `WM_MOVE`'s `lParam`; forwarding to `prev` recomputes logical `origin` at the new DPI.
+            if unsafe { ClientToScreen(hwnd, &mut origin).as_bool() } {
+                unsafe {
+                    let _ = CallWindowProcW(
+                        prev,
+                        hwnd,
+                        WM_MOVE,
+                        WPARAM(0),
+                        pack_signed_lparam(origin.x, origin.y),
+                    );
+                }
+            }
+        }
+    }
+
+    res
 }
 
 fn fit_maximized_to_work_area(hwnd: HWND) {
@@ -374,6 +854,35 @@ unsafe extern "system" fn window_subclass_wndproc(
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
+        WM_WINDOWPOSCHANGED => {
+            // SAFETY: Forwards `WM_WINDOWPOSCHANGED` to the previous `WNDPROC` so Win32 dispatches
+            // `WM_MOVE` and `WM_SIZE` before checking for cross-monitor transitions.
+            let res = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_windowposchanged_post(hwnd, key, prev);
+            }));
+            res
+        }
+        WM_MOVE => {
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.move_msg_gen = state.move_msg_gen.wrapping_add(1);
+            }
+            // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_DPICHANGED => {
+            catch_unwind(AssertUnwindSafe(|| unsafe {
+                handle_wm_dpichanged(hwnd, key, prev, wparam, lparam)
+            }))
+            .unwrap_or_else(|_| {
+                // SAFETY: Fallback forward if the DPI handler panicked.
+                unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+            })
+        }
         WM_SIZE => {
             // Track iconic transitions so the render worker can sleep while
             // minimized and wake immediately on restore even at identical size.
@@ -385,6 +894,9 @@ unsafe extern "system" fn window_subclass_wndproc(
                         .unwrap_or_else(PoisonError::into_inner);
                     guard.get_mut(&key).and_then(|state| {
                         let was_minimized = std::mem::replace(&mut state.minimized, is_minimized);
+                        if !is_minimized {
+                            state.size_msg_gen = state.size_msg_gen.wrapping_add(1);
+                        }
                         (!is_minimized).then(|| (state.resize.clone(), was_minimized))
                     })
                 };
@@ -393,6 +905,17 @@ unsafe extern "system" fn window_subclass_wndproc(
                     resize((size & 0xffff, size >> 16), restored);
                 }
             }));
+            // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
+            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+        }
+        WM_ENTERSIZEMOVE => {
+            if let Some(state) = WIN_WINDOW_STATES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&key)
+            {
+                state.exiting_fullscreen_restore = None;
+            }
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
         }
@@ -406,6 +929,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .get_mut(&key)
             {
                 state.live_resize = true;
+                state.exiting_fullscreen_restore = None;
             }
             // SAFETY: `WM_SIZING` supplies a writable `RECT*` in `lparam` when non-zero; panics are caught.
             let handled = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -489,6 +1013,8 @@ fn install_window_subclass(
     let prev_wndproc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev_raw) };
     // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
     let minimized = unsafe { IsIconic(top_hwnd).as_bool() };
+    // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
+    let last_monitor = unsafe { MonitorFromWindow(top_hwnd, MONITOR_DEFAULTTONULL).0 as isize };
     WIN_WINDOW_STATES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -499,10 +1025,17 @@ fn install_window_subclass(
                 prev_wndproc,
                 prev_wndproc_raw: prev_raw,
                 scale_factor,
+                last_monitor,
+                move_msg_gen: 0,
+                size_msg_gen: 0,
+                in_dpi_changed: false,
+                in_fullscreen_monitor_snap: false,
                 is_fullscreen,
                 minimized,
                 restore_maximized: false,
                 live_resize: false,
+                fullscreen_restore_rect: None,
+                exiting_fullscreen_restore: None,
                 aspect_lock: None,
                 touch_zoom: None,
             },
@@ -593,16 +1126,581 @@ pub(crate) fn sync_window_aspect_lock(window: &gpui::Window, lock: Option<Window
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::sync::Arc;
-    use windows::Win32::Foundation::HWND;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect,
+        RegisterClassW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_MOVE, WM_NCCALCSIZE, WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::PCWSTR;
+
+    use super::{
+        FullscreenRestoreRect, MonitorCandidate, begin_fullscreen_enter, begin_fullscreen_exit,
+        install_window_subclass, monitor_rect, pack_signed_lparam, pack_unsigned_lparam,
+        rects_equal, resolve_dpi_changed_rect, scale_restore_rect, select_dpi_changed_monitor_rect,
+        uninstall_window_subclass, update_fullscreen_state,
+    };
 
     #[test]
     fn invalid_video_host_cannot_register_a_subclass() {
         let missing = HWND::default();
         assert!(
-            super::install_window_subclass(Arc::new(|_, _| unreachable!()), missing, 1., false)
-                .is_err()
+            install_window_subclass(Arc::new(|_, _| unreachable!()), missing, 1., false).is_err()
         );
         assert!(!super::WIN_WINDOW_STATES.lock().unwrap().contains_key(&0));
+    }
+
+    #[test]
+    fn dpi_changed_rect_resolution_covers_fullscreen_exit_and_normal_modes() {
+        let mon_1 = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let mon_2 = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1600,
+        };
+        let saved_d1 = FullscreenRestoreRect {
+            rect: RECT {
+                left: 300,
+                top: 200,
+                right: 1580,
+                bottom: 920,
+            },
+            dpi: 168,
+        };
+        let saved_d2 = FullscreenRestoreRect {
+            rect: RECT {
+                left: -1920,
+                top: 300,
+                right: -640,
+                bottom: 1020,
+            },
+            dpi: 144,
+        };
+
+        // Fullscreen switching in both directions snaps to the destination monitor's rcMonitor.
+        assert_eq!(
+            resolve_dpi_changed_rect(true, false, Some(mon_1), None, None, 168),
+            Some(mon_1)
+        );
+        assert_eq!(
+            resolve_dpi_changed_rect(true, false, Some(mon_2), None, None, 144),
+            Some(mon_2)
+        );
+
+        // Minimized windows never override Win32's rect.
+        assert_eq!(
+            resolve_dpi_changed_rect(
+                true,
+                true,
+                Some(mon_1),
+                Some(saved_d1),
+                Some(saved_d1.rect),
+                168
+            ),
+            None
+        );
+
+        // Normal windowed cross-DPI drags keep Win32's suggested_rect untouched.
+        assert_eq!(
+            resolve_dpi_changed_rect(false, false, None, None, Some(saved_d1.rect), 144),
+            None
+        );
+
+        // Exiting fullscreen back onto the original display preserves exact saved dimensions
+        // instead of letting Win32 scale them a second time.
+        assert_eq!(
+            resolve_dpi_changed_rect(false, false, None, Some(saved_d1), Some(saved_d1.rect), 168),
+            Some(saved_d1.rect)
+        );
+        assert_eq!(
+            resolve_dpi_changed_rect(false, false, None, Some(saved_d2), Some(saved_d2.rect), 144),
+            Some(saved_d2.rect)
+        );
+
+        // Stale exiting restore rect (e.g. same-monitor exit followed later by a move to a
+        // different rect) does not match `current_window_rect` and falls back to Win32 suggested.
+        assert_eq!(
+            resolve_dpi_changed_rect(false, false, None, Some(saved_d1), Some(saved_d2.rect), 144),
+            None
+        );
+
+        // If the original monitor's DPI itself changed while fullscreen, scale cleanly from saved_dpi.
+        let rescaled = scale_restore_rect(saved_d1.rect, 168, 192);
+        assert_eq!(rescaled.left, 300);
+        assert_eq!(rescaled.top, 200);
+        assert_eq!(rescaled.right - rescaled.left, 1463);
+        assert_eq!(rescaled.bottom - rescaled.top, 823);
+    }
+
+    #[test]
+    fn select_dpi_changed_monitor_rect_avoids_asymmetric_high_dpi_bounce() {
+        // Laptop 1080p @ 200% (192 DPI) on the left + external 4K @ 100% (96 DPI) on the right.
+        // Moving fullscreen 4K@100% -> 1080p@200% can yield a 2x-scaled suggested_rect that
+        // overlaps the 4K monitor more than the 1080p monitor, causing MonitorFromRect alone to
+        // pick the 4K monitor and bounce the fullscreen window back.
+        let laptop_1080p_200 = MonitorCandidate {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dpi: Some(192),
+        };
+        let ext_4k_100 = MonitorCandidate {
+            rect: RECT {
+                left: 1920,
+                top: 0,
+                right: 5760,
+                bottom: 2160,
+            },
+            dpi: Some(96),
+        };
+
+        // Post-move programmatic move / live DPI change: window is already on laptop (192 DPI),
+        // even though suggested_rect spills >50% onto the 4K monitor (96 DPI).
+        assert_eq!(
+            select_dpi_changed_monitor_rect(
+                192,
+                Some(laptop_1080p_200),
+                Some(ext_4k_100),
+                Some(laptop_1080p_200),
+            ),
+            Some(laptop_1080p_200.rect)
+        );
+
+        // Pre-move OS move (`Win+Shift+Left`) with >50% spill: window_monitor and
+        // suggested_rect_monitor both report 4K@96 DPI, while suggested_origin lies on laptop@192 DPI.
+        assert_eq!(
+            select_dpi_changed_monitor_rect(
+                192,
+                Some(ext_4k_100),
+                Some(ext_4k_100),
+                Some(laptop_1080p_200),
+            ),
+            Some(laptop_1080p_200.rect)
+        );
+
+        // Pre-move OS move without spill: window_monitor is still old monitor, suggested_rect matches new_dpi.
+        assert_eq!(
+            select_dpi_changed_monitor_rect(
+                192,
+                Some(ext_4k_100),
+                Some(laptop_1080p_200),
+                Some(laptop_1080p_200),
+            ),
+            Some(laptop_1080p_200.rect)
+        );
+
+        // Fallback when effective DPI is unavailable or zero: prefers suggested_rect then window_monitor.
+        let laptop_no_dpi = MonitorCandidate {
+            dpi: None,
+            ..laptop_1080p_200
+        };
+        let ext_no_dpi = MonitorCandidate {
+            dpi: None,
+            ..ext_4k_100
+        };
+        assert_eq!(
+            select_dpi_changed_monitor_rect(
+                192,
+                Some(ext_no_dpi),
+                Some(laptop_no_dpi),
+                Some(laptop_no_dpi),
+            ),
+            Some(laptop_1080p_200.rect)
+        );
+        assert_eq!(
+            select_dpi_changed_monitor_rect(0, Some(laptop_1080p_200), None, None),
+            Some(laptop_1080p_200.rect)
+        );
+    }
+
+    #[test]
+    fn pack_lparam_roundtrips_negative_secondary_monitor_origins_and_4k_sizes() {
+        let lp_neg = pack_signed_lparam(-2560, -1080);
+        let x = (lp_neg.0 as u32 & 0xffff) as u16 as i16;
+        let y = ((lp_neg.0 as u32 >> 16) & 0xffff) as u16 as i16;
+        assert_eq!((x, y), (-2560, -1080));
+
+        let lp_4k = pack_unsigned_lparam(3840, 2160);
+        let w = (lp_4k.0 as u32 & 0xffff) as u16;
+        let h = ((lp_4k.0 as u32 >> 16) & 0xffff) as u16;
+        assert_eq!((w, h), (3840, 2160));
+    }
+
+    #[derive(Default)]
+    struct MockGpuiWindowState {
+        scale_factor: f32,
+        logical_size: (f32, f32),
+        origin: (f32, f32),
+        renderer_size: (u32, u32),
+        last_dpi_rect: Option<RECT>,
+        resize_events: Vec<((f32, f32), f32)>,
+        move_events: Vec<((f32, f32), f32)>,
+        display_changes: usize,
+        nccalcsize_count: usize,
+        nccalcsize_at_last_dpi_change: usize,
+    }
+
+    thread_local! {
+        static MOCK_GPUI_STATE: RefCell<MockGpuiWindowState> =
+            RefCell::new(MockGpuiWindowState::default());
+    }
+
+    /// Replicates `gpui_platform_windows 0.3.0`'s `handle_move_msg`, `handle_size_msg`,
+    /// `handle_dpi_changed_msg` (non-maximized branch), and `handle_display_change_msg`.
+    unsafe extern "system" fn mock_gpui_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOVE => {
+                let x = (lparam.0 as u32 & 0xffff) as u16 as i16 as f32;
+                let y = ((lparam.0 as u32 >> 16) & 0xffff) as u16 as i16 as f32;
+                MOCK_GPUI_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    let scale = st.scale_factor.max(0.5);
+                    st.origin = (x / scale, y / scale);
+                    let origin = st.origin;
+                    st.move_events.push((origin, scale));
+                });
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let w = ((lparam.0 as u32) & 0xffff).max(1);
+                let h = (((lparam.0 as u32) >> 16) & 0xffff).max(1);
+                MOCK_GPUI_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    let scale = st.scale_factor.max(0.5);
+                    st.renderer_size = (w, h);
+                    st.logical_size = (w as f32 / scale, h as f32 / scale);
+                    let logical = st.logical_size;
+                    st.resize_events.push((logical, scale));
+                });
+                LRESULT(0)
+            }
+            WM_NCCALCSIZE => {
+                MOCK_GPUI_STATE.with(|cell| {
+                    cell.borrow_mut().nccalcsize_count += 1;
+                });
+                // SAFETY: Forwards `WM_NCCALCSIZE` to Win32's default procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xffff) as f32;
+                let new_scale = (new_dpi / 96.0).max(0.5);
+                // SAFETY: `WM_DPICHANGED` carries a valid `const RECT*` in `lparam`.
+                let rect = unsafe { *(lparam.0 as *const RECT) };
+                MOCK_GPUI_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.scale_factor = new_scale;
+                    st.last_dpi_rect = Some(rect);
+                    st.nccalcsize_at_last_dpi_change = st.nccalcsize_count;
+                });
+                // Exact upstream GPUI 0.3.0 behavior: calls SetWindowPos(rect) and relies on it
+                // emitting WM_SIZE/WM_MOVE without calling handle_size_change directly.
+                // SAFETY: `hwnd` is a live test window on this thread.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        (rect.right - rect.left).max(1),
+                        (rect.bottom - rect.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                MOCK_GPUI_STATE.with(|cell| {
+                    cell.borrow_mut().display_changes += 1;
+                });
+                LRESULT(0)
+            }
+            // SAFETY: Forwards all other messages to Win32's default procedure.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    struct TestHwnd(HWND);
+    impl Drop for TestHwnd {
+        fn drop(&mut self) {
+            uninstall_window_subclass(self.0);
+            // SAFETY: Destroys the test window created on this thread.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn create_mock_gpui_window(x: i32, y: i32, w: i32, h: i32, initial_scale: f32) -> TestHwnd {
+        static CLASS_SEQ: AtomicUsize = AtomicUsize::new(1);
+        let id = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> = format!("IrisSubclassDpiTest_{id}\0")
+            .encode_utf16()
+            .collect();
+        MOCK_GPUI_STATE.with(|cell| {
+            *cell.borrow_mut() = MockGpuiWindowState {
+                scale_factor: initial_scale,
+                ..Default::default()
+            };
+        });
+        // SAFETY: Registers a thread-local test window class and creates an unshown tool window.
+        let hwnd = unsafe {
+            let hinst = HINSTANCE(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                std::ptr::null(),
+            ));
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_gpui_wndproc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .expect("create mock GPUI HWND")
+        };
+        TestHwnd(hwnd)
+    }
+
+    #[test]
+    fn subclass_syncs_gpui_state_across_fullscreen_dpi_switches_in_both_directions_and_exit() {
+        let win = create_mock_gpui_window(0, 0, 640, 400, 1.5);
+        install_window_subclass(Arc::new(|_, _| {}), win.0, 1.5, true).unwrap();
+
+        let mon = unsafe { MonitorFromWindow(win.0, MONITOR_DEFAULTTONEAREST) };
+        let mon_rc = monitor_rect(mon).expect("active monitor rect");
+        let mon_w = mon_rc.right - mon_rc.left;
+        let mon_h = mon_rc.bottom - mon_rc.top;
+
+        // Place the borderless test window at the exact monitor rect first so a subsequent
+        // `WM_DPICHANGED` exercises the no-op nested `SetWindowPos` path (Display 2 1.5x -> Display 1 1.75x).
+        // SAFETY: `win.0` is a live test window on this thread.
+        unsafe {
+            SetWindowPos(
+                win.0,
+                None,
+                mon_rc.left,
+                mon_rc.top,
+                mon_w,
+                mon_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        let mut cli = RECT::default();
+        let mut screen_origin = POINT::default();
+        // SAFETY: `win.0` is live; stack out-params.
+        unsafe {
+            GetClientRect(win.0, &mut cli).unwrap();
+            assert!(ClientToScreen(win.0, &mut screen_origin).as_bool());
+        }
+        let cli_w = (cli.right - cli.left) as f32;
+        let cli_h = (cli.bottom - cli.top) as f32;
+
+        // Simulate `WM_SIZE` arriving at old 1.5x before `WM_DPICHANGED(168)` with matching rect.
+        MOCK_GPUI_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.scale_factor = 1.5;
+            st.resize_events.clear();
+            st.move_events.clear();
+        });
+        // SAFETY: Sends standard Win32 sizing/DPI messages to our live test HWND.
+        unsafe {
+            SendMessageW(
+                win.0,
+                WM_SIZE,
+                Some(WPARAM(0)),
+                Some(pack_unsigned_lparam(
+                    cli.right - cli.left,
+                    cli.bottom - cli.top,
+                )),
+            );
+            // Stale `suggested_rect` (simulating `Win+Shift+Right` or wrong-DPI scale) must still
+            // snap to `mon_rc`, AND emit synthetic `WM_SIZE`/`WM_MOVE` at 1.75x when rect matches.
+            let stale_suggested = RECT {
+                left: mon_rc.left,
+                top: mon_rc.top,
+                right: mon_rc.left + 800,
+                bottom: mon_rc.top + 600,
+            };
+            SendMessageW(
+                win.0,
+                WM_DPICHANGED,
+                Some(WPARAM((168usize << 16) | 168usize)),
+                Some(LPARAM(std::ptr::from_ref(&stale_suggested) as isize)),
+            );
+        }
+        MOCK_GPUI_STATE.with(|cell| {
+            let st = cell.borrow();
+            assert_eq!(st.scale_factor, 1.75);
+            assert!(rects_equal(st.last_dpi_rect.unwrap(), mon_rc));
+            assert!((st.logical_size.0 - cli_w / 1.75).abs() < 0.01);
+            assert!((st.logical_size.1 - cli_h / 1.75).abs() < 0.01);
+            assert!((st.origin.0 - screen_origin.x as f32 / 1.75).abs() < 0.01);
+            assert!((st.origin.1 - screen_origin.y as f32 / 1.75).abs() < 0.01);
+            assert_eq!(st.resize_events.last().unwrap().1, 1.75);
+            assert_eq!(st.move_events.last().unwrap().1, 1.75);
+        });
+
+        // Reverse direction: 1.75x -> 1.5x (`WM_DPICHANGED(144)` with matching monitor rect).
+        MOCK_GPUI_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.resize_events.clear();
+            st.move_events.clear();
+        });
+        // SAFETY: Sends standard Win32 sizing/DPI messages to our live test HWND.
+        unsafe {
+            SendMessageW(
+                win.0,
+                WM_SIZE,
+                Some(WPARAM(0)),
+                Some(pack_unsigned_lparam(
+                    cli.right - cli.left,
+                    cli.bottom - cli.top,
+                )),
+            );
+            SendMessageW(
+                win.0,
+                WM_DPICHANGED,
+                Some(WPARAM((144usize << 16) | 144usize)),
+                Some(LPARAM(std::ptr::from_ref(&mon_rc) as isize)),
+            );
+        }
+        MOCK_GPUI_STATE.with(|cell| {
+            let st = cell.borrow();
+            assert_eq!(st.scale_factor, 1.5);
+            assert!(rects_equal(st.last_dpi_rect.unwrap(), mon_rc));
+            assert!((st.logical_size.0 - cli_w / 1.5).abs() < 0.01);
+            assert!((st.logical_size.1 - cli_h / 1.5).abs() < 0.01);
+            assert!((st.origin.0 - screen_origin.x as f32 / 1.5).abs() < 0.01);
+            assert!((st.origin.1 - screen_origin.y as f32 / 1.5).abs() < 0.01);
+            assert_eq!(st.resize_events.last().unwrap().1, 1.5);
+            assert_eq!(st.move_events.last().unwrap().1, 1.5);
+        });
+
+        // Exit-fullscreen restore across different DPIs: enter fullscreen from a 900x540 windowed
+        // rect, then exit fullscreen with a Win32 double-scaled suggested rect -> exact restore!
+        update_fullscreen_state(win.0, false);
+        let pre_fs = RECT {
+            left: mon_rc.left + 80,
+            top: mon_rc.top + 60,
+            right: mon_rc.left + 980,
+            bottom: mon_rc.top + 600,
+        };
+        // SAFETY: Positions the live test window to capture its pre-fullscreen rect.
+        unsafe {
+            SetWindowPos(
+                win.0,
+                None,
+                pre_fs.left,
+                pre_fs.top,
+                pre_fs.right - pre_fs.left,
+                pre_fs.bottom - pre_fs.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        begin_fullscreen_enter(win.0);
+        // Simulate saved DPI = 168 (Monitor 1) while fullscreen moved to Monitor 2 (144 DPI).
+        {
+            let mut guard = super::WIN_WINDOW_STATES.lock().unwrap();
+            let st = guard.get_mut(&(win.0.0 as isize)).unwrap();
+            st.fullscreen_restore_rect = Some(FullscreenRestoreRect {
+                rect: pre_fs,
+                dpi: 168,
+            });
+        }
+        begin_fullscreen_exit(win.0);
+        // Simulate GPUI's `observe_window_bounds` -> `sync_fullscreen_shell(false)` running inside
+        // the exit `SetWindowPos`'s `WM_MOVE` *before* Win32 delivers the trailing `WM_DPICHANGED`.
+        update_fullscreen_state(win.0, false);
+        let nccalc_before_exit_dpi = MOCK_GPUI_STATE.with(|cell| cell.borrow().nccalcsize_count);
+        let bloated_suggested = RECT {
+            left: pre_fs.left,
+            top: pre_fs.top,
+            right: pre_fs.left + 1050,
+            bottom: pre_fs.top + 630,
+        };
+        // SAFETY: Sends `WM_DPICHANGED` simulating Win32 double-scaling on exit fullscreen.
+        unsafe {
+            SendMessageW(
+                win.0,
+                WM_DPICHANGED,
+                Some(WPARAM((168usize << 16) | 168usize)),
+                Some(LPARAM(std::ptr::from_ref(&bloated_suggested) as isize)),
+            );
+        }
+        let mut restored_rc = RECT::default();
+        // SAFETY: Queries live test window rect after exit restore.
+        unsafe {
+            GetWindowRect(win.0, &mut restored_rc).unwrap();
+        }
+        assert!(rects_equal(restored_rc, pre_fs));
+        MOCK_GPUI_STATE.with(|cell| {
+            let st = cell.borrow();
+            assert_eq!(st.scale_factor, 1.75);
+            assert!(rects_equal(st.last_dpi_rect.unwrap(), pre_fs));
+            // `SWP_FRAMECHANGED` must run before `prev(WM_DPICHANGED)` so GPUI's
+            // `border_offset.update(handle)` reads the new DPI's non-client metrics.
+            assert!(st.nccalcsize_at_last_dpi_change > nccalc_before_exit_dpi);
+            assert!((st.logical_size.0 - 900.0 / 1.75).abs() < 0.01);
+            assert!((st.logical_size.1 - 540.0 / 1.75).abs() < 0.01);
+            assert_eq!(st.resize_events.last().unwrap().1, 1.75);
+        });
+
+        // After exit completes, a normal windowed `WM_DPICHANGED` passes Win32's suggested rect through.
+        update_fullscreen_state(win.0, false);
+        let normal_suggested = RECT {
+            left: mon_rc.left + 100,
+            top: mon_rc.top + 90,
+            right: mon_rc.left + 820,
+            bottom: mon_rc.top + 530,
+        };
+        // SAFETY: Sends normal windowed `WM_DPICHANGED` to live test window.
+        unsafe {
+            SendMessageW(
+                win.0,
+                WM_DPICHANGED,
+                Some(WPARAM((144usize << 16) | 144usize)),
+                Some(LPARAM(std::ptr::from_ref(&normal_suggested) as isize)),
+            );
+        }
+        MOCK_GPUI_STATE.with(|cell| {
+            let st = cell.borrow();
+            assert_eq!(st.scale_factor, 1.5);
+            assert!(rects_equal(st.last_dpi_rect.unwrap(), normal_suggested));
+        });
     }
 }

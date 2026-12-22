@@ -106,7 +106,12 @@ impl WindowShell {
             );
             return;
         };
-        if !platform::move_window_to_display(window, display_id) {
+        self.overlays.close_menus();
+        let Some(apply_move) = platform::prepare_move_window_to_display(
+            window,
+            display_id,
+            self.always_on_top_target(),
+        ) else {
             let loc = self.ui_locale();
             self.show_toast(
                 loc.pick(
@@ -116,13 +121,42 @@ impl WindowShell {
                 cx,
             );
             return;
-        }
-        if !window.is_fullscreen() {
-            self.chrome.geometry.prepare_manual_fullscreen_toggle(false);
-            platform::sync_window_aspect_lock(window, None);
-            platform::toggle_fullscreen(window, self.always_on_top_target());
-        }
-        self.notify_ui(cx);
+        };
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            // Execute `SetWindowPos` outside GPUI's `App`/`Window` borrow so synchronous
+            // `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks can run `Window::bounds_changed`.
+            let moved = apply_move();
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.display_move_task = None;
+                    if !moved {
+                        let loc = this.ui_locale();
+                        this.show_toast(
+                            loc.pick(
+                                "无法移动到目标显示器",
+                                "Could not move to the requested display",
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                    if !window.is_fullscreen() {
+                        this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+                        this.record_windowed_display(window, cx);
+                        platform::sync_window_aspect_lock(window, None);
+                        platform::toggle_fullscreen(window, this.always_on_top_target());
+                    } else {
+                        // Moving a fullscreen window across displays leaves the pointer on the
+                        // previous monitor; reconcile hover chrome and viewport/display state now.
+                        this.reconcile_pointer_inside_window(window, cx);
+                        this.sync_window_and_viewport(window, cx);
+                    }
+                    this.notify_ui(cx);
+                });
+            });
+        });
+        self.chrome.display_move_task = Some(task);
     }
 
     pub(super) fn toggle_favorite(

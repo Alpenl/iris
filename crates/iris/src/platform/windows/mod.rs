@@ -37,14 +37,25 @@ pub(crate) use synth::{snapshot_window, synth_key_up, synth_mouse, window_visibi
 pub(super) use wic::decode_thumbnail_wic;
 pub(crate) use window_ops::{
     SleepPreventer, begin_window_drag, exit_fullscreen_unmaximized, is_cursor_inside_window,
-    move_window_to_display, prepare_set_window_bounds, set_always_on_top, set_cursor_hidden,
-    sync_fullscreen_shell, titlebar_double_click, toggle_fullscreen, toggle_maximize,
+    prepare_move_window_to_display, prepare_set_window_bounds, set_always_on_top,
+    set_cursor_hidden, sync_fullscreen_shell, titlebar_double_click, toggle_fullscreen,
+    toggle_maximize,
 };
 
 #[link(name = "user32")]
 unsafe extern "system" {
     pub(super) fn GetDpiForWindow(hwnd: HWND) -> u32;
     pub(super) fn GetSystemMetricsForDpi(nindex: i32, dpi: u32) -> i32;
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    pub(super) fn GetDpiForMonitor(
+        hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        dpi_type: i32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> i32;
 }
 
 pub(super) fn hwnd(window: &gpui::Window) -> Option<HWND> {

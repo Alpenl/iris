@@ -764,6 +764,7 @@ pub(super) struct WindowChromeState {
     hide_task: Option<gpui::Task<()>>,
     pub(super) edge_hover_dwell: EdgeHoverDwell,
     pub(super) edge_hover_dwell_task: Option<gpui::Task<()>>,
+    pub(in crate::ui) display_move_task: Option<gpui::Task<()>>,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -810,6 +811,7 @@ impl WindowChromeState {
             hide_task: None,
             edge_hover_dwell: EdgeHoverDwell::default(),
             edge_hover_dwell_task: None,
+            display_move_task: None,
             mouse_pos: None,
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]

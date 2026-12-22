@@ -35,19 +35,24 @@ pub(crate) use file_associations::{
     unregister_file_associations,
 };
 
-/// Moves a native window to the requested display while preserving its current
-/// presentation. Windows uses this for display-targeted fullscreen controls.
-/// Other platforms keep their existing fullscreen behavior and report that the
-/// operation is unavailable.
-pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: gpui::DisplayId) -> bool {
+/// Prepares a main-thread closure that moves a native window to the requested display while
+/// preserving its current presentation. Run outside GPUI's `App`/`Window` borrow on
+/// `foreground_executor` so synchronous Win32 `WM_MOVE`/`WM_SIZE`/`WM_DPICHANGED` callbacks never
+/// re-enter GPUI. Windows uses this for display-targeted fullscreen controls; other platforms keep
+/// their existing fullscreen behavior and return `None`.
+pub(crate) fn prepare_move_window_to_display(
+    window: &gpui::Window,
+    display_id: gpui::DisplayId,
+    always_on_top: bool,
+) -> Option<Box<dyn FnOnce() -> bool>> {
     #[cfg(target_os = "windows")]
     {
-        windows::move_window_to_display(window, display_id)
+        windows::prepare_move_window_to_display(window, display_id, always_on_top)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (window, display_id);
-        false
+        let _ = (window, display_id, always_on_top);
+        None
     }
 }
 

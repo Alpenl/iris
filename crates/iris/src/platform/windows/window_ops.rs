@@ -164,12 +164,12 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
     if window.is_fullscreen() {
         if let Some(h) = hwnd(window) {
             subclass::set_restore_maximized(h, false);
-            subclass::set_fullscreen_hint(h, false);
+            // SAFETY: `h` is a live main-thread window borrowed from `window`.
+            if unsafe { IsWindowVisible(h).as_bool() } {
+                subclass::begin_fullscreen_exit(h);
+            }
         }
         window.toggle_fullscreen();
-        if let Some(h) = hwnd(window) {
-            subclass::set_fullscreen_hint(h, window.is_fullscreen());
-        }
         return;
     }
     if let Some(hwnd) = hwnd(window) {
@@ -198,30 +198,79 @@ pub(crate) fn toggle_fullscreen(window: &gpui::Window, _always_on_top: bool) {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
-        subclass::set_fullscreen_hint(hwnd, entering);
+        // `gpui_platform_windows 0.3.0`'s `toggle_fullscreen` runs asynchronously on its
+        // foreground executor when the window is visible, so arm the target fullscreen state
+        // here without overwriting it with the still-pre-transition `window.is_fullscreen()`.
+        // SAFETY: `hwnd` is a live main-thread window borrowed from `window`.
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            if entering {
+                subclass::begin_fullscreen_enter(hwnd);
+            } else {
+                subclass::begin_fullscreen_exit(hwnd);
+            }
+        }
     }
     window.toggle_fullscreen();
-    if let Some(hwnd) = hwnd(window) {
-        subclass::set_fullscreen_hint(hwnd, window.is_fullscreen());
-    }
 }
 
-/// Moves a window to a specific Windows display. Iris fullscreen is a borderless
-/// native rectangle rather than a separate OS mode, so moving the HWND is enough
-/// to move an already-fullscreen window and keeps the GPUI fullscreen state intact.
-/// For a windowed presentation, preserve the outer frame size and center it on
-/// the requested display. The caller enters fullscreen after this move.
-pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: DisplayId) -> bool {
-    let Some(hwnd) = hwnd(window) else {
-        return false;
-    };
+/// Computes the centered physical outer rect for moving a windowed frame onto `work`,
+/// clamping width and height so a larger-monitor window stays unambiguously on the target display.
+fn centered_window_rect_on_work_area(current: RECT, work: RECT) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let w = (current.right - current.left).max(1).min(work_w);
+    let h = (current.bottom - current.top).max(1).min(work_h);
+    let x = work.left + ((work_w - w) / 2).max(0);
+    let y = work.top + ((work_h - h) / 2).max(0);
+    (x, y, w, h)
+}
+
+/// Computes the full-monitor physical rect for a borderless fullscreen presentation on `mon`.
+fn fullscreen_monitor_rect(mon: RECT) -> (i32, i32, i32, i32) {
+    (
+        mon.left,
+        mon.top,
+        (mon.right - mon.left).max(1),
+        (mon.bottom - mon.top).max(1),
+    )
+}
+
+/// Prepares a main-thread closure that moves a window onto a specific Windows display.
+///
+/// Must execute outside GPUI's `App`/`Window` borrow (on `foreground_executor`) because
+/// `SetWindowPos` synchronously delivers `WM_MOVE`, `WM_SIZE`, and `WM_DPICHANGED`; calling it
+/// inside an action handler fails GPUI's `app.try_borrow_mut()` in `on_resize`/`on_moved`,
+/// dropping `Window::bounds_changed` and leaving `viewport_size`/`scale_factor` stuck on the
+/// previous monitor while the D3D11 swapchain resizes to the new monitor.
+pub(crate) fn prepare_move_window_to_display(
+    window: &gpui::Window,
+    display_id: DisplayId,
+    always_on_top: bool,
+) -> Option<Box<dyn FnOnce() -> bool>> {
+    let hwnd = hwnd(window)?;
     let monitor = HMONITOR(u64::from(display_id) as *mut _);
     if monitor.is_invalid() {
-        return false;
+        return None;
     }
-    // SAFETY: `hwnd` is a live main-thread window; `GetMonitorInfoW` validates `monitor` and
-    // fills stack-allocated `MONITORINFO` initialized with `cbSize`.
-    unsafe {
+    let mut probe = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetMonitorInfoW` validates `monitor` and fills stack-allocated `MONITORINFO`.
+    if !unsafe { GetMonitorInfoW(monitor, &mut probe).as_bool() } {
+        return None;
+    }
+    let handle = hwnd.0 as isize;
+    let monitor_raw = monitor.0 as isize;
+    let was_fullscreen = window.is_fullscreen();
+    // SAFETY: Runs on the UI thread owning `hwnd`, outside GPUI's `App`/`Window` borrow; checks
+    // `IsWindow` and re-queries live `MONITORINFO` before repositioning.
+    Some(Box::new(move || unsafe {
+        let hwnd = HWND(handle as *mut _);
+        let monitor = HMONITOR(monitor_raw as *mut _);
+        if !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -229,41 +278,46 @@ pub(crate) fn move_window_to_display(window: &gpui::Window, display_id: DisplayI
         if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
             return false;
         }
-        let fullscreen = window.is_fullscreen();
-        let (x, y, w, h) = if fullscreen {
-            let rect = mi.rcMonitor;
-            (
-                rect.left,
-                rect.top,
-                (rect.right - rect.left).max(1),
-                (rect.bottom - rect.top).max(1),
-            )
-        } else {
-            if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        let fullscreen = subclass::is_fullscreen(hwnd).unwrap_or(was_fullscreen);
+        let visible = IsWindowVisible(hwnd).as_bool();
+        if fullscreen {
+            let (x, y, w, h) = fullscreen_monitor_rect(mi.rcMonitor);
+            let after = if always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            };
+            // Omit `SWP_SHOWWINDOW` when already visible so `begin_window_resize` keeps its
+            // DWM synchronization before changing physical bounds.
+            let mut flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            if !visible {
+                flags |= SWP_SHOWWINDOW;
             }
-            let mut current = RECT::default();
-            if GetWindowRect(hwnd, &mut current).is_err() {
-                return false;
+            let ok = SetWindowPos(hwnd, Some(after), x, y, w, h, flags).is_ok();
+            if ok {
+                mark_taskbar_fullscreen(hwnd, true);
             }
-            let w = (current.right - current.left).max(1);
-            let h = (current.bottom - current.top).max(1);
-            let work = mi.rcWork;
-            let x = work.left + ((work.right - work.left - w) / 2).max(0);
-            let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
-            (x, y, w, h)
-        };
-        SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-        )
-        .is_ok()
-    }
+            return ok;
+        }
+        // Already windowed/maximized on the requested display: preserve exact restore bounds
+        // and maximized flag instead of unmaximizing and recentering before entering fullscreen.
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == monitor {
+            return true;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current).is_err() {
+            return false;
+        }
+        let (x, y, w, h) = centered_window_rect_on_work_area(current, mi.rcWork);
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        if !visible {
+            flags |= SWP_SHOWWINDOW;
+        }
+        SetWindowPos(hwnd, None, x, y, w, h, flags).is_ok()
+    }))
 }
 
 pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
@@ -272,12 +326,12 @@ pub(crate) fn exit_fullscreen_unmaximized(window: &gpui::Window) {
     }
     if let Some(h) = hwnd(window) {
         subclass::set_restore_maximized(h, false);
-        subclass::set_fullscreen_hint(h, false);
+        // SAFETY: `h` is a live main-thread window borrowed from `window`.
+        if unsafe { IsWindowVisible(h).as_bool() } {
+            subclass::begin_fullscreen_exit(h);
+        }
     }
     window.toggle_fullscreen();
-    if let Some(h) = hwnd(window) {
-        subclass::set_fullscreen_hint(h, window.is_fullscreen());
-    }
 }
 
 /// Prepares a main-thread closure that unmaximizes (if needed) and moves/resizes the Win32
@@ -362,6 +416,17 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
                     } else {
                         HWND_TOP
                     };
+                    let mut current = RECT::default();
+                    let already_matches = GetWindowRect(hwnd, &mut current).is_ok()
+                        && current.left == mon.left
+                        && current.top == mon.top
+                        && current.right == mon.right
+                        && current.bottom == mon.bottom;
+                    let flags = if already_matches {
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                    } else {
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                    };
                     let _ = SetWindowPos(
                         hwnd,
                         Some(after),
@@ -369,7 +434,7 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
                         mon.top,
                         mon.right - mon.left,
                         mon.bottom - mon.top,
-                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                        flags,
                     );
                 }
             }
@@ -378,9 +443,11 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
         mark_taskbar_fullscreen(hwnd, false);
         set_always_on_top(window, always_on_top);
         if restore_maximized {
+            // `sync_fullscreen_shell` runs inside GPUI's `observe_window_bounds` borrow; use
+            // `ShowWindowAsync` so `WM_SIZE` never re-enters GPUI synchronously.
             // SAFETY: `hwnd` is a live main-thread window returning to its pre-fullscreen maximized state.
             unsafe {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
             }
         }
     }
@@ -388,4 +455,70 @@ pub(crate) fn sync_fullscreen_shell(window: &gpui::Window, fullscreen: bool, alw
 
 pub(crate) fn titlebar_double_click(window: &gpui::Window) {
     toggle_maximize(window);
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::RECT;
+
+    use super::{centered_window_rect_on_work_area, fullscreen_monitor_rect};
+
+    #[test]
+    fn fullscreen_monitor_rect_covers_primary_4k_and_negative_secondary_displays() {
+        let display_1 = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let display_2 = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1600,
+        };
+        assert_eq!(fullscreen_monitor_rect(display_1), (0, 0, 3840, 2160));
+        assert_eq!(fullscreen_monitor_rect(display_2), (-2560, 0, 2560, 1600));
+    }
+
+    #[test]
+    fn centered_window_rect_clamps_oversized_4k_window_into_smaller_secondary_work_area() {
+        let work_d1 = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2076,
+        };
+        let work_d2 = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1528,
+        };
+        let normal = RECT {
+            left: 300,
+            top: 200,
+            right: 1580,
+            bottom: 920,
+        };
+        assert_eq!(
+            centered_window_rect_on_work_area(normal, work_d2),
+            (-1920, 404, 1280, 720)
+        );
+        assert_eq!(
+            centered_window_rect_on_work_area(normal, work_d1),
+            (1280, 678, 1280, 720)
+        );
+
+        let oversized_4k = RECT {
+            left: 100,
+            top: 50,
+            right: 3300,
+            bottom: 1850,
+        };
+        assert_eq!(
+            centered_window_rect_on_work_area(oversized_4k, work_d2),
+            (-2560, 0, 2560, 1528)
+        );
+    }
 }
