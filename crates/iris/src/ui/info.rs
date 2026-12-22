@@ -383,8 +383,13 @@ fn compute_info_panel_geometry(
         0.
     };
     let dock_h = m.effective_dock_height(t);
-    let video_h = (f32::from(vp.height) - docked_tb_h).max(0.);
-    let mut bottom_reserve = if pres.has_media {
+    let docked_dock_h = if pres.dock == super::chrome::DockState::Docked {
+        dock_h
+    } else {
+        0.
+    };
+    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
+    let mut bottom_reserve = if pres.dock == super::chrome::DockState::Overlay {
         dock_h + pres.floating_dock.margin_bottom
     } else {
         0.

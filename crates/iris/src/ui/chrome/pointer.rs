@@ -68,7 +68,7 @@ pub(in crate::ui) fn render_top_pill(
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
             let mut margin = 16.;
-            if pres.has_media {
+            if pres.has_media && pres.dock != super::DockState::Hidden {
                 margin += m.effective_dock_height(t) + pres.floating_dock.margin_bottom;
             }
             if m.photo_filmstrip_visible() {

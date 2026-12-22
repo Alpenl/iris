@@ -119,7 +119,7 @@ impl WindowShell {
             self.refresh_cached_shell_config();
         }
         let current = self.effective_shell_config();
-        if self.playback_view().kind().is_none() {
+        if self.playback_view().kind().is_none() || self.dock_is_flow_docked() {
             self.chrome.dock_revealed = false;
         } else if changes.theme_changed || previous.dock_style != current.dock_style {
             self.reveal_dock(cx);

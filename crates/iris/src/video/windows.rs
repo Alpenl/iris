@@ -1590,4 +1590,79 @@ mod tests {
         let (_, _, clamped) = physical_rect([0.0, 0.0, 2500.0, 1500.0], 1.75, Some((3840, 2160)));
         assert_eq!(clamped, (3840, 2160));
     }
+
+    #[test]
+    fn physical_rect_stops_exactly_at_flow_docked_bar_top_across_fractional_dpis() {
+        let round_half_toward_zero = |v: f32| (v.abs() - 0.5_f32).ceil().copysign(v);
+        let round_to_dp = |logical: f32, scale: f32| round_half_toward_zero(logical * scale);
+
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+        let dock_heights = [36.0_f32, 40.0, 44.0, 56.0, 58.0, 65.0, 72.0];
+        let titlebars = [0.0_f32, 30.0, 32.0, 36.0, 40.0];
+        let clients: &[(u32, u32)] = &[
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (2800, 1575),
+            (3840, 2160),
+            (1366, 768),
+        ];
+
+        for &scale in &scales {
+            for &(client_w, client_h) in clients {
+                let logical_w = client_w as f32 / scale;
+                for &titlebar_h in &titlebars {
+                    let titlebar_dp = if titlebar_h > 0.0 {
+                        round_to_dp(titlebar_h, scale)
+                    } else {
+                        0.0
+                    };
+                    for &dock_h in &dock_heights {
+                        let dock_h_dp = round_to_dp(dock_h, scale);
+                        let dock_top_dp = client_h as f32 - dock_h_dp;
+                        let video_y = titlebar_dp / scale;
+                        let video_h = (dock_top_dp - titlebar_dp) / scale;
+                        let (ox, oy, size) = physical_rect(
+                            [
+                                0.0,
+                                f64::from(video_y),
+                                f64::from(logical_w),
+                                f64::from(video_h),
+                            ],
+                            f64::from(scale),
+                            Some((client_w, client_h)),
+                        );
+                        assert_eq!(ox, 0.0);
+                        assert_eq!(
+                            oy as u32, titlebar_dp as u32,
+                            "video top drifted at scale={scale} client=({client_w},{client_h}) titlebar={titlebar_h} dock={dock_h}"
+                        );
+                        assert_eq!(
+                            oy as u32 + size.1,
+                            dock_top_dp as u32,
+                            "video underlay bled or gapped at docked bar edge: scale={scale} client=({client_w},{client_h}) titlebar={titlebar_h} dock={dock_h}"
+                        );
+                        assert_eq!(size.0, client_w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_resize_preserves_gpui_layout_when_flow_docked_bar_reserves_bottom_height() {
+        // Even in fullscreen/frameless (`x == 0, y == 0`), a flow-docked bottom bar
+        // reduces viewport height below client height so Win32 resize must not stretch
+        // the video swapchain behind the docked bar.
+        let mut flow_docked = Layout {
+            rect: [0.0, 0.0, 1536.0, 864.0 - 58.0],
+            scale: 1.25,
+            video_size: Some((1920.0, 1080.0)),
+            client_size: Some((1920, 1080)),
+            ..initial_layout()
+        };
+        let snapshot = flow_docked;
+        assert!(!flow_docked.resize_client((2560, 1440)));
+        assert!(flow_docked.same_frame(&snapshot));
+    }
 }

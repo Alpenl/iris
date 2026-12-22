@@ -1860,12 +1860,30 @@ fn effective_shell_config_follows_settings_and_takes_only_appearance_from_theme(
         FitWindowToVideoPreference::Off,
     );
 
-    // 1. Defaults: titlebar docked, standard dock, no fit.
+    // 1. Defaults: titlebar docked, standard dock, auto timeline visibility, no fit.
     let default_cfg = EffectiveShellConfig::resolve(&std_settings, None);
     assert_eq!(default_cfg.frame, WindowFrame::Standard);
     assert_eq!(default_cfg.dock_style, DockStyle::Standard);
+    assert_eq!(
+        default_cfg.timeline_visibility,
+        iris_core::settings::TimelineVisibility::Auto
+    );
     assert!(!default_cfg.hide_dividers);
     assert!(!default_cfg.fit_window_to_video);
+
+    // 1b. Timeline visibility propagates from user settings untouched by themes.
+    for vis in [
+        iris_core::settings::TimelineVisibility::Auto,
+        iris_core::settings::TimelineVisibility::Always,
+        iris_core::settings::TimelineVisibility::Never,
+    ] {
+        let with_vis = Settings {
+            timeline_visibility: vis,
+            ..std_settings.clone()
+        };
+        let resolved = EffectiveShellConfig::resolve(&with_vis, None);
+        assert_eq!(resolved.timeline_visibility, vis);
+    }
 
     // 2. Frame and dock combine independently.
     let frameless_std = EffectiveShellConfig::resolve(

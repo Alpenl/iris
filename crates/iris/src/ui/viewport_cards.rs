@@ -980,7 +980,9 @@ pub(super) fn render_photo_filmstrip(
         .saturating_sub(window_len / 2)
         .min(photos.len().saturating_sub(window_len));
     let slice = &photos[start..(start + window_len).min(photos.len())];
-    let bottom = if m.dock_is_visible() {
+    let bottom = if m.dock_is_flow_docked() {
+        12.
+    } else if m.dock_is_visible() {
         let extra = if pres.floating_dock.margin_bottom > 0. {
             pres.floating_dock.margin_bottom + 8.
         } else {

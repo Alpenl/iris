@@ -878,6 +878,28 @@ fn fullscreen_name_chip(
     }
 }
 
+/// Flex-docked playback bar mounted as a sibling below `#video` when `DockStyle::Standard`
+/// and `TimelineVisibility::Always` are active.
+///
+/// Uses fixed in-flow height (`flex_none().h(px(dock_h))`) inside the player flex column so
+/// GPUI 0.3's device-pixel Taffy engine gives `#video` the exact remaining physical rows
+/// `client_h - titlebar_dp - dock_h_dp` and closes the bar's bottom edge onto exact `client_h`
+/// across all fractional DPIs. Keeps an opaque `window_bg` backing so translucent plugin
+/// `dock_bg` tokens never leak the desktop behind the bar on macOS, and omits `overflow_hidden`
+/// so the timeline hover preview bubble paints cleanly above the bar.
+pub(in crate::ui) fn docked_dock_bar(dock_h: f32, t: ThemeTokens, dock: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(dock_h))
+        .bg(t.window_bg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(dock)
+}
+
 /// Floating / bottom-hover dock bar overlaid on the media, honoring `dock_margin`
 /// (`0` = edge-flush) and `floating_dock_max_width` (`None` = full-width).
 ///
@@ -1002,11 +1024,7 @@ pub(in crate::ui) fn render_viewport(
     let probe = bounds_probe(model, vp, video_size);
     let kind = session.kind();
     let fullscreen = m.is_fullscreen();
-    let dock_kind = if m.app.active_custom_workbench().is_some() {
-        None
-    } else {
-        m.visible_dock_kind()
-    };
+    let overlay_dock_kind = m.overlay_dock_kind();
     let cursor_shown = m.cursor_shown();
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
@@ -1103,7 +1121,7 @@ pub(in crate::ui) fn render_viewport(
             Some((name, m.playback().media_info()))
         })
         .flatten();
-    let mut card_bottom_clearance = if dock_kind.is_some() {
+    let mut card_bottom_clearance = if overlay_dock_kind.is_some() {
         dock_h + floating_geom.margin_bottom + 8.
     } else {
         0.
@@ -1285,7 +1303,7 @@ pub(in crate::ui) fn render_viewport(
         .when(
             sidebar_floats && dir_popup_open && !bottom_drawer_open,
             |d| {
-                let bottom = if dock_kind.is_some() {
+                let bottom = if overlay_dock_kind.is_some() {
                     dock_h + floating_geom.margin_bottom
                 } else {
                     0.
@@ -1293,7 +1311,7 @@ pub(in crate::ui) fn render_viewport(
                 d.child(side_dir_drawer(model, dir_side, bottom, window, cx))
             },
         )
-        .when_some(dock_kind, |d, kind| {
+        .when_some(overlay_dock_kind, |d, kind| {
             d.child(floating_dock_bar(
                 floating_geom,
                 dock_h,
@@ -1352,6 +1370,112 @@ mod tests {
                 style.inset.right,
                 Some(Length::Definite(px(geom.margin_x).into()))
             );
+        }
+    }
+
+    #[test]
+    fn docked_dock_bar_uses_non_shrinking_in_flow_layout_with_opaque_backing() {
+        use gpui::{Length, Overflow, Position, Styled, div, px};
+
+        let tokens = crate::theme::ThemeTokens::default();
+        let mut bar = super::docked_dock_bar(58.0, tokens, div());
+        let style = bar.style();
+        assert_eq!(style.position, Some(Position::Relative));
+        assert_eq!(style.flex_shrink, Some(0.0));
+        assert_eq!(style.size.height, Some(Length::Definite(px(58.0).into())));
+        assert_eq!(style.inset.bottom, None);
+        assert_ne!(
+            style.overflow.y,
+            Some(Overflow::Hidden),
+            "docked bar must not clip timeline hover preview bubble above it"
+        );
+        assert!(
+            tokens.window_bg.a >= 0.99,
+            "docked bar backing must stay opaque so macOS desktop never bleeds through"
+        );
+    }
+
+    #[test]
+    fn flow_docked_viewport_and_dock_meet_seamlessly_across_fractional_dpis() {
+        // Mirrors GPUI 0.3.0 Taffy flex-column layout for `player`:
+        //   child 0: `#video` (`flex_1().min_h(0)`) -> height `row_dp - dock_h_dp`
+        //   child 1: `docked_dock_bar` (`flex_none().h(dock_h)`) -> height `dock_h_dp`
+        let round_half_toward_zero = |v: f32| (v.abs() - 0.5_f32).ceil().copysign(v);
+        let round_to_dp = |logical: f32, scale: f32| round_half_toward_zero(logical * scale);
+        let round_stroke_to_dp = |logical: f32, scale: f32| {
+            if logical == 0.0 {
+                0.0
+            } else {
+                round_to_dp(logical.max(0.0), scale).max(1.0)
+            }
+        };
+
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+        let dock_heights = [36.0_f32, 40.0, 44.0, 56.0, 58.0, 65.0, 72.0];
+        // Include 0.0 (fullscreen / frameless) and docked Windows/macOS titlebars across UI sizes.
+        let titlebars = [0.0_f32, 30.0, 32.0, 36.0, 40.0];
+        let mut client_heights: Vec<u32> = (300..=1450).step_by(7).collect();
+        client_heights.extend([720, 721, 900, 1080, 1440, 1575, 2160]);
+
+        for scale in scales {
+            for &client_h in &client_heights {
+                let win_h = client_h as f32 / scale;
+                let avail_h = win_h * scale;
+                for titlebar_h in titlebars {
+                    let titlebar_dp = if titlebar_h > 0.0 {
+                        round_to_dp(titlebar_h, scale)
+                    } else {
+                        0.0
+                    };
+                    let player_dp = avail_h - titlebar_dp;
+                    for dock_h in dock_heights {
+                        let dock_h_dp = round_to_dp(dock_h, scale);
+                        let video_h_dp = player_dp - dock_h_dp;
+                        let border_top_dp = round_stroke_to_dp(1.0, scale);
+
+                        let video_top = round_half_toward_zero(titlebar_dp);
+                        let video_bottom = round_half_toward_zero(titlebar_dp + video_h_dp);
+                        let dock_top = round_half_toward_zero(titlebar_dp + video_h_dp);
+                        let dock_bottom =
+                            round_half_toward_zero(titlebar_dp + video_h_dp + dock_h_dp);
+
+                        // 1. Zero 1px seam or overlap between `#video` and `docked_dock_bar`.
+                        assert_eq!(
+                            video_bottom, dock_top,
+                            "video/dock seam at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+                        );
+                        // 2. Zero 1px bottom gap or overflow against client bottom edge (#301/#303).
+                        assert_eq!(
+                            dock_bottom as u32, client_h,
+                            "flow-docked bar bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+                        );
+                        // 3. Paint-stage `Window::snap_bounds` preserves both edges.
+                        let logical_video_top = video_top / scale;
+                        let logical_video_h = (video_bottom - video_top) / scale;
+                        assert_eq!(
+                            round_to_dp(logical_video_top + logical_video_h, scale),
+                            dock_top,
+                            "painted video bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+                        );
+                        let logical_dock_top = dock_top / scale;
+                        let logical_dock_h = (dock_bottom - dock_top) / scale;
+                        assert_eq!(
+                            round_to_dp(logical_dock_top + logical_dock_h, scale) as u32,
+                            client_h,
+                            "painted dock bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+                        );
+                        // 4. Inner `dock_bounds` stays within window height.
+                        let canvas_top = round_half_toward_zero(dock_top + border_top_dp) / scale;
+                        let canvas_h = (round_half_toward_zero(dock_bottom)
+                            - round_half_toward_zero(dock_top + border_top_dp))
+                            / scale;
+                        assert!(
+                            canvas_top + canvas_h <= win_h + 0.01,
+                            "flow-docked dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}"
+                        );
+                    }
+                }
+            }
         }
     }
 

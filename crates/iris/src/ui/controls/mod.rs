@@ -173,7 +173,8 @@ pub(in crate::ui) fn render_dock(
 
     let top_timeline_row =
         has_timeline.then(|| dock::render_floating_timeline_row(model, vis.compact, t, cx));
-    let floating_bg = if t.dock_bg.a < 0.99 {
+    let flow_docked = pres.dock == super::chrome::DockState::Docked;
+    let dock_bg = if flow_docked || t.dock_bg.a < 0.99 {
         t.dock_bg
     } else {
         t.overlay
@@ -187,7 +188,7 @@ pub(in crate::ui) fn render_dock(
         .flex()
         .flex_col()
         .justify_center()
-        .bg(floating_bg)
+        .bg(dock_bg)
         .when(capsule, |d| d.rounded(t.radius_lg))
         .when(!hide_dividers, |d| {
             let d = d.border_color(t.line_strong);

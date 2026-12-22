@@ -1181,7 +1181,7 @@ impl WindowShell {
         self.sync_native_photo(cx);
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        let inset = if self.dock_is_visible() {
+        let inset = if self.dock_is_visible() && !self.dock_is_flow_docked() {
             let extra = if pres.floating_dock.margin_bottom > 0. {
                 pres.floating_dock.margin_bottom + 6.
             } else {
@@ -1833,6 +1833,8 @@ impl Render for IrisWindow {
         let cursor_needs_sync = hide_cursor != m.cursor_hidden;
         let dir_open = m.docked_sidebar_open();
         let dir_side = m.settings().directory_side;
+        let flow_docked_kind = m.flow_docked_dock_kind();
+        let flow_docked_h = m.effective_dock_height(t);
         let popover = m.overlays.popover;
         let context_menu = m.overlays.context_menu.clone();
         // The next pointer dispatch hit-tests the last rendered scene, which
@@ -1924,6 +1926,14 @@ impl Render for IrisWindow {
                         sidebar::render_sidebar(&self.model, false, false, window, cx)
                             .into_any_element()
                     });
+                    let docked_dock = flow_docked_kind.map(|kind| {
+                        viewport::docked_dock_bar(
+                            flow_docked_h,
+                            t,
+                            controls::render_dock(&self.model, kind, window, cx),
+                        )
+                        .into_any_element()
+                    });
                     let player = div()
                         .flex_1()
                         .min_w(px(0.))
@@ -1931,6 +1941,7 @@ impl Render for IrisWindow {
                         .flex()
                         .flex_col()
                         .child(viewport::render_viewport(&self.model, window, cx))
+                        .children(docked_dock)
                         .into_any_element();
                     let row = div().flex_1().min_h(px(0.)).flex();
                     if dir_side == Side::Left {

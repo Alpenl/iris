@@ -16,7 +16,7 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::player::Command;
 use iris_core::settings::{
     AutoUpdateMode, DockStyle, FitWindowToVideoPreference, Hwdec, OnEof, OsdAnchor, Settings,
-    SubLang, WindowFrame,
+    SubLang, TimelineVisibility, WindowFrame,
 };
 use iris_plugin_host::PluginStatus;
 
@@ -52,6 +52,7 @@ impl std::error::Error for ThemeSelectError {}
 pub struct EffectiveShellConfig {
     pub frame: WindowFrame,
     pub dock_style: DockStyle,
+    pub timeline_visibility: TimelineVisibility,
     pub directory_open: bool,
     pub hide_dividers: bool,
     pub fit_window_to_video: bool,
@@ -68,6 +69,7 @@ impl EffectiveShellConfig {
         Self {
             frame,
             dock_style,
+            timeline_visibility: TimelineVisibility::Auto,
             directory_open: false,
             hide_dividers: frameless,
             fit_window_to_video: false,
@@ -86,6 +88,7 @@ impl EffectiveShellConfig {
         shell: Option<&iris_api::UiShellSpec>,
     ) -> Self {
         let mut cfg = Self::preset(settings.window_frame, settings.dock_style);
+        cfg.timeline_visibility = settings.timeline_visibility;
         cfg.directory_open = settings.directory_open;
         cfg.fit_window_to_video = settings.fit_window_to_video == FitWindowToVideoPreference::On;
         if let Some(shell) = shell {

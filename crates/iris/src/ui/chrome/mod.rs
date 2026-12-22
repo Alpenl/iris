@@ -26,7 +26,7 @@ use self::geometry::{
 };
 pub(super) use self::pointer::render_top_pill;
 use self::shell::should_poll_titlebar_hover;
-pub(in crate::ui) use self::shell::{FloatingDockGeometry, TitlebarState};
+pub(in crate::ui) use self::shell::{DockState, FloatingDockGeometry, TitlebarState};
 use super::WindowShell;
 use super::state::{PopoverKind, ScrubState};
 use crate::platform;
@@ -713,7 +713,7 @@ impl WindowShell {
         t: ThemeTokens,
     ) -> bool {
         let pres = self.shell_presentation();
-        if !pres.has_media || self.bottom_drawer_open() {
+        if pres.dock != DockState::Overlay {
             return false;
         }
         let excluded_sidebar_w = if self.sidebar_is_visible() {
@@ -794,19 +794,18 @@ impl WindowShell {
         let shell = self.effective_shell_config();
         let fs = self.is_fullscreen();
         let has_media = self.playback_view().kind().is_some();
-        let titlebar_h = f32::from(ThemeTokens::of(cx).titlebar_h);
+        let custom_workbench = self.app.active_custom_workbench().is_some();
+        let t = ThemeTokens::of(cx);
+        let titlebar_h = f32::from(t.titlebar_h);
+        let dock_h = self.effective_dock_height(t);
         let sidebar_width = self.sidebar_width_resolver(false);
         move |w, h| {
-            let docked =
-                shell.directory_open && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
-            let pres = shell::resolve_shell_presentation(shell, fs, has_media, docked);
-            let width = if docked { sidebar_width(w) } else { 0. };
-            let height = if pres.titlebar == TitlebarState::Docked {
-                titlebar_h
-            } else {
-                0.
-            };
-            (width, height)
+            let docked = !custom_workbench
+                && shell.directory_open
+                && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
+            let pres =
+                shell::resolve_shell_presentation(shell, fs, has_media, docked, custom_workbench);
+            shell::compute_fit_chrome_insets(pres, docked, sidebar_width(w), titlebar_h, dock_h)
         }
     }
 
@@ -1267,6 +1266,10 @@ impl WindowShell {
 
     /// Hover, an open transport menu and drag gestures share one playback dock.
     pub(in crate::ui) fn reveal_dock(&mut self, cx: &mut Context<Self>) {
+        if self.dock_is_flow_docked() {
+            self.wake_cursor(cx);
+            return;
+        }
         self.chrome.last_cursor_activity = Instant::now();
         let revealed = !std::mem::replace(&mut self.chrome.dock_revealed, true);
         let woke = !std::mem::replace(&mut self.chrome.cursor_visible, true);
@@ -1351,8 +1354,8 @@ impl WindowShell {
     }
 
     pub(super) fn arm_chrome_hide(&mut self, cx: &mut Context<Self>) {
-        let dock_pinned =
-            self.settings().timeline_visibility == iris_core::settings::TimelineVisibility::Always;
+        let dock_pinned = self.effective_shell_config().timeline_visibility
+            == iris_core::settings::TimelineVisibility::Always;
         let mut desired_wait: Option<Duration> = None;
         let mut want = |wait: Duration| {
             desired_wait = Some(match desired_wait {
@@ -1360,7 +1363,7 @@ impl WindowShell {
                 None => wait,
             });
         };
-        if self.chrome.dock_revealed && !dock_pinned {
+        if self.chrome.dock_revealed && !dock_pinned && !self.dock_is_flow_docked() {
             want(Duration::from_millis(100));
         }
         if self.titlebar_hover_poll_active() {
@@ -1466,7 +1469,9 @@ impl WindowShell {
         // A modal or a drag re-arms the check on dismissal. Native edge exits
         // still need a live pointer check.
         if self.chrome.dock_revealed {
-            if self.dock_held_by_interaction() {
+            if self.dock_is_flow_docked() {
+                self.chrome.dock_revealed = false;
+            } else if self.dock_held_by_interaction() {
                 // Re-armed explicitly when the popover or drag finishes.
             } else if self.pointer_holds_dock(window, cx) {
                 schedule(Duration::from_millis(100));
