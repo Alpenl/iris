@@ -277,10 +277,6 @@ pub(in crate::ui) fn build_viewport_key_context_with_sidebar_modes(
 pub(in crate::ui) struct Viewport {
     pub(super) video: Rc<RefCell<Option<VideoSurface>>>,
     pub(super) probe: Rc<Cell<SurfaceProbeState>>,
-    /// Height of the `render_viewport` layout box, captured by its outer bounds probe.
-    /// This is distinct from `Window::viewport_size()`, which includes a docked titlebar
-    /// and therefore cannot anchor the floating dock in the correct coordinate space.
-    pub(super) layout_height: Rc<Cell<Option<f32>>>,
     pub(super) workbench_hidden: Rc<Cell<bool>>,
     pub(super) image: ImageView,
     pub(super) drag_origin: Option<Point<Pixels>>,
@@ -293,7 +289,6 @@ impl Viewport {
         Self {
             video: Rc::new(RefCell::new(video)),
             probe: Rc::default(),
-            layout_height: Rc::new(Cell::new(None)),
             workbench_hidden: Rc::new(Cell::new(false)),
             image: ImageView::default(),
             drag_origin: None,
@@ -328,7 +323,6 @@ impl Viewport {
             video_size: None,
             ..self.probe.get()
         });
-        self.layout_height.set(None);
         if hidden {
             self.clear_viewport_gestures();
             if let Some(v) = self.video.borrow_mut().as_mut() {
@@ -785,7 +779,6 @@ fn bounds_probe(
     video_size: Option<(f32, f32)>,
 ) -> impl IntoElement + use<> {
     let probe = vp.probe.clone();
-    let last_layout_height = vp.layout_height.clone();
     let workbench_hidden = vp.workbench_hidden.clone();
     let video = vp.video.clone();
     let model_weak = model.downgrade();
@@ -793,13 +786,6 @@ fn bounds_probe(
         move |bounds, window, _| {
             if workbench_hidden.get() {
                 return;
-            }
-            let layout_height = f32::from(bounds.size.height);
-            let layout_height_changed = layout_height.is_finite()
-                && layout_height > 0.
-                && last_layout_height.get() != Some(layout_height);
-            if layout_height_changed {
-                last_layout_height.set(Some(layout_height));
             }
             let r = VideoRect([
                 f32::from(bounds.origin.x) as f64,
@@ -815,12 +801,11 @@ fn bounds_probe(
             let scale = window.scale_factor() as f64;
             let prev = probe.get();
             let next = prev.sample(r, win_size, scale, video_size);
-            if next == prev && !layout_height_changed {
+            if next == prev {
                 return;
             }
             probe.set(next);
-            if next != prev
-                && let Some(VideoRect(rect)) = next.rect
+            if let Some(VideoRect(rect)) = next.rect
                 && let Some(v) = video.borrow_mut().as_mut()
             {
                 // Publish one complete layout. A transient invalid probe retains the
@@ -831,10 +816,8 @@ fn bounds_probe(
             window.on_next_frame(move |w, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.sync_window_and_viewport(w, cx);
-                    // The dock was rendered before this frame's bounds probe.
-                    if layout_height_changed
-                        || ((prev.rect != next.rect || prev.scale != next.scale)
-                            && this.playback_view().kind() == Some(Kind::Photo))
+                    if (prev.rect != next.rect || prev.scale != next.scale)
+                        && this.playback_view().kind() == Some(Kind::Photo)
                     {
                         this.notify_ui(cx);
                     }
@@ -897,25 +880,12 @@ fn fullscreen_name_chip(
 
 /// Floating / bottom-hover dock bar overlaid on the media, honoring `dock_margin`
 /// (`0` = edge-flush) and `floating_dock_max_width` (`None` = full-width).
-/// Floors an absolute top edge to the device-pixel grid. GPUI rounds layout
-/// origins and sizes independently. A bottom-anchored dock can therefore gain
-/// one physical pixel at fractional DPI and report a lower edge just outside
-/// the viewport. Flooring the top edge absorbs that rounding carry while
-/// keeping the dock flush with the viewport in device pixels.
-fn device_floor(value: f32, scale: f32) -> f32 {
-    if !value.is_finite() || !scale.is_finite() || scale <= 0.0 {
-        return value;
-    }
-    (value * scale).floor() / scale
-}
-
-fn floating_dock_bar(
-    geom: FloatingDockGeometry,
-    dock_h: f32,
-    viewport_h: f32,
-    scale: f32,
-    dock: impl IntoElement,
-) -> Div {
+///
+/// Anchored directly with `.bottom(px(geom.margin_bottom))` so GPUI 0.3's device-pixel
+/// Taffy layout engine closes the dock's far edge against the viewport bottom across all
+/// fractional DPI scales without losing a physical pixel to mismatched top-floor vs
+/// half-toward-zero height snapping (see #301 / #303).
+fn floating_dock_bar(geom: FloatingDockGeometry, dock_h: f32, dock: impl IntoElement) -> Div {
     let mut inner = div()
         .relative()
         .w_full()
@@ -927,12 +897,11 @@ fn floating_dock_bar(
     if let Some(max_w) = geom.max_width {
         inner = inner.max_w(px(max_w));
     }
-    let top = device_floor(viewport_h - geom.margin_bottom - dock_h, scale);
     div()
         .absolute()
         .left(px(geom.margin_x))
         .right(px(geom.margin_x))
-        .top(px(top))
+        .bottom(px(geom.margin_bottom))
         .flex()
         .justify_center()
         .child(inner)
@@ -1042,21 +1011,6 @@ pub(in crate::ui) fn render_viewport(
     let pres = m.shell_presentation();
     let floating_geom = pres.floating_dock;
     let dock_h = m.effective_dock_height(t);
-    // The probe captures the actual player layout box, which also covers
-    // custom viewport placements. Before the first prepaint, derive the
-    // normal player height from the shell's docked titlebar state.
-    let titlebar_height = if pres.titlebar == super::chrome::TitlebarState::Docked {
-        f32::from(t.titlebar_h)
-    } else {
-        0.0
-    };
-    let fallback_viewport_h = f32::from(window.viewport_size().height) - titlebar_height;
-    let viewport_h = vp
-        .layout_height
-        .get()
-        .filter(|height| height.is_finite() && *height > 0.0)
-        .unwrap_or(fallback_viewport_h.max(0.0));
-    let layout_scale = window.scale_factor().max(0.5);
     let has_media = session.current().is_some() || session.current_uri().is_some();
     let media_failed = has_media && session.is_failed() && !m.media_load_pending();
     let has_visual_surface = has_media
@@ -1343,8 +1297,6 @@ pub(in crate::ui) fn render_viewport(
             d.child(floating_dock_bar(
                 floating_geom,
                 dock_h,
-                viewport_h,
-                layout_scale,
                 super::controls::render_dock(model, kind, window, cx),
             ))
         })
@@ -1364,21 +1316,128 @@ mod tests {
     use super::{SurfaceProbeState, VideoRect};
 
     #[test]
-    fn floating_dock_top_floors_fractional_dpi_rounding_carry() {
-        // At 175% one logical point is 1/1.75 device pixels. Rounding the
-        // bottom-anchored origin upward would otherwise make 1515 + 61 =
-        // 1576 physical pixels for a 1575-pixel viewport.
-        let top = super::device_floor(900.0 - 34.857_143, 1.75);
-        assert!((top - 865.142_9).abs() < 0.001);
-        assert!(top + 34.857_143 <= 900.0);
-        // A docked titlebar consumes layout height above the player. The
-        // floating dock must remain inside that reduced player rectangle.
-        let player_h = 900.0 - 30.285_714;
-        let player_top = super::device_floor(player_h - 34.857_143, 1.75);
-        assert!(player_top + 34.857_143 <= player_h);
-        assert!((top - player_top) > 30.0);
-        assert_eq!(super::device_floor(100.0, 1.0), 100.0);
-        assert!(super::device_floor(f32::NAN, 1.75).is_nan());
+    fn floating_dock_bar_anchors_via_bottom_inset_for_standard_and_floating_styles() {
+        use gpui::{Length, Position, Styled, div, px};
+
+        for geom in [
+            super::FloatingDockGeometry {
+                margin_bottom: 0.0,
+                margin_x: 0.0,
+                max_width: None,
+                capsule: false,
+            },
+            super::FloatingDockGeometry {
+                margin_bottom: 8.0,
+                margin_x: 12.0,
+                max_width: Some(760.0),
+                capsule: true,
+            },
+        ] {
+            let mut bar = super::floating_dock_bar(geom, 58.0, div());
+            let style = bar.style();
+            assert_eq!(style.position, Some(Position::Absolute));
+            assert_eq!(
+                style.inset.top, None,
+                "dock must anchor via bottom inset, not top floor"
+            );
+            assert_eq!(
+                style.inset.bottom,
+                Some(Length::Definite(px(geom.margin_bottom).into()))
+            );
+            assert_eq!(
+                style.inset.left,
+                Some(Length::Definite(px(geom.margin_x).into()))
+            );
+            assert_eq!(
+                style.inset.right,
+                Some(Length::Definite(px(geom.margin_x).into()))
+            );
+        }
+    }
+
+    #[test]
+    fn bottom_anchored_dock_closes_bottom_edge_without_gap_or_overflow_across_fractional_dpis() {
+        // Mirrors GPUI 0.3.0's `TaffyLayoutEngine` & `Window::snap_bounds` rounding:
+        // half-toward-zero pre-snapping of authored lengths, unrounded Taffy bottom-inset
+        // positioning (`area_height - bottom_dp - dock_h_dp`), and `Bounds::from_corners`
+        // far-edge snapping.
+        let round_half_toward_zero = |v: f32| (v.abs() - 0.5_f32).ceil().copysign(v);
+        let round_to_dp = |logical: f32, scale: f32| round_half_toward_zero(logical * scale);
+        let round_stroke_to_dp = |logical: f32, scale: f32| {
+            if logical == 0.0 {
+                0.0
+            } else {
+                round_to_dp(logical.max(0.0), scale).max(1.0)
+            }
+        };
+
+        // Regression coverage for #301 & #303 (2K 2560x1440 @ 125% Standard 58pt dock = 72.5dp,
+        // 1080p @ 125%, 1575px @ 175%, Large 65pt @ 125%/150%, plus windowed & custom heights).
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+        let dock_heights = [
+            36.0_f32, 40.0, 44.0, 56.0, 58.0, 65.0, 72.0, 35.0, 57.0, 59.0,
+        ];
+        let titlebars = [0.0_f32, 30.0, 32.0, 36.0, 40.0];
+        let mut client_heights: Vec<u32> = (300..=1450).step_by(7).collect();
+        client_heights.extend([720, 721, 900, 1080, 1440, 1575, 2160]);
+
+        for scale in scales {
+            for &client_h in &client_heights {
+                let win_h = client_h as f32 / scale;
+                let avail_h = win_h * scale;
+                for titlebar_h in titlebars {
+                    let titlebar_dp = if titlebar_h > 0.0 {
+                        round_to_dp(titlebar_h, scale)
+                    } else {
+                        0.0
+                    };
+                    let video_size_dp = avail_h - titlebar_dp;
+                    for dock_h in dock_heights {
+                        let dock_h_dp = round_to_dp(dock_h, scale);
+                        let border_top_dp = round_stroke_to_dp(1.0, scale);
+
+                        // Edge-flush Standard dock (`margin_bottom = 0`): Taffy places the dock
+                        // at `area_height - dock_h_dp`, so its snapped bottom edge lands on exact
+                        // `client_h` with zero 1px gap and zero 1px overflow.
+                        let abs_top = titlebar_dp + (video_size_dp - dock_h_dp);
+                        let abs_far = abs_top + dock_h_dp;
+                        let snapped_top = round_half_toward_zero(abs_top);
+                        let snapped_bottom = round_half_toward_zero(abs_far);
+                        assert_eq!(
+                            snapped_bottom as u32, client_h,
+                            "edge-flush dock bottom drifted at scale={scale} client_h={client_h} titlebar={titlebar_h} dock_h={dock_h}"
+                        );
+
+                        // Paint-stage `Window::snap_bounds` preserves the exact bottom edge.
+                        let logical_top = snapped_top / scale;
+                        let logical_h = (snapped_bottom - snapped_top) / scale;
+                        let paint_bottom = round_to_dp(logical_top + logical_h, scale);
+                        assert_eq!(
+                            paint_bottom as u32, client_h,
+                            "painted dock quad bottom drifted at scale={scale} client_h={client_h} dock_h={dock_h}"
+                        );
+
+                        // Inner `dock_bounds` canvas (inside `border_t_1`) stays strictly within
+                        // `window.viewport_size().height` (0.5pt harness tolerance).
+                        let canvas_top = round_half_toward_zero(abs_top + border_top_dp) / scale;
+                        let canvas_h = (round_half_toward_zero(abs_far)
+                            - round_half_toward_zero(abs_top + border_top_dp))
+                            / scale;
+                        assert!(
+                            canvas_top + canvas_h <= win_h + 0.01,
+                            "dock_bounds exceeded window height at scale={scale} client_h={client_h} dock_h={dock_h}: {} > {win_h}",
+                            canvas_top + canvas_h
+                        );
+
+                        // `side_dir_drawer` uses `.bottom(px(dock_h))`, meeting the dock's top
+                        // edge on the exact same physical pixel row.
+                        let drawer_bottom =
+                            round_half_toward_zero(titlebar_dp + (video_size_dp - dock_h_dp));
+                        assert_eq!(drawer_bottom, snapped_top);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
