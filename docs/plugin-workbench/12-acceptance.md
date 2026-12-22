@@ -1,7 +1,7 @@
 # 插件工作台与宿主验收记录
 
 > [!NOTE]
-> **历史验收归档**：本文记录 2026-12-15 `gpui-0.3.0` 候选分支期间针对 Issue #269 的阶段性验收状态与结论；该分支与 `API 0.1.0` 已合入 `main`。现行架构、插件契约与日常测试基线请以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[PLUGINS.md](../PLUGINS.md) 与 [TESTING.md](../TESTING.md) 为准。
+> **历史验收归档**：本文记录 2026-12-15 `gpui-0.3.0` 候选分支期间针对 Issue #269 的阶段性验收状态与结论；该分支已合入 `main` 并自 `v0.0.43`（API `0.0.3`）持续发版至 `v0.0.56`（API `0.1.0` → `0.1.1`，兼容 `0.0.3` / `0.1.0`；`iris-api` 与 `iris-plugin-sdk` 三版均已发布至 crates.io，`0.1.1` 见 [run 50814710353](https://github.com/Alpenl/iris/actions/runs/50814710353)）。后续双平台复测与 2026-12-22 Issue #269 关闭条件修订同步见 [15-platform-verification.md](15-platform-verification.md)（§9–§10）及文末状态同步；现行架构、插件契约与日常测试基线以 [ARCHITECTURE.md](../ARCHITECTURE.md)、[PLUGINS.md](../PLUGINS.md) 与 [TESTING.md](../TESTING.md) 为准。
 
 2026-12-15 · `gpui-0.3.0` · [#269 原始关闭条件](https://github.com/Alpenl/iris/issues/269) · [当前插件规范](../PLUGINS.md)
 
@@ -136,3 +136,9 @@ python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workben
 该次手动运行跳过独立的 advisories 任务。通过上述检查只说明所列场景已验收。
 
 **架构取舍**　继续由插件作者定义布局和业务，宿主负责窗口、权限、输入、播放和数据交付。没有为自动化加入宿主规则编辑器，也没有开放任意网络或原生视图接口。优先把剩余实机证据补到各自条件下。发现未解释的退化时保留原基线，改动验收范围须先在 Issue 中明确记录。
+
+## 2026-12-22 状态同步
+
+- **合入与发版**：`gpui-0.3.0` 与工作台首版契约已合入 `main`，自 `v0.0.43`（API `0.0.3`）演进至 `v0.0.56`（API `0.1.0` → `0.1.1`，兼容冻结的 `0.0.3` / `0.1.0`）；`iris-api` 与 `iris-plugin-sdk` `0.0.3` / `0.1.0` / `0.1.1` 均已发布至 crates.io（`0.1.1` 发布与独立消费者验证见 [run 50814710353](https://github.com/Alpenl/iris/actions/runs/50814710353)），首版工作台公开字段已在 `0.1.1` 上定型。
+- **关闭条件修订（`AGENTS.md` §1.6）**：Issue [#269](https://github.com/Alpenl/iris/issues/269) 已于 2026-12-22 明确修订范围——条件 1 收口为已发版双端软件基线（残留启动/首键微小软件差值明确接受为非阻断）；将插件自定义字体隔离、RTL 布局与 CLI watch/模拟面板拆入 [#315](https://github.com/Alpenl/iris/issues/315)，将硬件仪器级输入到屏幕延迟测量与 Intel Mac 实机桌面验收拆入 [#316](https://github.com/Alpenl/iris/issues/316)。
+- **后续实测与剩余缺口**：2026-12-21 与 2026-12-22 双平台实测、已发布 Windows `v0.0.56` 发布包核验及本地 `main`（`0ccc7a5d`，待推送与 CI）契约三实窗字幕/组件槽回归见 [15-platform-verification.md](15-platform-verification.md)（§9–§10）；Issue #269 仍保持开放，待补齐双端物理 Shift、macOS 正式包完整恢复流程、真实 VoiceOver 与人工 Windows 讲述人、物理拔屏重连、macOS 外接屏/非活动空间与实窗图标包热换/覆盖组合，以及真实远程只读 WebDAV 服务（含外部凭据自然过期）。

@@ -1,7 +1,7 @@
 # 插件工作台双平台验证
 
 > [!NOTE]
-> **历史验收归档**：本文记录 2026-12-15 `gpui-0.3.0` 候选分支期间的双平台实测与 `GPUI 0.2.2` vs `0.3.0` 对照数据；该分支现已合入 `main`。现行架构与持续测试基线请见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [TESTING.md](../TESTING.md)。
+> **历史验收归档**：本文 §1–§8 记录 2026-12-15/16 `gpui-0.3.0` 候选分支期间的双平台实测与 `GPUI 0.2.2` vs `0.3.0` 对照数据；该分支现已合入 `main` 并自 `v0.0.43`（API `0.0.3`）持续发版至 `v0.0.56`（API `0.1.0` → `0.1.1`，兼容 `0.0.3` / `0.1.0`；`iris-api` 与 `iris-plugin-sdk` 三版均已发布至 crates.io，`0.1.1` 见 [run 50814710353](https://github.com/Alpenl/iris/actions/runs/50814710353)）。2026-12-21 与 2026-12-22 复测及 Issue #269 关闭条件修订同步分别见第 9、10 节；现行架构与持续测试基线请见 [ARCHITECTURE.md](../ARCHITECTURE.md) 与 [TESTING.md](../TESTING.md)。
 
 2026-12-15 · [#269](https://github.com/Alpenl/iris/issues/269) · [历次验收](12-acceptance.md) · [逐次样本](15-samples.json)
 
@@ -209,3 +209,49 @@ Windows 10 19045 上手动运行与 CI 相同的 `scripts/test-window-interactio
 保留数据卸载后，恢复同一身份的 Wasm 也要在首次运行时暂存写入。宿主测试先模拟安装失败，随后让初始化写入的回调崩溃，重启后手动重试再次失败。各阶段保留已确认数据、安装身份和重试入口，未遗留暂存。恢复修正版并成功启动后，修订号只增加一次。
 
 本次未覆盖两平台正式包性能配对、物理 Shift、读屏软件、拔屏或外部服务商凭据自然过期。
+
+## 10. 2026-12-22 Windows 复测、v0.0.56 发布包核验与工作台字幕 E2E
+
+Windows x64（`3840×2160 @ 175% DPI / 168 DPI`，Python `3.12.10`，Rust `1.100.0`），全部测试使用隔离临时配置，未改动个人配置目录与系统剪贴板。本节严格区分**已发布 Windows `v0.0.56` 正式安装包**与**本地 `main`（`6c7aca21` / `0ccc7a5d`，待推送与 CI，尚未进入 `v0.0.56`）**的验证结果。
+
+### 10.1 已安装 Windows 正式包 v0.0.56 核验
+
+- 主程序：`iris.exe`（`65,385,984` 字节，SHA-256 `740b46c332a648c264053e41068b80559354ddbc59f180eabad8406e5468a62b`），`--version` 返回 `Iris 0.0.56`。
+- `--check-plugin-runtime` 通过：`protocol=2`, `abi=2`, `api_version=0.1.1`, `engine=pulley64`, `os=windows`, `arch=x86_64`, `debug=false`；`iris.guides` 编译 `1599.5 ms` / 缓存命中 `0.35 ms`，`iris.webdav` 编译 `2720.8 ms` / 缓存命中 `0.77 ms`，内容摘要与 `Resources/Plugins/index.json` 一致。
+- `--check-plugin-archive` 通过 2/2 官方包（`--allow-official`）与 11/11 新建示例包（API `0.1.1`，含 `amber-dial`/`amber-dial-marks`/`deep-cinema` 的 `derived_scope`）；重建前遗留的旧 `0.0.2` 归档均被正确拒绝（`incompatible_api_version`）。
+- 线上社区目录门禁：`python -B scripts/release/community_plugins.py "<iris.exe>" 0.0.56` **5 / 5 全部通过**（`community.bilibili 0.2.4`、`hongguo.drama 0.3.2`、`community.youtube 0.0.8`、`community.baidupan 0.0.7`、`community.slate 0.1.4`，均 `API 0.0.3 → 0.1.1 OK`）。
+- 隔离配置运行与冲突守卫：写入损坏的 13 字节 `startup-health.json`（`{"version":1,`）后以 `--safe-mode` 启动，窗口正常打开并持有 `.iris-instance.lock`，日志确认 Fail-Closed 保留原件并阻断写回，`plugins-v2` 目录保持为空，`WM_CLOSE` 退出码 `0` 且损坏原件逐字节未变；同配置并发启动普通实例返回 `1`、并发 `--safe-mode` 返回 `0`（`SafeModeConflict`，无重复窗口或写盘）。冷启动打开正常与损坏合成 PNG 均正常启停且未崩溃（退出码 `0`）；正式版不含 `IRIS_CONTROL`，未注入 `SendInput` 测交互式 `Shift+P`。
+
+### 10.2 本地 `main` 基线与插件 V2 套件（`6c7aca21`）
+
+- `python -B scripts/check-project.py` 通过（27 个 Python 单元测试套件：`440` 项运行 / `422` 执行 / `18` 跳过 / `0` 失败，全部静态门禁通过）；`cargo fmt --all -- --check` 通过；`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings` 通过（0 警告）。
+- `python -B scripts/build-official-plugins.py --check --output Resources/Plugins` 通过（`source_sha256=a9c5bee7abeb717e6e13c93b61ca8e4fd516b570bc93868eb73828b401fe5202`，`iris.guides 0.1.1`、`iris.webdav 0.1.2`）。
+- `cargo test --locked --workspace`（前置 `MPV_LIB_DIR=target/deps/mpv` 至 `PATH`）通过：**1,775 通过 / 0 失败 / 21 忽略**（23 个非空测试目标）。
+- `scripts/run-plugin-v2-ci.py`：默认入口自动选择 WSL2 后端执行 `--verify-embedded`，因 WSL2 环境访问 `crates.io` 超时（`transfer too slow: 0 bytes in 30s`）未在本地完成 Linux 容器逐字节重建（由 CI 与内嵌摘要校验守卫）。改在 Windows 原生离线环境（`CARGO_NET_OFFLINE=true`）依次运行 `scripts/build-official-plugins.py --native-host` 与 `IRIS_V2_REUSE_WORKSPACE_TESTS=1 IRIS_PHOTO_DESKTOP=1 IRIS_V2_SKIP_NATIVE_OFFICIAL_BUILD=1 IRIS_VERIFIED_OFFICIAL_PLUGINS=<Resources/Plugins 临时副本> python -B scripts/run-plugin-v2-ci.py` 全部通过：编译 Zig `0.14.1` C 契约包、Rust 契约包与 11 个 API `0.1.1` 示例包；5 组 `iris-plugin-host` Wasm 套件 **17 通过 / 0 失败**；`#[ignore]` 审计 16 项在插件套件执行通过、5 项登记为手动未跑；宿主/SDK/CLI 对 **16 / 16** 份归档（11 示例 + 2 官方 + 3 篡改反例 `dangling`/`permissions`/`budget`）判断一致。
+
+### 10.3 工作台实窗套件、Win32 UIA 与契约三字幕/组件槽 E2E（本地 `main` `6c7aca21` → `0ccc7a5d`）
+
+在 Windows `devtools` 调试构建上（子进程临时注入本机 `ffmpeg n8.1.3` 含 `libx264`）：
+
+- **基线 6 项实窗套件与 Win32 UIA（`6c7aca21`，`target/debug/iris.exe` `107,186,688` 字节，SHA-256 `6e5f05d8d99bf2f6f54477a69eb0760fe65314b5000aafaba6e0825350344cf8`）**：`scripts/test-window-interactions.py --workbench-suite target/plugin-v2/examples` **6 / 6 通过**：
+  - `recovery`：普通与 `--safe-mode` 锁冲突均返回 `[1, 0]`，合成崩溃循环进入 `Some(CrashLoopPrompt)` 且编译/实例化/调用均为 `0`，损坏 `startup-health.json` 保留原件。
+  - `lifecycle`：安装 50 个测试 Wasm 包（共发现 `52` 个），打开无关照片编译 `0` 次，命中触发编译 `1` 次，安全模式双窗编译 `0` 次，禁用 `sample.auto02` 重启后保持不激活。
+  - `amber-dial` 与 `amber-dial-marks`：拖动落点 `75.0s`、键盘步进 2 次、聚焦空格、悬停顶栏、双同心环（内环 `80.0s`、外环 `40.0s`）与 `escape`/`resize`/`exit` 取消均通过；原生 Win32 UI Automation（`UIAutomationClient`）确认 `ControlType=Slider`、非空 `Name`、`RangeValuePattern`（`!IsReadOnly`, `Minimum=0`, `Maximum>=12.5`）、切换媒体后旧控件返回 `ElementNotAvailableException` 拒绝提交，重取新控件执行 `SetFocus()` + `SetValue(12.5)` 后 `HasKeyboardFocus=true` 且 mpv 实际落点 `12.5s`（`dispatches=4`）。
+  - `deep-cinema`：在播放页打开本地视频，历史后退/前进保持暂停状态，四个窗口尺寸均采到原生红色画面。
+  - `windows`：双工作台（`amber-dial` + `deep-cinema`）独占活跃播放、歌词辅助窗、全屏往返、原生照片窗口不打断音视频播放及末窗退出均通过。
+- **契约三字幕传输与组件槽实窗 E2E 及两处组件槽根因修复（`0ccc7a5d`，已合入本地 `main`，待推送与 CI，未进入 `v0.0.56`）**：
+  - 修复两处 `workbench_view` 生产缺陷：① 以 `slot_scope: Option<String>` + `element_id()`/`scoped_node_id()` 取代 `in_slot: bool`，消除组件槽复用节点 ID（如 `controls`/`transport`）时的 GPUI 元素 ID 冲突与跨槽按钮按放极性错乱（扩展单测 `slot_render_context_is_non_reentrant`）；② 新增 `LayoutNodeCtx::slot`（`fill_parent: false`）使横向工具栏内的 `Flow` 组件槽按紧凑宽度排布（`flex_shrink_0`）而非撑满整行。
+  - 新增纯 Python 确定性夹具（`scripts/tests/subtitle_fixtures.py` 与 `scripts/test_subtitle_fixtures.py` 3 项单测）与 `scripts/test-window-interactions.py --workbench-subtitle`（并接入 `--workbench-suite` 扩展为 **7 / 7**）：夹具包含零 Wasm 声明式 `media.tools` 组件槽 `test.media-tools-slot.irisplugin`（故意复用 `controls`/`transport` ID）与零网络权限 `LocalOnly` 译者 `test.local-translator.irisplugin`（手写 ABI v2 Wasm，经 `host_blob_len` 校验可读 `source_blob` 非空（长度 `> 0`）并提交实时 WebVTT）。`crates/iris-plugin-host/` 未作任何改动，生产 `HostMediated` HTTPS 固定端点校验零放松；新增探针与 `workbench-subtitle` 控制命令严格位于 `#[cfg(any(debug_assertions, feature = "devtools"))]` 且不输出外挂路径或字幕明文。
+  - 实窗验证通过项：在 `"daylight"` 主窗主题下确认可信字幕弹窗固定渲染 `"graphite"` 主题；声明式组件槽紧凑排布且真实指针点击切换播放；未装译者时 `translate` 禁用；安装 `example.subtitle-translator` 后打开弹窗披露 `HostMediated` 端点（`https://translate-a.example.invalid/v1/translate`）且译者保持 Dormant（`instances: 0, calls: 0`）；未选语言回车、Esc 与点击 Cancel 均产生 `0` 次传输；切媒与退出工作台自动销毁失效弹窗；多路线默认不预选；确认提交 `LocalOnly` 路线仅唤醒 `test.local-translator`（`instances: 1, calls: 3`）并挂载独立字幕轨 `#2`（`lang: "ja"`, `title: "Local Translated"`, `total_sub_tracks: 2`，原轨完整保留，`plaintext_leaked: false`）。
+  - `0ccc7a5d` 复测结果（Windows x64）：`cargo fmt --all -- --check` 通过；`python -B scripts/check-project.py` 通过（**28** 个 Python 套件，含 `test_subtitle_fixtures.py` 3/3）；`cargo clippy --locked --workspace --all-targets --features iris/devtools -- -D warnings` 通过（0 警告）；非 devtools `--release` 编译与 Clippy（`cargo check --locked --release -p iris` 与 `cargo clippy --locked --release -p iris -- -D warnings`）改动文件 0 报错/0 警告；`cargo test --locked --workspace` **1,776 通过 / 0 失败 / 21 忽略**（`iris` 454 项含 23/23 `workbench_view::` 与 `debug_cmd::`）；独立复测 `--workbench-subtitle` 与全量 **7 / 7** `--workbench-suite`（`recovery`、`lifecycle`、`amber-dial`、`amber-dial-marks`、`deep-cinema`、`subtitle`、`windows`）均在真实 `IrisWindow` 中通过。
+
+### 10.4 Issue #269 范围收口与剩余未验证边界
+
+- **关闭条件修订（依 `AGENTS.md` §1.6 同步）**：`gpui-0.3.0` 已合入 `main` 并自 `v0.0.43`（API `0.0.3`）稳定发版至 `v0.0.56`（API `0.1.0` → `0.1.1`，crates.io 均已发布，`0.1.1` 见 [run 50814710353](https://github.com/Alpenl/iris/actions/runs/50814710353)），首版工作台公开字段已在 `0.1.1` 定型。Issue #269 条件 1 收口为已发版双端软件基线（残留启动/首键微小软件差值明确接受为非阻断）；将插件自定义字体隔离、RTL 布局与 CLI watch/模拟面板拆入 [#315](https://github.com/Alpenl/iris/issues/315)，将硬件仪器级输入到屏幕延迟测量与 Intel Mac 实机桌面验收拆入 [#316](https://github.com/Alpenl/iris/issues/316)。
+- **未验证边界（绝不宣称已通过）**：
+  1. 全部 macOS 运行时、正式包完整恢复流程（崩溃循环弹窗 → 禁用 → 正常重启）、外接显示器、非活动空间与 Intel Mac 桌面验收（含 `0ccc7a5d` 字幕/组件槽实窗 E2E 未在 macOS 运行）；
+  2. macOS 与 Windows 彻底退出后的**物理 Shift** 冷启动；
+  3. macOS 真实 **VoiceOver** 与 Windows 人工 **讲述人（Narrator）** 交互听测（自动化 Win32 UIA 与进程内 `AXSlider` 不替代真实读屏）；
+  4. 播放中**物理拔除外接显示器再重连**，以及实窗运行中图标包热更换 + 共享偏好/本窗覆盖组合；
+  5. 真实外部远程只读 **WebDAV** 服务延迟/峰值内存/游标失效重查及外部服务商凭据自然过期；
+  6. Windows 正式包手动粘贴剪贴板到第三方应用/资源管理器、正式包交互式 `Shift+P` 随机幻灯片，以及本地照片桌面套件中 `test-photo-detail.py`（175% DPI 奇数物理高度半像素偏移）与 `test-photo-mode.py`（Windows WIC 原生解码 `400×40000` 与脚本 mpv 预期不一致）的两项实窗失败详见 [TESTING.md](../TESTING.md#259-windows-v0056-与本地桌面复测2026-12-22)。
