@@ -77,6 +77,7 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "speed_down" => locale.pick("减速播放", "Decrease Speed"),
         "speed_up" => locale.pick("加速播放", "Increase Speed"),
         "reset_speed" => locale.pick("恢复原速 (1.0×)", "Reset Speed (1.0×)"),
+        "hold_speed_boost" => locale.pick("按住临时倍速", "Hold for Temporary Speed"),
         "toggle_loop" => locale.pick("切换单曲循环", "Toggle Loop"),
         "cycle_playback_mode" => locale.pick("切换播放循环模式", "Cycle Playback Loop Mode"),
         "cycle_ab_loop" => locale.pick("设置或调整 A / B 点", "Set or Adjust A-B Loop"),
@@ -189,6 +190,9 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "speed_down" => "speed slower rate js jiansu beisu",
         "speed_up" => "speed faster rate js jiasu beisu",
         "reset_speed" => "speed reset normal 1x ys yuansu",
+        "hold_speed_boost" => {
+            "speed boost hold temporary fast 2x 2.5x 3x anzhulinshibeisu beisu jiasu 按住 临时 倍速 加速"
+        }
         "toggle_loop" => "loop repeat xh xunhuan danqu",
         "cycle_playback_mode" => {
             "loop repeat shuffle next mode playback xh xunhuan suiji lianbo bofang moshi"

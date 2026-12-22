@@ -431,29 +431,35 @@ impl PluginController {
                     }
                     _ => None,
                 };
+                let is_speed_cmd = matches!(cmd, iris_core::player::Command::SetSpeed(_));
                 if let Err(err) = ctx.player.execute(cmd) {
                     log::warn!("player command failed: {err:#}");
                     out.push_toast(
                         crate::i18n::player_action_error_label(self.locale, &err),
                         true,
                     );
-                } else if let Some(mutation) = mutation {
-                    let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
-                        && !ctx.player.is_failed();
-                    out.playback_mutation = Some(mutation);
-                    out.claimed_playback = timed
-                        && matches!(
-                            mutation,
-                            PluginPlaybackMutation::Resumed
-                                | PluginPlaybackMutation::Toggled {
-                                    was_paused: true,
-                                    ..
-                                }
-                                | PluginPlaybackMutation::Toggled {
-                                    was_ended: true,
-                                    ..
-                                }
-                        );
+                } else {
+                    if is_speed_cmd {
+                        out.speed_mutated = true;
+                    }
+                    if let Some(mutation) = mutation {
+                        let timed = matches!(ctx.player.kind(), Some(Kind::Video | Kind::Audio))
+                            && !ctx.player.is_failed();
+                        out.playback_mutation = Some(mutation);
+                        out.claimed_playback = timed
+                            && matches!(
+                                mutation,
+                                PluginPlaybackMutation::Resumed
+                                    | PluginPlaybackMutation::Toggled {
+                                        was_paused: true,
+                                        ..
+                                    }
+                                    | PluginPlaybackMutation::Toggled {
+                                        was_ended: true,
+                                        ..
+                                    }
+                            );
+                    }
                 }
             }
             ActionKind::StopPlayback => {

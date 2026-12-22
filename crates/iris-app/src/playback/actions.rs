@@ -11,13 +11,18 @@ use iris_core::player::{
     AspectMode, Command, TrackKind, format_time, step_speed, step_speed_by_cents,
 };
 use iris_core::settings::{
-    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, MAX_AUDIO_DELAY,
-    MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS, Settings, VideoEqProfile,
+    AudioChannelsMode, AudioEqPreset, DEFAULT_MAX_VOLUME, DeinterlaceMode, HoldSpeedBoostRate,
+    MAX_AUDIO_DELAY, MAX_SPEED, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SPEED, MIN_SUB_POS,
+    Settings, VideoEqProfile,
 };
 
 use super::ports::{
     EqChannel, MediaKeyInput, MediaKeyOutcome, PlaybackActionOutcome, SessionPort,
     controlled_state_key_for_command,
+};
+use super::speed_boost::{
+    HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome, SpeedBoostState,
+    SpeedBoostTrigger,
 };
 use super::state::{PlaybackClaimState, PlaybackOrchestrator, SpeedShortcutRamp};
 
@@ -46,6 +51,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         };
         let outcome = self.ownership.request_automation(key, owner);
         if outcome.is_applied() {
+            if let Command::SetSpeed(speed) = command
+                && speed.is_finite()
+                && self
+                    .temp_speed_boost
+                    .update_pre_boost_speed(speed.clamp(MIN_SPEED, MAX_SPEED))
+            {
+                return (outcome, Some(PlaybackActionOutcome::default()));
+            }
             let out = self.execute_command(command);
             (outcome, Some(out))
         } else {
@@ -262,6 +275,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         }
         if yielded_any {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
             self.playback_claim = PlaybackClaimState::Yielded {
                 load_generation: next_gen,
                 awaiting_pause_ack: awaiting_ack,
@@ -273,6 +287,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn toggle_pause(&mut self) -> PlaybackActionOutcome {
         let was_awaiting_pause_ack = self.is_awaiting_pause_ack();
         let next_paused = !self.session_effectively_paused();
+        if next_paused {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        }
         let label = if next_paused {
             self.locale.pick("暂停", "Paused")
         } else {
@@ -337,6 +354,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn frame_step(&mut self, forward: bool) -> PlaybackActionOutcome {
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         let (cmd, label) = if forward {
             (Command::FrameStep, self.locale.pick("下一帧", "Next Frame"))
         } else {
@@ -408,10 +426,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn step_speed(&mut self, direction: isize) -> PlaybackActionOutcome {
+        let base = self
+            .supersede_temporary_speed_boost()
+            .unwrap_or(self.session.state().speed);
         self.ownership
             .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
-        let next = step_speed(self.session.state().speed, direction);
+        let next = step_speed(base, direction);
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(next),
@@ -422,6 +443,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// Nudges playback speed by a single fine `±0.01×` step and resets any held
     /// shortcut ramp (for Command Palette, custom toolbar buttons, or mouse triggers).
     pub fn step_speed_fine(&mut self, direction: isize) -> PlaybackActionOutcome {
+        let base = self
+            .supersede_temporary_speed_boost()
+            .unwrap_or(self.session.state().speed);
         self.ownership
             .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
@@ -430,7 +454,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
-        let next = step_speed_by_cents(self.session.state().speed, delta);
+        let next = step_speed_by_cents(base, delta);
         let prefix = self.locale.pick("倍速", "Speed");
         self.execute_with_osd(
             Command::SetSpeed(next),
@@ -446,6 +470,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// - Releasing the key (via [`Self::reset_speed_shortcut_ramp`]) immediately
     ///   returns the next press to an exact `±0.01×` tap.
     pub fn step_speed_shortcut(&mut self, direction: isize, now: Instant) -> PlaybackActionOutcome {
+        let superseded_baseline = self.supersede_temporary_speed_boost();
         self.ownership
             .record_user_change(ControlledStateKey::PlaybackSpeed);
         let dir = match direction.cmp(&0) {
@@ -454,22 +479,27 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
 
-        let continuing = self.speed_ramp.filter(|ramp| {
-            let max_gap = if ramp.repeat_started_at.is_some() {
-                SPEED_REPEAT_CONTINUE_MAX_GAP
-            } else {
-                SPEED_INITIAL_REPEAT_MAX_GAP
-            };
-            ramp.direction == dir
-                && now
-                    .checked_duration_since(ramp.last_event_at)
-                    .is_some_and(|gap| gap <= max_gap)
-        });
+        let continuing = if superseded_baseline.is_some() {
+            None
+        } else {
+            self.speed_ramp.filter(|ramp| {
+                let max_gap = if ramp.repeat_started_at.is_some() {
+                    SPEED_REPEAT_CONTINUE_MAX_GAP
+                } else {
+                    SPEED_INITIAL_REPEAT_MAX_GAP
+                };
+                ramp.direction == dir
+                    && now
+                        .checked_duration_since(ramp.last_event_at)
+                        .is_some_and(|gap| gap <= max_gap)
+            })
+        };
 
         let (delta_cents, next_ramp) = match continuing {
             None => {
                 let delta = i32::from(dir);
-                let next = step_speed_by_cents(self.session.state().speed, delta);
+                let base = superseded_baseline.unwrap_or(self.session.state().speed);
+                let next = step_speed_by_cents(base, delta);
                 (
                     delta,
                     SpeedShortcutRamp {
@@ -537,6 +567,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn set_speed(&mut self, speed: f64) -> PlaybackActionOutcome {
+        let _ = self.supersede_temporary_speed_boost();
         // Always record manual takeover even when the user picks the exact same numeric speed.
         self.ownership
             .record_user_change(ControlledStateKey::PlaybackSpeed);
@@ -549,11 +580,240 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     pub fn reset_speed(&mut self) -> PlaybackActionOutcome {
+        let _ = self.supersede_temporary_speed_boost();
         self.ownership
             .record_user_change(ControlledStateKey::PlaybackSpeed);
         self.speed_ramp = None;
         let osd = self.locale.pick("倍速 · 1.00×", "Speed · 1.00×");
         self.execute_with_osd(Command::SetSpeed(1.), Some(osd.into()))
+    }
+
+    /// Detaches any active/pending temporary speed boost because an explicit user or preset
+    /// speed mutation is taking over. Returns the saved pre-boost baseline speed if a boost
+    /// was active, without reverting mpv speed.
+    pub(crate) fn supersede_temporary_speed_boost(&mut self) -> Option<f64> {
+        let (pre_boost, _) = self
+            .temp_speed_boost
+            .cancel(SpeedBoostCancelReason::SupersededByExplicitSpeedChange);
+        pre_boost
+    }
+
+    fn engage_temporary_speed_boost(
+        &mut self,
+        trigger: SpeedBoostTrigger,
+        key: HeldBoostKey,
+        rate: HoldSpeedBoostRate,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        self.speed_ramp = None;
+        let pre_boost_speed = self.sanitized_current_speed();
+        match self.session.execute(Command::SetSpeed(rate.multiplier())) {
+            Ok(()) => {
+                self.temp_speed_boost
+                    .enter_active(trigger, key, pre_boost_speed, rate);
+                (SpeedBoostInputOutcome::BoostEngaged { rate }, None)
+            }
+            Err(error) => {
+                self.temp_speed_boost.enter_suppressed(trigger, key);
+                (SpeedBoostInputOutcome::Ignored, Some(error))
+            }
+        }
+    }
+
+    /// Handles a keyboard `seek_forward` press (`SeekForwardExact`).
+    ///
+    /// - When `hold_right_enabled && seek_forward_is_bare_right` is `false`: immediately
+    ///   requests a normal seek (preserving 100% original immediate & OS key-repeat seeking).
+    /// - When enabled on bare Right Arrow during active non-live playback: arms a 300ms hold
+    ///   timer and ignores OS key-repeats until either key-up (< 300ms -> seek) or timeout
+    ///   (>= 300ms -> engage boost).
+    pub fn on_seek_forward_key_down(
+        &mut self,
+        hold_right_enabled: bool,
+        seek_forward_is_bare_right: bool,
+    ) -> SpeedBoostInputOutcome {
+        if !(hold_right_enabled && seek_forward_is_bare_right) {
+            if matches!(
+                self.temp_speed_boost.state(),
+                SpeedBoostState::SuppressedUntilRelease {
+                    trigger: SpeedBoostTrigger::HoldRight,
+                    ..
+                }
+            ) {
+                self.temp_speed_boost.reset_idle();
+            }
+            return SpeedBoostInputOutcome::SeekForward;
+        }
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::PendingRightHold { .. }
+            | SpeedBoostState::Active {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            } => SpeedBoostInputOutcome::Ignored,
+            SpeedBoostState::Active {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => SpeedBoostInputOutcome::SeekForward,
+            SpeedBoostState::Idle
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => {
+                if !self.can_engage_temporary_speed_boost() {
+                    return SpeedBoostInputOutcome::SeekForward;
+                }
+                let token = self.temp_speed_boost.arm_right_hold();
+                SpeedBoostInputOutcome::ArmRightHoldTimer { token }
+            }
+        }
+    }
+
+    /// Fires when the 300ms Right Arrow hold timer expires.
+    pub fn on_hold_right_timeout(
+        &mut self,
+        token: u64,
+        rate: HoldSpeedBoostRate,
+        ui_allows_boost: bool,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        let key = match self.temp_speed_boost.state() {
+            SpeedBoostState::PendingRightHold {
+                token: active_token,
+                key,
+            } if *active_token == token => key.clone(),
+            _ => return (SpeedBoostInputOutcome::Ignored, None),
+        };
+        if !ui_allows_boost || !self.can_engage_temporary_speed_boost() {
+            self.temp_speed_boost
+                .enter_suppressed(SpeedBoostTrigger::HoldRight, key);
+            return (SpeedBoostInputOutcome::Ignored, None);
+        }
+        self.engage_temporary_speed_boost(SpeedBoostTrigger::HoldRight, key, rate)
+    }
+
+    /// Handles a keyboard `hold_speed_boost` press (0ms immediate engage when actively playing).
+    pub fn on_hold_speed_boost_key_down(
+        &mut self,
+        key: HeldBoostKey,
+        rate: HoldSpeedBoostRate,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Active { .. }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldShortcut,
+                ..
+            } => (SpeedBoostInputOutcome::Ignored, None),
+            SpeedBoostState::Idle
+            | SpeedBoostState::PendingRightHold { .. }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldRight,
+                ..
+            } => {
+                if !self.can_engage_temporary_speed_boost() {
+                    self.temp_speed_boost
+                        .enter_suppressed(SpeedBoostTrigger::HoldShortcut, key);
+                    return (SpeedBoostInputOutcome::Ignored, None);
+                }
+                self.engage_temporary_speed_boost(SpeedBoostTrigger::HoldShortcut, key, rate)
+            }
+        }
+    }
+
+    /// Handles a root `KeyUpEvent`, either executing a short-tap Right Arrow seek,
+    /// ending an active temporary speed boost and restoring exact pre-boost speed, or
+    /// clearing post-cancel repeat suppression.
+    pub fn on_speed_boost_key_up(
+        &mut self,
+        released_key: &str,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Idle => (SpeedBoostInputOutcome::Ignored, None),
+            SpeedBoostState::PendingRightHold { key, .. } if key.matches_key_up(released_key) => {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::SeekForward, None)
+            }
+            SpeedBoostState::Active {
+                key,
+                pre_boost_speed,
+                ..
+            } if key.matches_key_up(released_key) => {
+                let restore = *pre_boost_speed;
+                self.temp_speed_boost.reset_idle();
+                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                (SpeedBoostInputOutcome::BoostEnded, err)
+            }
+            SpeedBoostState::SuppressedUntilRelease { key, .. }
+                if key.matches_key_up(released_key) =>
+            {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::Ignored, None)
+            }
+            _ => (SpeedBoostInputOutcome::Ignored, None),
+        }
+    }
+
+    /// Handles modifier-key releases (`ModifiersChangedEvent`) for modified `hold_speed_boost`
+    /// bindings (e.g. `shift-d` when Shift is released before `d`).
+    pub fn on_speed_boost_modifiers_changed(
+        &mut self,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        platform: bool,
+    ) -> (SpeedBoostInputOutcome, Option<anyhow::Error>) {
+        match self.temp_speed_boost.state() {
+            SpeedBoostState::Active {
+                key,
+                pre_boost_speed,
+                ..
+            } if key.matches_modifiers_released(shift, control, alt, platform) => {
+                let restore = *pre_boost_speed;
+                self.temp_speed_boost.reset_idle();
+                let err = self.session.execute(Command::SetSpeed(restore)).err();
+                (SpeedBoostInputOutcome::BoostEnded, err)
+            }
+            SpeedBoostState::SuppressedUntilRelease { key, .. }
+                if key.matches_modifiers_released(shift, control, alt, platform) =>
+            {
+                self.temp_speed_boost.reset_idle();
+                (SpeedBoostInputOutcome::Ignored, None)
+            }
+            _ => (SpeedBoostInputOutcome::Ignored, None),
+        }
+    }
+
+    /// Cancels any pending/active temporary speed boost and restores `pre_boost_speed`
+    /// (except under [`SpeedBoostCancelReason::SupersededByExplicitSpeedChange`]).
+    /// Returns `true` when an active boost HUD was cleared.
+    pub fn cancel_temporary_speed_boost(&mut self, reason: SpeedBoostCancelReason) -> bool {
+        let (restore_speed, was_active) = self.temp_speed_boost.cancel(reason);
+        if reason != SpeedBoostCancelReason::SupersededByExplicitSpeedChange
+            && let Some(restore) = restore_speed
+        {
+            let _ = self.session.execute(Command::SetSpeed(restore));
+        }
+        was_active
+    }
+
+    /// Reconciles active/pending boost state after settings or keymap changes.
+    /// Returns `true` when an active boost HUD was cleared.
+    pub fn reconcile_temporary_speed_boost(
+        &mut self,
+        hold_right_enabled: bool,
+        seek_forward_is_bare_right: bool,
+        keymap_changed: bool,
+    ) -> bool {
+        let (restore_speed, was_active) = self.temp_speed_boost.reconcile(
+            hold_right_enabled,
+            seek_forward_is_bare_right,
+            keymap_changed,
+        );
+        if let Some(restore) = restore_speed {
+            let _ = self.session.execute(Command::SetSpeed(restore));
+        }
+        was_active
     }
 
     pub fn toggle_loop(&mut self) -> PlaybackActionOutcome {
@@ -970,6 +1230,9 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         let Some(command) = cmd else {
             return MediaKeyOutcome::Ignored;
         };
+        if pause_intent == Some(true) {
+            self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
+        }
         match self.execute_transport(command) {
             Ok(()) => {
                 let claimed_playback = pause_intent.is_some_and(|target_paused| {

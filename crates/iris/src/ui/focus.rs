@@ -24,6 +24,9 @@ impl WindowShell {
     // Called before assigning a new dialog's field key. Ordinary menus do not
     // assign a field, so reconcile_input_focus can do this at their open sites.
     pub(super) fn begin_overlay_focus(&mut self, window: &mut Window, cx: &mut App) {
+        self.app
+            .playback_mut()
+            .cancel_temporary_speed_boost(iris_app::SpeedBoostCancelReason::SuppressUntilRelease);
         let for_trusted = self.has_trusted_modal();
         let ti = &mut self.text_inputs;
         self.overlays.focus.capture(

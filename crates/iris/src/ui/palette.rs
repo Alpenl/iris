@@ -253,7 +253,11 @@ impl WindowShell {
                 .filter(|action| {
                     !matches!(
                         action.id,
-                        "open_file" | "open_folder" | "open_url" | "open_palette"
+                        "open_file"
+                            | "open_folder"
+                            | "open_url"
+                            | "open_palette"
+                            | "hold_speed_boost"
                     )
                 })
                 .filter_map(action_entry),

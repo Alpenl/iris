@@ -217,6 +217,7 @@ impl WindowShell {
         if changes.keymap_changed {
             rebind_keys(cx, self.keymap());
         }
+        self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         if changes.locale_changed {
             let loc = self.app.active_ui_locale();
             cx.set_global(ActiveLocale(loc));
@@ -265,6 +266,7 @@ impl WindowShell {
     ) {
         let was_private = self.settings().privacy_mode;
         let changes = self.app.apply_workbench_sync_snapshot(snap);
+        self.reconcile_temporary_speed_boost(changes.keymap_changed, cx);
         self.apply_privacy_transition(was_private, cx);
         self.apply_shell_changes(&changes, window.as_deref_mut(), cx);
         if changes.locale_changed || changes.theme_changed || changes.layout_changed {

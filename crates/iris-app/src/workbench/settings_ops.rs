@@ -4,10 +4,11 @@
 use iris_core::library::{SortBy, SortOrder};
 use iris_core::settings::{
     AlwaysOnTopMode, AutoUpdateMode, DEFAULT_DIRECTORY_WIDTH, DEFAULT_SUB_SCALE,
-    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, Hwdec, MAX_DIRECTORY_WIDTH,
-    MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS,
-    MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings, Side, SideButtonsMode,
-    SidebarRowDensity, SubLang, UiSize, VideoWheel, WheelAction, WindowFrame,
+    DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
+    MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
+    MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings,
+    Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel, WheelAction,
+    WindowFrame,
 };
 
 use super::{WorkbenchController, WorkbenchDomainChanges};
@@ -644,6 +645,24 @@ impl WorkbenchController {
 
     pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
         self.settings.remember_speed = !self.settings.remember_speed;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_hold_right_speed_boost(&mut self) -> WorkbenchDomainChanges {
+        self.settings.hold_right_speed_boost = !self.settings.hold_right_speed_boost;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn set_hold_speed_boost_rate(
+        &mut self,
+        rate: HoldSpeedBoostRate,
+    ) -> WorkbenchDomainChanges {
+        if self.settings.hold_speed_boost_rate == rate {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.hold_speed_boost_rate = rate;
         self.save_settings();
         WorkbenchDomainChanges::changed()
     }

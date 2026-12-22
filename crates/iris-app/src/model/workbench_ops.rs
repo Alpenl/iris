@@ -985,6 +985,7 @@ impl<S: SessionPort> AppModel<S> {
         let active_settings = self.workbench.settings.clone();
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = reverted_tr.speed {
+            let _ = self.playback.supersede_temporary_speed_boost();
             let _ = self
                 .playback
                 .session_mut()

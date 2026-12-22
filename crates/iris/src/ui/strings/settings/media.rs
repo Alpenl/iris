@@ -3,8 +3,9 @@
 
 use iris_core::locale::UiLocale;
 use iris_core::settings::{
-    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, Hwdec, MouseAction, OnEof,
-    PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel, WheelAction,
+    AssOverride, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HoldSpeedBoostRate, Hwdec,
+    MouseAction, OnEof, PhotoDefault, ScreenshotFormat, SideButtonsMode, SubLang, VideoWheel,
+    WheelAction,
 };
 
 use crate::ui::state::{PlaybackView, TracksView};
@@ -374,6 +375,42 @@ pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, 
             "When off, resets to 1.00× normal speed on launch",
         ),
     )
+}
+
+pub(in crate::ui) const fn hold_right_speed_boost_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("长按 → 临时倍速", "Hold Right Arrow for Temporary Speed"),
+        loc.pick(
+            "播放时长按 → 0.3 秒临时加速，松开恢复原速；短按松开仍快进（也可在快捷键页绑定独立按键）",
+            "Hold → for 0.3s while playing to temporarily boost speed and release to restore; short taps still seek forward (or bind a dedicated key in Shortcuts)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn hold_speed_boost_rate_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("长按倍速倍率", "Hold Speed Boost Rate"),
+        loc.pick(
+            "长按 → 或独立临时倍速快捷键触发的临时倍率，不覆盖默认倍速",
+            "Temporary rate for holding → or the Hold for Temporary Speed shortcut; never overwrites default speed",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn hold_speed_boost_rate_options() -> [(&'static str, HoldSpeedBoostRate); 3]
+{
+    [
+        (HoldSpeedBoostRate::Two.label(), HoldSpeedBoostRate::Two),
+        (
+            HoldSpeedBoostRate::TwoPointFive.label(),
+            HoldSpeedBoostRate::TwoPointFive,
+        ),
+        (HoldSpeedBoostRate::Three.label(), HoldSpeedBoostRate::Three),
+    ]
 }
 
 pub(in crate::ui) const fn screenshot_subs_copy(loc: UiLocale) -> (&'static str, &'static str) {

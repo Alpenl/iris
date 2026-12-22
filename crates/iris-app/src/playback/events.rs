@@ -12,6 +12,7 @@ use super::ports::{
     EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges, PlaybackEventReport, SessionPort,
     SubtitleFlushOutcome,
 };
+use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackClaimState, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
     SeekProgressFlush, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
@@ -199,6 +200,13 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             )
         };
 
+        if ((saw_ended_now && ended) || (saw_paused_true && paused))
+            && self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease)
+        {
+            changes.pause_or_speed_changed = true;
+            clock_changed = true;
+        }
+
         let force_now_playing = changes.pause_or_speed_changed
             || changes.loaded_or_reconfigured
             || was_ended != ended
@@ -372,12 +380,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.forget_folder_skip();
         self.deferred_osd.clear();
         self.speed_ramp = None;
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.eof_advance_guard.reset();
         self.seek_progress_flush = SeekProgressFlush::Idle;
     }
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.
     pub fn begin_local_load(&mut self, pending_path: Option<PathBuf>) -> u64 {
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.pending_path = pending_path;
         self.load.loading_visible = false;
@@ -387,6 +397,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Starts a direct remote HTTP/HTTPS load, immediately marking `loading_visible` true.
     pub fn begin_remote_load(&mut self) -> u64 {
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
         self.load.pending_path = None;
@@ -397,6 +408,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Starts an asynchronous plugin stream resolve, clearing `pending_path` and deferred subtitles.
     pub fn begin_plugin_resolve(&mut self) -> u64 {
+        self.cancel_temporary_speed_boost(SpeedBoostCancelReason::SuppressUntilRelease);
         self.load.generation += 1;
         self.load.failed_photo = None;
         self.load.pending_path = None;

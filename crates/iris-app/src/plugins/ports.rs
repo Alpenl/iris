@@ -198,6 +198,7 @@ pub struct PluginBatchOutcome {
     /// playback and should yield any actively playing sibling windows.
     pub claimed_playback: bool,
     pub(crate) playback_mutation: Option<PluginPlaybackMutation>,
+    pub(crate) speed_mutated: bool,
     pub domain: PluginDomainChanges,
     pub effects: Vec<PluginSideEffect>,
 }
@@ -206,6 +207,7 @@ impl PluginBatchOutcome {
     pub fn merge(&mut self, mut other: Self) {
         self.dirty_slots.merge(other.dirty_slots);
         self.status_changed |= other.status_changed;
+        self.speed_mutated |= other.speed_mutated;
         if let Some(next) = other.playback_mutation {
             let had_unpause = self.claimed_playback
                 || matches!(

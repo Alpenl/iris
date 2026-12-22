@@ -11,6 +11,7 @@ mod folder_skip;
 mod ports;
 mod shutdown;
 mod slideshow;
+mod speed_boost;
 mod state;
 mod view;
 
@@ -25,6 +26,10 @@ pub use ports::{
 };
 pub use shutdown::{VideoAttachSlot, WindowShutdownCoordinator};
 pub use slideshow::{SlideshowContext, SlideshowInterval, SlideshowState, SlideshowTick};
+pub use speed_boost::{
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome,
+    SpeedBoostTrigger,
+};
 pub use state::{
     NOW_PLAYING_MIN_INTERVAL, PendingSubtitles, PlaybackClaimState, PlaybackController,
     PlaybackOrchestrator, STATS_REFRESH_INTERVAL, VOLUME_ANNOUNCE_WINDOW, compute_now_playing,

@@ -4296,3 +4296,112 @@ fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_bound
     ));
     assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 111.0);
 }
+
+#[test]
+fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_settings() {
+    use crate::playback::{HeldBoostKey, SpeedBoostInputOutcome};
+    use iris_core::preset::PresetCaptureScope;
+    use iris_core::settings::{HoldSpeedBoostRate, Settings};
+
+    let dir = TempAppDir::new("temp-speed-boost-baseline");
+    let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // 1. Default playback settings leave hold-right boost disabled and rate at 3x.
+    assert!(!app.settings().hold_right_speed_boost);
+    assert_eq!(
+        app.settings().hold_speed_boost_rate,
+        HoldSpeedBoostRate::Three
+    );
+
+    // Toggling and selecting rate persist cleanly to `settings.conf`.
+    assert!(app.workbench_mut().toggle_hold_right_speed_boost().changed);
+    assert!(
+        app.workbench_mut()
+            .set_hold_speed_boost_rate(HoldSpeedBoostRate::TwoPointFive)
+            .changed
+    );
+    let saved_opts = Settings::load_from(&settings_file);
+    assert!(saved_opts.hold_right_speed_boost);
+    assert_eq!(
+        saved_opts.hold_speed_boost_rate,
+        HoldSpeedBoostRate::TwoPointFive
+    );
+
+    // 2. Configure remembered baseline speed `1.25x` and engage temporary `2.5x` boost.
+    assert!(app.settings().remember_speed);
+    app.playback_mut().session_mut().loaded = true;
+    app.playback_mut().session_mut().kind = Some(Kind::Video);
+    app.playback_mut().session_mut().state.paused = false;
+    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+
+    let key = HeldBoostKey::from_parts("d", false, false, false, false);
+    let (engaged, err) = app
+        .playback_mut()
+        .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::TwoPointFive);
+    assert!(err.is_none());
+    assert_eq!(
+        engaged,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive,
+        }
+    );
+    assert_eq!(app.playback().session().state().speed, 2.5);
+    assert_eq!(app.playback().effective_baseline_speed(), 1.25);
+
+    // 3. Capturing a workspace preset while temporary boost is held records `1.25x`, NOT `2.5x`.
+    let scope = PresetCaptureScope {
+        layout: false,
+        playback: true,
+        window_size: false,
+        plugins: false,
+    };
+    let saved = app
+        .save_current_as_preset(
+            "Boost Safe".into(),
+            String::new(),
+            scope,
+            "Boost Safe",
+            None,
+            now,
+        )
+        .expect("save preset while boosting");
+    let captured = app
+        .find_preset(&saved.saved_id)
+        .expect("saved preset present");
+    assert_eq!(captured.playback.as_ref().and_then(|p| p.speed), Some(1.25));
+    // Saving switched onto the new preset (speed 1.25x), superseding the temporary boost.
+    assert!(!app.playback().is_temporary_speed_boost_active());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+
+    // 4. Switch back to default preset (so baseline speed persistence is active), set 1.25x,
+    //    re-engage temporary 2.5x boost, and shut down while active: `persist_shutdown_state`
+    //    must persist exact baseline `1.25x`, never `2.5x`, and clear the active boost cleanly.
+    let _ = app.playback_mut().on_speed_boost_key_up("d");
+    assert!(app.switch_preset("default", None, now).is_some());
+    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    let key2 = HeldBoostKey::from_parts("d", false, false, false, false);
+    let (engaged2, err2) = app
+        .playback_mut()
+        .on_hold_speed_boost_key_down(key2, HoldSpeedBoostRate::TwoPointFive);
+    assert!(err2.is_none());
+    assert_eq!(
+        engaged2,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive,
+        }
+    );
+    assert_eq!(app.playback().session().state().speed, 2.5);
+    app.shutdown_plugins();
+    app.persist_shutdown_state(None);
+    assert!(!app.playback().is_temporary_speed_boost_active());
+    assert_eq!(app.playback().session().state().speed, 1.25);
+    let reloaded = Settings::load_from(&settings_file);
+    assert_eq!(reloaded.speed, Some(1.25));
+    assert!(reloaded.hold_right_speed_boost);
+    assert_eq!(
+        reloaded.hold_speed_boost_rate,
+        HoldSpeedBoostRate::TwoPointFive
+    );
+}

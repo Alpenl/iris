@@ -25,7 +25,7 @@ pub use types::{
     BOOST_MAX_VOLUME, DEFAULT_DIRECTORY_WIDTH, DEFAULT_FULLSCREEN_HIDE_MS, DEFAULT_MAX_VOLUME,
     DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SCALE,
     DEFAULT_SUB_SHADOW_OFFSET, DEFAULT_WINDOW_SIZE, DeinterlaceMode, DockStyle,
-    FitWindowToVideoPreference, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
+    FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec, MAX_AUDIO_DELAY, MAX_DIRECTORY_WIDTH,
     MAX_FULLSCREEN_HIDE_MS, MAX_SPEED, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_DELAY,
     MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
     MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
@@ -168,6 +168,10 @@ pub struct Settings {
     /// Privacy mode: stops recording recent/progress history, hides history UI,
     /// and clears OS taskbar/recent-documents entries.
     pub privacy_mode: bool,
+    /// Hold Right Arrow (300ms) while playing to engage temporary speed boost; short taps still seek forward.
+    pub hold_right_speed_boost: bool,
+    /// Temporary playback speed multiplier shared by hold-Right and the `hold_speed_boost` action.
+    pub hold_speed_boost_rate: HoldSpeedBoostRate,
 }
 
 impl Default for Settings {
@@ -244,6 +248,8 @@ impl Default for Settings {
             auto_update: AutoUpdateMode::AutoDownload,
             locale: AppLocale::System,
             privacy_mode: false,
+            hold_right_speed_boost: false,
+            hold_speed_boost_rate: HoldSpeedBoostRate::Three,
         }
     }
 }
@@ -678,6 +684,8 @@ const FIELDS: &[Field] = &[
     field!(auto_update: enum),
     field!(locale: enum),
     field!(privacy_mode: bool),
+    field!(hold_right_speed_boost: bool),
+    field!(hold_speed_boost_rate: enum),
 ];
 
 /// The window size is written only as a finite pair, clamped to the accepted range.
@@ -708,8 +716,8 @@ mod tests {
         AlwaysOnTopMode, AppLocale, AssOverride, AudioChannelsMode, AudioEqPreset, AutoUpdateMode,
         ConfEnum, DEFAULT_SUB_BACK_OPACITY, DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS,
         DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode, DockStyle, FIELDS, FitWindowToVideoPreference,
-        Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
-        MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
+        HoldSpeedBoostRate, Hwdec, MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE,
+        MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
         MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
         PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
         SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
@@ -861,6 +869,8 @@ mod tests {
             auto_update: AutoUpdateMode::NotifyOnly,
             locale: AppLocale::En,
             privacy_mode: true,
+            hold_right_speed_boost: true,
+            hold_speed_boost_rate: HoldSpeedBoostRate::TwoPointFive,
         };
         custom.save_to(&file).unwrap();
         let loaded = Settings::load_from(&file);
@@ -1005,7 +1015,8 @@ mod tests {
              screenshot_subs = true\nscreenshot_format = png\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
-             ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n"
+             ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
+             hold_right_speed_boost = false\nhold_speed_boost_rate = 3x\n"
         );
     }
 
@@ -1127,6 +1138,12 @@ mod tests {
             AudioEqPreset::LateNight,
         ]);
         written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
+        written(&HoldSpeedBoostRate::ALL);
+        assert_eq!(HoldSpeedBoostRate::default(), HoldSpeedBoostRate::Three);
+        assert_eq!(HoldSpeedBoostRate::Two.multiplier(), 2.0);
+        assert_eq!(HoldSpeedBoostRate::TwoPointFive.multiplier(), 2.5);
+        assert_eq!(HoldSpeedBoostRate::Three.multiplier(), 3.0);
+        assert_eq!(HoldSpeedBoostRate::from_conf("4x"), None);
         written(&[WindowFrame::Standard, WindowFrame::Frameless]);
         written(&[DockStyle::Standard, DockStyle::Floating]);
         written(&[
@@ -1526,5 +1543,49 @@ mod tests {
         let disabled_text = std::fs::read_to_string(&file).unwrap();
         assert!(disabled_text.contains("windowed_edge_hover_sidebar = false\n"));
         assert!(!Settings::load_from(&file).windowed_edge_hover_sidebar);
+    }
+
+    #[test]
+    fn hold_speed_boost_settings_roundtrip_and_reject_invalid_values() {
+        let dir = crate::test_util::TestDir::new("settings-hold-speed-boost");
+        let file = dir.join("settings.conf");
+
+        let defaults = Settings::default();
+        assert!(!defaults.hold_right_speed_boost);
+        assert_eq!(defaults.hold_speed_boost_rate, HoldSpeedBoostRate::Three);
+
+        for (enabled, rate, expected_rate) in [
+            (false, HoldSpeedBoostRate::Two, "2x"),
+            (true, HoldSpeedBoostRate::TwoPointFive, "2.5x"),
+            (true, HoldSpeedBoostRate::Three, "3x"),
+        ] {
+            let s = Settings {
+                hold_right_speed_boost: enabled,
+                hold_speed_boost_rate: rate,
+                ..Settings::default()
+            };
+            s.save_to(&file).unwrap();
+            let raw = std::fs::read_to_string(&file).unwrap();
+            assert!(raw.contains(&format!("hold_right_speed_boost = {enabled}\n")));
+            assert!(raw.contains(&format!("hold_speed_boost_rate = {expected_rate}\n")));
+            let loaded = Settings::load_from_checked(&file);
+            assert!(!loaded.is_write_blocked());
+            assert_eq!(loaded.settings.hold_right_speed_boost, enabled);
+            assert_eq!(loaded.settings.hold_speed_boost_rate, rate);
+        }
+
+        // Invalid tokens fall back cleanly to defaults without blocking writes.
+        std::fs::write(
+            &file,
+            "hold_right_speed_boost = maybe\nhold_speed_boost_rate = 5x\n",
+        )
+        .unwrap();
+        let invalid = Settings::load_from_checked(&file);
+        assert!(!invalid.is_write_blocked());
+        assert!(!invalid.settings.hold_right_speed_boost);
+        assert_eq!(
+            invalid.settings.hold_speed_boost_rate,
+            HoldSpeedBoostRate::Three
+        );
     }
 }

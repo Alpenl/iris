@@ -90,6 +90,17 @@ pub(in crate::ui) const fn capability_label(locale: UiLocale, cap: Capability) -
     }
 }
 
+pub(in crate::ui) fn temp_speed_boost_hud(
+    locale: UiLocale,
+    rate: iris_core::settings::HoldSpeedBoostRate,
+) -> String {
+    format!(
+        "{} · {}",
+        locale.pick("临时倍速", "Speed Boost"),
+        rate.label()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use iris_api::v2::Capability;

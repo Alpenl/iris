@@ -26,11 +26,11 @@ use crate::assets::Icon;
 use crate::platform::IS_MACOS;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
-fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str {
-    let ctxs = entry.gpui_contexts(entry.default_key);
-    let has_v = ctxs.iter().any(|c| c.contains("video"));
-    let has_a = ctxs.iter().any(|c| c.contains("audio"));
-    let has_i = ctxs.iter().any(|c| c.contains("image"));
+pub(in crate::ui) fn scope_short_label(entry: &keymap::ActionEntry, loc: UiLocale) -> &'static str {
+    let mask = entry.scope_mask();
+    let has_v = mask & 0b0001 != 0;
+    let has_a = mask & 0b0010 != 0;
+    let has_i = mask & 0b0100 != 0;
     s_ws::shortcut_scope_label(loc, has_v, has_a, has_i, entry.context.contains("Viewport"))
 }
 

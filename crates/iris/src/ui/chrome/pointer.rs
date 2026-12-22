@@ -35,8 +35,21 @@ pub(in crate::ui) fn render_top_pill(
     cx: &App,
 ) -> Vec<AnyElement> {
     let m = model.read(cx);
-    let banner = m.chrome.feedback.active_banner();
     let loc = m.ui_locale();
+    let banner = m
+        .chrome
+        .feedback
+        .active_toast()
+        .or_else(|| {
+            m.playback().temporary_speed_boost_rate().map(|rate| {
+                (
+                    SharedString::from(crate::ui::strings::chrome::temp_speed_boost_hud(loc, rate)),
+                    false,
+                    false,
+                )
+            })
+        })
+        .or_else(|| m.chrome.feedback.active_osd());
     let status_msg = if m.playback_view().state().buffering {
         Some(SharedString::from(loc.pick("缓冲中…", "Buffering…")))
     } else if m.playback().loading_visible() {

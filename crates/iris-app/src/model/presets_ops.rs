@@ -165,7 +165,7 @@ impl<S: SessionPort> AppModel<S> {
         PresetLayout {
             sidebar_mode: self.catalog.sidebar_mode(),
             window_size,
-            speed: st.speed,
+            speed: self.playback.effective_baseline_speed(),
             aspect: st.aspect,
             active_source,
         }
@@ -213,6 +213,7 @@ impl<S: SessionPort> AppModel<S> {
         self.sync_last_non_loop_on_eof();
         self.playback.session_mut().apply_settings(&active_settings);
         if let Some(speed) = step.transition.speed {
+            let _ = self.playback.supersede_temporary_speed_boost();
             if let Err(err) = self
                 .playback
                 .session_mut()

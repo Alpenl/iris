@@ -4,19 +4,22 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{Context, PathPromptOptions, Window};
-use iris_app::PlaybackActionOutcome;
+use gpui::{Context, Keystroke, Modifiers, PathPromptOptions, Window};
+use iris_app::{
+    HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, PlaybackActionOutcome, SpeedBoostCancelReason,
+    SpeedBoostInputOutcome,
+};
 use iris_core::library::{self, Kind};
 use iris_core::settings::OnEof;
 
 use super::WindowShell;
 use super::actions::{
     AudioDelayBack, AudioDelayForward, AudioDelayReset, ClearAbLoop, CycleAbLoop, CycleAudio,
-    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, LoadSubtitle, NextChapter, OpenNextMedia,
-    OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact, SeekBackwardLarge,
-    SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack, SubDelayForward,
-    SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause, ToggleSubs,
-    VolumeDown, VolumeUp,
+    CyclePlaybackMode, CycleSub, FrameBack, FrameForward, HoldSpeedBoost, LoadSubtitle,
+    NextChapter, OpenNextMedia, OpenPreviousMedia, PrevChapter, ResetSpeed, SeekBackwardExact,
+    SeekBackwardLarge, SeekForwardExact, SeekForwardLarge, SpeedDown, SpeedUp, SubDelayBack,
+    SubDelayForward, SubDelayReset, SubSeekNext, SubSeekPrev, ToggleLoop, ToggleMute, TogglePause,
+    ToggleSubs, VolumeDown, VolumeUp,
 };
 use super::window_manager::WindowManager;
 
@@ -100,14 +103,165 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    pub(super) fn seek_forward_immediate(&mut self, cx: &mut Context<Self>) {
+        let out = self.app.seek_relative_step(true);
+        self.apply_playback_action(out, cx);
+    }
+
     pub(super) fn seek_forward(
         &mut self,
         _: &SeekForwardExact,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let out = self.app.seek_relative_step(true);
-        self.apply_playback_action(out, cx);
+        let hold_right_enabled = self.settings().hold_right_speed_boost;
+        let seek_forward_is_bare_right = self.keymap().effective_key("seek_forward") == "right";
+        match self
+            .app
+            .playback_mut()
+            .on_seek_forward_key_down(hold_right_enabled, seek_forward_is_bare_right)
+        {
+            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::ArmRightHoldTimer { token } => {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(HOLD_RIGHT_SPEED_BOOST_DELAY)
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_hold_right_speed_boost_timeout(token, window, cx);
+                    });
+                })
+                .detach();
+            }
+            SpeedBoostInputOutcome::Ignored
+            | SpeedBoostInputOutcome::BoostEngaged { .. }
+            | SpeedBoostInputOutcome::BoostEnded => {}
+        }
+    }
+
+    fn apply_speed_boost_outcome(
+        &mut self,
+        outcome: SpeedBoostInputOutcome,
+        error: Option<anyhow::Error>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = error {
+            log::warn!("temporary speed boost command failed: {error:#}");
+            let loc = self.ui_locale();
+            self.show_error_toast(super::strings::errors::player_action_error(loc, &error), cx);
+        }
+        match outcome {
+            SpeedBoostInputOutcome::Ignored => {}
+            SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
+            SpeedBoostInputOutcome::ArmRightHoldTimer { .. } => {}
+            SpeedBoostInputOutcome::BoostEngaged { .. } => {
+                self.chrome.feedback.clear_osd();
+                self.notify_ui(cx);
+            }
+            SpeedBoostInputOutcome::BoostEnded => {
+                self.notify_ui(cx);
+            }
+        }
+    }
+
+    fn on_hold_right_speed_boost_timeout(
+        &mut self,
+        token: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ui_allows_boost = window.is_window_active()
+            && !self.has_blocking_overlay()
+            && !self.text_inputs.is_any_focused(window)
+            && !self.gallery_open()
+            && self.settings().hold_right_speed_boost
+            && self.keymap().effective_key("seek_forward") == "right";
+        let rate = self.settings().hold_speed_boost_rate;
+        let (outcome, err) =
+            self.app
+                .playback_mut()
+                .on_hold_right_timeout(token, rate, ui_allows_boost);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn hold_speed_boost(
+        &mut self,
+        _: &HoldSpeedBoost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || self.has_blocking_overlay()
+            || self.text_inputs.is_any_focused(window)
+            || self.gallery_open()
+        {
+            return;
+        }
+        let os = cx.platform_info().os;
+        let Some(binding) =
+            iris_core::keymap::gpui_binding(&self.keymap().effective_key("hold_speed_boost"))
+                .and_then(|spec| Keystroke::parse_with_os(&spec, os).ok())
+        else {
+            return;
+        };
+        let key = HeldBoostKey::from_parts(
+            binding.key,
+            binding.modifiers.shift,
+            binding.modifiers.control,
+            binding.modifiers.alt,
+            binding.modifiers.platform,
+        );
+        let rate = self.settings().hold_speed_boost_rate;
+        let (outcome, err) = self
+            .app
+            .playback_mut()
+            .on_hold_speed_boost_key_down(key, rate);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn handle_speed_boost_key_up(&mut self, released_key: &str, cx: &mut Context<Self>) {
+        let (outcome, err) = self.app.playback_mut().on_speed_boost_key_up(released_key);
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn handle_speed_boost_modifiers_changed(
+        &mut self,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let (outcome, err) = self.app.playback_mut().on_speed_boost_modifiers_changed(
+            mods.shift,
+            mods.control,
+            mods.alt,
+            mods.platform,
+        );
+        self.apply_speed_boost_outcome(outcome, err, cx);
+    }
+
+    pub(super) fn cancel_temporary_speed_boost(
+        &mut self,
+        reason: SpeedBoostCancelReason,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app.playback_mut().cancel_temporary_speed_boost(reason) {
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(super) fn reconcile_temporary_speed_boost(
+        &mut self,
+        keymap_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let hold_right_enabled = self.settings().hold_right_speed_boost;
+        let seek_forward_is_bare_right = self.keymap().effective_key("seek_forward") == "right";
+        if self.app.playback_mut().reconcile_temporary_speed_boost(
+            hold_right_enabled,
+            seek_forward_is_bare_right,
+            keymap_changed,
+        ) {
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn seek_back_large(

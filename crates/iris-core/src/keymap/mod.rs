@@ -750,7 +750,12 @@ impl Keymap {
             return false;
         };
         let mut overrides = self.overrides.clone();
-        if clean.is_empty() && find_action(target).is_none() {
+        let no_scheme_default = find_action(target).is_none_or(|entry| {
+            KeymapScheme::ALL
+                .iter()
+                .all(|&s| entry.key_for_scheme(s).is_empty())
+        });
+        if clean.is_empty() && no_scheme_default {
             overrides.remove(target);
         } else {
             overrides.insert(target.to_string(), clean);
@@ -1053,7 +1058,7 @@ mod tests {
 
     #[test]
     fn builtin_schemes_have_zero_conflicts_and_lock_text_input_firewall() {
-        assert_eq!(ACTIONS.len(), 88);
+        assert_eq!(ACTIONS.len(), 89);
         for &scheme in KeymapScheme::ALL {
             let km = Keymap {
                 scheme,
@@ -1064,11 +1069,22 @@ mod tests {
             for is_macos in [true, false] {
                 for entry in ACTIONS {
                     let key = km.effective_key(entry.id);
-                    if scheme == KeymapScheme::MpvClassic
-                        && matches!(entry.id, "ui_size_up" | "ui_size_down" | "ui_size_reset")
+                    if entry.id == "hold_speed_boost"
+                        || (scheme == KeymapScheme::MpvClassic
+                            && matches!(entry.id, "ui_size_up" | "ui_size_down" | "ui_size_reset"))
                     {
                         assert!(key.is_empty());
                         assert!(entry.gpui_contexts_for_os(&key, is_macos).is_empty());
+                        let expected_scope = entry
+                            .gpui_contexts_for_os("d", is_macos)
+                            .iter()
+                            .fold(0u8, |acc, c| acc | super::scope_mask_for_context(c));
+                        assert_eq!(
+                            entry.scope_mask(),
+                            expected_scope,
+                            "scope mask mismatch for unbound {}",
+                            entry.id
+                        );
                         continue;
                     }
                     assert!(!key.is_empty(), "missing key for {}", entry.id);
@@ -1581,5 +1597,59 @@ mod tests {
             km.save_to(&path).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn hold_speed_boost_is_unbound_by_default_and_rebindable_without_conflict() {
+        let entry = find_action("hold_speed_boost").expect("hold_speed_boost action registered");
+        assert_eq!(entry.category, super::ActionCategory::Playback);
+        assert_eq!(entry.scope_mask(), 0b0011);
+        for &scheme in KeymapScheme::ALL {
+            assert_eq!(entry.key_for_scheme(scheme), "");
+        }
+        assert!(entry.gpui_contexts("").is_empty());
+        assert_eq!(
+            entry.gpui_contexts("d"),
+            &["Viewport && media == video", "Viewport && media == audio"]
+        );
+
+        let dir = TestDir::new("keymap-hold-speed-boost");
+        let path = dir.join("keymap.json");
+        let mut km = Keymap::load_from(&path);
+        assert_eq!(km.effective_key("hold_speed_boost"), "");
+        assert!(!km.is_overridden("hold_speed_boost"));
+
+        // Under IrisDefault, `d` has no conflict in video/audio scope and binds cleanly.
+        assert_eq!(
+            km.find_conflict(entry.context, "d", "hold_speed_boost"),
+            None
+        );
+        assert!(km.set_binding("hold_speed_boost", "d".into()));
+        assert_eq!(km.effective_key("hold_speed_boost"), "d");
+        assert!(km.is_overridden("hold_speed_boost"));
+
+        // Persists across disk reload.
+        let reloaded = Keymap::load_from(&path);
+        assert_eq!(reloaded.effective_key("hold_speed_boost"), "d");
+
+        // Under PotPlayer, `d` is default `frame_back`, so binding `d` reports the conflict cleanly.
+        let pot_km = Keymap {
+            scheme: KeymapScheme::PotPlayer,
+            ..Keymap::default()
+        };
+        assert_eq!(
+            pot_km.find_conflict(entry.context, "d", "hold_speed_boost"),
+            Some(ConflictTarget::Action("frame_back"))
+        );
+
+        // Unbinding or resetting an action with no scheme default removes the override cleanly.
+        assert!(km.unbind("hold_speed_boost"));
+        assert_eq!(km.effective_key("hold_speed_boost"), "");
+        assert!(!km.is_overridden("hold_speed_boost"));
+
+        assert!(km.set_binding("hold_speed_boost", "shift-d".into()));
+        assert!(km.reset_binding("hold_speed_boost"));
+        assert_eq!(km.effective_key("hold_speed_boost"), "");
+        assert!(!km.is_overridden("hold_speed_boost"));
     }
 }

@@ -13,6 +13,8 @@ mod plugin_github;
 mod plugins;
 mod presets;
 mod shortcuts;
+#[cfg(test)]
+pub(in crate::ui) use self::shortcuts::scope_short_label;
 mod tracks;
 mod updates;
 

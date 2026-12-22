@@ -549,6 +549,36 @@ impl AlwaysOnTopMode {
     }
 }
 
+/// Temporary playback speed multiplier used by hold-Right and `hold_speed_boost`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldSpeedBoostRate {
+    Two,
+    TwoPointFive,
+    #[default]
+    Three,
+}
+
+impl HoldSpeedBoostRate {
+    pub const ALL: [Self; 3] = [Self::Two, Self::TwoPointFive, Self::Three];
+
+    pub const fn multiplier(self) -> f64 {
+        match self {
+            Self::Two => 2.0,
+            Self::TwoPointFive => 2.5,
+            Self::Three => 3.0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Two => "2×",
+            Self::TwoPointFive => "2.5×",
+            Self::Three => "3×",
+        }
+    }
+}
+
 /// Canonical conf-file spelling of an enum setting (one name per variant).
 pub(super) trait ConfEnum: Copy + PartialEq + 'static {
     const NAMES: &'static [(&'static str, Self)];
@@ -761,5 +791,13 @@ impl ConfEnum for AppLocale {
         ("system", AppLocale::System),
         ("zh-hans", AppLocale::ZhHans),
         ("en", AppLocale::En),
+    ];
+}
+
+impl ConfEnum for HoldSpeedBoostRate {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("2x", HoldSpeedBoostRate::Two),
+        ("2.5x", HoldSpeedBoostRate::TwoPointFive),
+        ("3x", HoldSpeedBoostRate::Three),
     ];
 }

@@ -13,9 +13,11 @@ use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership
 use iris_core::player::{
     AudioDevice, MediaStats, PlaybackState, Session, SessionUpdate, TrackKind,
 };
+use iris_core::settings::{HoldSpeedBoostRate, MAX_SPEED, MIN_SPEED};
 
 use super::ports::{NowPlayingSnapshot, SessionPort};
 use super::shutdown::VideoAttachSlot;
+use super::speed_boost::{SpeedBoostTrigger, TemporarySpeedBoost};
 use super::view::{PlaybackView, ReadableSubtitleTrack};
 
 pub const STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -320,6 +322,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) deferred_osd: DeferredOsdAnnouncements,
     pub(super) last_nonzero_volume: f64,
     pub(super) speed_ramp: Option<SpeedShortcutRamp>,
+    pub(super) temp_speed_boost: TemporarySpeedBoost,
     pub(super) last_now_playing: Instant,
     pub(super) locale: UiLocale,
     pub(super) eof_advance_guard: EofAdvanceGuard,
@@ -378,6 +381,7 @@ impl<S> PlaybackOrchestrator<S> {
             deferred_osd: DeferredOsdAnnouncements::default(),
             last_nonzero_volume: 50.0,
             speed_ramp: None,
+            temp_speed_boost: TemporarySpeedBoost::default(),
             last_now_playing: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             locale: UiLocale::default(),
             eof_advance_guard: EofAdvanceGuard::default(),
@@ -418,6 +422,22 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub fn is_speed_owned_by_automation(&self) -> bool {
         self.ownership.is_speed_owned_by_automation()
+    }
+
+    pub const fn temporary_speed_boost_rate(&self) -> Option<HoldSpeedBoostRate> {
+        self.temp_speed_boost.active_rate()
+    }
+
+    pub const fn temporary_speed_boost_trigger(&self) -> Option<SpeedBoostTrigger> {
+        self.temp_speed_boost.active_trigger()
+    }
+
+    pub const fn is_temporary_speed_boost_active(&self) -> bool {
+        self.temp_speed_boost.is_active()
+    }
+
+    pub const fn has_pending_right_speed_boost(&self) -> bool {
+        self.temp_speed_boost.is_pending_right_hold()
     }
 
     pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
@@ -666,6 +686,28 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             self.session.is_loaded(),
             self.session.state(),
         )
+    }
+
+    /// Returns `true` when temporary hold-to-boost speed may engage (actively playing
+    /// non-live video or audio).
+    pub fn can_engage_temporary_speed_boost(&self) -> bool {
+        self.is_actively_playing() && !self.session.state().is_live
+    }
+
+    /// Returns the baseline playback speed excluding any active temporary hold-to-boost override.
+    pub fn effective_baseline_speed(&self) -> f64 {
+        self.temp_speed_boost
+            .pre_boost_speed()
+            .unwrap_or(self.session.state().speed)
+    }
+
+    pub(super) fn sanitized_current_speed(&self) -> f64 {
+        let cur = self.session.state().speed;
+        if cur.is_finite() {
+            cur.clamp(MIN_SPEED, MAX_SPEED)
+        } else {
+            1.0
+        }
     }
 
     pub(super) fn is_timed_media(&self) -> bool {

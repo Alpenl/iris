@@ -515,10 +515,12 @@ impl<S: SessionPort> AppModel<S> {
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
         );
-        let (volume, speed) = {
-            let st = self.playback.session().state();
-            (st.volume, st.speed)
-        };
+        let (volume, speed) = (
+            self.playback.session().state().volume,
+            self.playback.effective_baseline_speed(),
+        );
+        self.playback
+            .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
         let effective_window_state = sanitize_window_state_for_custom_workbench(
             window_state_to_save,
             self.custom_workbench.as_ref(),
@@ -622,6 +624,9 @@ impl<S: SessionPort> AppModel<S> {
             window_state_to_save,
             self.custom_workbench.as_ref(),
         );
+        let baseline_speed = self.playback.effective_baseline_speed();
+        self.playback
+            .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
         let speed_owned_by_automation = self.playback.is_speed_owned_by_automation();
         if let Some(wb) = self.custom_workbench.take() {
             self.plugins
@@ -655,7 +660,7 @@ impl<S: SessionPort> AppModel<S> {
                     let st = playback.session().state();
                     workbench.persist_shutdown_baseline(
                         st.volume,
-                        st.speed,
+                        baseline_speed,
                         speed_owned_by_automation,
                         effective_window_state,
                     );

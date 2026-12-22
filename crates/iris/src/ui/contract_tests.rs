@@ -2429,3 +2429,112 @@ fn dock_precision_controls_scale_cleanly_across_media_kinds_and_widths() {
     assert!(!wide_photo.show_frame_step);
     assert!(!wide_photo.show_idle_ab_loop);
 }
+
+#[test]
+fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts() {
+    use gpui::{Action as _, KeyContext, Keystroke};
+    use iris_core::keymap::{Keymap, KeymapScheme, find_action};
+    use iris_core::library::Kind;
+    use iris_core::locale::UiLocale;
+
+    use super::actions::{HoldSpeedBoost, runtime_bindings};
+    use super::build_root_key_context;
+    use super::settings::{matching_settings_entries, scope_short_label};
+    use super::strings::actions::{action_search_keywords, action_title};
+    use super::viewport::build_viewport_key_context;
+
+    // 1. `hold_speed_boost` has no default binding in any of the 4 built-in schemes,
+    //    and Shortcuts Settings still displays the Video/Audio scope badge via `scope_mask()`.
+    let entry = find_action("hold_speed_boost").expect("hold_speed_boost catalog entry");
+    assert_eq!(scope_short_label(entry, UiLocale::ZhHans), "视频/音频");
+    assert_eq!(scope_short_label(entry, UiLocale::En), "Video/Audio");
+    assert_eq!(action_title(UiLocale::ZhHans, entry.id), "按住临时倍速");
+    assert_eq!(
+        action_title(UiLocale::En, entry.id),
+        "Hold for Temporary Speed"
+    );
+    assert!(!action_search_keywords(entry.id).is_empty());
+
+    crate::with_test_app(|cx| {
+        for &scheme in KeymapScheme::ALL {
+            let mut km = Keymap::default();
+            km.scheme = scheme;
+            let bindings = runtime_bindings(&km, cx);
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|b| HoldSpeedBoost.partial_eq(b.action())),
+                "hold_speed_boost must be unbound by default in {scheme:?}"
+            );
+        }
+
+        // 2. When rebound (e.g. `d`), `HoldSpeedBoost` matches ONLY unobstructed Video/Audio
+        //    viewports and is blocked by Photo, empty viewport, Modal, TextInput, and Recorder.
+        let mut custom = Keymap::default();
+        custom
+            .overrides
+            .insert("hold_speed_boost".into(), "d".into());
+        let bindings = runtime_bindings(&custom, cx);
+        let boost_bindings: Vec<_> = bindings
+            .iter()
+            .filter(|b| HoldSpeedBoost.partial_eq(b.action()))
+            .collect();
+        assert_eq!(boost_bindings.len(), 2, "expected video + audio bindings");
+        let typed = Keystroke::parse("d").unwrap();
+        assert!(
+            boost_bindings
+                .iter()
+                .all(|b| b.match_keystrokes(std::slice::from_ref(&typed)) == Some(false))
+        );
+
+        let matches_ctx = |ctx: &[KeyContext]| {
+            boost_bindings
+                .iter()
+                .any(|b| b.predicate().unwrap().depth_of(ctx).is_some())
+        };
+        for kind in [Some(Kind::Video), Some(Kind::Audio)] {
+            let ok_ctx = [
+                build_root_key_context(false, false, false),
+                build_viewport_key_context(false, false, false, kind, false),
+            ];
+            assert!(matches_ctx(&ok_ctx), "should dispatch for {kind:?}");
+        }
+        for blocked_kind in [None, Some(Kind::Photo)] {
+            let ctx = [
+                build_root_key_context(false, false, false),
+                build_viewport_key_context(false, false, false, blocked_kind, false),
+            ];
+            assert!(!matches_ctx(&ctx), "must not dispatch for {blocked_kind:?}");
+        }
+        for (recording, modal, typing) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let ctx = [
+                build_root_key_context(recording, modal, typing),
+                build_viewport_key_context(modal, false, typing, Some(Kind::Video), false),
+            ];
+            assert!(
+                !matches_ctx(&ctx),
+                "firewall must block hold_speed_boost for ({recording}, {modal}, {typing})"
+            );
+        }
+    });
+
+    // 3. Global Settings Search finds the new hold-right speed boost controls in both locales.
+    let zh_hits = matching_settings_entries(UiLocale::ZhHans, "长按 倍速");
+    assert!(
+        zh_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
+        "expected zh hold-speed hit in Playback › Video: {zh_hits:?}"
+    );
+    let en_hits = matching_settings_entries(UiLocale::En, "hold right speed");
+    assert!(
+        en_hits
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
+        "expected en hold-speed hit in Playback › Video: {en_hits:?}"
+    );
+}

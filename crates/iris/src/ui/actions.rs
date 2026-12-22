@@ -31,6 +31,7 @@ actions!(
         SpeedDown,
         SpeedUp,
         ResetSpeed,
+        HoldSpeedBoost,
         ToggleLoop,
         CyclePlaybackMode,
         CycleAbLoop,
@@ -162,6 +163,7 @@ fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
         "speed_down" => Box::new(SpeedDown),
         "speed_up" => Box::new(SpeedUp),
         "reset_speed" => Box::new(ResetSpeed),
+        "hold_speed_boost" => Box::new(HoldSpeedBoost),
         "toggle_loop" => Box::new(ToggleLoop),
         "cycle_playback_mode" => Box::new(CyclePlaybackMode),
         "cycle_ab_loop" => Box::new(CycleAbLoop),
@@ -506,7 +508,7 @@ impl WindowShell {
         match action_id {
             "toggle_pause" => self.toggle_pause(&TogglePause, window, cx),
             "seek_back" => self.seek_back(&SeekBackwardExact, window, cx),
-            "seek_forward" => self.seek_forward(&SeekForwardExact, window, cx),
+            "seek_forward" => self.seek_forward_immediate(cx),
             "seek_back_large" => self.seek_back_large(&SeekBackwardLarge, window, cx),
             "seek_forward_large" => self.seek_forward_large(&SeekForwardLarge, window, cx),
             "frame_back" => self.frame_back(&FrameBack, window, cx),
@@ -656,6 +658,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::speed_down))
         .on_action(model_listener(model, WindowShell::speed_up))
         .on_action(model_listener(model, WindowShell::reset_speed))
+        .on_action(model_listener(model, WindowShell::hold_speed_boost))
         .on_action(model_listener(model, WindowShell::toggle_loop))
         .on_action(model_listener(model, WindowShell::cycle_playback_mode))
         .on_action(model_listener(model, WindowShell::cycle_ab_loop))

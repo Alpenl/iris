@@ -237,6 +237,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
+        title_zh: "长按 → 临时倍速与长按倍速倍率（2× / 2.5× / 3×）",
+        title_en: "Hold Right Arrow for Temporary Speed & Boost Rate (2× / 2.5× / 3×)",
+        keywords: "长按 方向键 右键 倍速 临时倍速 加速 2x 2.5x 3x hold right arrow temporary speed boost rate",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Gestures)),
         title_zh: "鼠标点击、滚轮与手势行为",
         title_en: "Mouse Click, Wheel & Gesture Actions",

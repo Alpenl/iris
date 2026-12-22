@@ -465,7 +465,17 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         self.end_photo_peek(Some(&event.keystroke.key), cx);
+        self.handle_speed_boost_key_up(&event.keystroke.key, cx);
         self.app.playback_mut().reset_speed_shortcut_ramp();
+    }
+
+    fn handle_root_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_speed_boost_modifiers_changed(event.modifiers, cx);
     }
 
     fn handle_pinch(&mut self, ev: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -669,11 +679,23 @@ impl WindowShell {
                     this.cancel_all_pointer_drags(cx);
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_clipboard();
+                    this.cancel_temporary_speed_boost(
+                        iris_app::SpeedBoostCancelReason::ResetToIdle,
+                        cx,
+                    );
                     this.app.playback_mut().reset_speed_shortcut_ramp();
                     this.flush_progress_async(cx);
                 }
                 this.sync_window_and_viewport(window, cx);
                 this.notify_ui(cx);
+            }),
+            cx.on_focus_out(&focus, window, |this, _, window, cx| {
+                let reason = if window.is_window_active() {
+                    iris_app::SpeedBoostCancelReason::SuppressUntilRelease
+                } else {
+                    iris_app::SpeedBoostCancelReason::ResetToIdle
+                };
+                this.cancel_temporary_speed_boost(reason, cx);
             }),
             cx.on_focus_out(&text_inputs.form_focus, window, |this, _, window, cx| {
                 this.reconcile_input_focus(window, cx);
@@ -1812,6 +1834,10 @@ impl Render for IrisWindow {
                 WindowShell::handle_root_key_down,
             ))
             .on_key_up(model_listener(&self.model, WindowShell::handle_root_key_up))
+            .on_modifiers_changed(model_listener(
+                &self.model,
+                WindowShell::handle_root_modifiers_changed,
+            ))
             .on_any_mouse_down(model_listener(
                 &self.model,
                 |this, ev: &gpui::MouseDownEvent, window, cx| {

@@ -76,6 +76,9 @@ impl<S: SessionPort> AppModel<S> {
             }
             Some(PluginPlaybackMutation::Paused { superseded_unpause }) => {
                 self.playback.note_explicit_pause_sent(superseded_unpause);
+                self.playback.cancel_temporary_speed_boost(
+                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                );
                 out.claimed_playback = false;
             }
             Some(PluginPlaybackMutation::Toggled {
@@ -83,12 +86,23 @@ impl<S: SessionPort> AppModel<S> {
                 was_ended,
             }) => {
                 out.claimed_playback = self.playback.reconcile_plugin_toggle(was_paused, was_ended);
+                if !was_paused && !was_ended {
+                    self.playback.cancel_temporary_speed_boost(
+                        crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                    );
+                }
             }
             Some(PluginPlaybackMutation::Stopped) => {
                 self.playback.clear_playback_claim();
+                self.playback.cancel_temporary_speed_boost(
+                    crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+                );
                 out.claimed_playback = false;
             }
             None => {}
+        }
+        if out.speed_mutated {
+            self.playback.supersede_temporary_speed_boost();
         }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
@@ -116,11 +130,15 @@ impl<S: SessionPort> AppModel<S> {
         {
             self.pending_workbench_exit = Some(exit);
         }
-        if ((out.domain.modal_changed && self.plugins.active_modal().is_some())
-            || (out.domain.consent_changed && self.plugins.has_host_consent()))
-            && let Some(wb) = self.custom_workbench.as_mut()
+        if (out.domain.modal_changed && self.plugins.active_modal().is_some())
+            || (out.domain.consent_changed && self.plugins.has_host_consent())
         {
-            wb.cancel_interactions(DialCancelReason::ModalOpened);
+            self.playback.cancel_temporary_speed_boost(
+                crate::playback::SpeedBoostCancelReason::SuppressUntilRelease,
+            );
+            if let Some(wb) = self.custom_workbench.as_mut() {
+                wb.cancel_interactions(DialCancelReason::ModalOpened);
+            }
         }
         if out.domain.catalog_changed || out.domain.favorites_changed {
             self.rebuild_directory_rows();

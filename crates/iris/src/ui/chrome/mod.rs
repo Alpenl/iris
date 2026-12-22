@@ -601,6 +601,11 @@ impl FeedbackState {
         self.osd_seq
     }
 
+    pub(super) fn clear_osd(&mut self) {
+        self.osd = None;
+        self.osd_seq = self.osd_seq.wrapping_add(1);
+    }
+
     pub(super) fn clear_osd_if_seq(&mut self, seq: u64) -> bool {
         if self.osd_seq == seq {
             self.osd = None;
@@ -610,13 +615,23 @@ impl FeedbackState {
         }
     }
 
-    /// Active feedback banner to render: `(message, is_toast, is_error)`.
-    /// Toast takes priority over transient OSD.
-    pub(super) fn active_banner(&self) -> Option<(SharedString, bool, bool)> {
+    /// Active toast banner (`(message, is_toast=true, is_error)`), if any.
+    pub(super) fn active_toast(&self) -> Option<(SharedString, bool, bool)> {
         self.toast
             .clone()
             .map(|msg| (msg, true, self.toast_is_error))
-            .or_else(|| self.osd.clone().map(|msg| (msg, false, false)))
+    }
+
+    /// Active transient OSD banner (`(message, is_toast=false, is_error=false)`), if any.
+    pub(super) fn active_osd(&self) -> Option<(SharedString, bool, bool)> {
+        self.osd.clone().map(|msg| (msg, false, false))
+    }
+
+    /// Active feedback banner to render: `(message, is_toast, is_error)`.
+    /// Toast takes priority over transient OSD.
+    #[cfg(test)]
+    pub(super) fn active_banner(&self) -> Option<(SharedString, bool, bool)> {
+        self.active_toast().or_else(|| self.active_osd())
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]

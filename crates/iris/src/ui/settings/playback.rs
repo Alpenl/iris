@@ -229,6 +229,8 @@ fn render_video_page(
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
     let (res_t, res_h) = s_media::resume_playback_copy(loc);
     let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
+    let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
+    let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
     let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
     let (fmt_t, fmt_h) = s_media::screenshot_format_copy(loc);
 
@@ -296,6 +298,36 @@ fn render_video_page(
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_remember_speed()
                 }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            hold_spd_t,
+            hold_spd_h,
+            toggle(
+                "set-hold-right-speed",
+                s.hold_right_speed_boost,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_hold_right_speed_boost()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            hold_rate_t,
+            hold_rate_h,
+            segmented(
+                "set-hold-speed-rate",
+                &s_media::hold_speed_boost_rate_options(),
+                s.hold_speed_boost_rate,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_hold_speed_boost_rate(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
             ),
             t,
         ))
