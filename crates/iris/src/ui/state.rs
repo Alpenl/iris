@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{Pixels, Point, RenderImage, ScrollHandle, SharedString, Task};
-use iris_app::FitWindowRect;
+use iris_app::{FitWindowRect, ShortcutRecordMode};
 use iris_core::keymap::{ActionCategory, ConflictTarget};
 use iris_core::library::Kind;
 use iris_core::media_uri::MediaUri;
@@ -646,12 +646,21 @@ pub(in crate::ui) enum BrowsePage {
     InlineForm,
 }
 
+/// Active shortcut recording session in Settings -> Shortcuts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordingShortcut {
+    pub(super) target_id: String,
+    pub(super) context_pred: String,
+    pub(super) mode: ShortcutRecordMode,
+}
+
 /// Structured shortcut recording conflict kept alive until dismissed or resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShortcutConflictInfo {
     pub(super) message: String,
     pub(super) target_id: String,
     pub(super) context_pred: String,
+    pub(super) mode: ShortcutRecordMode,
     pub(super) canonical: String,
     pub(super) display: String,
     pub(super) conflict_target: ConflictTarget,
@@ -687,7 +696,7 @@ pub(super) struct OverlayState {
     pub(super) menu_scroll: ScrollHandle,
     pub(super) dialog: Option<BuiltinDialog>,
     pub(super) dialog_error: Option<SharedString>,
-    pub(super) recording_shortcut: Option<(String, String)>,
+    pub(super) recording_shortcut: Option<RecordingShortcut>,
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) pending_confirm_task: Option<Task<()>>,
@@ -2708,6 +2717,7 @@ mod tests {
     fn asymmetric_overlay_teardown_clears_transient_inputs_confirm_and_conflicts() {
         use super::{ShortcutConflictInfo, settings_keys};
         use crate::ui::kit::text_buffer::TextInputState;
+        use iris_app::ShortcutRecordMode;
         use iris_core::keymap::ConflictTarget;
 
         let mut ov = OverlayState::default();
@@ -2718,6 +2728,7 @@ mod tests {
             message: "conflict".into(),
             target_id: "a".into(),
             context_pred: "Workspace".into(),
+            mode: ShortcutRecordMode::Add,
             canonical: "space".into(),
             display: "Space".into(),
             conflict_target: ConflictTarget::Reserved("Esc"),

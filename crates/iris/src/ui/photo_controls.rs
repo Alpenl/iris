@@ -260,14 +260,23 @@ impl WindowShell {
         }
     }
 
-    pub(super) fn begin_photo_peek(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_photo_peek(
+        &mut self,
+        bound_key: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.photos.has_peek() || !self.photo_interactive() || !self.image_geometry_ready() {
             return;
         }
         let os = cx.platform_info().os;
-        let Some(binding) =
-            iris_core::keymap::gpui_binding(&self.keymap().effective_key("photo_peek"))
-                .and_then(|binding| Keystroke::parse_with_os(&binding, os).ok())
+        let spec = if bound_key.is_empty() {
+            self.keymap().effective_key("photo_peek")
+        } else {
+            bound_key.to_owned()
+        };
+        let Some(binding) = iris_core::keymap::gpui_binding(&spec)
+            .and_then(|binding| Keystroke::parse_with_os(&binding, os).ok())
         else {
             return;
         };

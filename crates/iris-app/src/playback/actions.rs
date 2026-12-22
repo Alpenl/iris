@@ -634,28 +634,30 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
     /// Handles a keyboard `seek_forward` press (`SeekForwardExact`).
     ///
-    /// - When `hold_right_enabled && seek_forward_is_bare_right` is `false`: immediately
-    ///   requests a normal seek (preserving 100% original immediate & OS key-repeat seeking).
-    /// - When enabled on bare Right Arrow during active non-live playback: arms a 300ms hold
-    ///   timer and ignores OS key-repeats until either key-up (< 300ms -> seek) or timeout
-    ///   (>= 300ms -> engage boost).
+    /// - When `hold_right_enabled` is `false` or `hold_key` is `None` (a modified binding):
+    ///   immediately requests a normal seek (preserving 100% original immediate & OS key-repeat seeking).
+    /// - When enabled on any unmodified single-key `seek_forward` binding (e.g. `Right` or `D`)
+    ///   during active non-live playback: arms a 300ms hold timer tracked on that exact key and
+    ///   ignores OS key-repeats until either key-up (< 300ms -> seek) or timeout (>= 300ms -> boost).
     pub fn on_seek_forward_key_down(
         &mut self,
         hold_right_enabled: bool,
-        seek_forward_is_bare_right: bool,
+        hold_key: Option<HeldBoostKey>,
     ) -> SpeedBoostInputOutcome {
-        if !(hold_right_enabled && seek_forward_is_bare_right) {
-            if matches!(
-                self.temp_speed_boost.state(),
-                SpeedBoostState::SuppressedUntilRelease {
-                    trigger: SpeedBoostTrigger::HoldRight,
-                    ..
-                }
-            ) {
+        let Some(key) = hold_key.filter(|_| hold_right_enabled) else {
+            if !hold_right_enabled
+                && matches!(
+                    self.temp_speed_boost.state(),
+                    SpeedBoostState::SuppressedUntilRelease {
+                        trigger: SpeedBoostTrigger::HoldRight,
+                        ..
+                    }
+                )
+            {
                 self.temp_speed_boost.reset_idle();
             }
             return SpeedBoostInputOutcome::SeekForward;
-        }
+        };
         match self.temp_speed_boost.state() {
             SpeedBoostState::PendingRightHold { .. }
             | SpeedBoostState::Active {
@@ -678,7 +680,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                 if !self.can_engage_temporary_speed_boost() {
                     return SpeedBoostInputOutcome::SeekForward;
                 }
-                let token = self.temp_speed_boost.arm_right_hold();
+                let token = self.temp_speed_boost.arm_right_hold(key);
                 SpeedBoostInputOutcome::ArmRightHoldTimer { token }
             }
         }
@@ -815,12 +817,12 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     pub fn reconcile_temporary_speed_boost(
         &mut self,
         hold_right_enabled: bool,
-        seek_forward_is_bare_right: bool,
+        seek_forward_allows_hold: bool,
         keymap_changed: bool,
     ) -> bool {
         let (restore_speed, was_active) = self.temp_speed_boost.reconcile(
             hold_right_enabled,
-            seek_forward_is_bare_right,
+            seek_forward_allows_hold,
             keymap_changed,
         );
         if let Some(restore) = restore_speed {

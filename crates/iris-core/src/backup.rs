@@ -6,7 +6,6 @@
 //! `annotations.json`, or `queue.json`), bounded JSON decoding (`<= 2 MiB`),
 //! and control/bidi character validation.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bookmarks::PinnedBookmark;
 use crate::bounded_json::{self, BoundedJsonError};
-use crate::keymap::{Keymap, KeymapScheme};
+use crate::keymap::{Keymap, ValidatedKeymap};
 use crate::preset::{WorkspacePreset, validate_custom_presets_list};
 use crate::settings::Settings;
 
@@ -119,7 +118,7 @@ impl BackupSummary {
 pub struct ValidatedBundle {
     pub bundle: ProfileBundle,
     pub settings: Option<Settings>,
-    pub keymap: Option<(KeymapScheme, BTreeMap<String, String>)>,
+    pub keymap: Option<ValidatedKeymap>,
     pub bookmarks: Option<Vec<PinnedBookmark>>,
     pub presets: Option<Vec<WorkspacePreset>>,
     pub summary: BackupSummary,
@@ -364,7 +363,7 @@ pub fn inspect_selected_backup(
 
     let summary = BackupSummary {
         has_settings: settings.is_some(),
-        keymap_override_count: keymap.as_ref().map(|(_, ovr)| ovr.len()),
+        keymap_override_count: keymap.as_ref().map(ValidatedKeymap::custom_target_count),
         bookmark_count: bookmarks.as_ref().map(Vec::len),
         preset_count: presets.as_ref().map(Vec::len),
     };
@@ -405,6 +404,9 @@ mod tests {
         let mut keymap = Keymap::default();
         keymap.scheme = KeymapScheme::Iina;
         keymap.overrides.insert("play_pause".into(), "p".into());
+        keymap
+            .extra_bindings
+            .insert("seek_forward".into(), vec!["d".into()]);
 
         let bookmarks = vec![
             PinnedBookmark {
@@ -439,7 +441,16 @@ mod tests {
         let parsed = inspect_backup_bundle(json.as_bytes()).expect("inspect");
         assert_eq!(parsed.settings.as_ref().unwrap().theme_id, "daylight");
         assert!(parsed.settings.as_ref().unwrap().screenshot_dir.is_empty());
-        assert_eq!(parsed.summary.keymap_override_count, Some(1));
+        assert_eq!(parsed.summary.keymap_override_count, Some(2));
+        assert_eq!(
+            parsed
+                .keymap
+                .as_ref()
+                .unwrap()
+                .extra_bindings
+                .get("seek_forward"),
+            Some(&vec!["d".to_string()])
+        );
         assert_eq!(parsed.summary.bookmark_count, None);
         assert_eq!(parsed.summary.preset_count, Some(0));
         assert_eq!(parsed.summary.section_count(), 3);

@@ -674,10 +674,23 @@ pub(in crate::ui) fn recording_banner_text(loc: UiLocale, label: &str) -> String
     }
 }
 
+pub(in crate::ui) fn recording_add_banner_text(loc: UiLocale, label: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => {
+            format!("正在为「{label}」添加按键：请直接按下目标按键或组合键，按 Esc 取消")
+        }
+        UiLocale::En => {
+            format!("Adding binding for \"{label}\": press a key or combo, or Esc to cancel")
+        }
+    }
+}
+
 l10n! {
     pub(in crate::ui), {
         unbind_btn => ("解绑", "Unbind");
         reset_btn => ("重置", "Reset");
+        add_shortcut_binding_tip => ("添加按键绑定", "Add key binding");
+        remove_shortcut_binding_tip => ("移除该按键绑定", "Remove this key binding");
         unbound_shortcut_toast => ("已解绑该快捷键", "Unbound shortcut");
         override_conflict_btn => ("覆盖原绑定", "Override Existing");
     }

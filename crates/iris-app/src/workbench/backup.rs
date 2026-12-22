@@ -199,10 +199,11 @@ impl WorkbenchController {
         }
 
         let next_settings = parsed.settings;
-        let staged_keymap = parsed.keymap.map(|(scheme, overrides)| {
+        let staged_keymap = parsed.keymap.map(|validated| {
             let mut candidate = self.keymap.clone();
-            candidate.scheme = scheme;
-            candidate.overrides = overrides;
+            candidate.scheme = validated.scheme;
+            candidate.overrides = validated.overrides;
+            candidate.extra_bindings = validated.extra_bindings;
             candidate
         });
         let staged_locations = parsed.bookmarks.map(|bookmarks| {
@@ -288,7 +289,7 @@ impl WorkbenchController {
         }
 
         if let Some(km) = staged_keymap {
-            summary.keymap_override_count = Some(km.overrides.len());
+            summary.keymap_override_count = Some(km.custom_target_count());
             self.keymap = km;
             changes.changed = true;
             changes.keymap_changed = true;

@@ -442,6 +442,14 @@ impl<S> PlaybackOrchestrator<S> {
         self.temp_speed_boost.is_pending_right_hold()
     }
 
+    pub fn pending_hold_right_key(&self) -> Option<&super::HeldBoostKey> {
+        self.temp_speed_boost.pending_right_hold_key()
+    }
+
+    pub fn hold_right_key(&self) -> Option<&super::HeldBoostKey> {
+        self.temp_speed_boost.hold_right_key()
+    }
+
     pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
         self.ownership.record_user_change(key);
     }

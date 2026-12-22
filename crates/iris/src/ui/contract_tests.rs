@@ -208,7 +208,11 @@ fn text_input_context_firewall_tracks_focus() {
 #[test]
 fn shortcut_recording_needs_visible_settings_and_recorder_focus() {
     let mut overlay = OverlayState {
-        recording_shortcut: Some(("toggle_pause".into(), "Workspace".into())),
+        recording_shortcut: Some(super::state::RecordingShortcut {
+            target_id: "toggle_pause".into(),
+            context_pred: "Workspace".into(),
+            mode: iris_app::ShortcutRecordMode::Replace(None),
+        }),
         ..Default::default()
     };
     assert!(!overlay.is_recording(true));
@@ -409,7 +413,11 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     assert_eq!(ov.popover, Some(PopoverKind::Speed));
     ov.open_settings(Some(SettingsTab::Shortcuts));
     assert!(ov.settings_open && ov.popover.is_none());
-    ov.recording_shortcut = Some(("open_file".into(), "Workspace".into()));
+    ov.recording_shortcut = Some(super::state::RecordingShortcut {
+        target_id: "open_file".into(),
+        context_pred: "Workspace".into(),
+        mode: iris_app::ShortcutRecordMode::Replace(None),
+    });
     ov.open_context_menu(ContextMenu {
         pos: Point::new(px(4.), px(4.)),
         target: ContextTarget::Viewport,
@@ -446,7 +454,11 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     });
     ov.dialog = Some(BuiltinDialog::OpenUrl);
     buf.active_form_key = Some("url".into());
-    ov.recording_shortcut = Some(("open_file".into(), "Workspace".into()));
+    ov.recording_shortcut = Some(super::state::RecordingShortcut {
+        target_id: "open_file".into(),
+        context_pred: "Workspace".into(),
+        mode: iris_app::ShortcutRecordMode::Replace(None),
+    });
     buf.search_open = true;
     buf.search_input = TextInputState::with_text("clip");
 
@@ -733,7 +745,11 @@ fn five_layer_input_priority_stack_enforces_recorder_text_modal_workspace_and_fu
     // modals, popovers, sidebar form fields, or search inputs.
     let mut ov = OverlayState {
         settings_open: true,
-        recording_shortcut: Some(("toggle_pause".into(), "Workspace".into())),
+        recording_shortcut: Some(super::state::RecordingShortcut {
+            target_id: "toggle_pause".into(),
+            context_pred: "Workspace".into(),
+            mode: iris_app::ShortcutRecordMode::Replace(None),
+        }),
         popover: Some(PopoverKind::Speed),
         ..Default::default()
     };
@@ -1876,7 +1892,12 @@ fn dock_slot_reclamation_popover_clamping_and_sidebar_nav_firewall_hold_under_sc
                     .any(|b| b.predicate().is_none_or(|p| p.depth_of(ctx).is_some()))
             };
             assert!(matches_ctx(&TogglePause, &sidebar_nav_ctx));
-            assert!(matches_ctx(&SeekForwardExact, &sidebar_nav_ctx));
+            assert!(matches_ctx(
+                &SeekForwardExact {
+                    key: "right".into()
+                },
+                &sidebar_nav_ctx
+            ));
             assert!(matches_ctx(&ToggleMute, &sidebar_nav_ctx));
             assert!(matches_ctx(&ToggleSubs, &sidebar_nav_ctx));
             assert!(matches_ctx(&RotateCw, &sidebar_nav_ctx));
@@ -2463,7 +2484,7 @@ fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts()
             assert!(
                 !bindings
                     .iter()
-                    .any(|b| HoldSpeedBoost.partial_eq(b.action())),
+                    .any(|b| b.action().as_any().is::<HoldSpeedBoost>()),
                 "hold_speed_boost must be unbound by default in {scheme:?}"
             );
         }
@@ -2477,7 +2498,7 @@ fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts()
         let bindings = runtime_bindings(&custom, cx);
         let boost_bindings: Vec<_> = bindings
             .iter()
-            .filter(|b| HoldSpeedBoost.partial_eq(b.action()))
+            .filter(|b| HoldSpeedBoost { key: "d".into() }.partial_eq(b.action()))
             .collect();
         assert_eq!(boost_bindings.len(), 2, "expected video + audio bindings");
         let typed = Keystroke::parse("d").unwrap();

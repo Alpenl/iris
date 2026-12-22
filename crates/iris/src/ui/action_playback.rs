@@ -108,18 +108,35 @@ impl WindowShell {
         self.apply_playback_action(out, cx);
     }
 
+    fn seek_forward_allows_hold_key(&self, key: &HeldBoostKey) -> bool {
+        !key.has_modifiers()
+            && self
+                .keymap()
+                .effective_keys("seek_forward")
+                .iter()
+                .any(|spec| {
+                    iris_core::keymap::unmodified_single_key(spec)
+                        .is_some_and(|bare| bare.eq_ignore_ascii_case(&key.key))
+                })
+    }
+
     pub(super) fn seek_forward(
         &mut self,
-        _: &SeekForwardExact,
+        action: &SeekForwardExact,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let hold_right_enabled = self.settings().hold_right_speed_boost;
-        let seek_forward_is_bare_right = self.keymap().effective_key("seek_forward") == "right";
+        let hold_key = if action.key.is_empty() {
+            iris_core::keymap::unmodified_single_key(&self.keymap().effective_key("seek_forward"))
+        } else {
+            iris_core::keymap::unmodified_single_key(&action.key)
+        }
+        .map(HeldBoostKey::bare);
         match self
             .app
             .playback_mut()
-            .on_seek_forward_key_down(hold_right_enabled, seek_forward_is_bare_right)
+            .on_seek_forward_key_down(hold_right_enabled, hold_key)
         {
             SpeedBoostInputOutcome::SeekForward => self.seek_forward_immediate(cx),
             SpeedBoostInputOutcome::ArmRightHoldTimer { token } => {
@@ -170,12 +187,17 @@ impl WindowShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let key_still_bound = self
+            .app
+            .playback()
+            .pending_hold_right_key()
+            .is_some_and(|key| self.seek_forward_allows_hold_key(key));
         let ui_allows_boost = window.is_window_active()
             && !self.has_blocking_overlay()
             && !self.text_inputs.is_any_focused(window)
             && !self.gallery_open()
             && self.settings().hold_right_speed_boost
-            && self.keymap().effective_key("seek_forward") == "right";
+            && key_still_bound;
         let rate = self.settings().hold_speed_boost_rate;
         let (outcome, err) =
             self.app
@@ -186,7 +208,7 @@ impl WindowShell {
 
     pub(super) fn hold_speed_boost(
         &mut self,
-        _: &HoldSpeedBoost,
+        action: &HoldSpeedBoost,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -198,9 +220,13 @@ impl WindowShell {
             return;
         }
         let os = cx.platform_info().os;
-        let Some(binding) =
-            iris_core::keymap::gpui_binding(&self.keymap().effective_key("hold_speed_boost"))
-                .and_then(|spec| Keystroke::parse_with_os(&spec, os).ok())
+        let spec = if action.key.is_empty() {
+            self.keymap().effective_key("hold_speed_boost")
+        } else {
+            action.key.clone()
+        };
+        let Some(binding) = iris_core::keymap::gpui_binding(&spec)
+            .and_then(|spec| Keystroke::parse_with_os(&spec, os).ok())
         else {
             return;
         };
@@ -254,10 +280,14 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let hold_right_enabled = self.settings().hold_right_speed_boost;
-        let seek_forward_is_bare_right = self.keymap().effective_key("seek_forward") == "right";
+        let seek_forward_allows_hold = self
+            .app
+            .playback()
+            .hold_right_key()
+            .is_some_and(|key| self.seek_forward_allows_hold_key(key));
         if self.app.playback_mut().reconcile_temporary_speed_boost(
             hold_right_enabled,
-            seek_forward_is_bare_right,
+            seek_forward_allows_hold,
             keymap_changed,
         ) {
             self.notify_ui(cx);

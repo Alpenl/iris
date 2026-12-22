@@ -4,7 +4,7 @@
 mod catalog;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ use crate::text::{has_control_or_bidi, is_control_or_bidi};
 use crate::write_guard::{WriteGuard, commit_shadow_write, save_fail_closed_json};
 
 const MAX_KEYMAP_JSON_BYTES: usize = 256 * 1024;
+
+/// Maximum total bindings (primary + extras) allowed on a single action/preset/plugin target.
+pub const MAX_BINDINGS_PER_ACTION: usize = 4;
 
 pub use catalog::{
     ACTIONS, ActionCategory, ActionEntry, KeymapScheme, PHOTO_RATING_ACTIONS, actions, find_action,
@@ -378,6 +381,23 @@ pub fn gpui_binding(spec: &str) -> Option<String> {
     Some(binding)
 }
 
+/// Returns the canonical bare key name when `spec` is an unmodified single key
+/// (no Cmd/Ctrl/Alt/Shift modifiers and not a shifted punctuation glyph).
+pub fn unmodified_single_key(spec: &str) -> Option<String> {
+    unmodified_single_key_for_os(spec, cfg!(target_os = "macos"))
+}
+
+fn unmodified_single_key_for_os(spec: &str, is_macos: bool) -> Option<String> {
+    let chord = canonicalize_for_host(spec, is_macos)?;
+    if chord.cmd || chord.ctrl || chord.alt || chord.shift {
+        return None;
+    }
+    if chord.key.len() == 1 && SHIFTED_KEYS.contains(chord.key.as_ref()) {
+        return None;
+    }
+    Some(chord.key.into_owned())
+}
+
 /// Whether a chord is owned by an invariant application shortcut on this platform.
 pub fn reserved_shortcut(keystroke: &str) -> Option<&'static str> {
     reserved_for_os(keystroke, cfg!(target_os = "macos"))
@@ -577,18 +597,80 @@ fn override_scope(id: &str) -> Option<u8> {
         .then(|| scope_mask_for_context("Workspace"))
 }
 
+/// Pre-validated keymap payload returned by [`Keymap::validate_import_json`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidatedKeymap {
+    pub scheme: KeymapScheme,
+    pub overrides: BTreeMap<String, String>,
+    pub extra_bindings: BTreeMap<String, Vec<String>>,
+}
+
+impl ValidatedKeymap {
+    /// Returns the number of distinct customized target IDs across primary and extra bindings.
+    pub fn custom_target_count(&self) -> usize {
+        distinct_custom_target_count(&self.overrides, &self.extra_bindings)
+    }
+}
+
+fn distinct_custom_target_count(
+    overrides: &BTreeMap<String, String>,
+    extra_bindings: &BTreeMap<String, Vec<String>>,
+) -> usize {
+    overrides.len()
+        + extra_bindings
+            .keys()
+            .filter(|id| !overrides.contains_key(*id))
+            .count()
+}
+
+fn has_no_scheme_default(target: &str) -> bool {
+    find_action(target).is_none_or(|entry| {
+        KeymapScheme::ALL
+            .iter()
+            .all(|&s| entry.key_for_scheme(s).is_empty())
+    })
+}
+
+fn set_empty_primary(overrides: &mut BTreeMap<String, String>, target: &str) {
+    if has_no_scheme_default(target) {
+        overrides.remove(target);
+    } else {
+        overrides.insert(target.to_string(), String::new());
+    }
+}
+
+fn strip_matching_extra(
+    extra_bindings: &mut BTreeMap<String, Vec<String>>,
+    target: &str,
+    needle: &CanonicalChord<'_>,
+    is_macos: bool,
+) -> bool {
+    let Some(list) = extra_bindings.get_mut(target) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|spec| canonicalize_for_host(spec, is_macos).as_ref() != Some(needle));
+    let removed = list.len() != before;
+    if list.is_empty() {
+        extra_bindings.remove(target);
+    }
+    removed
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedKeymap {
     scheme: KeymapScheme,
     overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    extra_bindings: BTreeMap<String, Vec<String>>,
 }
 
 impl PersistedKeymap {
     /// Disk and clipboard input share one normalization policy. An empty
     /// binding disables a built-in default but has no meaning for plugins.
-    fn into_bindings(self) -> (KeymapScheme, BTreeMap<String, String>) {
-        let mut bindings = BTreeMap::new();
+    fn into_bindings(self) -> ValidatedKeymap {
+        let mut overrides = BTreeMap::new();
         for (id, spec) in self.overrides {
             let id = id.trim();
             if id.is_empty() || has_control_or_bidi(id) {
@@ -597,24 +679,97 @@ impl PersistedKeymap {
             let spec = spec.trim();
             if spec.is_empty() {
                 if find_action(id).is_some() {
-                    bindings.insert(id.to_owned(), String::new());
+                    overrides.insert(id.to_owned(), String::new());
                 }
             } else if let Some(spec) = canonical_binding(spec)
                 && reserved_shortcut(&spec).is_none()
             {
-                bindings.insert(id.to_owned(), spec);
+                overrides.insert(id.to_owned(), spec);
             }
         }
-        (self.scheme, bindings)
+
+        let is_macos = cfg!(target_os = "macos");
+        let mut extra_bindings = BTreeMap::new();
+        for (raw_id, raw_specs) in self.extra_bindings {
+            let id = raw_id.trim();
+            if id.is_empty() || has_control_or_bidi(id) {
+                continue;
+            }
+            let primary_spec: Option<&str> = match overrides.get(id) {
+                Some(spec) => Some(spec.as_str()),
+                None => find_action(id)
+                    .map(|entry| entry.key_for_scheme(self.scheme))
+                    .filter(|spec| !spec.is_empty()),
+            };
+            let primary_is_empty = primary_spec.is_none_or(str::is_empty);
+            let can_promote = overrides.get(id).is_some_and(String::is_empty)
+                || find_action(id).is_some()
+                || preset_target(id).is_some()
+                || plugin_target(id).is_some();
+            let max_extras = if primary_is_empty && !can_promote {
+                MAX_BINDINGS_PER_ACTION
+            } else {
+                MAX_BINDINGS_PER_ACTION - 1
+            };
+
+            let mut seen_specs: Vec<String> = Vec::with_capacity(MAX_BINDINGS_PER_ACTION);
+            if let Some(p) = primary_spec
+                && !p.is_empty()
+            {
+                seen_specs.push(p.to_owned());
+            }
+            let mut promoted: Option<String> = None;
+            let mut cleaned: Vec<String> = Vec::new();
+            for raw_spec in raw_specs {
+                let trimmed = raw_spec.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(spec) = canonical_binding(trimmed) else {
+                    continue;
+                };
+                if reserved_shortcut(&spec).is_some() {
+                    continue;
+                }
+                let Some(chord) = canonicalize_for_host(&spec, is_macos) else {
+                    continue;
+                };
+                if seen_specs.iter().any(|existing| {
+                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
+                }) {
+                    continue;
+                }
+                seen_specs.push(spec.clone());
+                if primary_is_empty && can_promote && promoted.is_none() {
+                    promoted = Some(spec);
+                } else if cleaned.len() < max_extras {
+                    cleaned.push(spec);
+                }
+            }
+            if let Some(first) = promoted {
+                overrides.insert(id.to_owned(), first);
+            }
+            if !cleaned.is_empty() {
+                extra_bindings.insert(id.to_owned(), cleaned);
+            }
+        }
+
+        ValidatedKeymap {
+            scheme: self.scheme,
+            overrides,
+            extra_bindings,
+        }
     }
 }
 
-/// Manages active shortcut scheme and user key overrides for core actions,
-/// workspace presets (`"preset:<id>"`), and plugin commands (`"plugin:<plugin_id>:<cmd_id>"`).
+/// Manages active shortcut scheme and user key overrides (including secondary
+/// multi-bindings) for core actions, workspace presets (`"preset:<id>"`),
+/// and plugin commands (`"plugin:<plugin_id>:<cmd_id>"`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
     pub scheme: KeymapScheme,
     pub overrides: BTreeMap<String, String>,
+    pub extra_bindings: BTreeMap<String, Vec<String>>,
     backing_path: Option<PathBuf>,
     write_guard: WriteGuard,
 }
@@ -640,6 +795,7 @@ impl Keymap {
         let mut km = Self {
             scheme: KeymapScheme::default(),
             overrides: BTreeMap::new(),
+            extra_bindings: BTreeMap::new(),
             backing_path: Some(path.to_path_buf()),
             write_guard: WriteGuard::default(),
         };
@@ -648,7 +804,10 @@ impl Keymap {
                 match crate::bounded_json::decode::<PersistedKeymap>(&bytes, MAX_KEYMAP_JSON_BYTES)
                 {
                     Ok(parsed) => {
-                        (km.scheme, km.overrides) = parsed.into_bindings();
+                        let validated = parsed.into_bindings();
+                        km.scheme = validated.scheme;
+                        km.overrides = validated.overrides;
+                        km.extra_bindings = validated.extra_bindings;
                     }
                     Err(e) => {
                         log::warn!(
@@ -700,18 +859,105 @@ impl Keymap {
     }
 
     pub fn set_scheme(&mut self, scheme: KeymapScheme) -> bool {
-        self.scheme == scheme || self.commit(scheme, self.overrides.clone()).is_ok()
+        self.scheme == scheme
+            || self
+                .commit(scheme, self.overrides.clone(), self.extra_bindings.clone())
+                .is_ok()
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        !self.overrides.is_empty() || !self.extra_bindings.is_empty()
+    }
+
+    pub fn custom_target_count(&self) -> usize {
+        distinct_custom_target_count(&self.overrides, &self.extra_bindings)
     }
 
     pub fn is_overridden(&self, target_id: &str) -> bool {
-        self.overrides.contains_key(target_id)
+        self.overrides.contains_key(target_id) || self.extra_bindings.contains_key(target_id)
     }
 
-    pub fn effective_key(&self, action_id: &str) -> String {
-        match find_action(action_id) {
-            Some(entry) => self.action_key(entry, cfg!(target_os = "macos")).to_owned(),
-            None => self.overrides.get(action_id).cloned().unwrap_or_default(),
+    /// Returns all active canonical key bindings for `target_id` (`[primary, ...extras]`),
+    /// omitting empty/reserved entries, deduplicated on the host OS, and capped at
+    /// [`MAX_BINDINGS_PER_ACTION`].
+    pub fn effective_keys(&self, target_id: &str) -> Vec<String> {
+        self.effective_keys_for_os(target_id, cfg!(target_os = "macos"))
+    }
+
+    fn effective_keys_for_os(&self, target_id: &str, is_macos: bool) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut push_unique = |spec: &str| {
+            if keys.len() >= MAX_BINDINGS_PER_ACTION || spec.is_empty() {
+                return;
+            }
+            let Some(chord) = canonicalize_for_host(spec, is_macos) else {
+                return;
+            };
+            if reserved_for_chord(&chord, is_macos).is_some()
+                || keys.iter().any(|existing| {
+                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
+                })
+            {
+                return;
+            }
+            keys.push(spec.to_owned());
+        };
+        push_unique(self.primary_key_raw(target_id, is_macos));
+        if let Some(extras) = self.extra_bindings.get(target_id) {
+            for spec in extras {
+                push_unique(spec);
+            }
         }
+        keys
+    }
+
+    /// Returns the primary display key for `action_id` (first active binding, or `""`).
+    pub fn effective_key(&self, action_id: &str) -> String {
+        let is_macos = cfg!(target_os = "macos");
+        let primary = self.primary_key_raw(action_id, is_macos);
+        if !primary.is_empty()
+            && canonicalize_for_host(primary, is_macos)
+                .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
+        {
+            return primary.to_owned();
+        }
+        self.extra_bindings
+            .get(action_id)
+            .and_then(|extras| {
+                extras.iter().find(|spec| {
+                    !spec.is_empty()
+                        && canonicalize_for_host(spec, is_macos)
+                            .is_some_and(|chord| reserved_for_chord(&chord, is_macos).is_none())
+                })
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn primary_key_raw(&self, target_id: &str, is_macos: bool) -> &str {
+        match find_action(target_id) {
+            Some(entry) => self.action_key(entry, is_macos),
+            None => self.overrides.get(target_id).map_or("", String::as_str),
+        }
+    }
+
+    fn is_chord_claimed_by_other_custom_binding(
+        &self,
+        entry: &ActionEntry,
+        chord: &CanonicalChord<'_>,
+        is_macos: bool,
+    ) -> bool {
+        self.overrides.iter().any(|(id, spec)| {
+            id != entry.id
+                && canonicalize_for_host(spec, is_macos).as_ref() == Some(chord)
+                && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
+        }) || self.extra_bindings.iter().any(|(id, specs)| {
+            id != entry.id
+                && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
+                && specs
+                    .iter()
+                    .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(chord))
+        })
     }
 
     // A scheme supplies defaults only where there is no explicit binding.
@@ -722,16 +968,172 @@ impl Keymap {
             return custom;
         }
         let default = entry.key_for_scheme(self.scheme);
-        if !self.overrides.is_empty()
+        if (!self.overrides.is_empty() || !self.extra_bindings.is_empty())
             && let Some(chord) = canonicalize_for_host(default, is_macos)
-            && self.overrides.iter().any(|(id, spec)| {
-                canonicalize_for_host(spec, is_macos).as_ref() == Some(&chord)
-                    && override_scope(id).is_some_and(|scope| scope & entry.scope_mask() != 0)
-            })
+            && self.is_chord_claimed_by_other_custom_binding(entry, &chord, is_macos)
         {
             return "";
         }
         default
+    }
+
+    fn remove_key_from_target(
+        &mut self,
+        target: &str,
+        needle: &CanonicalChord<'_>,
+        is_macos: bool,
+    ) -> bool {
+        let mut changed = strip_matching_extra(&mut self.extra_bindings, target, needle, is_macos);
+        let primary_matches = {
+            let primary = self.primary_key_raw(target, is_macos);
+            !primary.is_empty() && canonicalize_for_host(primary, is_macos).as_ref() == Some(needle)
+        };
+        if primary_matches {
+            changed = true;
+            let (promoted, should_remove_extra) = match self.extra_bindings.get_mut(target) {
+                Some(list) => {
+                    let first = (!list.is_empty()).then(|| list.remove(0));
+                    (first, list.is_empty())
+                }
+                None => (None, false),
+            };
+            if should_remove_extra {
+                self.extra_bindings.remove(target);
+            }
+            if let Some(first) = promoted {
+                self.overrides.insert(target.to_string(), first);
+            } else {
+                set_empty_primary(&mut self.overrides, target);
+            }
+        }
+        changed
+    }
+
+    fn clear_conflicts(&mut self, target: &str, context: &str, spec: &str, is_macos: bool) -> bool {
+        let Some(needle) = canonicalize_for_host(spec, is_macos) else {
+            return false;
+        };
+        let mut guard = 0usize;
+        while let Some(conflict) = self.find_conflict_for_os(context, spec, target, is_macos) {
+            guard += 1;
+            if guard > 64 {
+                return false;
+            }
+            let removed = match conflict {
+                ConflictTarget::Reserved(_) => return false,
+                ConflictTarget::Action(other_id) => {
+                    self.remove_key_from_target(other_id, &needle, is_macos)
+                }
+                ConflictTarget::Preset(pid) => {
+                    self.remove_key_from_target(&format!("preset:{pid}"), &needle, is_macos)
+                }
+                ConflictTarget::Plugin(pref) => {
+                    self.remove_key_from_target(&format!("plugin:{pref}"), &needle, is_macos)
+                }
+                ConflictTarget::Other(other) => {
+                    self.remove_key_from_target(&other, &needle, is_macos)
+                }
+            };
+            if !removed {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn apply_set_primary(&mut self, target: &str, clean: String, is_macos: bool) {
+        if clean.is_empty() {
+            set_empty_primary(&mut self.overrides, target);
+            self.extra_bindings.remove(target);
+            return;
+        }
+        if let Some(needle) = canonicalize_for_host(&clean, is_macos) {
+            strip_matching_extra(&mut self.extra_bindings, target, &needle, is_macos);
+        }
+        self.overrides.insert(target.to_string(), clean);
+        if let Some(extras) = self.extra_bindings.get_mut(target) {
+            extras.truncate(MAX_BINDINGS_PER_ACTION - 1);
+            if extras.is_empty() {
+                self.extra_bindings.remove(target);
+            }
+        }
+    }
+
+    fn apply_add_binding(&mut self, target: &str, clean: String, is_macos: bool) -> Option<bool> {
+        let needle = canonicalize_for_host(&clean, is_macos)?;
+        let existing = self.effective_keys_for_os(target, is_macos);
+        if existing
+            .iter()
+            .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle))
+        {
+            return Some(false);
+        }
+        if existing.len() >= MAX_BINDINGS_PER_ACTION {
+            return None;
+        }
+        if existing.is_empty() {
+            self.overrides.insert(target.to_string(), clean);
+        } else {
+            self.extra_bindings
+                .entry(target.to_string())
+                .or_default()
+                .push(clean);
+        }
+        Some(true)
+    }
+
+    fn apply_replace_binding(
+        &mut self,
+        target: &str,
+        old_key: &str,
+        clean: String,
+        is_macos: bool,
+    ) -> bool {
+        let Some(new_chord) = canonicalize_for_host(&clean, is_macos) else {
+            return false;
+        };
+        let Some(old_chord) = canonicalize_for_host(old_key, is_macos) else {
+            self.apply_set_primary(target, clean, is_macos);
+            return true;
+        };
+        let primary_matches = {
+            let primary = self.primary_key_raw(target, is_macos);
+            !primary.is_empty()
+                && canonicalize_for_host(primary, is_macos).as_ref() == Some(&old_chord)
+        };
+        if primary_matches {
+            self.apply_set_primary(target, clean, is_macos);
+            return true;
+        }
+        let primary_matches_new = {
+            let primary = self.primary_key_raw(target, is_macos);
+            !primary.is_empty()
+                && canonicalize_for_host(primary, is_macos).as_ref() == Some(&new_chord)
+        };
+        if let Some(extras) = self.extra_bindings.get_mut(target)
+            && let Some(idx) = extras
+                .iter()
+                .position(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&old_chord))
+        {
+            let dup_other_extra = extras.iter().enumerate().any(|(j, spec)| {
+                j != idx && canonicalize_for_host(spec, is_macos).as_ref() == Some(&new_chord)
+            });
+            if primary_matches_new || dup_other_extra {
+                extras.remove(idx);
+                if extras.is_empty() {
+                    self.extra_bindings.remove(target);
+                }
+            } else {
+                extras[idx] = clean;
+            }
+            return true;
+        }
+        if self.effective_keys_for_os(target, is_macos).is_empty() {
+            self.apply_set_primary(target, clean, is_macos);
+            true
+        } else {
+            self.apply_add_binding(target, clean, is_macos).is_some()
+        }
     }
 
     pub fn set_binding(&mut self, target_id: &str, keystroke: String) -> bool {
@@ -749,26 +1151,86 @@ impl Keymap {
         } else {
             return false;
         };
-        let mut overrides = self.overrides.clone();
-        let no_scheme_default = find_action(target).is_none_or(|entry| {
-            KeymapScheme::ALL
-                .iter()
-                .all(|&s| entry.key_for_scheme(s).is_empty())
-        });
-        if clean.is_empty() && no_scheme_default {
-            overrides.remove(target);
-        } else {
-            overrides.insert(target.to_string(), clean);
+        let mut next = self.clone();
+        next.apply_set_primary(target, clean, cfg!(target_os = "macos"));
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
+    }
+
+    /// Adds an additional key binding to `target_id` (or sets its primary binding if currently
+    /// unbound), up to [`MAX_BINDINGS_PER_ACTION`]. Returns `false` if invalid, reserved,
+    /// already at capacity, or cannot be saved.
+    pub fn add_binding(&mut self, target_id: &str, keystroke: String) -> bool {
+        let target = target_id.trim();
+        if target.is_empty() || has_control_or_bidi(target) {
+            return false;
         }
-        self.commit(self.scheme, overrides).is_ok()
+        let Some(clean) = canonical_binding(&keystroke) else {
+            return false;
+        };
+        if reserved_shortcut(&clean).is_some() {
+            return false;
+        }
+        let mut next = self.clone();
+        match next.apply_add_binding(target, clean, cfg!(target_os = "macos")) {
+            None => false,
+            Some(false) => !self.is_write_blocked(),
+            Some(true) => self
+                .commit(self.scheme, next.overrides, next.extra_bindings)
+                .is_ok(),
+        }
+    }
+
+    /// Replaces one specific bound key (`old_key`) on `target_id` with `new_key` in place.
+    /// Passing an empty `new_key` removes `old_key`.
+    pub fn replace_binding(&mut self, target_id: &str, old_key: &str, new_key: String) -> bool {
+        if new_key.trim().is_empty() {
+            return self.remove_binding(target_id, old_key);
+        }
+        let target = target_id.trim();
+        if target.is_empty() || has_control_or_bidi(target) {
+            return false;
+        }
+        let Some(clean) = canonical_binding(&new_key) else {
+            return false;
+        };
+        if reserved_shortcut(&clean).is_some() {
+            return false;
+        }
+        let mut next = self.clone();
+        if !next.apply_replace_binding(target, old_key, clean, cfg!(target_os = "macos")) {
+            return false;
+        }
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
+    }
+
+    /// Removes one specific key binding from `target_id`. If the removed key was the primary
+    /// binding and extra bindings exist, promotes the first extra binding to primary.
+    pub fn remove_binding(&mut self, target_id: &str, keystroke: &str) -> bool {
+        let target = target_id.trim();
+        if target.is_empty() || has_control_or_bidi(target) {
+            return false;
+        }
+        let is_macos = cfg!(target_os = "macos");
+        let Some(needle) = canonicalize_for_host(keystroke, is_macos) else {
+            return false;
+        };
+        let mut next = self.clone();
+        if !next.remove_key_from_target(target, &needle, is_macos) {
+            return !self.is_write_blocked();
+        }
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
     }
 
     pub fn unbind(&mut self, target_id: &str) -> bool {
         self.set_binding(target_id, String::new())
     }
 
-    /// Binds `keystroke` to `target_id`, automatically unbinding any conflicting non-reserved
-    /// bindings in overlapping scopes. Returns `false` if `keystroke` is invalid, reserved or cannot be saved.
+    /// Binds `keystroke` as `target_id`'s primary binding, automatically removing any conflicting
+    /// non-reserved key bindings in overlapping scopes (promoting extras on other targets).
+    /// Returns `false` if `keystroke` is invalid, reserved, or cannot be saved.
     pub fn force_set_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
         let target = target_id.trim();
         if has_control_or_bidi(target) || override_scope(target).is_none() {
@@ -780,31 +1242,81 @@ impl Keymap {
         if reserved_shortcut(&spec).is_some() {
             return false;
         }
+        let is_macos = cfg!(target_os = "macos");
         let mut next = self.clone();
-        let mut guard = 0usize;
-        while let Some(conflict) = next.find_conflict(context, &spec, target) {
-            guard += 1;
-            if guard > 64 {
-                return false;
-            }
-            match conflict {
-                ConflictTarget::Reserved(_) => return false,
-                ConflictTarget::Action(other_id) => {
-                    next.overrides.insert(other_id.to_string(), String::new());
-                }
-                ConflictTarget::Preset(pid) => {
-                    next.overrides.remove(&format!("preset:{pid}"));
-                }
-                ConflictTarget::Plugin(pref) => {
-                    next.overrides.remove(&format!("plugin:{pref}"));
-                }
-                ConflictTarget::Other(other) => {
-                    next.overrides.remove(&other);
-                }
-            }
+        if !next.clear_conflicts(target, context, &spec, is_macos) {
+            return false;
         }
-        next.overrides.insert(target.into(), spec);
-        self.commit(self.scheme, next.overrides).is_ok()
+        next.apply_set_primary(target, spec, is_macos);
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
+    }
+
+    /// Adds `keystroke` as an additional binding on `target_id`, automatically removing any
+    /// conflicting non-reserved key bindings in overlapping scopes (from either primary or extra
+    /// slots on other targets).
+    pub fn force_add_binding(&mut self, target_id: &str, context: &str, keystroke: String) -> bool {
+        let target = target_id.trim();
+        if has_control_or_bidi(target) || override_scope(target).is_none() {
+            return false;
+        }
+        let Some(spec) = canonical_binding(&keystroke) else {
+            return false;
+        };
+        if reserved_shortcut(&spec).is_some() {
+            return false;
+        }
+        let is_macos = cfg!(target_os = "macos");
+        let existing = self.effective_keys_for_os(target, is_macos);
+        let Some(needle) = canonicalize_for_host(&spec, is_macos) else {
+            return false;
+        };
+        let already_bound = existing
+            .iter()
+            .any(|k| canonicalize_for_host(k, is_macos).as_ref() == Some(&needle));
+        if !already_bound && existing.len() >= MAX_BINDINGS_PER_ACTION {
+            return false;
+        }
+        let mut next = self.clone();
+        if !next.clear_conflicts(target, context, &spec, is_macos) {
+            return false;
+        }
+        if next.apply_add_binding(target, spec, is_macos).is_none() {
+            return false;
+        }
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
+    }
+
+    /// Replaces `old_key` on `target_id` with `new_key`, automatically removing any conflicting
+    /// non-reserved key bindings in overlapping scopes.
+    pub fn force_replace_binding(
+        &mut self,
+        target_id: &str,
+        context: &str,
+        old_key: &str,
+        new_key: String,
+    ) -> bool {
+        let target = target_id.trim();
+        if has_control_or_bidi(target) || override_scope(target).is_none() {
+            return false;
+        }
+        let Some(spec) = canonical_binding(&new_key) else {
+            return false;
+        };
+        if reserved_shortcut(&spec).is_some() {
+            return false;
+        }
+        let is_macos = cfg!(target_os = "macos");
+        let mut next = self.clone();
+        if !next.clear_conflicts(target, context, &spec, is_macos) {
+            return false;
+        }
+        if !next.apply_replace_binding(target, old_key, spec, is_macos) {
+            return false;
+        }
+        self.commit(self.scheme, next.overrides, next.extra_bindings)
+            .is_ok()
     }
 
     pub fn export_json(&self) -> std::io::Result<String> {
@@ -827,6 +1339,7 @@ impl Keymap {
         let payload = PersistedKeymap {
             scheme: self.scheme,
             overrides: self.overrides.clone(),
+            extra_bindings: self.extra_bindings.clone(),
         };
         let json = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
         if json.len() > MAX_KEYMAP_JSON_BYTES {
@@ -837,9 +1350,7 @@ impl Keymap {
 
     /// Validates a serialized keymap JSON payload using bounded JSON decoding (`<= 256 KiB`,
     /// duplicate-key and nesting checks) without mutating any state.
-    pub fn validate_import_json(
-        raw: &str,
-    ) -> Result<(KeymapScheme, BTreeMap<String, String>), KeymapImportError> {
+    pub fn validate_import_json(raw: &str) -> Result<ValidatedKeymap, KeymapImportError> {
         if raw.len() > MAX_KEYMAP_JSON_BYTES {
             return Err(KeymapImportError::TooLarge);
         }
@@ -849,13 +1360,14 @@ impl Keymap {
         Ok(parsed.into_bindings())
     }
 
-    /// Applies pre-validated scheme and overrides, persisting to `keymap.json` BEFORE mutating
-    /// in-memory state. Returns `WriteBlocked` if the backing file failed to load, or `Io` if
-    /// persisting fails (leaving prior in-memory bindings untouched).
+    /// Applies pre-validated scheme, overrides, and extra bindings, persisting to `keymap.json`
+    /// BEFORE mutating in-memory state. Returns `WriteBlocked` if the backing file failed to
+    /// load, or `Io` if persisting fails (leaving prior in-memory bindings untouched).
     fn commit(
         &mut self,
         scheme: KeymapScheme,
         overrides: BTreeMap<String, String>,
+        extra_bindings: BTreeMap<String, Vec<String>>,
     ) -> Result<usize, KeymapImportError> {
         if self.is_write_blocked() {
             return Err(KeymapImportError::WriteBlocked);
@@ -864,6 +1376,7 @@ impl Keymap {
             let next = Self {
                 scheme,
                 overrides,
+                extra_bindings,
                 backing_path: self.backing_path.clone(),
                 write_guard: candidate_guard.clone(),
             };
@@ -887,44 +1400,108 @@ impl Keymap {
             }
             Ok(next)
         })?;
-        let count = next.overrides.len();
+        let count = next.custom_target_count();
         self.scheme = next.scheme;
         self.overrides = next.overrides;
+        self.extra_bindings = next.extra_bindings;
         Ok(count)
     }
 
     pub fn import_json(&mut self, raw: &str) -> Result<usize, KeymapImportError> {
-        let (scheme, overrides) = Self::validate_import_json(raw)?;
-        self.commit(scheme, overrides)
+        let validated = Self::validate_import_json(raw)?;
+        self.commit(
+            validated.scheme,
+            validated.overrides,
+            validated.extra_bindings,
+        )
     }
 
     pub fn reset_binding(&mut self, target_id: &str) -> bool {
+        let target = target_id.trim();
         let mut overrides = self.overrides.clone();
-        overrides.remove(target_id.trim()).is_none() || self.commit(self.scheme, overrides).is_ok()
+        let mut extra_bindings = self.extra_bindings.clone();
+        let removed_primary = overrides.remove(target).is_some();
+        let removed_extra = extra_bindings.remove(target).is_some();
+        (!removed_primary && !removed_extra)
+            || self.commit(self.scheme, overrides, extra_bindings).is_ok()
     }
 
     pub fn reset_all(&mut self) -> bool {
-        self.overrides.is_empty() || self.commit(self.scheme, BTreeMap::new()).is_ok()
+        !self.has_overrides()
+            || self
+                .commit(self.scheme, BTreeMap::new(), BTreeMap::new())
+                .is_ok()
+    }
+
+    fn custom_target_keys<'a>(&'a self, id: &'a str, is_macos: bool) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
+        let mut push_unique = |spec: &'a str| {
+            if out.len() >= MAX_BINDINGS_PER_ACTION || spec.is_empty() {
+                return;
+            }
+            let Some(chord) = canonicalize_for_host(spec, is_macos) else {
+                return;
+            };
+            if reserved_for_chord(&chord, is_macos).is_some()
+                || out.iter().any(|existing| {
+                    canonicalize_for_host(existing, is_macos).as_ref() == Some(&chord)
+                })
+            {
+                return;
+            }
+            out.push(spec);
+        };
+        if let Some(primary) = self.overrides.get(id) {
+            push_unique(primary.as_str());
+        }
+        if let Some(extras) = self.extra_bindings.get(id) {
+            for spec in extras {
+                push_unique(spec.as_str());
+            }
+        }
+        out
     }
 
     pub fn preset_bindings(&self) -> Vec<(&str, &str)> {
-        self.overrides
-            .iter()
-            .filter_map(|(k, v)| {
-                let id = preset_target(k)?;
-                (!v.is_empty()).then_some((id, v.as_str()))
-            })
-            .collect()
+        let is_macos = cfg!(target_os = "macos");
+        let ids: BTreeSet<&str> = self
+            .overrides
+            .keys()
+            .chain(self.extra_bindings.keys())
+            .map(String::as_str)
+            .filter(|id| preset_target(id).is_some())
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(preset_id) = preset_target(id) else {
+                continue;
+            };
+            for key in self.custom_target_keys(id, is_macos) {
+                out.push((preset_id, key));
+            }
+        }
+        out
     }
 
     pub fn plugin_bindings(&self) -> Vec<(&str, &str, &str)> {
-        self.overrides
-            .iter()
-            .filter_map(|(k, v)| {
-                let (plugin_id, cmd_id) = plugin_target(k)?;
-                (!v.is_empty()).then_some((plugin_id, cmd_id, v.as_str()))
-            })
-            .collect()
+        let is_macos = cfg!(target_os = "macos");
+        let ids: BTreeSet<&str> = self
+            .overrides
+            .keys()
+            .chain(self.extra_bindings.keys())
+            .map(String::as_str)
+            .filter(|id| plugin_target(id).is_some())
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some((plugin_id, cmd_id)) = plugin_target(id) else {
+                continue;
+            };
+            for key in self.custom_target_keys(id, is_macos) {
+                out.push((plugin_id, cmd_id, key));
+            }
+        }
+        out
     }
 
     pub fn find_conflict(
@@ -961,17 +1538,28 @@ impl Keymap {
             if entry.id == ignore_id || (scope_mask_for_action(entry) & target_mask) == 0 {
                 continue;
             }
-            let key = self.action_key(entry, is_macos);
-            if !key.is_empty() && canonicalize_for_host(key, is_macos).as_ref() == Some(&needle) {
+            if self
+                .effective_keys_for_os(entry.id, is_macos)
+                .iter()
+                .any(|key| canonicalize_for_host(key, is_macos).as_ref() == Some(&needle))
+            {
                 return Some(ConflictTarget::Action(entry.id));
             }
         }
 
-        for (id, spec) in &self.overrides {
-            if id == ignore_id || spec.is_empty() || find_action(id).is_some() {
-                continue;
-            }
-            if canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle) {
+        let custom_ids: BTreeSet<&str> = self
+            .overrides
+            .keys()
+            .chain(self.extra_bindings.keys())
+            .map(String::as_str)
+            .filter(|&id| id != ignore_id && find_action(id).is_none())
+            .collect();
+        for id in custom_ids {
+            let matches = self
+                .custom_target_keys(id, is_macos)
+                .into_iter()
+                .any(|spec| canonicalize_for_host(spec, is_macos).as_ref() == Some(&needle));
+            if matches {
                 if let Some(preset_id) = preset_target(id) {
                     return Some(ConflictTarget::Preset(preset_id.to_string()));
                 }
@@ -1063,6 +1651,7 @@ mod tests {
             let km = Keymap {
                 scheme,
                 overrides: BTreeMap::new(),
+                extra_bindings: BTreeMap::new(),
                 backing_path: None,
                 write_guard: super::WriteGuard::default(),
             };
@@ -1680,5 +2269,175 @@ mod tests {
         }
         assert_eq!(format_keystroke_display("shift-i", false), "Shift+I");
         assert_eq!(format_keystroke_display("shift-i", true), "⇧I");
+    }
+
+    #[test]
+    fn multi_binding_persistence_dedup_promotion_cap_and_conflicts() {
+        let dir = TestDir::new("keymap-multibind");
+        let file = dir.join("keymap.json");
+
+        // 1. Existing on-disk `keymap.json` WITHOUT `extra_bindings` loads cleanly without errors.
+        std::fs::write(
+            &file,
+            r#"{"scheme":"iris_default","overrides":{"toggle_loop":"k"}}"#,
+        )
+        .unwrap();
+        let mut km = Keymap::load_from(&file);
+        assert!(!km.is_write_blocked());
+        assert_eq!(km.effective_keys("toggle_loop"), vec!["k"]);
+        assert_eq!(km.effective_keys("seek_forward"), vec!["right"]);
+        assert!(km.extra_bindings.is_empty());
+        // Serializing without extra bindings omits `extra_bindings` field.
+        assert!(!km.export_json().unwrap().contains("extra_bindings"));
+
+        // 2. Add secondary binding `d` to `seek_forward` (`[right, d]`) and `a` to `seek_back`.
+        assert!(km.add_binding("seek_forward", "d".into()));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["right", "d"]);
+        assert_eq!(km.effective_key("seek_forward"), "right");
+        assert!(km.is_overridden("seek_forward"));
+        assert!(km.has_overrides());
+        assert_eq!(km.custom_target_count(), 2);
+
+        // Duplicate or reserved extra bindings are ignored/rejected cleanly.
+        assert!(km.add_binding("seek_forward", "ArrowRight".into()));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["right", "d"]);
+        assert!(!km.add_binding("seek_forward", "escape".into()));
+        assert!(!km.add_binding("seek_forward", "secondary-i".into()));
+
+        // Enforce MAX_BINDINGS_PER_ACTION = 4 cap.
+        assert!(km.add_binding("seek_forward", "alt-d".into()));
+        assert!(km.add_binding("seek_forward", "shift-d".into()));
+        assert_eq!(
+            km.effective_keys("seek_forward").len(),
+            super::MAX_BINDINGS_PER_ACTION
+        );
+        assert!(!km.add_binding("seek_forward", "ctrl-alt-d".into()));
+
+        // 3. Conflict detection checks BOTH primary and extra bindings across actions, presets, plugins.
+        let video = "Viewport && media == video";
+        assert_eq!(
+            km.find_conflict(video, "d", "toggle_mute"),
+            Some(ConflictTarget::Action("seek_forward"))
+        );
+        assert_eq!(
+            km.find_conflict(video, "shift-d", "toggle_mute"),
+            Some(ConflictTarget::Action("seek_forward"))
+        );
+        assert!(km.add_binding("preset:cinema", "alt-1".into()));
+        assert!(km.add_binding("preset:cinema", "alt-2".into()));
+        assert_eq!(
+            km.preset_bindings(),
+            vec![("cinema", "alt-1"), ("cinema", "alt-2")]
+        );
+        assert_eq!(
+            km.find_conflict("Workspace", "alt-2", "toggle_mute"),
+            Some(ConflictTarget::Preset("cinema".into()))
+        );
+        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-3".into()));
+        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-4".into()));
+        assert_eq!(
+            km.plugin_bindings(),
+            vec![
+                ("iris.guides", "thirds", "alt-3"),
+                ("iris.guides", "thirds", "alt-4"),
+            ]
+        );
+        assert_eq!(
+            km.find_conflict("Workspace", "alt-4", "toggle_mute"),
+            Some(ConflictTarget::Plugin("iris.guides:thirds".into()))
+        );
+
+        // 4. Disk save/load and export/import JSON round-trip preserve `extra_bindings`.
+        let reloaded = Keymap::load_from(&file);
+        assert_eq!(
+            reloaded.effective_keys("seek_forward"),
+            vec!["right", "d", "alt-d", "shift-d"]
+        );
+        assert_eq!(reloaded.preset_bindings(), km.preset_bindings());
+        assert_eq!(reloaded.plugin_bindings(), km.plugin_bindings());
+
+        let exported = km.export_json().unwrap();
+        assert!(exported.contains("extra_bindings"));
+        let file2 = dir.join("keymap2.json");
+        let mut km2 = Keymap::load_from(&file2);
+        let imported_count = km2.import_json(&exported).unwrap();
+        assert_eq!(imported_count, km.custom_target_count());
+        assert_eq!(
+            km2.effective_keys("seek_forward"),
+            vec!["right", "d", "alt-d", "shift-d"]
+        );
+        assert_eq!(km2.preset_bindings(), km.preset_bindings());
+
+        // 5. Removing primary promotes the first extra binding to primary!
+        assert!(km.remove_binding("seek_forward", "right"));
+        assert_eq!(
+            km.effective_keys("seek_forward"),
+            vec!["d", "alt-d", "shift-d"]
+        );
+        assert_eq!(km.effective_key("seek_forward"), "d");
+        // Removing an extra leaves primary and remaining extras intact.
+        assert!(km.remove_binding("seek_forward", "alt-d"));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["d", "shift-d"]);
+
+        // Replacing a specific extra slot updates in-place; replacing with primary deduplicates.
+        assert!(km.replace_binding("seek_forward", "shift-d", "right".into()));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["d", "right"]);
+        assert!(km.replace_binding("seek_forward", "right", "d".into()));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["d"]);
+        assert!(!km.extra_bindings.contains_key("seek_forward"));
+
+        // 6. `force_add_binding` steals from another target's extra OR primary slot cleanly!
+        // Steal `alt-2` (extra) from `preset:cinema` -> `preset:cinema` keeps `alt-1`!
+        assert!(km.force_add_binding("seek_forward", video, "alt-2".into()));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["d", "alt-2"]);
+        assert_eq!(km.effective_keys("preset:cinema"), vec!["alt-1"]);
+        // Steal `alt-3` (primary) from `plugin:iris.guides:thirds` -> promotes `alt-4` to primary!
+        assert!(km.force_add_binding("seek_forward", video, "alt-3".into()));
+        assert_eq!(
+            km.effective_keys("seek_forward"),
+            vec!["d", "alt-2", "alt-3"]
+        );
+        assert_eq!(
+            km.effective_keys("plugin:iris.guides:thirds"),
+            vec!["alt-4"]
+        );
+        // Steal `m` (sole default) from `toggle_mute` -> unbinds `toggle_mute`!
+        assert!(km.force_add_binding("seek_forward", video, "m".into()));
+        assert_eq!(
+            km.effective_keys("seek_forward"),
+            vec!["d", "alt-2", "alt-3", "m"]
+        );
+        assert!(km.effective_keys("toggle_mute").is_empty());
+
+        // 7. `reset_binding` and `reset_all` clear both `overrides` and `extra_bindings`.
+        assert!(km.reset_binding("seek_forward"));
+        assert_eq!(km.effective_keys("seek_forward"), vec!["right"]);
+        assert!(!km.is_overridden("seek_forward"));
+        assert!(km.reset_all());
+        assert!(!km.has_overrides());
+        assert!(km.extra_bindings.is_empty());
+        assert!(km.overrides.is_empty());
+    }
+
+    #[test]
+    fn unmodified_single_key_classifies_bare_keys_vs_modifiers_and_shifted_symbols() {
+        assert_eq!(
+            super::unmodified_single_key("right").as_deref(),
+            Some("right")
+        );
+        assert_eq!(
+            super::unmodified_single_key("ArrowRight").as_deref(),
+            Some("right")
+        );
+        assert_eq!(super::unmodified_single_key("d").as_deref(), Some("d"));
+        assert_eq!(super::unmodified_single_key("=").as_deref(), Some("="));
+        assert_eq!(super::unmodified_single_key("shift-d"), None);
+        assert_eq!(super::unmodified_single_key("D"), None);
+        assert_eq!(super::unmodified_single_key("ctrl-d"), None);
+        assert_eq!(super::unmodified_single_key("alt-right"), None);
+        assert_eq!(super::unmodified_single_key("secondary-right"), None);
+        assert_eq!(super::unmodified_single_key("+"), None);
+        assert_eq!(super::unmodified_single_key("!"), None);
+        assert_eq!(super::unmodified_single_key(""), None);
     }
 }

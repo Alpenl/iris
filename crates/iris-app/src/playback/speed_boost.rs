@@ -122,14 +122,22 @@ fn normalize_release_key(raw: &str) -> &str {
 }
 
 impl HeldBoostKey {
-    pub fn right_arrow() -> Self {
+    pub fn bare(key: impl Into<String>) -> Self {
         Self {
-            key: "right".to_owned(),
+            key: key.into(),
             requires_shift: false,
             requires_control: false,
             requires_alt: false,
             requires_platform: false,
         }
+    }
+
+    pub fn right_arrow() -> Self {
+        Self::bare("right")
+    }
+
+    pub const fn has_modifiers(&self) -> bool {
+        self.requires_shift || self.requires_control || self.requires_alt || self.requires_platform
     }
 
     pub fn from_parts(
@@ -246,17 +254,38 @@ impl TemporarySpeedBoost {
         }
     }
 
+    pub(super) fn pending_right_hold_key(&self) -> Option<&HeldBoostKey> {
+        match &self.state {
+            SpeedBoostState::PendingRightHold { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    pub(super) fn hold_right_key(&self) -> Option<&HeldBoostKey> {
+        match &self.state {
+            SpeedBoostState::PendingRightHold { key, .. } => Some(key),
+            SpeedBoostState::Active {
+                trigger: SpeedBoostTrigger::HoldRight,
+                key,
+                ..
+            }
+            | SpeedBoostState::SuppressedUntilRelease {
+                trigger: SpeedBoostTrigger::HoldRight,
+                key,
+                ..
+            } => Some(key),
+            _ => None,
+        }
+    }
+
     pub(super) fn state(&self) -> &SpeedBoostState {
         &self.state
     }
 
-    pub(super) fn arm_right_hold(&mut self) -> u64 {
+    pub(super) fn arm_right_hold(&mut self, key: HeldBoostKey) -> u64 {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
-        self.state = SpeedBoostState::PendingRightHold {
-            token,
-            key: HeldBoostKey::right_arrow(),
-        };
+        self.state = SpeedBoostState::PendingRightHold { token, key };
         token
     }
 
@@ -367,17 +396,17 @@ impl TemporarySpeedBoost {
     pub(super) fn reconcile(
         &mut self,
         hold_right_enabled: bool,
-        seek_forward_is_bare_right: bool,
+        seek_forward_allows_hold: bool,
         keymap_changed: bool,
     ) -> (Option<f64>, bool) {
         let invalidate = match &self.state {
             SpeedBoostState::Idle => false,
             SpeedBoostState::PendingRightHold { .. } => {
-                !(hold_right_enabled && seek_forward_is_bare_right)
+                !(hold_right_enabled && seek_forward_allows_hold)
             }
             SpeedBoostState::Active { trigger, .. }
             | SpeedBoostState::SuppressedUntilRelease { trigger, .. } => match trigger {
-                SpeedBoostTrigger::HoldRight => !(hold_right_enabled && seek_forward_is_bare_right),
+                SpeedBoostTrigger::HoldRight => !(hold_right_enabled && seek_forward_allows_hold),
                 SpeedBoostTrigger::HoldShortcut => keymap_changed,
             },
         };

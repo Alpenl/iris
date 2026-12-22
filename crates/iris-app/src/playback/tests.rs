@@ -3422,26 +3422,27 @@ fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
 
 #[test]
 fn hold_right_speed_boost_disabled_and_non_playing_preserve_immediate_seek() {
-    use super::SpeedBoostInputOutcome;
+    use super::{HeldBoostKey, SpeedBoostInputOutcome};
 
     let t0 = Instant::now();
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    let right = || Some(HeldBoostKey::right_arrow());
 
     // 1. Default (`hold_right_speed_boost = false`): every Right press (including OS repeats)
     //    dispatches immediate `SeekForward` with 0ms delay and never arms a hold timer.
     for _ in 0..4 {
         assert_eq!(
-            ctrl.on_seek_forward_key_down(false, true),
+            ctrl.on_seek_forward_key_down(false, right()),
             SpeedBoostInputOutcome::SeekForward
         );
         assert!(!ctrl.has_pending_right_speed_boost());
         assert!(!ctrl.is_temporary_speed_boost_active());
     }
 
-    // 2. When `seek_forward` is rebound away from bare `right`, enabling the setting does not
-    //    hijack the rebound shortcut.
+    // 2. When `seek_forward` is a modified chord (`hold_key = None`), enabling the setting
+    //    does not hijack the modified shortcut.
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, false),
+        ctrl.on_seek_forward_key_down(true, None),
         SpeedBoostInputOutcome::SeekForward
     );
     assert!(!ctrl.has_pending_right_speed_boost());
@@ -3450,28 +3451,28 @@ fn hold_right_speed_boost_disabled_and_non_playing_preserve_immediate_seek() {
     //    waiting 300ms for a boost that cannot engage.
     ctrl.session_mut().state.paused = true;
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::SeekForward
     );
     ctrl.session_mut().state.paused = false;
 
     ctrl.session_mut().state.is_live = true;
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::SeekForward
     );
     ctrl.session_mut().state.is_live = false;
 
     ctrl.session_mut().kind = Some(Kind::Photo);
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::SeekForward
     );
     ctrl.session_mut().kind = Some(Kind::Video);
 
     ctrl.session_mut().loaded = false;
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::SeekForward
     );
 }
@@ -3479,7 +3480,7 @@ fn hold_right_speed_boost_disabled_and_non_playing_preserve_immediate_seek() {
 #[test]
 fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_across_interrupts() {
     use super::{
-        HOLD_RIGHT_SPEED_BOOST_DELAY, SpeedBoostCancelReason, SpeedBoostInputOutcome,
+        HOLD_RIGHT_SPEED_BOOST_DELAY, HeldBoostKey, SpeedBoostCancelReason, SpeedBoostInputOutcome,
         SpeedBoostTrigger,
     };
     use iris_core::ownership::ControlledStateKey;
@@ -3494,10 +3495,11 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     let t0 = Instant::now();
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
     ctrl.session_mut().state.speed = 1.25;
+    let right = || Some(HeldBoostKey::right_arrow());
 
     // 1. Short tap (< 300ms): KeyDown arms timer without seeking; OS repeats are ignored;
     //    KeyUp before timeout cancels timer and emits `SeekForward`; stale timer is ignored.
-    let token_tap = match ctrl.on_seek_forward_key_down(true, true) {
+    let token_tap = match ctrl.on_seek_forward_key_down(true, right()) {
         SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
         other => panic!("expected ArmRightHoldTimer, got {other:?}"),
     };
@@ -3506,7 +3508,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     assert!(ctrl.session().commands.is_empty());
     // OS key-repeats during pending window must neither re-arm nor trigger seek.
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::Ignored
     );
     // Unrelated key-up does not cancel pending right-arrow hold.
@@ -3533,12 +3535,12 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     //    and restores exact pre-boost speed on release.
     for rate in HoldSpeedBoostRate::ALL {
         ctrl.session_mut().commands.clear();
-        let token = match ctrl.on_seek_forward_key_down(true, true) {
+        let token = match ctrl.on_seek_forward_key_down(true, right()) {
             SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
             other => panic!("expected ArmRightHoldTimer for {rate:?}, got {other:?}"),
         };
         assert_eq!(
-            ctrl.on_seek_forward_key_down(true, true),
+            ctrl.on_seek_forward_key_down(true, right()),
             SpeedBoostInputOutcome::Ignored
         );
         assert_boost_res(
@@ -3559,7 +3561,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
         );
         // OS key-repeats while boosting must be completely ignored.
         assert_eq!(
-            ctrl.on_seek_forward_key_down(true, true),
+            ctrl.on_seek_forward_key_down(true, right()),
             SpeedBoostInputOutcome::Ignored
         );
         // KeyUp restores exact pre-boost speed without emitting a seek.
@@ -3579,7 +3581,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     }
 
     // 3. Window blur (`ResetToIdle`) restores pre-boost speed immediately and allows fresh press.
-    let token = match ctrl.on_seek_forward_key_down(true, true) {
+    let token = match ctrl.on_seek_forward_key_down(true, right()) {
         SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
         other => panic!("expected ArmRightHoldTimer, got {other:?}"),
     };
@@ -3589,7 +3591,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 1.25);
     assert!(matches!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::ArmRightHoldTimer { .. }
     ));
     let _ = ctrl.on_speed_boost_key_up("right");
@@ -3597,7 +3599,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     // 4. EOF, Pause, Media switch, and Modal (`SuppressUntilRelease`) restore pre-boost speed
     //    AND suppress subsequent OS repeats of the still-held key until KeyUp without phantom seek!
     let engage_right = |ctrl: &mut PlaybackOrchestrator<FakeSession>| {
-        let tok = match ctrl.on_seek_forward_key_down(true, true) {
+        let tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
             SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
             other => panic!("expected ArmRightHoldTimer, got {other:?}"),
         };
@@ -3623,7 +3625,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 1.25);
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::Ignored
     );
     assert_boost_res(
@@ -3646,7 +3648,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 1.25);
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::Ignored
     );
     let _ = ctrl.on_speed_boost_key_up("right");
@@ -3658,7 +3660,7 @@ fn hold_right_speed_boost_tap_seeks_on_release_and_hold_boosts_then_restores_acr
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 1.25);
     assert_eq!(
-        ctrl.on_seek_forward_key_down(true, true),
+        ctrl.on_seek_forward_key_down(true, right()),
         SpeedBoostInputOutcome::Ignored
     );
     assert_boost_res(
@@ -3831,7 +3833,7 @@ fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_spee
 
     // 7. Pressing `hold_speed_boost` while already boosting via `HoldRight` must not corrupt
     //    `pre_boost_speed`.
-    let tok = match ctrl.on_seek_forward_key_down(true, true) {
+    let tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
         SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
         other => panic!("expected ArmRightHoldTimer, got {other:?}"),
     };
@@ -3961,4 +3963,103 @@ fn screenshot_completion_propagates_clipboard_flag_and_errors_via_command_reply(
         t0 + Duration::from_millis(100),
     );
     assert!(next.completed_screenshots.is_empty());
+}
+
+#[test]
+fn hold_right_speed_boost_works_on_secondary_seek_forward_key_d_alongside_right() {
+    use super::{HeldBoostKey, SpeedBoostInputOutcome, SpeedBoostTrigger};
+    use iris_core::settings::HoldSpeedBoostRate;
+
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+    ctrl.session_mut().state.speed = 1.25;
+
+    // 1. Short tap on secondary `seek_forward` key `d` seeks on `d` key-up (ignoring unrelated `right` release).
+    let tap_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for d, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.pending_hold_right_key().map(|k| k.key.as_str()),
+        Some("d")
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::SeekForward
+    );
+    assert_eq!(
+        ctrl.on_hold_right_timeout(tap_tok, HoldSpeedBoostRate::Three, true)
+            .0,
+        SpeedBoostInputOutcome::Ignored
+    );
+
+    // 2. Holding `d` >= 300ms engages boost and restores exact pre-boost speed on `d` release only.
+    let hold_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for d hold, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.on_hold_right_timeout(hold_tok, HoldSpeedBoostRate::TwoPointFive, true)
+            .0,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::TwoPointFive
+        }
+    );
+    assert_eq!(
+        ctrl.temporary_speed_boost_trigger(),
+        Some(SpeedBoostTrigger::HoldRight)
+    );
+    assert_eq!(ctrl.hold_right_key().map(|k| k.key.as_str()), Some("d"));
+    assert_eq!(ctrl.session().state().speed, 2.5);
+    // Releasing `right` while `d` is held must NOT prematurely end the `d` boost.
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert!(ctrl.is_temporary_speed_boost_active());
+    // Releasing `d` restores exact pre-boost speed cleanly.
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::BoostEnded
+    );
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
+
+    // 3. Immediately afterwards, holding `right` still works symmetrically!
+    let right_tok = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::right_arrow())) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer for right, got {other:?}"),
+    };
+    assert_eq!(
+        ctrl.on_hold_right_timeout(right_tok, HoldSpeedBoostRate::Three, true)
+            .0,
+        SpeedBoostInputOutcome::BoostEngaged {
+            rate: HoldSpeedBoostRate::Three
+        }
+    );
+    assert_eq!(ctrl.session().state().speed, 3.0);
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("d").0,
+        SpeedBoostInputOutcome::Ignored
+    );
+    assert_eq!(
+        ctrl.on_speed_boost_key_up("right").0,
+        SpeedBoostInputOutcome::BoostEnded
+    );
+    assert_eq!(ctrl.session().state().speed, 1.25);
+
+    // 4. Removing `d` from `seek_forward` mid-hold cancels active `d` boost cleanly via reconcile.
+    let tok3 = match ctrl.on_seek_forward_key_down(true, Some(HeldBoostKey::bare("d"))) {
+        SpeedBoostInputOutcome::ArmRightHoldTimer { token } => token,
+        other => panic!("expected ArmRightHoldTimer, got {other:?}"),
+    };
+    let _ = ctrl.on_hold_right_timeout(tok3, HoldSpeedBoostRate::Two, true);
+    assert_eq!(ctrl.session().state().speed, 2.0);
+    assert!(ctrl.reconcile_temporary_speed_boost(true, false, true));
+    assert!(!ctrl.is_temporary_speed_boost_active());
+    assert_eq!(ctrl.session().state().speed, 1.25);
 }

@@ -34,7 +34,7 @@ pub use settings_ops::{
     resolve_responsive_sidebar_width, resolve_sidebar_layout_mode, sidebar_compact_height_at,
     sidebar_is_narrow_at,
 };
-pub use shortcuts::ShortcutRecordOutcome;
+pub use shortcuts::{ShortcutRecordMode, ShortcutRecordOutcome};
 pub use window_fit::{
     FIT_ASPECT_DEADBAND, FitWindowRect, MIN_WINDOW_SIZE, ResizeEdge, WindowFitAnchor, WorkRect,
     aspect_within_deadband, compute_fitted_window_rect, constrain_aspect_resize_rect,

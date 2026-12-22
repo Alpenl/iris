@@ -20,7 +20,6 @@ actions!(
     [
         TogglePause,
         SeekBackwardExact,
-        SeekForwardExact,
         SeekBackwardLarge,
         SeekForwardLarge,
         FrameBack,
@@ -31,7 +30,6 @@ actions!(
         SpeedDown,
         SpeedUp,
         ResetSpeed,
-        HoldSpeedBoost,
         ToggleLoop,
         CyclePlaybackMode,
         CycleAbLoop,
@@ -73,6 +71,7 @@ actions!(
         PrevTimeMarker,
         NextTimeMarker,
         ToggleImageSize,
+        PhotoSpaceSizeKey,
         FitImage,
         ZoomIn,
         ZoomOut,
@@ -90,7 +89,6 @@ actions!(
         PhotoGallery,
         ShuffleSlideshow,
         KeepPhotoView,
-        PeekPhoto,
         UndoPhotoMark,
         RedoPhotoMark,
         TogglePhotoRejection,
@@ -116,6 +114,24 @@ actions!(
         Quit
     ]
 );
+
+#[derive(Clone, PartialEq, Debug, Default, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct SeekForwardExact {
+    pub(super) key: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct HoldSpeedBoost {
+    pub(super) key: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Action)]
+#[action(namespace = iris, no_json)]
+pub(super) struct PeekPhoto {
+    pub(super) key: String,
+}
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = iris, no_json)]
@@ -149,11 +165,13 @@ impl RatePhoto {
     }
 }
 
-fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
+fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>> {
     Some(match action_id {
         "toggle_pause" => Box::new(TogglePause),
         "seek_back" => Box::new(SeekBackwardExact),
-        "seek_forward" => Box::new(SeekForwardExact),
+        "seek_forward" => Box::new(SeekForwardExact {
+            key: canonical_key.to_owned(),
+        }),
         "seek_back_large" => Box::new(SeekBackwardLarge),
         "seek_forward_large" => Box::new(SeekForwardLarge),
         "frame_back" => Box::new(FrameBack),
@@ -164,7 +182,9 @@ fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
         "speed_down" => Box::new(SpeedDown),
         "speed_up" => Box::new(SpeedUp),
         "reset_speed" => Box::new(ResetSpeed),
-        "hold_speed_boost" => Box::new(HoldSpeedBoost),
+        "hold_speed_boost" => Box::new(HoldSpeedBoost {
+            key: canonical_key.to_owned(),
+        }),
         "toggle_loop" => Box::new(ToggleLoop),
         "cycle_playback_mode" => Box::new(CyclePlaybackMode),
         "cycle_ab_loop" => Box::new(CycleAbLoop),
@@ -210,12 +230,15 @@ fn action_for_id(action_id: &str) -> Option<Box<dyn Action>> {
         "photo_gallery" => Box::new(PhotoGallery),
         "photo_compare" => Box::new(ComparePhotos),
         "photo_keep_view" => Box::new(KeepPhotoView),
-        "photo_peek" => Box::new(PeekPhoto),
+        "photo_peek" => Box::new(PeekPhoto {
+            key: canonical_key.to_owned(),
+        }),
         "photo_undo" => Box::new(UndoPhotoMark),
         "photo_redo" => Box::new(RedoPhotoMark),
         "photo_reject" => Box::new(TogglePhotoRejection),
         "open_prev" => Box::new(OpenPreviousMedia),
         "open_next" => Box::new(OpenNextMedia),
+        "toggle_image_size" if canonical_key == "space" => Box::new(PhotoSpaceSizeKey),
         "toggle_image_size" => Box::new(ToggleImageSize),
         "fit_image" => Box::new(FitImage),
         "zoom_in" => Box::new(ZoomIn),
@@ -263,14 +286,15 @@ fn push_dynamic_binding(
 fn push_action_binding(
     out: &mut Vec<KeyBinding>,
     action_id: &str,
-    key: &str,
+    canonical_key: &str,
+    gpui_key: &str,
     ctx: &'static str,
     cx: &App,
 ) {
-    let Some(action) = action_for_id(action_id) else {
+    let Some(action) = action_for_id(action_id, canonical_key) else {
         return;
     };
-    push_dynamic_binding(out, key, action, ctx, action_id, cx);
+    push_dynamic_binding(out, gpui_key, action, ctx, action_id, cx);
 }
 
 fn is_sidebar_nav_reserved_key(canonical_key: &str) -> bool {
@@ -341,21 +365,23 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     }
 
     for entry in keymap::actions() {
-        let key = keymap.effective_key(entry.id);
-        if keymap::reserved_shortcut(&key).is_some() {
-            continue;
-        }
-        let Some(binding) = keymap::gpui_binding(&key) else {
-            continue;
-        };
-        for &ctx in entry.gpui_contexts(&key) {
-            push_action_binding(
-                &mut bindings,
-                entry.id,
-                &binding,
-                with_navigation_firewall(ctx, &key),
-                cx,
-            );
+        for key in keymap.effective_keys(entry.id) {
+            if keymap::reserved_shortcut(&key).is_some() {
+                continue;
+            }
+            let Some(binding) = keymap::gpui_binding(&key) else {
+                continue;
+            };
+            for &ctx in entry.gpui_contexts(&key) {
+                push_action_binding(
+                    &mut bindings,
+                    entry.id,
+                    &key,
+                    &binding,
+                    with_navigation_firewall(ctx, &key),
+                    cx,
+                );
+            }
         }
     }
 
@@ -372,7 +398,7 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
             "open_palette" => "Workspace && !Modal",
             _ => "Workspace && !Modal",
         };
-        push_action_binding(&mut bindings, action, key, context, cx);
+        push_action_binding(&mut bindings, action, key, key, context, cx);
     }
 
     for (plugin_id, cmd_id, key) in keymap.plugin_bindings() {
@@ -430,16 +456,27 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
 impl WindowShell {
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
-        let action_id = match action_id {
-            "toggle_image_size" if self.space_controls_animation() => return None,
-            "toggle_pause" if self.photo_animated() => {
-                if !self.space_controls_animation() {
-                    return None;
+        if self.photo_animated() {
+            match action_id {
+                "toggle_image_size" if self.space_controls_animation() => {
+                    let alt = self
+                        .keymap()
+                        .effective_keys("toggle_image_size")
+                        .into_iter()
+                        .find(|key| key != "space")?;
+                    let disp = keymap::format_keystroke_display(&alt, platform::IS_MACOS);
+                    return (!disp.is_empty()).then(|| SharedString::from(disp));
                 }
-                "toggle_image_size"
+                "toggle_pause" => {
+                    if !self.space_controls_animation() {
+                        return None;
+                    }
+                    let disp = keymap::format_keystroke_display("space", platform::IS_MACOS);
+                    return (!disp.is_empty()).then(|| SharedString::from(disp));
+                }
+                _ => {}
             }
-            _ => action_id,
-        };
+        }
         self.app
             .workbench()
             .key_hint_string(action_id, platform::IS_MACOS)
@@ -447,21 +484,26 @@ impl WindowShell {
     }
 
     fn space_controls_animation(&self) -> bool {
-        self.photo_animated() && self.keymap().effective_key("toggle_image_size") == "space"
+        self.photo_animated()
+            && self
+                .keymap()
+                .effective_keys("toggle_image_size")
+                .iter()
+                .any(|key| key == "space")
     }
 
     // Only the image context's Space binding changes with animated media.
-    // Explicit 1:1 controls and remapped size shortcuts keep their meaning.
-    fn photo_size_key(
+    // Explicit 1:1 controls and non-Space size shortcuts keep their meaning.
+    fn photo_space_size_key(
         &mut self,
-        action: &ToggleImageSize,
+        _: &PhotoSpaceSizeKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.space_controls_animation() {
+        if self.photo_animated() {
             self.toggle_photo_animation(cx);
         } else {
-            self.toggle_image_size(action, window, cx);
+            self.toggle_image_size(&ToggleImageSize, window, cx);
         }
     }
 
@@ -706,7 +748,8 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::add_time_marker))
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
-        .on_action(model_listener(model, WindowShell::photo_size_key))
+        .on_action(model_listener(model, WindowShell::toggle_image_size))
+        .on_action(model_listener(model, WindowShell::photo_space_size_key))
         .on_action(model_listener(model, WindowShell::fit_image))
         .on_action(model_listener(model, WindowShell::zoom_in))
         .on_action(model_listener(model, WindowShell::zoom_out))
@@ -736,9 +779,12 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, |this, _: &KeepPhotoView, _, cx| {
             this.toggle_keep_photo_view(cx);
         }))
-        .on_action(model_listener(model, |this, _: &PeekPhoto, window, cx| {
-            this.begin_photo_peek(window, cx);
-        }))
+        .on_action(model_listener(
+            model,
+            |this, act: &PeekPhoto, window, cx| {
+                this.begin_photo_peek(&act.key, window, cx);
+            },
+        ))
         .on_action(model_listener(model, |this, _: &UndoPhotoMark, _, cx| {
             this.replay_photo_edit(PhotoHistoryAction::Undo, cx);
         }))
@@ -955,7 +1001,7 @@ mod tests {
             for action in keymap::actions() {
                 let id = action.id;
                 let mut bindings = Vec::new();
-                push_action_binding(&mut bindings, id, "a", "Workspace", cx);
+                push_action_binding(&mut bindings, id, "a", "a", "Workspace", cx);
                 assert_eq!(bindings.len(), 1, "{id}");
                 assert!(!action_search_keywords(id).is_empty(), "{id}");
                 for loc in [UiLocale::ZhHans, UiLocale::En] {
@@ -974,9 +1020,95 @@ mod tests {
                 ("ui_size_reset", &UiSizeReset),
             ] {
                 let mut bindings = Vec::new();
-                push_action_binding(&mut bindings, id, "a", "Workspace", cx);
+                push_action_binding(&mut bindings, id, "a", "a", "Workspace", cx);
                 assert!(expected.partial_eq(bindings[0].action()), "{id}");
             }
+        });
+    }
+
+    #[test]
+    fn runtime_bindings_emit_all_multi_bindings_for_actions_presets_and_plugins() {
+        use gpui::Keystroke;
+
+        let mut km = Keymap::default();
+        assert!(km.add_binding("seek_forward", "d".into()));
+        assert!(km.add_binding("seek_back", "a".into()));
+        assert!(km.add_binding("hold_speed_boost", "alt-d".into()));
+        assert!(km.add_binding("hold_speed_boost", "shift-d".into()));
+        assert!(km.add_binding("toggle_image_size", "1".into()));
+        assert!(km.add_binding("photo_peek", "v".into()));
+        assert!(km.add_binding("preset:cinema", "alt-1".into()));
+        assert!(km.add_binding("preset:cinema", "alt-2".into()));
+        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-3".into()));
+        assert!(km.add_binding("plugin:iris.guides:thirds", "alt-4".into()));
+
+        crate::with_test_app(|cx| {
+            let bindings = runtime_bindings(&km, cx);
+            let has_binding = |spec: &'static str, expected: &dyn Action| {
+                let ks = Keystroke::parse(spec).unwrap();
+                bindings.iter().any(|b| {
+                    expected.partial_eq(b.action())
+                        && b.match_keystrokes(std::slice::from_ref(&ks)) == Some(false)
+                })
+            };
+
+            // `seek_forward` binds both `right` and `d` with distinct triggering key payloads.
+            assert!(has_binding(
+                "right",
+                &SeekForwardExact {
+                    key: "right".into()
+                }
+            ));
+            assert!(has_binding("d", &SeekForwardExact { key: "d".into() }));
+            // `seek_back` binds both `left` and `a`.
+            assert!(has_binding("left", &SeekBackwardExact));
+            assert!(has_binding("a", &SeekBackwardExact));
+            // `hold_speed_boost` emits both `alt-d` and `shift-d`.
+            assert!(has_binding(
+                "alt-d",
+                &HoldSpeedBoost {
+                    key: "alt-d".into()
+                }
+            ));
+            assert!(has_binding(
+                "shift-d",
+                &HoldSpeedBoost {
+                    key: "shift-d".into()
+                }
+            ));
+            // `toggle_image_size` splits `space` (`PhotoSpaceSizeKey`) from `1` (`ToggleImageSize`).
+            assert!(has_binding("space", &PhotoSpaceSizeKey));
+            assert!(has_binding("1", &ToggleImageSize));
+            // `photo_peek` binds both `z` and `v` with distinct triggering keys.
+            assert!(has_binding("z", &PeekPhoto { key: "z".into() }));
+            assert!(has_binding("v", &PeekPhoto { key: "v".into() }));
+            // Presets and plugin commands emit all multi-bindings.
+            assert!(has_binding(
+                "alt-1",
+                &ActivatePreset {
+                    id: "cinema".into()
+                }
+            ));
+            assert!(has_binding(
+                "alt-2",
+                &ActivatePreset {
+                    id: "cinema".into()
+                }
+            ));
+            assert!(has_binding(
+                "alt-3",
+                &TriggerPluginCommand {
+                    plugin_id: "iris.guides".into(),
+                    command_id: "thirds".into(),
+                }
+            ));
+            assert!(has_binding(
+                "alt-4",
+                &TriggerPluginCommand {
+                    plugin_id: "iris.guides".into(),
+                    command_id: "thirds".into(),
+                }
+            ));
         });
     }
 }
