@@ -62,6 +62,89 @@ impl VideoRect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewportWheelOutcome {
+    Ignored,
+    Consumed,
+    PanWidth(f64),
+    Zoom(f64),
+    VolumeBy(f64),
+    SeekStep(f64),
+    SpeedStep(i32),
+}
+
+fn resolve_viewport_wheel(
+    ev: &ScrollEvent,
+    context: InputContext,
+    fits_width: bool,
+    scrub: &mut super::state::ScrubState,
+) -> ViewportWheelOutcome {
+    let Some(raw) = super::state::scroll_axis_delta(ev, false) else {
+        scrub.clear_wheel();
+        return ViewportWheelOutcome::Ignored;
+    };
+    if ev.touch_phase == gpui::TouchPhase::Cancelled {
+        scrub.clear_wheel();
+        return ViewportWheelOutcome::Ignored;
+    }
+    if raw == 0. {
+        if ev.touch_phase != gpui::TouchPhase::Moved {
+            scrub.clear_wheel();
+        }
+        return ViewportWheelOutcome::Ignored;
+    }
+    let ctrl = ev.modifiers.control || ev.modifiers.platform;
+    let shift = ev.modifiers.shift;
+    match input::resolve_pointer_input(
+        PointerInput::Wheel {
+            delta: raw / 240.,
+            ctrl,
+            shift,
+        },
+        context,
+    ) {
+        // Only the plain photo wheel scrolls in width mode. Modified
+        // wheel bindings, pinch gestures and ordinary fit keep zooming.
+        Some(PointerCommand::Zoom(_)) if !ctrl && !shift && fits_width => {
+            scrub.clear_wheel();
+            ViewportWheelOutcome::PanWidth(raw)
+        }
+        Some(PointerCommand::Zoom(delta)) => {
+            scrub.clear_wheel();
+            let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
+            ViewportWheelOutcome::Zoom(delta * scale)
+        }
+        Some(PointerCommand::VolumeBy(_)) => {
+            let delta = scrub.wheel_delta(ev, super::state::WheelTarget::Volume);
+            if delta.abs() >= 0.5 {
+                ViewportWheelOutcome::VolumeBy(delta)
+            } else {
+                ViewportWheelOutcome::Consumed
+            }
+        }
+        Some(PointerCommand::SeekStep(_)) => {
+            let steps = scrub.wheel_delta(ev, super::state::WheelTarget::Seek);
+            if steps != 0. {
+                ViewportWheelOutcome::SeekStep(steps)
+            } else {
+                ViewportWheelOutcome::Consumed
+            }
+        }
+        Some(PointerCommand::SpeedStep(_)) => {
+            let steps = scrub.wheel_delta(ev, super::state::WheelTarget::Speed) as i32;
+            if steps != 0 {
+                ViewportWheelOutcome::SpeedStep(steps)
+            } else {
+                ViewportWheelOutcome::Consumed
+            }
+        }
+        _ => {
+            scrub.clear_wheel();
+            ViewportWheelOutcome::Ignored
+        }
+    }
+}
+
 fn format_photo_zoom(scale: Option<f64>) -> String {
     match scale {
         Some(s) if s < 0.01 => "<1%".into(),
@@ -554,87 +637,44 @@ impl WindowShell {
     }
 
     fn on_viewport_wheel(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_y = f32::from(ev.delta.pixel_delta(px(20.)).y) as f64;
-        if !raw_y.is_finite() || ev.touch_phase == gpui::TouchPhase::Cancelled {
-            self.chrome.scrub.clear_wheel();
-            return;
-        }
-        if raw_y == 0. {
-            if ev.touch_phase != gpui::TouchPhase::Moved {
-                self.chrome.scrub.clear_wheel();
-            }
-            return;
-        }
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
-        let shift = ev.modifiers.shift;
-        match input::resolve_pointer_input(
-            PointerInput::Wheel {
-                delta: raw_y / 240.,
-                ctrl,
-                shift,
-            },
-            self.input_context(),
-        ) {
-            // Only the plain photo wheel scrolls in width mode. Modified
-            // wheel bindings, pinch gestures and ordinary fit keep zooming.
-            Some(PointerCommand::Zoom(_))
-                if !ctrl && !shift && self.active().image.fits_width() =>
-            {
-                self.chrome.scrub.clear_wheel();
+        let context = self.input_context();
+        let fits_width = self.active().image.fits_width();
+        match resolve_viewport_wheel(ev, context, fits_width, &mut self.chrome.scrub) {
+            ViewportWheelOutcome::Ignored => {}
+            ViewportWheelOutcome::Consumed => cx.stop_propagation(),
+            ViewportWheelOutcome::PanWidth(raw) => {
                 let (viewport, media) = self.image_geometry();
                 let previous = self.active().image;
-                self.active_mut().image.pan_by([0., raw_y], viewport, media);
+                self.active_mut().image.pan_by([0., raw], viewport, media);
                 self.apply_image_change(previous, cx);
                 cx.stop_propagation();
             }
-            Some(PointerCommand::Zoom(delta)) => {
-                self.chrome.scrub.clear_wheel();
-                let scale = if ev.delta.precise() { 0.45 } else { 1.0 };
-                self.zoom_at(delta * scale, Some(ev.position), cx);
+            ViewportWheelOutcome::Zoom(delta) => {
+                self.zoom_at(delta, Some(ev.position), cx);
                 cx.stop_propagation();
             }
-            Some(PointerCommand::VolumeBy(_)) => {
-                let delta = self
-                    .chrome
-                    .scrub
-                    .wheel_delta(ev, super::state::WheelTarget::Volume);
-                if delta.abs() >= 0.5 {
-                    self.adjust_volume_by(delta, cx);
-                }
+            ViewportWheelOutcome::VolumeBy(delta) => {
+                self.adjust_volume_by(delta, cx);
                 cx.stop_propagation();
             }
-            Some(PointerCommand::SeekStep(_)) => {
-                let steps = self
-                    .chrome
-                    .scrub
-                    .wheel_delta(ev, super::state::WheelTarget::Seek);
-                if steps != 0. {
-                    self.execute_pointer_command(
-                        PointerCommand::SeekStep(steps),
-                        ev.position,
-                        window,
-                        cx,
-                    );
-                }
+            ViewportWheelOutcome::SeekStep(steps) => {
+                self.execute_pointer_command(
+                    PointerCommand::SeekStep(steps),
+                    ev.position,
+                    window,
+                    cx,
+                );
                 cx.stop_propagation();
             }
-            Some(PointerCommand::SpeedStep(_)) => {
-                let steps = self
-                    .chrome
-                    .scrub
-                    .wheel_delta(ev, super::state::WheelTarget::Speed)
-                    as i32;
-                if steps != 0 {
-                    self.execute_pointer_command(
-                        PointerCommand::SpeedStep(steps),
-                        ev.position,
-                        window,
-                        cx,
-                    );
-                }
+            ViewportWheelOutcome::SpeedStep(steps) => {
+                self.execute_pointer_command(
+                    PointerCommand::SpeedStep(steps),
+                    ev.position,
+                    window,
+                    cx,
+                );
                 cx.stop_propagation();
             }
-            _ => {}
         }
     }
 
@@ -1557,5 +1597,283 @@ mod tests {
         assert!(vp.drag_origin.is_none());
         assert!(vp.pending_win_drag_origin.is_none());
         assert!(vp.pending_click_origin.is_none());
+    }
+
+    #[test]
+    fn viewport_wheel_handles_shift_remapped_horizontal_delta_for_all_actions() {
+        use super::{ViewportWheelOutcome, resolve_viewport_wheel};
+        use crate::ui::state::ScrubState;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point};
+        use iris_core::input::InputContext;
+        use iris_core::library::Kind;
+        use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
+
+        let make_ctx = |media, shift_wheel| InputContext {
+            media,
+            zoomed: false,
+            overlay: false,
+            video_wheel: VideoWheel::Volume,
+            ctrl_wheel: WheelAction::Speed,
+            shift_wheel,
+            middle_click: MouseAction::ToggleFullscreen,
+            video_double_click: MouseAction::ToggleFullscreen,
+            side_buttons: SideButtonsMode::MediaPrevNext,
+            single_click_pause: true,
+            photo_double_click_actual: true,
+        };
+        let shift_lines = |x| ScrollEvent {
+            delta: ScrollDelta::Lines(point(x, 0.)),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut scrub = ScrubState::default();
+
+        // Video: all Shift + Wheel actions respond to horizontal delta emitted by Windows/macOS.
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Video), WheelAction::Seek),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::SeekStep(1.)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(-3.),
+                make_ctx(Some(Kind::Video), WheelAction::Seek),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::SeekStep(-1.)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Video), WheelAction::Volume),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::VolumeBy(6.)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(-3.),
+                make_ctx(Some(Kind::Video), WheelAction::Volume),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::VolumeBy(-6.)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Video), WheelAction::Speed),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::SpeedStep(1)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(-3.),
+                make_ctx(Some(Kind::Video), WheelAction::Speed),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::SpeedStep(-1)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Video), WheelAction::Zoom),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::Zoom(0.25)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(-3.),
+                make_ctx(Some(Kind::Video), WheelAction::Zoom),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::Zoom(-0.25)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Video), WheelAction::None),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::Ignored
+        );
+
+        // Audio supports Seek/Volume/Speed, ignores Zoom.
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Audio), WheelAction::Volume),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::VolumeBy(6.)
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Audio), WheelAction::Zoom),
+                false,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::Ignored
+        );
+
+        // Photo: Shift+Wheel=Zoom zooms even in width-fit mode; plain wheel pans vertically.
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_lines(3.),
+                make_ctx(Some(Kind::Photo), WheelAction::Zoom),
+                true,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::Zoom(0.25)
+        );
+        let plain_vertical = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_viewport_wheel(
+                &plain_vertical,
+                make_ctx(Some(Kind::Photo), WheelAction::Zoom),
+                true,
+                &mut scrub,
+            ),
+            ViewportWheelOutcome::PanWidth(60.)
+        );
+    }
+
+    #[test]
+    fn viewport_wheel_handles_ctrl_shift_trackpad_and_unshifted_horizontal_guard() {
+        use super::{ViewportWheelOutcome, resolve_viewport_wheel};
+        use crate::ui::state::ScrubState;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point, px};
+        use iris_core::input::InputContext;
+        use iris_core::library::Kind;
+        use iris_core::settings::{MouseAction, SideButtonsMode, VideoWheel, WheelAction};
+
+        let ctx = InputContext {
+            media: Some(Kind::Video),
+            zoomed: false,
+            overlay: false,
+            video_wheel: VideoWheel::Volume,
+            ctrl_wheel: WheelAction::Zoom,
+            shift_wheel: WheelAction::Seek,
+            middle_click: MouseAction::ToggleFullscreen,
+            video_double_click: MouseAction::ToggleFullscreen,
+            side_buttons: SideButtonsMode::MediaPrevNext,
+            single_click_pause: true,
+            photo_double_click_actual: true,
+        };
+        let mut scrub = ScrubState::default();
+
+        // Ctrl + Shift + Wheel on Windows also arrives in delta.x; Ctrl takes precedence.
+        let ctrl_shift_lines = ScrollEvent {
+            delta: ScrollDelta::Lines(point(3., 0.)),
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_viewport_wheel(&ctrl_shift_lines, ctx, false, &mut scrub),
+            ViewportWheelOutcome::Zoom(0.25)
+        );
+
+        // Unshifted horizontal wheel / trackpad swipe does not trigger vertical video_wheel.
+        let unshifted_horiz = ScrollEvent {
+            delta: ScrollDelta::Lines(point(3., 0.)),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_viewport_wheel(&unshifted_horiz, ctx, false, &mut scrub),
+            ViewportWheelOutcome::Ignored
+        );
+
+        // Trackpad vertical scroll with Shift held keeps vertical axis and accumulates cleanly.
+        let shift_vertical_px = |y| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(2.), px(y))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_viewport_wheel(&shift_vertical_px(20.), ctx, false, &mut scrub),
+            ViewportWheelOutcome::Consumed
+        );
+        assert_eq!(
+            resolve_viewport_wheel(&shift_vertical_px(16.), ctx, false, &mut scrub),
+            ViewportWheelOutcome::SeekStep(1.)
+        );
+
+        // Precise horizontal scroll with Shift held (e.g. smooth-scroll driver) also accumulates.
+        let shift_horiz_px = |x, phase| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            touch_phase: phase,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_horiz_px(20., TouchPhase::Moved),
+                ctx,
+                false,
+                &mut scrub
+            ),
+            ViewportWheelOutcome::Consumed
+        );
+        // Gesture end with zero delta clears remainder instead of carrying over.
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_horiz_px(0., TouchPhase::Ended),
+                ctx,
+                false,
+                &mut scrub
+            ),
+            ViewportWheelOutcome::Ignored
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_horiz_px(20., TouchPhase::Moved),
+                ctx,
+                false,
+                &mut scrub
+            ),
+            ViewportWheelOutcome::Consumed
+        );
+        assert_eq!(
+            resolve_viewport_wheel(
+                &shift_horiz_px(16., TouchPhase::Moved),
+                ctx,
+                false,
+                &mut scrub
+            ),
+            ViewportWheelOutcome::SeekStep(1.)
+        );
     }
 }

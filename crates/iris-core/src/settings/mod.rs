@@ -1057,7 +1057,19 @@ mod tests {
         assert_eq!(unknown_eof.on_eof, OnEof::Pause);
         written(&[Hwdec::AutoSafe, Hwdec::Off]);
         written(&[SubLang::ZhHans, SubLang::ZhHant, SubLang::En, SubLang::Auto]);
-        written(&[VideoWheel::Volume, VideoWheel::None]);
+        written(&[
+            VideoWheel::Volume,
+            VideoWheel::Seek,
+            VideoWheel::Speed,
+            VideoWheel::None,
+        ]);
+        written(&[
+            WheelAction::Zoom,
+            WheelAction::Volume,
+            WheelAction::Seek,
+            WheelAction::Speed,
+            WheelAction::None,
+        ]);
         written(&[
             MouseAction::None,
             MouseAction::TogglePlayback,

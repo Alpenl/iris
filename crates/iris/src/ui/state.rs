@@ -1297,6 +1297,31 @@ impl Default for ScrubState {
     }
 }
 
+/// Extracts the active signed scroll delta in logical pixels (1 line = 20px).
+///
+/// On Windows, `gpui_platform_windows::events::handle_mouse_wheel_msg` maps
+/// `WM_MOUSEWHEEL` onto `delta.x` (with `delta.y == 0`) whenever `modifiers.shift`
+/// is held; on macOS, AppKit `NSEventType::ScrollWheel` similarly remaps
+/// `Shift + vertical mouse wheel` into `scrollingDeltaX` while preserving sign.
+/// When `ev.modifiers.shift` is held or horizontal scrolling is explicitly
+/// accepted (e.g. the photo filmstrip), pick the dominant axis so both remapped
+/// mouse wheels (`delta.x`) and vertical trackpad scrolls (`delta.y`) work.
+///
+/// Returns `None` if either delta component is non-finite.
+pub(super) fn scroll_axis_delta(ev: &gpui::ScrollEvent, accept_horizontal: bool) -> Option<f64> {
+    let delta = ev.delta.pixel_delta(gpui::px(20.));
+    let (x, y) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let raw = if (accept_horizontal || ev.modifiers.shift) && x.abs() > y.abs() {
+        x
+    } else {
+        y
+    };
+    Some(raw)
+}
+
 impl ScrubState {
     pub(super) fn clear_wheel(&mut self) {
         self.wheel = None;
@@ -1310,16 +1335,9 @@ impl ScrubState {
         if ev.touch_phase == TouchPhase::Cancelled {
             return 0.;
         }
-        let delta = ev.delta.pixel_delta(gpui::px(20.));
-        let (x, y) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
-        let raw = if target == WheelTarget::Filmstrip && x.abs() > y.abs() {
-            x
-        } else {
-            y
-        };
-        if !raw.is_finite() {
+        let Some(raw) = scroll_axis_delta(ev, target == WheelTarget::Filmstrip) else {
             return 0.;
-        }
+        };
         if !ev.delta.precise() {
             return if target == WheelTarget::Volume {
                 (raw / 10.).clamp(-10., 10.)
@@ -2017,6 +2035,88 @@ mod tests {
         assert_eq!(scrub.wheel_delta(&sample(2.), Speed), 0.);
         assert_eq!(scrub.wheel_delta(&sample(f32::NAN), Speed), 0.);
         assert_eq!(scrub.wheel_delta(&sample(48.), Speed), 1.);
+    }
+
+    #[test]
+    fn shift_remapped_horizontal_wheel_deltas_work_for_all_targets() {
+        use super::WheelTarget::*;
+        use super::scroll_axis_delta;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+
+        let shift_lines = |x| ScrollEvent {
+            delta: ScrollDelta::Lines(point(x, 0.)),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plain_horiz_lines = |x| ScrollEvent {
+            delta: ScrollDelta::Lines(point(x, 0.)),
+            ..Default::default()
+        };
+
+        let mut scrub = ScrubState::default();
+        // Windows GPUI / macOS AppKit remap Shift + vertical wheel into delta.x with delta.y == 0.
+        assert_eq!(scroll_axis_delta(&shift_lines(3.), false), Some(60.));
+        assert_eq!(scroll_axis_delta(&shift_lines(-3.), false), Some(-60.));
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Volume), 6.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Volume), -6.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Seek), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Seek), -1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Speed), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(-3.), Speed), -1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), SpeedButton), 1.);
+        assert_eq!(scrub.wheel_delta(&shift_lines(3.), Filmstrip), 1.);
+
+        // Unshifted horizontal wheel/swipe must not trigger non-filmstrip vertical targets.
+        assert_eq!(scroll_axis_delta(&plain_horiz_lines(3.), false), Some(0.));
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Volume), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Speed), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), SpeedButton), 0.);
+        assert_eq!(scrub.wheel_delta(&plain_horiz_lines(3.), Filmstrip), 1.);
+
+        // Trackpad vertical scroll with Shift held still uses dominant vertical axis.
+        let shift_trackpad_vertical = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(2.), px(48.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            scroll_axis_delta(&shift_trackpad_vertical, false),
+            Some(48.)
+        );
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_vertical, Speed), 1.);
+
+        // Trackpad / smooth horizontal scroll with Shift held accumulates across events.
+        let shift_trackpad_horiz = |x| ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(16.), Seek), 1.);
+
+        // Non-finite horizontal component is rejected and clears any accumulated remainder.
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
+        let nan_x = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(f32::NAN), px(0.))),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(scroll_axis_delta(&nan_x, false), None);
+        assert_eq!(scrub.wheel_delta(&nan_x, Seek), 0.);
+        assert_eq!(scrub.wheel_delta(&shift_trackpad_horiz(20.), Seek), 0.);
     }
 
     #[test]
