@@ -938,6 +938,24 @@ fn sidebar_density_and_width_auto_mutations_persist_and_reset_cleanly() {
     let auto_changes = wb.reset_directory_width_auto();
     assert!(auto_changes.changed && auto_changes.layout_changed);
     assert!(wb.settings().directory_width_auto);
+
+    // `windowed_edge_hover_sidebar` defaults to false, is idempotent, persists, and syncs across windows.
+    assert!(!wb.settings().windowed_edge_hover_sidebar);
+    assert_eq!(
+        wb.set_windowed_edge_hover_sidebar(false),
+        WorkbenchDomainChanges::empty()
+    );
+    let edge_on = wb.set_windowed_edge_hover_sidebar(true);
+    assert!(edge_on.changed && edge_on.layout_changed);
+    assert!(wb.settings().windowed_edge_hover_sidebar);
+    assert!(Settings::load_from(&settings_file).windowed_edge_hover_sidebar);
+
+    let mut sibling =
+        StartupWorkbench::from_paths(settings_file.clone(), dir.join("k2.json")).workbench;
+    let _ = sibling.set_windowed_edge_hover_sidebar(false);
+    let sync = sibling.apply_sync_snapshot(&wb.export_sync_snapshot());
+    assert!(sync.changed && sync.layout_changed);
+    assert!(sibling.settings().windowed_edge_hover_sidebar);
     assert!(Settings::load_from(&settings_file).directory_width_auto);
     assert_eq!(
         wb.reset_directory_width_auto(),
@@ -1106,10 +1124,12 @@ fn responsive_sidebar_layout_mode_bottom_drawer_compact_and_narrow_breakpoints()
     assert_eq!(compute_bottom_drawer_height(0.0), 320.0);
     assert_eq!(compute_bottom_drawer_height(f32::NAN), 320.0);
 
-    // 4. Side overlay drawer width caps at `min(300, vp_w - 64)` in windowed mode, uncapped in fullscreen.
+    // 4. Side overlay drawer width caps at `min(300, vp_w - 64)` in narrow windowed side-drawer
+    //    mode (`vp_w < 824`), and uses `min(base, max_w)` on wide windows and in fullscreen.
     assert_eq!(compute_side_drawer_width(340.0, 700.0, false), 300.0);
     assert_eq!(compute_side_drawer_width(280.0, 700.0, false), 280.0);
     assert_eq!(compute_side_drawer_width(300.0, 340.0, false), 276.0);
+    assert_eq!(compute_side_drawer_width(360.0, 1280.0, false), 360.0);
     assert_eq!(compute_side_drawer_width(384.0, 1920.0, true), 384.0);
 
     // 5. Compact header (`vp_h < 480`) and narrow sidebar (`sidebar_w < 272`) predicates.

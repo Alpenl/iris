@@ -196,6 +196,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
+        title_zh: "窗口边缘悬停展开侧栏",
+        title_en: "Windowed Edge-Hover Sidebar",
+        keywords: "侧栏 播放列表 窗口 边缘 边框 悬停 自动 展开 收起 隐藏 sidebar playlist windowed edge border hover auto reveal hide",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Appearance,
+        sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
         title_zh: "侧栏列表行高与封面视图（大封面 2× / 紧凑 1×）",
         title_en: "Sidebar List Height & Cover View (Large Covers 2× / Compact 1×)",
         keywords: "侧栏 列表 行高 密度 封面 缩略图 紧凑 大封面 2x sidebar list row height density cover thumbnail compact comfortable",
@@ -476,6 +483,8 @@ l10n! {
         ui_size_hint => ("文字、图标和按钮一起变，不影响画面和字幕", "Text, icons and buttons resize together; video and subtitles stay unchanged");
         sidebar_side_title => ("侧栏停靠位置", "Sidebar Dock Side");
         sidebar_side_hint => ("全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar");
+        windowed_edge_hover_sidebar_title => ("窗口边缘悬停展开侧栏", "Windowed Edge-Hover Sidebar");
+        windowed_edge_hover_sidebar_hint => ("窗口模式下侧栏收起时，悬停侧栏边缘自动展开、移开自动收起（全屏默认已开启）", "Auto-reveal the collapsed sidebar when hovering its edge in windowed mode, and auto-hide on leave (always enabled in fullscreen)");
     }
 }
 
@@ -723,7 +732,8 @@ mod tests {
         sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
         tab_label, timeline_visibility_hint, timeline_visibility_label,
         timeline_visibility_options, update_idle_desc, window_frame_options, window_startup_copy,
-        window_startup_options, workspace,
+        window_startup_options, windowed_edge_hover_sidebar_hint,
+        windowed_edge_hover_sidebar_title, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
     use crate::ui::state::SettingsTab;
@@ -968,6 +978,8 @@ mod tests {
             sidebar_width_auto_label(UiLocale::En),
             sidebar_row_density_title(UiLocale::En),
             sidebar_row_density_hint(UiLocale::En),
+            windowed_edge_hover_sidebar_title(UiLocale::En),
+            windowed_edge_hover_sidebar_hint(UiLocale::En),
             fit_window_to_video_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),

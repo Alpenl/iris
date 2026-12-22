@@ -33,6 +33,12 @@ use crate::platform;
 use crate::theme::ThemeTokens;
 
 const FULLSCREEN_WAKE_DISTANCE: f32 = 2.0;
+/// Fullscreen inner edge hotzone width in logical pixels (screen edge stops the pointer).
+pub(super) const FULLSCREEN_DIRECTORY_EDGE_W: f32 = 4.0;
+/// Windowed inner edge hotzone width in logical pixels (wider target inside window border).
+pub(super) const WINDOWED_DIRECTORY_EDGE_W: f32 = 8.0;
+/// Dwell duration required inside the windowed edge hotzone before revealing `DirectoryPopup::Hover`.
+pub(super) const WINDOWED_EDGE_HOVER_DWELL: Duration = Duration::from_millis(180);
 /// Extra trigger margin above the bottom dock height so moving toward the bottom edge
 /// reveals the dock comfortably without having to hit the exact bottom pixel row.
 pub(super) const DOCK_REVEAL_MARGIN: f32 = 24.0;
@@ -163,19 +169,20 @@ pub(super) fn pointer_in_dock_reveal_zone(input: DockRevealZoneInput) -> bool {
 pub(super) use super::state::DirectoryPopup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DirectoryZone {
+pub(super) enum DirectoryZone {
     Outside,
     Edge,
     Panel,
 }
 
 impl DirectoryZone {
-    fn at(
+    pub(super) fn at(
         position: Point<Pixels>,
         viewport: Size<Pixels>,
         top_inset: Pixels,
         dock_h: Pixels,
         side: Side,
+        edge_w: Pixels,
         panel_w: Pixels,
     ) -> Self {
         if position.x < px(0.)
@@ -189,7 +196,7 @@ impl DirectoryZone {
             Side::Left => position.x,
             Side::Right => viewport.width - position.x,
         };
-        if distance <= px(4.) {
+        if distance <= edge_w {
             Self::Edge
         } else if distance <= panel_w {
             Self::Panel
@@ -209,6 +216,199 @@ impl DirectoryPopup {
             _ => self,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryEdgeHoverMode {
+    Disabled,
+    /// Fullscreen: immediate reveal on fresh edge entry (`4px` hotzone).
+    Immediate,
+    /// Windowed opt-in: `8px` hotzone with a 180ms dwell debounce before revealing.
+    WindowedDwell,
+}
+
+impl DirectoryEdgeHoverMode {
+    pub(super) fn edge_width(self) -> Pixels {
+        match self {
+            Self::WindowedDwell => px(WINDOWED_DIRECTORY_EDGE_W),
+            Self::Immediate | Self::Disabled => px(FULLSCREEN_DIRECTORY_EDGE_W),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectoryEdgeHoverEligibility {
+    pub(super) fullscreen: bool,
+    pub(super) windowed_edge_hover_sidebar: bool,
+    pub(super) docked_sidebar_open: bool,
+    pub(super) custom_workbench_active: bool,
+    pub(super) has_blocking_overlay: bool,
+    pub(super) any_input_focused: bool,
+    pub(super) bottom_drawer: bool,
+    pub(super) window_active: bool,
+    pub(super) pointer_pressed_or_dragging: bool,
+    pub(super) window_resizing: bool,
+}
+
+impl DirectoryEdgeHoverEligibility {
+    pub(super) const fn mode(self) -> DirectoryEdgeHoverMode {
+        if self.custom_workbench_active
+            || self.has_blocking_overlay
+            || self.any_input_focused
+            || self.bottom_drawer
+            || self.pointer_pressed_or_dragging
+        {
+            return DirectoryEdgeHoverMode::Disabled;
+        }
+        if self.fullscreen {
+            return DirectoryEdgeHoverMode::Immediate;
+        }
+        if self.windowed_edge_hover_sidebar
+            && !self.docked_sidebar_open
+            && self.window_active
+            && !self.window_resizing
+        {
+            DirectoryEdgeHoverMode::WindowedDwell
+        } else {
+            DirectoryEdgeHoverMode::Disabled
+        }
+    }
+}
+
+/// Generation-tokenized dwell state for windowed sidebar edge-hover debounce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EdgeHoverDwell {
+    armed: bool,
+    seq: u64,
+}
+
+impl EdgeHoverDwell {
+    pub(super) const fn is_pending(&self) -> bool {
+        self.armed
+    }
+
+    pub(super) const fn is_current(&self, seq: u64) -> bool {
+        self.armed && self.seq == seq
+    }
+
+    /// Arms a fresh dwell token if not already pending. Keeping an armed dwell
+    /// intact lets small pointer jitter inside the edge hotzone finish cleanly.
+    pub(super) fn arm(&mut self) -> Option<u64> {
+        if self.armed {
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.armed = true;
+        Some(self.seq)
+    }
+
+    /// Cancels any pending dwell and invalidates its token.
+    pub(super) fn cancel(&mut self) -> bool {
+        let was_armed = std::mem::take(&mut self.armed);
+        if was_armed {
+            self.seq = self.seq.wrapping_add(1);
+        }
+        was_armed
+    }
+
+    /// Consumes a fired timer token if it still matches the active pending dwell.
+    pub(super) fn complete(&mut self, seq: u64) -> bool {
+        if self.armed && self.seq == seq {
+            self.armed = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectoryHoverAction {
+    None,
+    SetPopup(DirectoryPopup),
+    ArmDwell(u64),
+    CancelDwell,
+}
+
+pub(super) fn step_directory_hover(
+    mode: DirectoryEdgeHoverMode,
+    popup: DirectoryPopup,
+    dwell: &mut EdgeHoverDwell,
+    previous: DirectoryZone,
+    current: DirectoryZone,
+) -> DirectoryHoverAction {
+    match mode {
+        DirectoryEdgeHoverMode::Disabled => {
+            if dwell.cancel() {
+                DirectoryHoverAction::CancelDwell
+            } else {
+                DirectoryHoverAction::None
+            }
+        }
+        DirectoryEdgeHoverMode::Immediate => {
+            let cancelled = dwell.cancel();
+            let next = popup.on_pointer(previous, current);
+            if next != popup {
+                DirectoryHoverAction::SetPopup(next)
+            } else if cancelled {
+                DirectoryHoverAction::CancelDwell
+            } else {
+                DirectoryHoverAction::None
+            }
+        }
+        DirectoryEdgeHoverMode::WindowedDwell => match popup {
+            DirectoryPopup::Hidden => {
+                if current == DirectoryZone::Edge {
+                    if previous != DirectoryZone::Edge
+                        && let Some(seq) = dwell.arm()
+                    {
+                        DirectoryHoverAction::ArmDwell(seq)
+                    } else {
+                        DirectoryHoverAction::None
+                    }
+                } else if dwell.cancel() {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+            DirectoryPopup::Hover => {
+                let cancelled = dwell.cancel();
+                let next = popup.on_pointer(previous, current);
+                if next != popup {
+                    DirectoryHoverAction::SetPopup(next)
+                } else if cancelled {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+            DirectoryPopup::Manual => {
+                if dwell.cancel() {
+                    DirectoryHoverAction::CancelDwell
+                } else {
+                    DirectoryHoverAction::None
+                }
+            }
+        },
+    }
+}
+
+pub(super) fn finish_directory_hover_dwell(
+    mode: DirectoryEdgeHoverMode,
+    popup: DirectoryPopup,
+    dwell: &mut EdgeHoverDwell,
+    seq: u64,
+    pointer_inside_window: bool,
+    current_zone: DirectoryZone,
+) -> bool {
+    if !dwell.complete(seq) {
+        return false;
+    }
+    mode == DirectoryEdgeHoverMode::WindowedDwell
+        && popup == DirectoryPopup::Hidden
+        && pointer_inside_window
+        && current_zone == DirectoryZone::Edge
 }
 
 #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -547,6 +747,8 @@ pub(super) struct WindowChromeState {
     hide_seq: u64,
     hide_deadline: Option<Instant>,
     hide_task: Option<gpui::Task<()>>,
+    pub(super) edge_hover_dwell: EdgeHoverDwell,
+    pub(super) edge_hover_dwell_task: Option<gpui::Task<()>>,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -591,6 +793,8 @@ impl WindowChromeState {
             hide_seq: 0,
             hide_deadline: None,
             hide_task: None,
+            edge_hover_dwell: EdgeHoverDwell::default(),
+            edge_hover_dwell_task: None,
             mouse_pos: None,
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -607,6 +811,12 @@ impl WindowChromeState {
         self.hide_armed = false;
         self.hide_deadline = None;
         self.hide_task = None;
+    }
+
+    /// Cancels any pending windowed edge-hover dwell timer and invalidates its token.
+    pub(in crate::ui) fn cancel_edge_hover_dwell(&mut self) {
+        let _ = self.edge_hover_dwell.cancel();
+        self.edge_hover_dwell_task = None;
     }
 }
 
@@ -717,7 +927,10 @@ impl WindowShell {
             return false;
         }
         let excluded_sidebar_w = if self.sidebar_is_visible() {
-            self.effective_sidebar_width_for(f32::from(viewport.width), self.sidebar_floats())
+            self.effective_sidebar_width_for(
+                f32::from(viewport.width),
+                self.floating_sidebar_open(),
+            )
         } else {
             0.
         };
@@ -1189,6 +1402,7 @@ impl WindowShell {
         self.apply_plugin_outcome(fs_out, Some(window), cx);
         self.broadcast_workspace_changed_now(Some(window), cx);
         self.overlays.dir_popup = DirectoryPopup::Hidden;
+        self.cancel_edge_hover_dwell();
         if fs {
             self.on_sidebar_hidden(Some(window), cx);
         } else {
@@ -1366,7 +1580,7 @@ impl WindowShell {
         if self.chrome.dock_revealed && !dock_pinned && !self.dock_is_flow_docked() {
             want(Duration::from_millis(100));
         }
-        if self.titlebar_hover_poll_active() {
+        if self.titlebar_hover_poll_active() || self.overlays.dir_popup == DirectoryPopup::Hover {
             want(Duration::from_millis(120));
         }
         if self.is_fullscreen() && self.chrome.cursor_visible {
@@ -1429,6 +1643,7 @@ impl WindowShell {
             let changed = std::mem::take(&mut self.chrome.titlebar_hover)
                 || !std::mem::replace(&mut self.chrome.cursor_visible, true);
             self.chrome.cancel_chrome_hide();
+            self.chrome.cancel_edge_hover_dwell();
             if changed {
                 self.notify_ui(cx);
             }
@@ -1509,7 +1724,7 @@ impl WindowShell {
             }
         }
 
-        if self.titlebar_hover_poll_active() {
+        if self.titlebar_hover_poll_active() || self.overlays.dir_popup == DirectoryPopup::Hover {
             schedule(Duration::from_millis(120));
         }
 
@@ -1659,10 +1874,12 @@ mod tests {
     use iris_core::settings::Side;
 
     use super::{
-        DOCK_REVEAL_MARGIN, DirectoryPopup, DirectoryZone, DockRevealZoneInput, FeedbackState,
-        NormalWindowResizePlan, RenderThrottleState, display_work_bounds,
-        plan_normal_window_resize, pointer_in_dock_reveal_zone, should_restart_chrome_hide_timer,
-        should_wake_chrome,
+        DOCK_REVEAL_MARGIN, DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode,
+        DirectoryHoverAction, DirectoryPopup, DirectoryZone, DockRevealZoneInput, EdgeHoverDwell,
+        FULLSCREEN_DIRECTORY_EDGE_W, FeedbackState, NormalWindowResizePlan, RenderThrottleState,
+        WINDOWED_DIRECTORY_EDGE_W, WINDOWED_EDGE_HOVER_DWELL, display_work_bounds,
+        finish_directory_hover_dwell, plan_normal_window_resize, pointer_in_dock_reveal_zone,
+        should_restart_chrome_hide_timer, should_wake_chrome, step_directory_hover,
     };
 
     #[test]
@@ -1830,6 +2047,7 @@ mod tests {
                         px(header_h),
                         px(44.),
                         side,
+                        px(FULLSCREEN_DIRECTORY_EDGE_W),
                         px(280.),
                     )
                 };
@@ -1861,6 +2079,325 @@ mod tests {
         assert_eq!(Hidden.on_pointer(Edge, Edge), Hidden);
         assert_eq!(Hidden.on_pointer(Panel, Edge), Hover);
         assert_eq!(Manual.on_pointer(Panel, Outside), Manual);
+    }
+
+    fn base_edge_eligibility() -> DirectoryEdgeHoverEligibility {
+        DirectoryEdgeHoverEligibility {
+            fullscreen: false,
+            windowed_edge_hover_sidebar: true,
+            docked_sidebar_open: false,
+            custom_workbench_active: false,
+            has_blocking_overlay: false,
+            any_input_focused: false,
+            bottom_drawer: false,
+            window_active: true,
+            pointer_pressed_or_dragging: false,
+            window_resizing: false,
+        }
+    }
+
+    #[test]
+    fn fullscreen_edge_hover_stays_immediate_regardless_of_windowed_setting() {
+        use DirectoryPopup::{Hidden, Hover};
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        for setting in [false, true] {
+            let mode = DirectoryEdgeHoverEligibility {
+                fullscreen: true,
+                windowed_edge_hover_sidebar: setting,
+                docked_sidebar_open: true,
+                window_active: false,
+                ..base_edge_eligibility()
+            }
+            .mode();
+            assert_eq!(mode, DirectoryEdgeHoverMode::Immediate);
+            assert_eq!(mode.edge_width(), px(FULLSCREEN_DIRECTORY_EDGE_W));
+
+            let mut dwell = EdgeHoverDwell::default();
+            assert_eq!(
+                step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge),
+                DirectoryHoverAction::SetPopup(Hover)
+            );
+            assert!(!dwell.is_pending());
+            assert_eq!(
+                step_directory_hover(mode, Hover, &mut dwell, Edge, Panel),
+                DirectoryHoverAction::None
+            );
+            assert_eq!(
+                step_directory_hover(mode, Hover, &mut dwell, Panel, Outside),
+                DirectoryHoverAction::SetPopup(Hidden)
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_disabled_when_setting_off_or_pinned_or_suppressed() {
+        use DirectoryPopup::Hidden;
+        use DirectoryZone::{Edge, Outside};
+
+        let off = DirectoryEdgeHoverEligibility {
+            windowed_edge_hover_sidebar: false,
+            ..base_edge_eligibility()
+        };
+        assert_eq!(off.mode(), DirectoryEdgeHoverMode::Disabled);
+        let mut dwell = EdgeHoverDwell::default();
+        assert_eq!(
+            step_directory_hover(off.mode(), Hidden, &mut dwell, Outside, Edge),
+            DirectoryHoverAction::None
+        );
+        assert!(!dwell.is_pending());
+
+        for suppressed in [
+            DirectoryEdgeHoverEligibility {
+                docked_sidebar_open: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                custom_workbench_active: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                has_blocking_overlay: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                any_input_focused: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                bottom_drawer: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                window_active: false,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                pointer_pressed_or_dragging: true,
+                ..base_edge_eligibility()
+            },
+            DirectoryEdgeHoverEligibility {
+                window_resizing: true,
+                ..base_edge_eligibility()
+            },
+        ] {
+            assert_eq!(suppressed.mode(), DirectoryEdgeHoverMode::Disabled);
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_waits_180ms_dwell_and_opens_then_hides_on_leave_both_sides() {
+        use DirectoryPopup::{Hidden, Hover, Manual};
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        assert_eq!(
+            WINDOWED_EDGE_HOVER_DWELL,
+            std::time::Duration::from_millis(180)
+        );
+        let mode = base_edge_eligibility().mode();
+        assert_eq!(mode, DirectoryEdgeHoverMode::WindowedDwell);
+        assert_eq!(mode.edge_width(), px(WINDOWED_DIRECTORY_EDGE_W));
+
+        let viewport = gpui::size(px(1280.), px(720.));
+        for side in [Side::Left, Side::Right] {
+            let zone_at = |distance: f32, y: f32| {
+                let x = if side == Side::Left {
+                    distance
+                } else {
+                    1280. - distance
+                };
+                DirectoryZone::at(
+                    gpui::point(px(x), px(y)),
+                    viewport,
+                    px(36.),
+                    px(58.),
+                    side,
+                    mode.edge_width(),
+                    px(300.),
+                )
+            };
+
+            // Titlebar (`y < 36`) and bottom dock (`y >= 720 - 58`) are excluded symmetrically.
+            assert_eq!(zone_at(4., 10.), Outside);
+            assert_eq!(zone_at(4., 662.), Outside);
+            // 8px windowed inner edge hotzone is symmetric for Left and Right.
+            assert_eq!(zone_at(1., 300.), Edge);
+            assert_eq!(zone_at(8., 300.), Edge);
+            assert_eq!(zone_at(9., 300.), Panel);
+            assert_eq!(zone_at(300., 300.), Panel);
+            assert_eq!(zone_at(301., 300.), Outside);
+
+            // Entering edge arms dwell (does NOT open immediately).
+            let mut dwell = EdgeHoverDwell::default();
+            let seq =
+                match step_directory_hover(mode, Hidden, &mut dwell, Outside, zone_at(6., 300.)) {
+                    DirectoryHoverAction::ArmDwell(seq) => seq,
+                    other => panic!("expected ArmDwell for {side:?}, got {other:?}"),
+                };
+            assert!(dwell.is_pending());
+
+            // Small pointer jitter inside the edge keeps the same dwell timer running.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hidden,
+                    &mut dwell,
+                    zone_at(6., 300.),
+                    zone_at(4., 305.)
+                ),
+                DirectoryHoverAction::None
+            );
+            assert!(dwell.is_current(seq));
+
+            // After 180ms dwell fires while cursor is still inside the window & edge, opens Hover.
+            assert!(finish_directory_hover_dwell(
+                mode,
+                Hidden,
+                &mut dwell,
+                seq,
+                true,
+                zone_at(4., 305.),
+            ));
+            assert!(!dwell.is_pending());
+
+            // Moving into sidebar panel keeps Hover open; leaving into viewport auto-hides it.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hover,
+                    &mut dwell,
+                    zone_at(4., 305.),
+                    zone_at(150., 305.)
+                ),
+                DirectoryHoverAction::None
+            );
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Hover,
+                    &mut dwell,
+                    zone_at(150., 305.),
+                    zone_at(350., 305.),
+                ),
+                DirectoryHoverAction::SetPopup(Hidden)
+            );
+            // Manual drawer stays open on leave.
+            assert_eq!(
+                step_directory_hover(
+                    mode,
+                    Manual,
+                    &mut dwell,
+                    zone_at(150., 305.),
+                    zone_at(350., 305.),
+                ),
+                DirectoryHoverAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn windowed_edge_hover_dwell_is_cancelled_by_leave_drag_press_blur_modal_and_window_exit() {
+        use DirectoryPopup::Hidden;
+        use DirectoryZone::{Edge, Outside, Panel};
+
+        let mode = base_edge_eligibility().mode();
+        let mut dwell = EdgeHoverDwell::default();
+
+        // 1. Leaving the hotzone before 180ms cancels the dwell timer.
+        let seq1 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert_eq!(
+            step_directory_hover(mode, Hidden, &mut dwell, Edge, Panel),
+            DirectoryHoverAction::CancelDwell
+        );
+        assert!(!dwell.is_pending());
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq1, true, Edge
+        ));
+
+        // 2. Starting drag / mouse press cancels pending dwell.
+        let seq2 = match step_directory_hover(mode, Hidden, &mut dwell, Panel, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let drag_mode = DirectoryEdgeHoverEligibility {
+            pointer_pressed_or_dragging: true,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert_eq!(
+            step_directory_hover(drag_mode, Hidden, &mut dwell, Edge, Edge),
+            DirectoryHoverAction::CancelDwell
+        );
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq2, true, Edge
+        ));
+
+        // 3. Blur (window inactive) or modal opening before timer fires blocks opening.
+        let seq3 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let blurred = DirectoryEdgeHoverEligibility {
+            window_active: false,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert!(!finish_directory_hover_dwell(
+            blurred, Hidden, &mut dwell, seq3, true, Edge
+        ));
+        assert!(!dwell.is_pending());
+
+        let seq4 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        let modal_open = DirectoryEdgeHoverEligibility {
+            has_blocking_overlay: true,
+            ..base_edge_eligibility()
+        }
+        .mode();
+        assert!(!finish_directory_hover_dwell(
+            modal_open, Hidden, &mut dwell, seq4, true, Edge
+        ));
+
+        // 4. Cursor leaving the window before 180ms (e.g. Windows without MouseExitEvent) blocks opening.
+        let seq5 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq5, false, Edge
+        ));
+
+        // 5. Explicit cancel (mouse down, sidebar toggle, fullscreen transition, blur) invalidates
+        //    pending token so a late timer callback is ignored even after re-arming.
+        let seq6 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert!(dwell.cancel());
+        let seq7 = match step_directory_hover(mode, Hidden, &mut dwell, Outside, Edge) {
+            DirectoryHoverAction::ArmDwell(seq) => seq,
+            other => panic!("expected ArmDwell, got {other:?}"),
+        };
+        assert_ne!(seq6, seq7);
+        assert!(!finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq6, true, Edge
+        ));
+        assert!(dwell.is_current(seq7));
+        assert!(finish_directory_hover_dwell(
+            mode, Hidden, &mut dwell, seq7, true, Edge
+        ));
+
+        // 6. After closing while pointer rests in Edge, jitter in Edge does NOT re-arm until fresh entry.
+        assert_eq!(
+            step_directory_hover(mode, Hidden, &mut dwell, Edge, Edge),
+            DirectoryHoverAction::None
+        );
+        assert!(!dwell.is_pending());
     }
 
     #[test]
@@ -2055,6 +2592,15 @@ mod tests {
         assert_eq!(chrome.hide_seq, 8);
         assert!(chrome.hide_deadline.is_none());
         assert!(chrome.hide_task.is_none());
+        let dwell_seq = chrome.edge_hover_dwell.arm().unwrap();
+        assert!(chrome.edge_hover_dwell.is_current(dwell_seq));
+        // Finishing unrelated chrome-hide polling must not cancel an armed edge-hover dwell.
+        chrome.cancel_chrome_hide();
+        assert!(chrome.edge_hover_dwell.is_current(dwell_seq));
+        chrome.cancel_edge_hover_dwell();
+        assert!(!chrome.edge_hover_dwell.is_pending());
+        assert!(!chrome.edge_hover_dwell.is_current(dwell_seq));
+        assert!(chrome.edge_hover_dwell_task.is_none());
         assert!(super::should_restart_chrome_hide_timer(
             chrome.hide_armed,
             chrome.hide_task.is_some(),

@@ -108,15 +108,24 @@ impl WindowShell {
         // shell snapshot for the old docked visibility while retaining the window-local floating
         // popup state.
         let sidebar_visible_before = self.app.active_custom_workbench().is_none()
-            && if self.sidebar_floats() {
-                self.overlays.dir_popup.is_open()
-            } else {
-                previous.directory_open
-            };
+            && ((!self.sidebar_floats() && previous.directory_open)
+                || self.overlays.dir_popup.is_open());
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
         } else {
             self.refresh_cached_shell_config();
+        }
+        self.cancel_edge_hover_dwell();
+        if self.overlays.dir_popup.is_open()
+            && (self.docked_sidebar_open()
+                || (!self.is_fullscreen()
+                    && !self.settings().windowed_edge_hover_sidebar
+                    && self.overlays.dir_popup == DirectoryPopup::Hover))
+        {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            if !self.sidebar_is_visible() {
+                self.on_sidebar_hidden(window.as_deref_mut(), cx);
+            }
         }
         let current = self.effective_shell_config();
         if self.playback_view().kind().is_none() || self.dock_is_flow_docked() {
@@ -708,8 +717,10 @@ impl WindowShell {
             self.cancel_inline_plugin_form(None, cx);
             self.clear_plugin_slider_drag();
         }
+        self.cancel_edge_hover_dwell();
         self.app.set_sidebar_mode(mode);
         if !self.sidebar_floats() {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
             if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
                 self.apply_workbench_changes(wb, None, cx);
             }

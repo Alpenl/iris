@@ -60,6 +60,9 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let blocking = self.has_blocking_overlay();
+        if blocking {
+            self.cancel_edge_hover_dwell();
+        }
         let trusted = self.has_trusted_modal();
         if self.overlays.focus.needs_capture(
             blocking,

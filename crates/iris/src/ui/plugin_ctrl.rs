@@ -605,21 +605,27 @@ impl WindowShell {
             self.app.set_sidebar_mode(mode);
         }
         if open == Some(false) {
-            if self.sidebar_floats() {
-                self.overlays.dir_popup = DirectoryPopup::Hidden;
-            } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false) {
+            self.cancel_edge_hover_dwell();
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            if !self.sidebar_floats()
+                && let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false)
+            {
                 self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
             }
             self.on_sidebar_hidden(window, cx);
         } else if open == Some(true) || mode.is_some() {
+            self.cancel_edge_hover_dwell();
             if mode.is_none() && !self.sidebar_is_visible() {
                 self.app.apply_default_sidebar_mode_on_open();
             }
             if self.sidebar_floats() {
                 self.overlays.dir_popup = DirectoryPopup::Manual;
                 self.wake_cursor(cx);
-            } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
-                self.apply_workbench_changes(wb, window, cx);
+            } else {
+                self.overlays.dir_popup = DirectoryPopup::Hidden;
+                if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
+                    self.apply_workbench_changes(wb, window, cx);
+                }
             }
         }
     }

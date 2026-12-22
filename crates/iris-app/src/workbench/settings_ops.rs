@@ -164,7 +164,7 @@ pub fn compute_side_drawer_width(base_width: f32, viewport_w: f32, fullscreen: b
         return base;
     }
     let max_w = max_sidebar_width(viewport_w, true);
-    if fullscreen {
+    if fullscreen || viewport_w >= MIN_DOCKED_SIDEBAR_WINDOW_W {
         base.min(max_w)
     } else {
         base.min(SIDE_DRAWER_MAX_W.min(max_w))
@@ -401,6 +401,16 @@ impl WorkbenchController {
         let next = self.settings.sidebar_row_density.toggle();
         let changes = self.set_sidebar_row_density(next);
         (next, changes)
+    }
+
+    /// Updates persisted `settings.windowed_edge_hover_sidebar`.
+    pub fn set_windowed_edge_hover_sidebar(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.windowed_edge_hover_sidebar == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.windowed_edge_hover_sidebar = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::layout()
     }
 
     /// Sets a manual custom `directory_width`, disabling automatic responsive width, and persists.

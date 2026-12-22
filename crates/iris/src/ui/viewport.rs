@@ -1104,9 +1104,8 @@ pub(in crate::ui) fn render_viewport(
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
-    let dir_popup_open = m.overlays.dir_popup.is_open();
-    let sidebar_layout = m.sidebar_layout_mode();
-    let sidebar_floats = sidebar_layout.is_floating();
+    let dir_popup = m.overlays.dir_popup;
+    let floating_sidebar_open = m.floating_sidebar_open();
     let bottom_drawer_open = m.bottom_drawer_open();
     let focus = m.focus.clone();
 
@@ -1277,10 +1276,12 @@ pub(in crate::ui) fn render_viewport(
             ))
         })
         .when(
-            sidebar_floats && dir_popup_open && (!fullscreen || bottom_drawer_open),
+            floating_sidebar_open
+                && (bottom_drawer_open
+                    || (!fullscreen && dir_popup == super::chrome::DirectoryPopup::Manual)),
             |d| {
-                // Both drawers own clicks and scrolling above the video. A fullscreen
-                // edge drawer remains non-modal so moving away can dismiss it.
+                // Both manual drawers own clicks and scrolling above the video. Edge-hover
+                // drawers remain non-modal so moving away can dismiss them smoothly.
                 let dismiss = |this: &mut WindowShell,
                                _: &MouseDownEvent,
                                _: &mut Window,
@@ -1300,17 +1301,14 @@ pub(in crate::ui) fn render_viewport(
                 )
             },
         )
-        .when(
-            sidebar_floats && dir_popup_open && !bottom_drawer_open,
-            |d| {
-                let bottom = if overlay_dock_kind.is_some() {
-                    dock_h + floating_geom.margin_bottom
-                } else {
-                    0.
-                };
-                d.child(side_dir_drawer(model, dir_side, bottom, window, cx))
-            },
-        )
+        .when(floating_sidebar_open && !bottom_drawer_open, |d| {
+            let bottom = if overlay_dock_kind.is_some() {
+                dock_h + floating_geom.margin_bottom
+            } else {
+                0.
+            };
+            d.child(side_dir_drawer(model, dir_side, bottom, window, cx))
+        })
         .when_some(overlay_dock_kind, |d, kind| {
             d.child(floating_dock_bar(
                 floating_geom,

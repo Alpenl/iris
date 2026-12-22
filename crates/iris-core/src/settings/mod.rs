@@ -47,6 +47,8 @@ pub struct Settings {
     pub directory_open: bool,
     /// Row density for sidebar lists (`comfortable` = 2x large-cover rows, `compact` = 1x rows).
     pub sidebar_row_density: SidebarRowDensity,
+    /// Reveal the collapsed sidebar on edge hover in windowed mode (fullscreen always enables it).
+    pub windowed_edge_hover_sidebar: bool,
     /// Remember and restore the windowed dimensions, position, and mode across launches.
     pub remember_window_size: bool,
     pub window_width: Option<f32>,
@@ -176,6 +178,7 @@ impl Default for Settings {
             directory_width_auto: true,
             directory_open: false,
             sidebar_row_density: SidebarRowDensity::Comfortable,
+            windowed_edge_hover_sidebar: false,
             remember_window_size: true,
             window_width: None,
             window_height: None,
@@ -570,6 +573,7 @@ const FIELDS: &[Field] = &[
     field!(directory_width_auto: bool),
     field!(directory_open: bool),
     field!(sidebar_row_density: enum),
+    field!(windowed_edge_hover_sidebar: bool),
     field!(remember_window_size: bool),
     field!(window_width:
         load = |s, v| s.window_width = parse_finite(v).filter(|w| WINDOW_WIDTH.contains(w)),
@@ -791,6 +795,7 @@ mod tests {
             directory_width_auto: false,
             directory_open: false,
             sidebar_row_density: SidebarRowDensity::Compact,
+            windowed_edge_hover_sidebar: true,
             remember_window_size: false,
             window_width: Some(1600.),
             window_height: Some(980.),
@@ -985,6 +990,7 @@ mod tests {
             text,
             "directory_side = left\ndirectory_width = 288\ndirectory_width_auto = true\n\
              directory_open = false\nsidebar_row_density = comfortable\n\
+             windowed_edge_hover_sidebar = false\n\
              remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\n\
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\n\
              speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
@@ -1487,5 +1493,38 @@ mod tests {
             loaded.settings.save_to(&file).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn windowed_edge_hover_sidebar_roundtrips_and_rejects_invalid_values() {
+        let dir = crate::test_util::TestDir::new("settings-windowed-edge-hover");
+        let file = dir.join("settings.conf");
+
+        assert!(!Settings::default().windowed_edge_hover_sidebar);
+
+        let enabled = Settings {
+            windowed_edge_hover_sidebar: true,
+            ..Settings::default()
+        };
+        enabled.save_to(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("windowed_edge_hover_sidebar = true\n"));
+        let checked = Settings::load_from_checked(&file);
+        assert!(!checked.is_write_blocked());
+        assert!(checked.settings.windowed_edge_hover_sidebar);
+
+        std::fs::write(&file, "windowed_edge_hover_sidebar = sometimes\n").unwrap();
+        let invalid = Settings::load_from_checked(&file);
+        assert!(!invalid.is_write_blocked());
+        assert!(!invalid.settings.windowed_edge_hover_sidebar);
+
+        let disabled = Settings {
+            windowed_edge_hover_sidebar: false,
+            ..Settings::default()
+        };
+        disabled.save_to(&file).unwrap();
+        let disabled_text = std::fs::read_to_string(&file).unwrap();
+        assert!(disabled_text.contains("windowed_edge_hover_sidebar = false\n"));
+        assert!(!Settings::load_from(&file).windowed_edge_hover_sidebar);
     }
 }

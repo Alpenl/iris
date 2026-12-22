@@ -667,8 +667,10 @@ fn render_inline_form_active_body(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
     let submit_cb = submit_callback(&pid, &modal.id, None);
-    let sb_w =
-        m.effective_sidebar_width_for(f32::from(window.viewport_size().width), m.sidebar_floats());
+    let sb_w = m.effective_sidebar_width_for(
+        f32::from(window.viewport_size().width),
+        m.sidebar_floats() || m.floating_sidebar_open(),
+    );
     let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
     let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
     {

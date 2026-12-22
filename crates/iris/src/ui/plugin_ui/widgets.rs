@@ -729,7 +729,7 @@ fn resolve_pixel_grid_bounds(
             let m = model.read(cx);
             let sb_w = m.effective_sidebar_width_for(
                 f32::from(window.viewport_size().width),
-                m.sidebar_floats(),
+                m.sidebar_floats() || m.floating_sidebar_open(),
             );
             ((sb_w - 64.0).clamp(140.0, 256.0), window.scale_factor())
         }

@@ -293,15 +293,15 @@ impl WindowShell {
             && self.overlays.dir_popup.is_open()
     }
 
+    /// True when the sidebar is currently open as a floating overlay (`dir_popup`) rather than docked.
+    pub(in crate::ui) fn floating_sidebar_open(&self) -> bool {
+        self.app.active_custom_workbench().is_none()
+            && !self.docked_sidebar_open()
+            && self.overlays.dir_popup.is_open()
+    }
+
     pub(in crate::ui) fn sidebar_is_visible(&self) -> bool {
-        if self.app.active_custom_workbench().is_some() {
-            return false;
-        }
-        if self.sidebar_floats() {
-            self.overlays.dir_popup.is_open()
-        } else {
-            self.settings().directory_open
-        }
+        self.docked_sidebar_open() || self.floating_sidebar_open()
     }
 
     pub(in crate::ui) fn docked_sidebar_width(&self, viewport_w: f32) -> f32 {
@@ -353,8 +353,9 @@ impl WindowShell {
 
     /// Dismisses an open floating / bottom drawer sidebar (e.g. on scrim click or starting playback).
     pub(in crate::ui) fn dismiss_floating_sidebar_if_open(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+        if self.floating_sidebar_open() {
             self.overlays.dir_popup = super::DirectoryPopup::Hidden;
+            self.cancel_edge_hover_dwell();
             self.on_sidebar_hidden(None, cx);
             self.notify_ui(cx);
         }
@@ -379,7 +380,10 @@ impl WindowShell {
         if mode.is_bottom_drawer() {
             live_vw
         } else {
-            self.effective_sidebar_width_for(live_vw, mode.is_floating())
+            self.effective_sidebar_width_for(
+                live_vw,
+                mode.is_floating() || self.floating_sidebar_open(),
+            )
         }
     }
 

@@ -442,6 +442,7 @@ impl WindowShell {
             self.on_sidebar_hidden(Some(window), cx);
         }
 
+        self.cancel_edge_hover_dwell();
         let changes = if self.sidebar_floats() {
             self.overlays.dir_popup = if opening {
                 DirectoryPopup::Manual
@@ -450,6 +451,7 @@ impl WindowShell {
             };
             None
         } else {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
             self.app.workbench_mut().set_docked_directory_open(opening)
         };
         if opening {
@@ -491,12 +493,16 @@ impl WindowShell {
             self.notify_ui(cx);
             return;
         }
+        self.cancel_edge_hover_dwell();
         self.cancel_inline_plugin_form(Some(window), cx);
         if self.sidebar_floats() {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
-        } else if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
-            self.apply_workbench_changes(wb, Some(window), cx);
+        } else {
+            self.overlays.dir_popup = DirectoryPopup::Hidden;
+            if let Some(wb) = self.app.workbench_mut().set_docked_directory_open(true) {
+                self.apply_workbench_changes(wb, Some(window), cx);
+            }
         }
         self.show_browse_page(BrowsePage::Location, cx);
         self.broadcast_workspace_changed_now(Some(window), cx);

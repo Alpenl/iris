@@ -247,6 +247,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_edge_hover_dwell();
         let was_dir_open = self.overlays.close_all_with_inputs(&mut self.text_inputs);
         if was_dir_open {
             self.on_sidebar_hidden(window, cx);
@@ -281,6 +282,7 @@ impl WindowShell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_edge_hover_dwell();
         self.cancel_inline_plugin_form(window, cx);
         self.catalog_ui.sidebar_kb_active = false;
         self.catalog_ui.source_tab_dropdown_open = false;
@@ -656,6 +658,14 @@ impl WindowShell {
                     this.chrome.titlebar_hover = false;
                     this.chrome.cursor_visible = true;
                     this.chrome.cancel_chrome_hide();
+                    this.chrome.cancel_edge_hover_dwell();
+                    if !this.is_fullscreen()
+                        && this.overlays.dir_popup == chrome::DirectoryPopup::Hover
+                        && this.directory_hover_allowed(window)
+                    {
+                        this.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
+                        this.on_sidebar_hidden(Some(window), cx);
+                    }
                     this.cancel_all_pointer_drags(cx);
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_clipboard();
@@ -1302,9 +1312,14 @@ impl WindowShell {
 
     fn apply_viewport_size(&mut self, (w, h): (f32, f32), cx: &mut Context<Self>) {
         self.cancel_workbench_interactions(iris_app::DialCancelReason::LayoutDiscontinuity, cx);
+        self.cancel_edge_hover_dwell();
         self.chrome.last_viewport_w = w;
         self.chrome.last_viewport_h = h;
-        if !self.sidebar_floats() && self.overlays.dir_popup.is_open() {
+        if self.overlays.dir_popup.is_open()
+            && (!self.sidebar_floats()
+                || (self.sidebar_is_bottom_drawer()
+                    && self.overlays.dir_popup == chrome::DirectoryPopup::Hover))
+        {
             self.overlays.dir_popup = chrome::DirectoryPopup::Hidden;
             if !self.sidebar_is_visible() {
                 self.on_sidebar_hidden(None, cx);
@@ -1487,6 +1502,8 @@ impl WindowShell {
     /// Destroys `VideoSurface` strictly BEFORE `Session::shutdown()`.
     pub(super) fn shutdown_with_persist(&mut self, persist_settings: bool) {
         self.sync_cursor_hidden(false);
+        self.chrome.cancel_chrome_hide();
+        self.chrome.cancel_edge_hover_dwell();
         if self.shutdown.is_done() {
             return;
         }
@@ -1854,6 +1871,9 @@ impl Render for IrisWindow {
         }
         // Hover chrome and capture drags belong to the window. A workbench
         // can have no viewport at all, or hide it while browsing a catalog.
+        let on_down = model_listener(&self.model, |this, _: &gpui::MouseDownEvent, _, _| {
+            this.cancel_edge_hover_dwell();
+        });
         let on_move = model_listener(&self.model, WindowShell::on_root_mouse_move);
         let on_up = model_listener(&self.model, WindowShell::on_root_mouse_up);
         let on_exit = model_listener(&self.model, |this, _: &gpui::MouseExitEvent, window, cx| {
@@ -1877,6 +1897,11 @@ impl Render for IrisWindow {
                     move |_, _, window, _| {
                         // Scrims occlude sibling hitboxes and native drag release may be outside
                         // the client area. Both still belong to the window pointer state machine.
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.capture() {
+                                on_down(event, window, cx);
+                            }
+                        });
                         window.on_mouse_event(move |event, phase, window, cx| {
                             if phase.capture() {
                                 on_move(event, window, cx);

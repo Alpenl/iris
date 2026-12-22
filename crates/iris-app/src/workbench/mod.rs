@@ -592,6 +592,7 @@ impl WorkbenchController {
             || self.settings.directory_width != merged.directory_width
             || self.settings.directory_width_auto != merged.directory_width_auto
             || self.settings.sidebar_row_density != merged.sidebar_row_density
+            || self.settings.windowed_edge_hover_sidebar != merged.windowed_edge_hover_sidebar
             || self.settings.osd_anchor != merged.osd_anchor
             || self.settings.photo_filmstrip != merged.photo_filmstrip
         {

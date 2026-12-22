@@ -470,6 +470,24 @@ fn render_layout_overlays_page(
             t,
         ))
         .child(setting_row(
+            s_str::windowed_edge_hover_sidebar_title(loc),
+            s_str::windowed_edge_hover_sidebar_hint(loc),
+            toggle(
+                "set-windowed-edge-hover-sidebar",
+                s.windowed_edge_hover_sidebar,
+                t,
+                None,
+                model_listener(model, |this, next: &bool, w, cx| {
+                    let wb = this
+                        .app
+                        .workbench_mut()
+                        .set_windowed_edge_hover_sidebar(*next);
+                    this.apply_workbench_changes(wb, Some(w), cx);
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
             s_str::sidebar_width_title(loc),
             s_str::sidebar_width_hint(loc),
             stepper_for(

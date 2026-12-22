@@ -11,7 +11,11 @@ use gpui::{
 use iris_core::library::Kind;
 use iris_core::settings::{OsdAnchor, Side};
 
-use super::{DirectoryPopup, DirectoryZone, pointer_distance, should_wake_chrome};
+use super::{
+    DirectoryEdgeHoverEligibility, DirectoryEdgeHoverMode, DirectoryHoverAction, DirectoryPopup,
+    DirectoryZone, WINDOWED_EDGE_HOVER_DWELL, finish_directory_hover_dwell, pointer_distance,
+    should_wake_chrome, step_directory_hover,
+};
 use crate::platform;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 use crate::ui::WindowShell;
@@ -231,8 +235,9 @@ fn should_allow_directory_hover(
     has_blocking_overlay: bool,
     any_input_focused: bool,
     bottom_drawer: bool,
+    custom_workbench_active: bool,
 ) -> bool {
-    !has_blocking_overlay && !any_input_focused && !bottom_drawer
+    !has_blocking_overlay && !any_input_focused && !bottom_drawer && !custom_workbench_active
 }
 
 impl WindowShell {
@@ -262,6 +267,7 @@ impl WindowShell {
     /// scrollbar, sidebar resize, viewport pan/click/win-drag, text selection, plugin
     /// slider, and custom workbench dial/range drags) on window blur or focus loss.
     pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_edge_hover_dwell();
         let mut cancelled = self.chrome.resizing_dir.take().is_some();
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
@@ -343,12 +349,144 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn directory_hover_allowed(&self, window: &Window) -> bool {
+    pub(in crate::ui) fn cancel_edge_hover_dwell(&mut self) {
+        self.chrome.cancel_edge_hover_dwell();
+    }
+
+    pub(in crate::ui) fn directory_hover_allowed(&self, window: &Window) -> bool {
         should_allow_directory_hover(
             self.has_blocking_overlay(),
             self.text_inputs.is_any_focused(window),
             self.sidebar_is_bottom_drawer(),
+            self.app.active_custom_workbench().is_some(),
         )
+    }
+
+    fn directory_edge_hover_mode(&self, pressed: bool, window: &Window) -> DirectoryEdgeHoverMode {
+        DirectoryEdgeHoverEligibility {
+            fullscreen: self.is_fullscreen(),
+            windowed_edge_hover_sidebar: self.settings().windowed_edge_hover_sidebar,
+            docked_sidebar_open: self.docked_sidebar_open(),
+            custom_workbench_active: self.app.active_custom_workbench().is_some(),
+            has_blocking_overlay: self.has_blocking_overlay(),
+            any_input_focused: self.text_inputs.is_any_focused(window),
+            bottom_drawer: self.sidebar_is_bottom_drawer(),
+            window_active: window.is_window_active(),
+            pointer_pressed_or_dragging: pressed || self.active_pointer_drag().is_some(),
+            window_resizing: platform::is_window_resizing(window),
+        }
+        .mode()
+    }
+
+    fn directory_zone_at(
+        &self,
+        position: gpui::Point<Pixels>,
+        mode: DirectoryEdgeHoverMode,
+        window: &Window,
+        t: ThemeTokens,
+    ) -> DirectoryZone {
+        let pres = self.shell_presentation();
+        let viewport = window.viewport_size();
+        let dock_excl = if self.dock_is_visible() {
+            let margin = if pres.dock == super::DockState::Docked {
+                0.
+            } else {
+                pres.floating_dock.margin_bottom
+            };
+            self.effective_dock_height(t) + margin
+        } else {
+            0.
+        };
+        let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
+        // Top corners belong to the header, including window controls and Close button.
+        let top_inset = if pres.titlebar == super::TitlebarState::Hidden {
+            px(0.)
+        } else {
+            t.titlebar_h
+        };
+        DirectoryZone::at(
+            position,
+            viewport,
+            top_inset,
+            px(dock_excl),
+            self.settings().directory_side,
+            mode.edge_width(),
+            px(sidebar_w),
+        )
+    }
+
+    fn apply_directory_popup_transition(
+        &mut self,
+        next: DirectoryPopup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if next == self.overlays.dir_popup {
+            return;
+        }
+        let was_open = self.overlays.dir_popup.is_open();
+        if !was_open && next.is_open() {
+            self.app.apply_default_sidebar_mode_on_open();
+        }
+        self.overlays.dir_popup = next;
+        if was_open && !next.is_open() {
+            self.on_sidebar_hidden(Some(window), cx);
+            self.reconcile_input_focus(window, cx);
+        } else {
+            self.sync_exclusive_sidebar_location(cx);
+            self.sync_view_timer(cx);
+            if next == DirectoryPopup::Hover {
+                self.arm_chrome_hide(cx);
+            }
+        }
+        self.notify_ui(cx);
+    }
+
+    fn schedule_edge_hover_dwell(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(WINDOWED_EDGE_HOVER_DWELL)
+                .await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.complete_edge_hover_dwell(seq, window, cx);
+                });
+            });
+        });
+        self.chrome.edge_hover_dwell_task = Some(task);
+    }
+
+    fn complete_edge_hover_dwell(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let pointer_inside = {
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let synth = self.chrome.synth_pointer_active;
+            #[cfg(not(any(debug_assertions, feature = "devtools")))]
+            let synth = false;
+            synth || platform::is_cursor_inside_window(window)
+        };
+        let mode = self.directory_edge_hover_mode(false, window);
+        let t = ThemeTokens::of(cx);
+        let current_zone = self.chrome.mouse_pos.map_or(DirectoryZone::Outside, |pos| {
+            self.directory_zone_at(pos, mode, window, t)
+        });
+        let was_current = self.chrome.edge_hover_dwell.is_current(seq);
+        let should_open = finish_directory_hover_dwell(
+            mode,
+            self.overlays.dir_popup,
+            &mut self.chrome.edge_hover_dwell,
+            seq,
+            pointer_inside,
+            current_zone,
+        );
+        if was_current {
+            self.chrome.edge_hover_dwell_task = None;
+        }
+        if should_open {
+            self.apply_directory_popup_transition(DirectoryPopup::Hover, window, cx);
+        } else if was_current && !pointer_inside {
+            self.on_window_pointer_exit(window, cx);
+        }
     }
 
     pub(in crate::ui) fn has_pointer_hover_state(&self) -> bool {
@@ -356,6 +494,7 @@ impl WindowShell {
             || self.chrome.titlebar_hover
             || self.chrome.dock_revealed
             || self.chrome.scrub.timeline_hover
+            || self.chrome.edge_hover_dwell.is_pending()
             || self.overlays.dir_popup == DirectoryPopup::Hover
     }
 
@@ -383,6 +522,7 @@ impl WindowShell {
             self.chrome.synth_pointer_active = false;
         }
         self.chrome.mouse_pos = None;
+        self.cancel_edge_hover_dwell();
         if self.is_fullscreen() && !self.chrome.cursor_visible {
             // Release the window's hide before the pointer reaches a different display.
             self.sync_cursor_hidden(false);
@@ -432,51 +572,34 @@ impl WindowShell {
         }
         let t = ThemeTokens::of(cx);
         let pres = self.shell_presentation();
-        if self.is_fullscreen()
-            && ev.pressed_button.is_none()
-            && self.directory_hover_allowed(window)
-        {
-            let viewport = window.viewport_size();
-            let dock_excl = if self.dock_is_visible() {
-                self.effective_dock_height(t) + pres.floating_dock.margin_bottom
-            } else {
-                0.
-            };
-            let sidebar_w = self.effective_sidebar_width_for(f32::from(viewport.width), true);
-            // Top corners belong to the header, including the Close button.
-            let top_inset = if pres.titlebar == super::TitlebarState::OverlayHover {
-                t.titlebar_h
-            } else {
-                px(0.)
-            };
-            let zone = |position| {
-                DirectoryZone::at(
-                    position,
-                    viewport,
-                    top_inset,
-                    px(dock_excl),
-                    self.settings().directory_side,
-                    px(sidebar_w),
-                )
-            };
-            let next = self.overlays.dir_popup.on_pointer(
-                previous.map_or(DirectoryZone::Outside, zone),
-                zone(ev.position),
-            );
-            if next != self.overlays.dir_popup {
-                let was_open = self.overlays.dir_popup.is_open();
-                if !was_open && next.is_open() {
-                    self.app.apply_default_sidebar_mode_on_open();
-                }
-                self.overlays.dir_popup = next;
-                if was_open && !next.is_open() {
-                    self.on_sidebar_hidden(Some(window), cx);
-                    self.reconcile_input_focus(window, cx);
-                } else {
-                    self.sync_exclusive_sidebar_location(cx);
-                    self.sync_view_timer(cx);
-                }
-                self.notify_ui(cx);
+        let edge_mode = self.directory_edge_hover_mode(ev.pressed_button.is_some(), window);
+        let (prev_zone, cur_zone) = if edge_mode == DirectoryEdgeHoverMode::Disabled {
+            (DirectoryZone::Outside, DirectoryZone::Outside)
+        } else {
+            (
+                previous.map_or(DirectoryZone::Outside, |pos| {
+                    self.directory_zone_at(pos, edge_mode, window, t)
+                }),
+                self.directory_zone_at(ev.position, edge_mode, window, t),
+            )
+        };
+        match step_directory_hover(
+            edge_mode,
+            self.overlays.dir_popup,
+            &mut self.chrome.edge_hover_dwell,
+            prev_zone,
+            cur_zone,
+        ) {
+            DirectoryHoverAction::None => {}
+            DirectoryHoverAction::CancelDwell => {
+                self.chrome.edge_hover_dwell_task = None;
+            }
+            DirectoryHoverAction::ArmDwell(seq) => {
+                self.schedule_edge_hover_dwell(seq, cx);
+            }
+            DirectoryHoverAction::SetPopup(next) => {
+                self.chrome.edge_hover_dwell_task = None;
+                self.apply_directory_popup_transition(next, window, cx);
             }
         }
         let in_hot = !self.has_blocking_overlay()
@@ -714,6 +837,7 @@ impl WindowShell {
                 self.chrome.mouse_pos = Some(ev.position);
             } else {
                 self.chrome.mouse_pos = None;
+                self.cancel_edge_hover_dwell();
             }
             self.reconcile_dock_hover(window, cx);
         }
@@ -741,9 +865,20 @@ impl WindowShell {
 mod tests {
     #[test]
     fn fullscreen_side_hover_is_disabled_in_bottom_drawer_mode() {
-        assert!(super::should_allow_directory_hover(false, false, false));
-        assert!(!super::should_allow_directory_hover(false, false, true));
-        assert!(!super::should_allow_directory_hover(true, false, false));
-        assert!(!super::should_allow_directory_hover(false, true, false));
+        assert!(super::should_allow_directory_hover(
+            false, false, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, false, true, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            true, false, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, true, false, false
+        ));
+        assert!(!super::should_allow_directory_hover(
+            false, false, false, true
+        ));
     }
 }
