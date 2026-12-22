@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, Window, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, prelude::FluentBuilder, px,
 };
 use iris_core::bookmarks::PinnedBookmark;
 use iris_core::catalog::QueueItem;
@@ -17,15 +17,14 @@ use iris_core::settings::{OnEof, Side, SidebarRowDensity, WindowFrame};
 
 use super::WindowShell;
 use super::actions::{
-    ClearAbLoop, CycleAbLoop, CycleAspect, CyclePlaybackMode, FrameBack, FrameForward,
-    OpenCommandPalette, OpenFile, OpenFolder, OpenSettings, RefreshDirectory, RotateCw,
-    TakeScreenshot, ToggleAlwaysOnTop, ToggleInfo, ToggleLoop, TogglePause, TogglePrivacyMode,
-    ToggleWindowFrame,
+    ClearAbLoop, CycleAbLoop, CycleAspect, FrameBack, FrameForward, OpenCommandPalette, OpenFile,
+    OpenFolder, OpenSettings, RefreshDirectory, RotateCw, TakeScreenshot, ToggleAlwaysOnTop,
+    ToggleInfo, TogglePause, TogglePrivacyMode, ToggleWindowFrame,
 };
 use super::controls::playback_mode_icon;
 use super::kit::list_row::with_kb_focus_ring;
 use super::kit::modal::{menu_backdrop, menu_divider, menu_panel, menu_row};
-use super::kit::{ellipsis_text, hstack};
+use super::kit::{IconSize, ellipsis_text, hstack, icon};
 use super::nav::{ListCursor, MenuKeyAction};
 use super::photo_transfer::CopyPhoto;
 use super::state::{BuiltinDialog, PopoverKind};
@@ -41,8 +40,7 @@ pub(super) use super::state::{ContextMenu, ContextTarget};
 #[derive(Clone, Debug)]
 enum ContextAction {
     TogglePause,
-    CyclePlaybackMode,
-    ToggleLoop,
+    SetPlaybackMode(OnEof),
     CycleAbLoop,
     ClearAbLoop,
     FrameBack,
@@ -130,6 +128,7 @@ enum ContextEntry {
         label: SharedString,
         shortcut: Option<SharedString>,
         active_accent: bool,
+        checked: bool,
         action: ContextAction,
     },
 }
@@ -149,6 +148,25 @@ impl ContextEntry {
             label: label.into(),
             shortcut,
             active_accent,
+            checked: false,
+            action,
+        }
+    }
+
+    fn checked_item(
+        id: impl Into<SharedString>,
+        glyph: Option<Icon>,
+        label: impl Into<SharedString>,
+        checked: bool,
+        action: ContextAction,
+    ) -> Self {
+        Self::Item {
+            id: id.into(),
+            glyph,
+            label: label.into(),
+            shortcut: None,
+            active_accent: checked,
+            checked,
             action,
         }
     }
@@ -188,6 +206,7 @@ pub(super) fn render_context_menu(
             ContextEntry::Divider => menu_divider(t).into_any_element(),
             ContextEntry::Header(name) => hstack(0.)
                 .w_full()
+                .flex_none()
                 .px(px(8.))
                 .py(px(3.))
                 .child(
@@ -203,18 +222,19 @@ pub(super) fn render_context_menu(
                 label,
                 shortcut,
                 active_accent,
+                checked,
                 action,
             } => {
                 let kb_focused = focused_ix == Some(ix);
-                with_kb_focus_ring(
-                    menu_row(id, glyph, label, shortcut, active_accent, t, cx),
-                    kb_focused,
-                    t,
-                )
-                .on_click(model_listener(model, move |this, _, w, cx| {
-                    this.execute_context_action(action.clone(), w, cx);
-                }))
-                .into_any_element()
+                let row = menu_row(id, glyph, label, shortcut, active_accent, t, cx)
+                    .when(checked, |d| {
+                        d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
+                    });
+                with_kb_focus_ring(row, kb_focused, t)
+                    .on_click(model_listener(model, move |this, _, w, cx| {
+                        this.execute_context_action(action.clone(), w, cx);
+                    }))
+                    .into_any_element()
             }
         })
         .collect();
@@ -463,6 +483,125 @@ fn photo_context_entries(
     entries
 }
 
+struct ViewportPlaybackMenuState {
+    kind: Option<Kind>,
+    paused: bool,
+    is_live: bool,
+    ab_start: Option<f64>,
+    ab_end: Option<f64>,
+    effective_mode: OnEof,
+    in_queue: bool,
+}
+
+fn after_playback_entry_id(mode: OnEof) -> &'static str {
+    match mode {
+        OnEof::Pause => "cm-vp-eof-pause",
+        OnEof::Next => "cm-vp-eof-next",
+        OnEof::RepeatAll => "cm-vp-eof-repeat-all",
+        OnEof::Loop => "cm-vp-eof-loop",
+        OnEof::Shuffle => "cm-vp-eof-shuffle",
+    }
+}
+
+fn after_playback_context_entries(
+    loc: UiLocale,
+    current: OnEof,
+    in_queue: bool,
+) -> Vec<ContextEntry> {
+    let mut out = Vec::with_capacity(OnEof::ALL.len() + 1);
+    out.push(ContextEntry::Header(
+        loc.pick("播完后", "After Playback").to_string(),
+    ));
+    for mode in OnEof::ALL {
+        let label = if in_queue && mode == OnEof::Pause {
+            loc.pick("本曲播完暂停", "Pause After Current")
+        } else {
+            on_eof_label(loc, mode)
+        };
+        out.push(ContextEntry::checked_item(
+            after_playback_entry_id(mode),
+            Some(playback_mode_icon(mode)),
+            label,
+            current == mode,
+            ContextAction::SetPlaybackMode(mode),
+        ));
+    }
+    out
+}
+
+fn viewport_playback_context_entries(
+    loc: UiLocale,
+    state: ViewportPlaybackMenuState,
+    key_hint: impl Fn(&str) -> Option<SharedString>,
+) -> Vec<ContextEntry> {
+    if !matches!(state.kind, Some(Kind::Video | Kind::Audio)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.push(ContextEntry::item(
+        "cm-vp-play",
+        Some(if state.paused {
+            Icon::Play
+        } else {
+            Icon::Pause
+        }),
+        if state.paused {
+            loc.pick("播放", "Play")
+        } else {
+            loc.pick("暂停", "Pause")
+        },
+        key_hint("toggle_pause"),
+        false,
+        ContextAction::TogglePause,
+    ));
+    if !state.is_live {
+        out.push(ContextEntry::item(
+            "cm-vp-ab",
+            Some(Icon::Repeat),
+            super::strings::actions::action_title(loc, "cycle_ab_loop"),
+            key_hint("cycle_ab_loop"),
+            state.ab_start.is_some(),
+            ContextAction::CycleAbLoop,
+        ));
+        if state.ab_start.is_some() || state.ab_end.is_some() {
+            out.push(ContextEntry::item(
+                "cm-vp-ab-clear",
+                None,
+                super::strings::actions::action_title(loc, "clear_ab_loop"),
+                key_hint("clear_ab_loop"),
+                false,
+                ContextAction::ClearAbLoop,
+            ));
+        }
+        if state.kind == Some(Kind::Video) {
+            out.push(ContextEntry::item(
+                "cm-vp-frame-back",
+                None,
+                super::strings::actions::action_title(loc, "frame_back"),
+                key_hint("frame_back"),
+                false,
+                ContextAction::FrameBack,
+            ));
+            out.push(ContextEntry::item(
+                "cm-vp-frame-forward",
+                None,
+                super::strings::actions::action_title(loc, "frame_forward"),
+                key_hint("frame_forward"),
+                false,
+                ContextAction::FrameForward,
+            ));
+        }
+        out.push(ContextEntry::Divider);
+        out.extend(after_playback_context_entries(
+            loc,
+            state.effective_mode,
+            state.in_queue,
+        ));
+    }
+    out.push(ContextEntry::Divider);
+    out
+}
+
 fn viewport_context_entries(
     m: &WindowShell,
     can_select_mixed: bool,
@@ -476,85 +615,19 @@ fn viewport_context_entries(
     let cur_local = session.current().map(std::path::Path::to_path_buf);
     let pinned = m.always_on_top_target();
 
-    let mut out = Vec::new();
-    if matches!(kind, Some(Kind::Video | Kind::Audio)) {
-        out.push(ContextEntry::item(
-            "cm-vp-play",
-            Some(if st.paused { Icon::Play } else { Icon::Pause }),
-            if st.paused {
-                loc.pick("播放", "Play")
-            } else {
-                loc.pick("暂停", "Pause")
-            },
-            m.key_hint("toggle_pause"),
-            false,
-            ContextAction::TogglePause,
-        ));
-        if !st.is_live {
-            let mode = m.app.effective_playback_mode();
-            out.push(ContextEntry::item(
-                "cm-vp-playback-mode",
-                Some(playback_mode_icon(mode)),
-                format!(
-                    "{} · {}",
-                    loc.pick("播放模式", "Playback Mode"),
-                    on_eof_label(loc, mode),
-                ),
-                m.key_hint("cycle_playback_mode"),
-                mode != OnEof::Pause,
-                ContextAction::CyclePlaybackMode,
-            ));
-            out.push(ContextEntry::item(
-                "cm-vp-loop",
-                Some(Icon::RepeatOne),
-                if mode == OnEof::Loop {
-                    loc.pick("取消单曲循环", "Disable Repeat One")
-                } else {
-                    loc.pick("开启单曲循环", "Enable Repeat One")
-                },
-                m.key_hint("toggle_loop"),
-                mode == OnEof::Loop,
-                ContextAction::ToggleLoop,
-            ));
-            out.push(ContextEntry::item(
-                "cm-vp-ab",
-                Some(Icon::Repeat),
-                super::strings::actions::action_title(loc, "cycle_ab_loop"),
-                m.key_hint("cycle_ab_loop"),
-                st.ab_start.is_some(),
-                ContextAction::CycleAbLoop,
-            ));
-            if st.ab_start.is_some() || st.ab_end.is_some() {
-                out.push(ContextEntry::item(
-                    "cm-vp-ab-clear",
-                    None,
-                    super::strings::actions::action_title(loc, "clear_ab_loop"),
-                    m.key_hint("clear_ab_loop"),
-                    false,
-                    ContextAction::ClearAbLoop,
-                ));
-            }
-            if kind == Some(Kind::Video) {
-                out.push(ContextEntry::item(
-                    "cm-vp-frame-back",
-                    None,
-                    super::strings::actions::action_title(loc, "frame_back"),
-                    m.key_hint("frame_back"),
-                    false,
-                    ContextAction::FrameBack,
-                ));
-                out.push(ContextEntry::item(
-                    "cm-vp-frame-forward",
-                    None,
-                    super::strings::actions::action_title(loc, "frame_forward"),
-                    m.key_hint("frame_forward"),
-                    false,
-                    ContextAction::FrameForward,
-                ));
-            }
-        }
-        out.push(ContextEntry::Divider);
-    }
+    let mut out = viewport_playback_context_entries(
+        loc,
+        ViewportPlaybackMenuState {
+            kind,
+            paused: st.paused,
+            is_live: st.is_live,
+            ab_start: st.ab_start,
+            ab_end: st.ab_end,
+            effective_mode: m.app.effective_playback_mode(),
+            in_queue: m.app.is_queue_active_for_current(),
+        },
+        |id| m.key_hint(id),
+    );
 
     if m.can_copy_photo() {
         for (id, icon, label, action) in [
@@ -1235,8 +1308,7 @@ impl WindowShell {
         self.dismiss_context_menu(cx);
         match action {
             ContextAction::TogglePause
-            | ContextAction::CyclePlaybackMode
-            | ContextAction::ToggleLoop
+            | ContextAction::SetPlaybackMode(_)
             | ContextAction::CycleAbLoop
             | ContextAction::ClearAbLoop
             | ContextAction::FrameBack
@@ -1284,13 +1356,9 @@ impl WindowShell {
                 self.notify_ui(cx);
                 self.toggle_pause(&TogglePause, w, cx);
             }
-            ContextAction::CyclePlaybackMode => {
+            ContextAction::SetPlaybackMode(mode) => {
                 self.notify_ui(cx);
-                self.cycle_playback_mode(&CyclePlaybackMode, w, cx);
-            }
-            ContextAction::ToggleLoop => {
-                self.notify_ui(cx);
-                self.toggle_loop(&ToggleLoop, w, cx);
+                self.apply_playback_mode_selection(mode, Some(w), cx);
             }
             ContextAction::CycleAbLoop => {
                 self.notify_ui(cx);
@@ -1664,11 +1732,208 @@ impl WindowShell {
 
 #[cfg(test)]
 mod tests {
+    use iris_core::library::Kind;
     use iris_core::locale::UiLocale;
+    use iris_core::settings::OnEof;
 
     use super::{
-        ContextAction, ContextEntry, photo_context_entries, viewport_preset_escape_entries,
+        ContextAction, ContextEntry, ViewportPlaybackMenuState, after_playback_entry_id,
+        photo_context_entries, viewport_playback_context_entries, viewport_preset_escape_entries,
     };
+    use crate::ui::controls::playback_mode_icon;
+    use crate::ui::nav::{ListCursor, MenuKeyAction};
+    use crate::ui::strings::settings::media::on_eof_label;
+
+    #[test]
+    fn viewport_playback_menu_lists_all_five_after_playback_modes_with_active_check() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let expected_header = loc.pick("播完后", "After Playback");
+            for active_mode in OnEof::ALL {
+                let entries = viewport_playback_context_entries(
+                    loc,
+                    ViewportPlaybackMenuState {
+                        kind: Some(Kind::Video),
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: active_mode,
+                        in_queue: false,
+                    },
+                    |_| None,
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| matches!(e, ContextEntry::Header(h) if h == expected_header)),
+                    "missing after-playback header for {loc:?}"
+                );
+                // Legacy redundant cycle/loop items must not reappear.
+                assert!(!entries.iter().any(|e| matches!(
+                    e,
+                    ContextEntry::Item { id, .. }
+                        if matches!(id.as_ref(), "cm-vp-playback-mode" | "cm-vp-loop")
+                )));
+                let mode_items: Vec<_> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        ContextEntry::Item {
+                            id,
+                            glyph,
+                            label,
+                            shortcut,
+                            active_accent,
+                            checked,
+                            action: ContextAction::SetPlaybackMode(mode),
+                        } => Some((
+                            id.as_ref(),
+                            *glyph,
+                            label.as_ref(),
+                            shortcut.as_ref(),
+                            *active_accent,
+                            *checked,
+                            *mode,
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(mode_items.len(), OnEof::ALL.len());
+                for ((id, glyph, label, shortcut, active_accent, checked, mode), expected) in
+                    mode_items.into_iter().zip(OnEof::ALL)
+                {
+                    assert_eq!(mode, expected);
+                    assert_eq!(id, after_playback_entry_id(expected));
+                    assert_eq!(glyph, Some(playback_mode_icon(expected)));
+                    assert_eq!(label, on_eof_label(loc, expected));
+                    assert!(shortcut.is_none());
+                    assert_eq!(checked, expected == active_mode);
+                    assert_eq!(active_accent, expected == active_mode);
+                }
+            }
+        }
+
+        // Keyboard navigation skips the Divider and Header straight onto all 5 modes.
+        let entries = viewport_playback_context_entries(
+            UiLocale::ZhHans,
+            ViewportPlaybackMenuState {
+                kind: Some(Kind::Audio),
+                paused: true,
+                is_live: false,
+                ab_start: None,
+                ab_end: None,
+                effective_mode: OnEof::RepeatAll,
+                in_queue: false,
+            },
+            |_| None,
+        );
+        // Audio omits video-only frame stepping but retains all 5 after-playback modes.
+        assert!(!entries.iter().any(|e| matches!(
+            e,
+            ContextEntry::Item { id, .. }
+                if matches!(id.as_ref(), "cm-vp-frame-back" | "cm-vp-frame-forward")
+        )));
+        let selectable: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.is_selectable().then_some(i))
+            .collect();
+        // Play, A-B Loop, then the 5 OnEof modes.
+        assert_eq!(selectable.len(), 2 + OnEof::ALL.len());
+        let after_ab =
+            ListCursor::handle_menu_key("down", Some(selectable[1]), entries.len(), false, |i| {
+                entries[i].is_selectable()
+            });
+        assert_eq!(after_ab, Some(MenuKeyAction::Move(selectable[2])));
+        assert!(matches!(
+            &entries[selectable[2]],
+            ContextEntry::Item {
+                action: ContextAction::SetPlaybackMode(OnEof::Pause),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn viewport_playback_menu_supports_active_queue_pause_after_current_and_skips_live_and_photo() {
+        for loc in [UiLocale::ZhHans, UiLocale::En] {
+            let pause_after_current = loc.pick("本曲播完暂停", "Pause After Current");
+            for active_mode in [OnEof::Pause, OnEof::RepeatAll] {
+                let entries = viewport_playback_context_entries(
+                    loc,
+                    ViewportPlaybackMenuState {
+                        kind: Some(Kind::Video),
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: active_mode,
+                        in_queue: true,
+                    },
+                    |_| None,
+                );
+                let pause_item = entries
+                    .iter()
+                    .find_map(|e| match e {
+                        ContextEntry::Item {
+                            id,
+                            label,
+                            active_accent,
+                            checked,
+                            action: ContextAction::SetPlaybackMode(OnEof::Pause),
+                            ..
+                        } => Some((id.as_ref(), label.as_ref(), *active_accent, *checked)),
+                        _ => None,
+                    })
+                    .expect("Pause entry present");
+                assert_eq!(pause_item.0, "cm-vp-eof-pause");
+                assert_eq!(pause_item.1, pause_after_current);
+                assert_eq!(pause_item.2, active_mode == OnEof::Pause);
+                assert_eq!(pause_item.3, active_mode == OnEof::Pause);
+            }
+        }
+
+        // Live streams expose only Play/Pause + trailing divider, no after-playback modes.
+        let live = viewport_playback_context_entries(
+            UiLocale::ZhHans,
+            ViewportPlaybackMenuState {
+                kind: Some(Kind::Video),
+                paused: false,
+                is_live: true,
+                ab_start: None,
+                ab_end: None,
+                effective_mode: OnEof::Pause,
+                in_queue: false,
+            },
+            |_| None,
+        );
+        assert!(!live.iter().any(|e| matches!(
+            e,
+            ContextEntry::Item {
+                action: ContextAction::SetPlaybackMode(_),
+                ..
+            } | ContextEntry::Header(_)
+        )));
+
+        // Photos and idle viewports are completely unaffected.
+        for kind in [Some(Kind::Photo), None] {
+            assert!(
+                viewport_playback_context_entries(
+                    UiLocale::ZhHans,
+                    ViewportPlaybackMenuState {
+                        kind,
+                        paused: false,
+                        is_live: false,
+                        ab_start: None,
+                        ab_end: None,
+                        effective_mode: OnEof::Next,
+                        in_queue: false,
+                    },
+                    |_| None,
+                )
+                .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn photo_menu_uses_current_view_and_live_bindings_and_omits_unavailable_actions() {

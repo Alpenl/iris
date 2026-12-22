@@ -18,17 +18,20 @@ use crate::theme::{SPACE_SM, SPACE_XS, ThemeTokens};
 use crate::ui::WindowShell;
 use crate::ui::controls::playback_mode_icon;
 use crate::ui::kit::IconSize;
+use crate::ui::kit::form::{segmented, toggle};
 use crate::ui::kit::list_row::{select_row, with_kb_focus_ring};
 use crate::ui::kit::modal::menu_divider;
 use crate::ui::kit::{ellipsis_text, icon, tip};
 use crate::ui::plugin_ui::overlay::resolve_overlay_color;
 use crate::ui::plugin_ui::plugin_icon_svg;
-use crate::ui::state::PopoverKind;
-use crate::ui::strings::settings::media::on_eof_label;
+use crate::ui::strings::settings::media::{
+    hold_right_speed_boost_copy, hold_speed_boost_rate_options, on_eof_label,
+};
 use crate::ui::views::model_listener;
 
 const VARIANTS_LIST_MAX_H: f32 = 240.;
 const OVERFLOW_HEADER_PB: f32 = 2.;
+const SPEED_HOLD_GAP: f32 = 6.;
 
 pub(super) enum NeverStatic {}
 
@@ -66,8 +69,7 @@ pub(super) enum PluginOverflowAction {
     Status(PluginStatusRow),
 }
 
-pub(super) fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
-    let current = m.playback_view().state().speed;
+fn build_speed_model_for_speed(current: f64) -> PopoverModel<NeverStatic, ValueRow> {
     let nodes = SPEED_STEPS
         .iter()
         .copied()
@@ -82,6 +84,14 @@ pub(super) fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, Va
         })
         .collect();
     PopoverModel::scroll_only(nodes)
+}
+
+pub(super) fn build_speed_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
+    build_speed_model_for_speed(m.playback_view().state().speed)
+}
+
+const fn speed_popover_hold_toggle_label(loc: UiLocale) -> &'static str {
+    loc.pick("长按 → 临时倍速", "Hold → Temp Speed")
 }
 
 pub(super) fn build_photo_zoom_model(m: &WindowShell) -> PopoverModel<NeverStatic, ValueRow> {
@@ -304,33 +314,16 @@ pub(super) fn build_plugin_overflow_model(
     build_plugin_overflow_model_from_items(toolbar_items, status_items, m.ui_locale())
 }
 
-pub(super) fn render_value_popover(
+fn render_value_list(
     model: &Entity<WindowShell>,
-    kind: PopoverKind,
+    m: &WindowShell,
+    values: PopoverModel<NeverStatic, ValueRow>,
+    list_id: &'static str,
+    row_id: &'static str,
     t: ThemeTokens,
     cx: &App,
 ) -> impl IntoElement {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let focused_ix = m.overlays.popover_index;
-    let (values, title, hint, list_id, row_id) = if kind == PopoverKind::PhotoZoom {
-        (
-            build_photo_zoom_model(m),
-            loc.pick("缩放比例", "Photo Zoom"),
-            m.paired_key_hint("zoom_out", "zoom_in"),
-            "photo-zoom-list",
-            "photo-zoom-option",
-        )
-    } else {
-        (
-            build_speed_model(m),
-            loc.pick("播放速度", "Playback Speed"),
-            m.paired_key_hint("speed_down", "speed_up"),
-            "speed-list",
-            "speed-opt",
-        )
-    };
-    let scroll_nodes = values.into_render_parts(focused_ix).scroll;
+    let scroll_nodes = values.into_render_parts(m.overlays.popover_index).scroll;
     let rows = scroll_nodes.into_iter().map(|node| match node {
         RenderScrollNode::Action(item) => {
             let action = item.action;
@@ -352,24 +345,140 @@ pub(super) fn render_value_popover(
     });
 
     div()
+        .id(list_id)
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&m.overlays.menu_scroll)
+        .py(px(SPACE_XS))
+        .flex()
+        .flex_col()
+        .children(rows)
+}
+
+pub(super) fn render_value_popover(
+    model: &Entity<WindowShell>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let values = build_photo_zoom_model(m);
+
+    div()
         .w_full()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(popover_header(title, hint, t, cx))
+        .child(popover_header(
+            loc.pick("缩放比例", "Photo Zoom"),
+            m.paired_key_hint("zoom_out", "zoom_in"),
+            t,
+            cx,
+        ))
+        .child(render_value_list(
+            model,
+            m,
+            values,
+            "photo-zoom-list",
+            "photo-zoom-option",
+            t,
+            cx,
+        ))
+}
+
+pub(super) fn render_speed_popover(
+    model: &Entity<WindowShell>,
+    speed_model: PopoverModel<NeverStatic, ValueRow>,
+    t: ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let m = model.read(cx);
+    let loc = m.ui_locale();
+    let hold_right_enabled = m.settings().hold_right_speed_boost;
+    let hold_rate = m.settings().hold_speed_boost_rate;
+    let (_, hold_hint) = hold_right_speed_boost_copy(loc);
+    let rate_opts = hold_speed_boost_rate_options();
+
+    div()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(popover_header(
+            loc.pick("播放速度", "Playback Speed"),
+            m.paired_key_hint("speed_down", "speed_up"),
+            t,
+            cx,
+        ))
+        .child(render_value_list(
+            model,
+            m,
+            speed_model,
+            "speed-list",
+            "speed-opt",
+            t,
+            cx,
+        ))
         .child(
             div()
-                .id(list_id)
+                .id("speed-hold-boost")
                 .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&m.overlays.menu_scroll)
-                .py(px(SPACE_XS))
+                .flex_none()
+                .border_t_1()
+                .border_color(t.line)
+                .px(px(POPOVER_ROW_PAD_X))
+                .py(px(SPACE_SM))
                 .flex()
                 .flex_col()
-                .children(rows),
+                .gap(px(SPEED_HOLD_GAP))
+                .child(
+                    div()
+                        .id("speed-hold-toggle-row")
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_SM))
+                        .tooltip(tip(hold_hint, None))
+                        .child(
+                            ellipsis_text(speed_popover_hold_toggle_label(loc))
+                                .flex_1()
+                                .text_size(t.text_sm)
+                                .text_color(if hold_right_enabled {
+                                    t.text
+                                } else {
+                                    t.text_dim
+                                }),
+                        )
+                        .child(toggle(
+                            "speed-hold-right-toggle",
+                            hold_right_enabled,
+                            t,
+                            None,
+                            model_listener(model, |this, _, _, cx| {
+                                let wb = this.app.workbench_mut().toggle_hold_right_speed_boost();
+                                this.apply_workbench_changes(wb, None, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    segmented(
+                        "speed-hold-rate",
+                        &rate_opts,
+                        hold_rate,
+                        t,
+                        model,
+                        |this, val, _, cx| {
+                            let wb = this.app.workbench_mut().set_hold_speed_boost_rate(val);
+                            this.apply_workbench_changes(wb, None, cx);
+                        },
+                    )
+                    .w_full(),
+                ),
         )
 }
 
@@ -680,13 +789,137 @@ pub(super) fn render_plugin_overflow_popover(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{AppContext as _, ScrollDelta, ScrollEvent, point};
     use iris_api::{StatusBadge, ToolbarButton};
+    use iris_app::WorkbenchController;
+    use iris_core::keymap::Keymap;
     use iris_core::locale::UiLocale;
+    use iris_core::player::{SPEED_STEPS, step_speed};
+    use iris_core::settings::{HoldSpeedBoostRate, Settings, UiSize};
 
-    use super::build_plugin_overflow_model_from_items;
-    use crate::ui::popover::{
-        FixedAction, PopoverAction, PopoverModel, ScrollNode, kb_bar_from_model,
+    use super::{
+        build_plugin_overflow_model_from_items, build_speed_model_for_speed,
+        speed_popover_hold_toggle_label,
     };
+    use crate::theme::ThemeTokens;
+    use crate::ui::kit::form::{segmented, toggle};
+    use crate::ui::popover::{
+        FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode, kb_bar_from_model,
+    };
+    use crate::ui::state::{ScrubState, WheelTarget};
+    use crate::ui::strings::settings::media::hold_speed_boost_rate_options;
+
+    #[test]
+    fn speed_popover_model_covers_all_normal_steps_and_active_highlight() {
+        let model = build_speed_model_for_speed(1.0);
+        let entries = model.entries();
+        assert_eq!(entries.len(), SPEED_STEPS.len());
+        for (i, (entry, &speed)) in entries.iter().zip(SPEED_STEPS).enumerate() {
+            assert_eq!(entry.label.as_ref(), format!("{speed:.2}×"));
+            assert_eq!(entry.action, PopoverAction::SetSpeed(speed));
+            assert_eq!(entry.scroll_child, Some(i));
+        }
+
+        // Exact step matches mark only that row active; custom fine speeds mark none.
+        for target in [0.25, 1.0, 2.5, 4.0] {
+            let parts = build_speed_model_for_speed(target).into_render_parts(None);
+            let active: Vec<f64> = parts
+                .scroll
+                .into_iter()
+                .filter_map(|node| match node {
+                    RenderScrollNode::Action(item) if item.row.active => match item.action {
+                        PopoverAction::SetSpeed(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(active, vec![target]);
+        }
+        let custom_parts = build_speed_model_for_speed(1.10).into_render_parts(None);
+        assert!(custom_parts.scroll.into_iter().all(|node| match node {
+            RenderScrollNode::Action(item) => !item.row.active,
+            RenderScrollNode::Static(never) => match never {},
+        }));
+    }
+
+    #[test]
+    fn speed_popover_hold_boost_controls_and_speed_button_wheel_stay_independent() {
+        assert_eq!(
+            speed_popover_hold_toggle_label(UiLocale::ZhHans),
+            "长按 → 临时倍速"
+        );
+        assert_eq!(
+            speed_popover_hold_toggle_label(UiLocale::En),
+            "Hold → Temp Speed"
+        );
+
+        let opts = hold_speed_boost_rate_options();
+        assert_eq!(
+            opts,
+            [
+                ("2×", HoldSpeedBoostRate::Two),
+                ("2.5×", HoldSpeedBoostRate::TwoPointFive),
+                ("3×", HoldSpeedBoostRate::Three),
+            ]
+        );
+
+        // Toggle + rate updates go through WorkbenchController without touching normal speed.
+        let mut wb = WorkbenchController::new(Settings::default(), Keymap::default());
+        assert!(!wb.settings().hold_right_speed_boost);
+        assert_eq!(
+            wb.settings().hold_speed_boost_rate,
+            HoldSpeedBoostRate::Three
+        );
+        assert!(wb.toggle_hold_right_speed_boost().changed);
+        assert!(wb.settings().hold_right_speed_boost);
+        assert!(
+            wb.set_hold_speed_boost_rate(HoldSpeedBoostRate::Two)
+                .changed
+        );
+        assert_eq!(wb.settings().hold_speed_boost_rate, HoldSpeedBoostRate::Two);
+        assert!(
+            !wb.set_hold_speed_boost_rate(HoldSpeedBoostRate::Two)
+                .changed
+        );
+        assert!(
+            wb.set_hold_speed_boost_rate(HoldSpeedBoostRate::TwoPointFive)
+                .changed
+        );
+        assert_eq!(
+            wb.settings().hold_speed_boost_rate,
+            HoldSpeedBoostRate::TwoPointFive
+        );
+
+        // Mouse wheel over SpeedButton continues stepping ONLY normal playback speed.
+        let mut scrub = ScrubState::default();
+        let wheel_up = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            ..Default::default()
+        };
+        let delta = scrub.wheel_delta(&wheel_up, WheelTarget::SpeedButton) as isize;
+        assert_eq!(delta, 1);
+        assert!((step_speed(1.0, delta.signum()) - 1.25).abs() < 1e-9);
+        assert_eq!(
+            wb.settings().hold_speed_boost_rate,
+            HoldSpeedBoostRate::TwoPointFive
+        );
+        assert!(wb.settings().hold_right_speed_boost);
+
+        // Hold controls construct cleanly across all 4 UiSize tiers.
+        crate::with_test_app(|cx| {
+            let entity = cx.new(|_| ());
+            for size in UiSize::ALL {
+                let t = ThemeTokens::resolve_scaled("graphite", None, size);
+                for enabled in [false, true] {
+                    let _ = toggle("speed-hold-right-toggle", enabled, t, None, |_, _, _| {});
+                }
+                for rate in HoldSpeedBoostRate::ALL {
+                    let _ = segmented("speed-hold-rate", &opts, rate, t, &entity, |_, _, _, _| {});
+                }
+            }
+        });
+    }
 
     fn dummy_button(id: &str) -> (String, ToolbarButton) {
         (

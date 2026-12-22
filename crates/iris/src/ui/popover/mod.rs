@@ -383,6 +383,26 @@ struct PopoverPlacement {
     dir_side: Side,
 }
 
+fn popover_base_size(kind: PopoverKind) -> (f32, f32) {
+    let width = match kind {
+        PopoverKind::PhotoZoom => 172.,
+        PopoverKind::Variants => 204.,
+        PopoverKind::PlaybackMode => 216.,
+        PopoverKind::Speed => 220.,
+        PopoverKind::PluginOverflow => 236.,
+        PopoverKind::More => 276.,
+        PopoverKind::Presets => 286.,
+        PopoverKind::Subtitles | PopoverKind::Audio => 284.,
+    };
+    let max_h = match kind {
+        PopoverKind::More | PopoverKind::Audio | PopoverKind::Presets | PopoverKind::Speed => 440.,
+        PopoverKind::Subtitles => 400.,
+        PopoverKind::PluginOverflow => 320.,
+        _ => 360.,
+    };
+    (width, max_h)
+}
+
 fn compute_popover_placement(
     m: &WindowShell,
     kind: PopoverKind,
@@ -391,23 +411,9 @@ fn compute_popover_placement(
     window: &Window,
 ) -> PopoverPlacement {
     let pop_scale = t.ui_scale.max(1.0);
-    let base_pop_w: f32 = (match kind {
-        PopoverKind::Speed | PopoverKind::PhotoZoom => 172.,
-        PopoverKind::Variants => 204.,
-        PopoverKind::PlaybackMode => 216.,
-        PopoverKind::PluginOverflow => 236.,
-        PopoverKind::More => 276.,
-        PopoverKind::Presets => 286.,
-        PopoverKind::Subtitles | PopoverKind::Audio => 284.,
-    } * pop_scale)
-        .round();
-    let base_max_h: f32 = (match kind {
-        PopoverKind::More | PopoverKind::Audio | PopoverKind::Presets => 440.,
-        PopoverKind::Subtitles => 400.,
-        PopoverKind::PluginOverflow => 320.,
-        _ => 360.,
-    } * pop_scale)
-        .round();
+    let (raw_w, raw_h) = popover_base_size(kind);
+    let base_pop_w: f32 = (raw_w * pop_scale).round();
+    let base_max_h: f32 = (raw_h * pop_scale).round();
 
     let win_sz = window.viewport_size();
     let vw = f32::from(win_sz.width);
@@ -524,8 +530,15 @@ fn render_popover_content(
                 kb,
             )
         }
-        PopoverKind::Speed | PopoverKind::PhotoZoom => (
-            menus::render_value_popover(model, kind, t, cx).into_any_element(),
+        PopoverKind::Speed => {
+            let speed_model = menus::build_speed_model(m);
+            (
+                menus::render_speed_popover(model, speed_model, t, cx).into_any_element(),
+                None,
+            )
+        }
+        PopoverKind::PhotoZoom => (
+            menus::render_value_popover(model, t, cx).into_any_element(),
             None,
         ),
         PopoverKind::PlaybackMode => {
@@ -665,7 +678,47 @@ pub(super) fn render_popover(
 
 #[cfg(test)]
 mod tests {
-    use super::{FixedAction, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode};
+    use iris_core::player::SPEED_STEPS;
+    use iris_core::settings::UiSize;
+
+    use super::{
+        FixedAction, POPOVER_MIN_W, PopoverAction, PopoverModel, RenderScrollNode, ScrollNode,
+        clamp_popover_left, popover_base_size,
+    };
+    use crate::theme::{SPACE_LG, SPACE_SM, ThemeTokens};
+    use crate::ui::state::PopoverKind;
+
+    #[test]
+    fn speed_popover_size_scales_cleanly_across_all_ui_sizes_and_keeps_photo_zoom_untouched() {
+        assert_eq!(popover_base_size(PopoverKind::PhotoZoom), (172., 360.));
+        let (speed_w, speed_h) = popover_base_size(PopoverKind::Speed);
+        assert_eq!((speed_w, speed_h), (220., 440.));
+
+        for size in UiSize::ALL {
+            let t = ThemeTokens::resolve_scaled("graphite", None, size);
+            let scale = t.ui_scale.max(1.0);
+            let scaled_w = (speed_w * scale).round();
+            let scaled_h = (speed_h * scale).round();
+
+            // Must comfortably fit header + all 11 speed rows + hold-speed-boost footer.
+            let header_h = (f32::from(t.control_h_sm) + 6.).max(28.);
+            let list_h = SPEED_STEPS.len() as f32 * f32::from(t.row_h) + 8.;
+            let hold_footer_h = f32::from(t.control_h_sm) * 2. + 24.;
+            assert!(
+                scaled_h >= header_h + list_h + hold_footer_h,
+                "Speed popover height {scaled_h} too small for {size:?}"
+            );
+
+            // Narrow window clamping preserves readability and stays within player span.
+            let narrow_vw = iris_app::MIN_WINDOW_SIZE.0;
+            let clamped_w = scaled_w.min((narrow_vw - SPACE_LG).max(POPOVER_MIN_W));
+            assert!(clamped_w <= narrow_vw - SPACE_LG);
+            assert!(clamped_w >= POPOVER_MIN_W);
+            let left =
+                clamp_popover_left(narrow_vw, clamped_w, narrow_vw * 0.8, Some((0., narrow_vw)));
+            assert!(left >= SPACE_SM && left + clamped_w <= narrow_vw - SPACE_SM);
+        }
+    }
 
     #[test]
     fn popover_model_derives_consistent_entries_scroll_indices_and_focus_flags() {
