@@ -156,6 +156,7 @@ pub(crate) struct Control {
     telemetry_counted: bool,
     windows: BTreeMap<Id, WindowState>,
     sources: Vec<SourceDescriptor>,
+    dynamic_sources: bool,
     log_limiter: LogRateLimiter,
     stopped: bool,
     quarantined: Option<ErrorCode>,
@@ -312,6 +313,7 @@ impl Control {
             telemetry_counted,
             windows: BTreeMap::new(),
             sources,
+            dynamic_sources: false,
             log_limiter: LogRateLimiter::new(),
             stopped: false,
             quarantined: None,
@@ -372,6 +374,9 @@ impl Control {
     }
     pub(crate) fn sources(&self) -> &[SourceDescriptor] {
         &self.sources
+    }
+    pub(crate) fn has_dynamic_sources(&self) -> bool {
+        self.dynamic_sources
     }
     pub(crate) fn network(&self) -> &NetworkGrant {
         &self.network

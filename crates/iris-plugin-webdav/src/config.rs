@@ -101,7 +101,7 @@ impl WebDav {
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
         if !self.config.is_loaded() {
-            let _ = self.reload(Some(window), host);
+            let _ = self.ensure_window_load(window, state, host);
             return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
         }
         if self.config.is_saving() {
@@ -209,7 +209,7 @@ impl WebDav {
         host: &mut impl Host,
     ) -> Vec<HostCommand> {
         if !self.config.is_loaded() {
-            let _ = self.reload(Some(window), host);
+            let _ = self.ensure_window_load(window, state, host);
             return modal::toast("WebDAV 的设置还在读取。稍等几秒再试。");
         }
         if self.config.is_saving() {
@@ -278,7 +278,7 @@ impl WebDav {
             // A failed StateWrite has no commit receipt. Keep both versions: a
             // cancelled atomic write may already be durable. Reload to reconcile.
             self.config = ConfigState::Unloaded;
-            let _ = self.reload(Some(window), host);
+            let _ = self.ensure_window_load(window, state, host);
             return Ok(modal::toast(
                 "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。",
             ));

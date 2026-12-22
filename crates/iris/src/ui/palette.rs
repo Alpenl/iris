@@ -1,6 +1,6 @@
 //! Command Palette (`⌘P` / `Ctrl+P` / `⌘⇧P`): aggregates core commands,
 //! `ResetAppearance`, themes, dynamic `source_providers()` &
-//! `media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
+//! `browsable_media_sources()`, pinned bookmarks, recent media, and plugin commands using `kit::text_field`.
 
 use gpui::{
     App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -424,26 +424,29 @@ impl WindowShell {
         }
 
         let source_limit = if has_query { usize::MAX } else { 4 };
-        for (pid, pname, src) in self
+        for src in self
             .plugins()
-            .media_sources()
+            .browsable_media_sources()
             .into_iter()
             .take(source_limit)
         {
             let title = match loc {
-                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", pname, src.name),
-                UiLocale::En => format!("Library: Browse {} · {}", pname, src.name),
+                UiLocale::ZhHans => format!("媒体库：浏览 {} · {}", src.plugin_name, src.name),
+                UiLocale::En => format!("Library: Browse {} · {}", src.plugin_name, src.name),
             };
             let mut entry = PaletteEntry::new(
                 title,
-                pname,
+                src.plugin_name,
                 PaletteTarget::BrowsePluginSource {
-                    plugin_id: pid.to_string(),
-                    source_id: src.id.clone(),
+                    plugin_id: src.plugin_id.to_owned(),
+                    source_id: src.id.to_owned(),
                 },
             )
-            .kw(format!("library source {pid} {} meitiku sjy", src.id));
-            entry.subtitle = src.subtitle.clone();
+            .kw(format!(
+                "library source {} {} meitiku sjy",
+                src.plugin_id, src.id
+            ));
+            entry.subtitle = src.subtitle.map(str::to_owned);
             top_context.push(entry);
         }
 

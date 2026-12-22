@@ -197,6 +197,8 @@ impl PluginInfo {
 }
 pub struct SourceSnapshot {
     pub sources: Vec<SourceDescriptor>,
+    /// True once the live control instance has explicitly published dynamic sources via `SetSources`.
+    pub dynamic: bool,
     _lease: Reservation,
 }
 pub(crate) struct Catalog {

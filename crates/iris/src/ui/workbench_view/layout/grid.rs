@@ -18,9 +18,6 @@ use crate::theme::ThemeTokens;
 
 /// Collects media sources (live + static `source_summaries` for `Dormant` plugins) for `ViewBinding::MediaSources`.
 fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-
     let inst_map: std::collections::BTreeMap<&str, String> = shell
         .plugins()
         .list()
@@ -35,38 +32,20 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
         })
         .collect();
 
-    for (pid, _pname, src) in shell.plugins().media_sources() {
-        let key = (pid.to_owned(), src.id.clone());
-        if seen.insert(key) {
-            out.push(ItemBindContext {
-                item_name: src.name.clone(),
-                source_plugin_id: Some(pid.to_owned()),
-                source_id: Some(src.id.clone()),
-                source_installation_id: inst_map.get(pid).cloned(),
-                entry_key: None,
-                thumbnail_uri: None,
-                is_folder: true,
-            });
-        }
-    }
-
-    for (pid, _pname, summaries) in shell.app.source_summaries() {
-        for summary in summaries {
-            let key = (pid.to_owned(), summary.entry_id.clone());
-            if seen.insert(key) {
-                out.push(ItemBindContext {
-                    item_name: summary.display_name.clone(),
-                    source_plugin_id: Some(pid.to_owned()),
-                    source_id: Some(summary.entry_id.clone()),
-                    source_installation_id: inst_map.get(pid).cloned(),
-                    entry_key: None,
-                    thumbnail_uri: None,
-                    is_folder: true,
-                });
-            }
-        }
-    }
-    out
+    shell
+        .plugins()
+        .browsable_media_sources()
+        .into_iter()
+        .map(|src| ItemBindContext {
+            item_name: src.name.to_owned(),
+            source_plugin_id: Some(src.plugin_id.to_owned()),
+            source_id: Some(src.id.to_owned()),
+            source_installation_id: inst_map.get(src.plugin_id).cloned(),
+            entry_key: None,
+            thumbnail_uri: None,
+            is_folder: true,
+        })
+        .collect()
 }
 
 pub(super) struct ListSpec<'a> {

@@ -579,8 +579,8 @@ pub(super) fn render_sidebar_files(
         match m.catalog().active_source() {
             ActiveSource::Plugin(ps) if !ps.loading => ps.error.as_ref().map(|err| {
                 let configurable =
-                    m.plugins().media_sources().into_iter().any(|(p, _, d)| {
-                        p == ps.plugin_id && d.id == ps.source_id && d.configurable
+                    m.plugins().browsable_media_sources().into_iter().any(|s| {
+                        s.plugin_id == ps.plugin_id && s.id == ps.source_id && s.configurable
                     });
                 source_error_recovery_card(model, ps, err, configurable, loc, t)
             }),

@@ -1763,3 +1763,579 @@ fn source_summaries_publish_only_opaque_connection_identity_on_load_save_and_rem
         vec![("office".into(), "Office".into(), Some("globe".into()))]
     );
 }
+
+#[test]
+fn startup_race_queues_and_replays_add_server_without_toast_for_both_completion_orders() {
+    let saved_servers = json!([{
+        "id": "6pan",
+        "name": "6盘",
+        "endpoint": "https://dav.example/6pan/",
+        "auth": {"kind": "none"},
+    }])
+    .to_string();
+
+    // Order A: Window-scoped load completes before global Init's state_read.
+    {
+        let mut plugin = WebDav::default();
+        let mut host = MockHost::with_random_fill(7);
+        plugin.event(init_event(Role::Control), &mut host).unwrap();
+        let (init_op, init_task) = host.pop();
+        assert!(matches!(init_task, Task::StateRead { key } if key == "servers"));
+
+        let early = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            early.is_empty(),
+            "add_server during startup state_read must queue silently, got {early:?}"
+        );
+        // Duplicate add_server while still loading coalesces into a single queued command.
+        let dup = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(dup.is_empty());
+        let (win_op, win_task) = host.pop();
+        assert!(matches!(win_task, Task::StateRead { key } if key == "servers"));
+        assert!(
+            host.tasks.is_empty(),
+            "duplicate add_server must not submit a second StateRead"
+        );
+
+        let replayed = plugin
+            .event(
+                scoped(
+                    1,
+                    done(
+                        win_op,
+                        json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(
+            &replayed[0],
+            HostCommand::SetSources { sources } if sources.len() == 1 && sources[0].id == "6pan"
+        ));
+        assert!(matches!(
+            &replayed[1],
+            HostCommand::PublishSourceSummaries { entries, .. }
+                if entries.len() == 1 && entries[0].entry_id == "6pan"
+        ));
+        let modals: Vec<_> = replayed
+            .iter()
+            .filter(|c| matches!(c, HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID))
+            .collect();
+        assert_eq!(
+            modals.len(),
+            1,
+            "expected exactly one add modal: {replayed:?}"
+        );
+
+        // Late global Init completion is safely ignored once already loaded.
+        let late_init = plugin
+            .event(
+                done(
+                    init_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(late_init.is_empty());
+    }
+
+    // Order B: Global Init's state_read finishes first (emits ONLY global commands), then
+    // window-scoped completion replays the queued add_server inside Window 1's context.
+    {
+        let mut plugin = WebDav::default();
+        let mut host = MockHost::with_random_fill(7);
+        plugin.event(init_event(Role::Control), &mut host).unwrap();
+        let (init_op, _) = host.pop();
+
+        let early = plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(early.is_empty());
+        let (win_op, _) = host.pop();
+
+        let global_cmds = plugin
+            .event(
+                done(
+                    init_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            global_cmds.iter().all(|c| matches!(
+                c,
+                HostCommand::SetSources { .. } | HostCommand::PublishSourceSummaries { .. }
+            )),
+            "global Init completion must emit only global-safe commands: {global_cmds:?}"
+        );
+
+        let win_cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    done(win_op, json!({"ok":{"store_value":"[]","revision":"0"}})),
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(
+            matches!(&win_cmds[..], [HostCommand::OpenModal { modal }] if modal.id == modal::ADD_MODAL_ID),
+            "window completion must replay queued add_server without overwriting loaded servers: {win_cmds:?}"
+        );
+        assert_eq!(plugin.servers.len(), 1);
+        assert_eq!(plugin.servers[0].id, "6pan");
+    }
+}
+
+#[test]
+fn startup_race_queues_and_replays_manage_browse_resolve_and_respects_cancellation() {
+    let saved_servers = json!([{
+        "id": "nas",
+        "name": "NAS",
+        "endpoint": "https://nas.example/dav/",
+        "auth": {"kind": "basic", "username": "test"},
+        "credential_key": FIXTURE_CRED_KEY,
+    }])
+    .to_string();
+
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(11);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (_init_op, _) = host.pop();
+
+    // Window 1 queues Configure, a cancelled Browse, a surviving Browse, and a Resolve.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::SourceManage {
+                        source_id: "nas".into(),
+                        action: iris_plugin_sdk::api::SourceManageAction::Configure,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(500)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(501)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::SourceResolve {
+                        request_id: Id(502),
+                        source_id: "nas".into(),
+                        folder_id: None,
+                        entry_id: "/ep1.mp4".into(),
+                        variant: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    // Cancel browse 500 before config finishes loading -> must never start.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::RequestCancelled {
+                        request_id: Id(500),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win1_op, _) = host.pop();
+    assert!(host.tasks.is_empty());
+
+    // Window 2 independently queues Remove.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::SourceManage {
+                        source_id: "nas".into(),
+                        action: iris_plugin_sdk::api::SourceManageAction::Remove,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win2_op, _) = host.pop();
+
+    // Completing Window 1's load opens Edit modal and starts browse 501 + resolve 502 (not 500).
+    let win1_cmds = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    win1_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        win1_cmds.iter().any(
+            |c| matches!(c, HostCommand::OpenModal { modal } if modal.id == modal::EDIT_MODAL_ID)
+        ),
+        "queued Configure must open edit modal: {win1_cmds:?}"
+    );
+    assert_eq!(plugin.windows[&Id(1)].editing.as_deref(), Some("nas"));
+    assert!(!plugin.windows[&Id(1)].jobs.contains_key(&Id(500)));
+    assert!(plugin.windows[&Id(1)].jobs.contains_key(&Id(501)));
+    assert!(plugin.windows[&Id(1)].jobs.contains_key(&Id(502)));
+    let (_, t1) = host.pop();
+    let (_, t2) = host.pop();
+    assert!(matches!(t1, Task::OriginLookup { .. }));
+    assert!(matches!(t2, Task::OriginLookup { .. }));
+
+    // Completing Window 2's load replays its queued Remove -> submits StateWrite("[]").
+    let win2_cmds = plugin
+        .event(
+            scoped(
+                2,
+                done(
+                    win2_op,
+                    json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(win2_cmds.is_empty());
+    let (_, rm_task) = host.pop();
+    assert!(matches!(
+        rm_task,
+        Task::StateWrite {
+            key,
+            value: Some(ref raw),
+        } if key == "servers" && raw == "[]"
+    ));
+}
+
+#[test]
+fn startup_load_failure_fails_queued_events_cleanly_without_wedging_and_allows_retry() {
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(13);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (init_op, _) = host.pop();
+
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(scoped(1, browse(600)), &mut host)
+            .unwrap()
+            .is_empty()
+    );
+    let (win_op, _) = host.pop();
+
+    // Global Init fails first, then window-scoped load also fails with IoError.
+    assert!(matches!(
+        plugin.event(
+            done(
+                init_op,
+                json!({"error":{"code": ErrorCode::IoError as i32, "message": "disk"}}),
+            ),
+            &mut host,
+        ),
+        Err(ErrorCode::IoError)
+    ));
+    let failed = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    win_op,
+                    json!({"error":{"code": ErrorCode::IoError as i32, "message": "disk"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        failed.iter().any(|c| matches!(
+            c,
+            HostCommand::SourceError {
+                request_id: Id(600),
+                ..
+            }
+        )),
+        "queued browse must receive SourceError instead of wedging: {failed:?}"
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|c| matches!(c, HostCommand::ShowToast { message } if message.contains("读取 WebDAV 设置失败"))),
+        "queued UI command must surface load failure toast: {failed:?}"
+    );
+    assert!(!plugin.config.is_loaded());
+
+    // Subsequent retry succeeds cleanly.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    1,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (retry_op, _) = host.pop();
+    let recovered = plugin
+        .event(
+            scoped(
+                1,
+                done(retry_op, json!({"ok":{"store_value":"[]","revision":"1"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(recovered.iter().any(|c| matches!(
+        c,
+        HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID
+    )));
+}
+
+#[test]
+fn startup_queue_enforces_bounds_modal_cancel_fifo_drain_and_context_reset() {
+    let saved_servers = json!([{
+        "id": "nas",
+        "name": "NAS",
+        "endpoint": "https://nas.example/dav/",
+        "auth": {"kind": "none"},
+    }])
+    .to_string();
+
+    let mut plugin = WebDav::default();
+    let mut host = MockHost::with_random_fill(19);
+    plugin.event(init_event(Role::Control), &mut host).unwrap();
+    let (init_op, _) = host.pop();
+
+    // Queue up to MAX_PENDING_WINDOW_EVENTS unique browse requests on Window 1.
+    for req in 700..(700 + MAX_PENDING_WINDOW_EVENTS as u64) {
+        assert!(
+            plugin
+                .event(scoped(1, browse(req)), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let (win1_load_op, _) = host.pop();
+    // Duplicate request_id and overflow beyond MAX_PENDING_WINDOW_EVENTS fail fast with Backpressure.
+    let dup = plugin.event(scoped(1, browse(700)), &mut host).unwrap();
+    assert!(matches!(
+        dup.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(700),
+            ..
+        }]
+    ));
+    let overflow = plugin.event(scoped(1, browse(799)), &mut host).unwrap();
+    assert!(matches!(
+        overflow.as_slice(),
+        [HostCommand::SourceError {
+            request_id: Id(799),
+            ..
+        }]
+    ));
+
+    // Context generation advance on Window 1 discards all queued pending events cleanly.
+    let next_ctx = Generation {
+        media: Id(0),
+        seek: Id(0),
+        context: Id(1),
+    };
+    assert!(
+        plugin
+            .event(
+                scoped_event(
+                    1,
+                    next_ctx,
+                    HostEvent::StateChanged {
+                        generation: next_ctx,
+                        snapshot: Default::default(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(plugin.windows[&Id(1)].pending_events.is_empty());
+
+    // Queue a ModalSubmit + Command on Window 2, then cancel the modal before load finishes.
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::ModalSubmit {
+                        id: modal::ADD_MODAL_ID.into(),
+                        values: BTreeMap::new(),
+                        action: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::Command {
+                        id: "add_server".into(),
+                        snapshot: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        plugin
+            .event(
+                scoped(
+                    2,
+                    HostEvent::ModalCancel {
+                        id: modal::ADD_MODAL_ID.into(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let (win2_load_op, _) = host.pop();
+
+    // Global Init finishes first; then a new event arrives on Window 2 BEFORE win2_load_op returns.
+    // Window 2 must drain its surviving queued `add_server` in FIFO order and close win2_load_op.
+    let _ = plugin
+        .event(
+            done(
+                init_op,
+                json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let drained = plugin
+        .event(
+            scoped(
+                2,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: iris_plugin_sdk::api::SourceManageAction::Configure,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(host.closed.contains(&win2_load_op));
+    assert_eq!(drained.len(), 2);
+    assert!(
+        matches!(&drained[0], HostCommand::OpenModal { modal } if modal.id == modal::ADD_MODAL_ID)
+    );
+    assert!(
+        matches!(&drained[1], HostCommand::OpenModal { modal } if modal.id == modal::EDIT_MODAL_ID)
+    );
+
+    // Stale Window 1 load completion after context advance is a safe no-op.
+    assert!(
+        plugin
+            .event(
+                scoped_event(
+                    1,
+                    next_ctx,
+                    done(
+                        win1_load_op,
+                        json!({"ok":{"store_value":saved_servers,"revision":"1"}}),
+                    ),
+                ),
+                &mut host,
+            )
+            .unwrap()
+            .is_empty()
+    );
+}

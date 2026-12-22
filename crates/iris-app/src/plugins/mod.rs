@@ -76,6 +76,7 @@ pub use ports::{
     OpenUrlOutcome, PlayerProgress, PluginBatchOutcome, PluginContext, PluginDomainChanges,
     PluginSideEffect, SessionPort,
 };
+pub use queries::PluginMediaSource;
 pub use sources::{
     ActiveSource, ActiveStreamMeta, PendingBrowseRequest, PendingResolveRequest, PluginSourceView,
     SOURCE_TIMEOUT, SourceHealth, StreamReply, find_plugin_playlist_index, remote_search_query,

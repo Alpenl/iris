@@ -1,6 +1,7 @@
 //! Read-only capability/UI/theme/modal/consent/browse/stream queries and
 //! `PlaybackSnapshot` assembly for [`super::PluginController`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +33,42 @@ use super::presets;
 use super::sources::ActiveStreamMeta;
 use super::{PluginController, TICK_MIN_INTERVAL, WorkspaceSnapshotMeta};
 
+/// Unified read-only view of a browsable plugin media source, merging live
+/// [`SourceDescriptor`]s with persisted [`SourceEntrySummary`] entries for
+/// `Dormant`/`Loading` plugins so default and custom UIs stay in sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginMediaSource<'a> {
+    pub plugin_id: &'a str,
+    pub plugin_name: &'a str,
+    pub id: &'a str,
+    pub name: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub standalone: bool,
+    pub configurable: bool,
+    pub removable: bool,
+}
+
+impl<'a> PluginMediaSource<'a> {
+    pub fn from_descriptor(
+        plugin_id: &'a str,
+        plugin_name: &'a str,
+        desc: &'a SourceDescriptor,
+    ) -> Self {
+        Self {
+            plugin_id,
+            plugin_name,
+            id: &desc.id,
+            name: &desc.name,
+            subtitle: desc.subtitle.as_deref(),
+            icon: desc.icon.as_deref(),
+            standalone: desc.configurable || desc.removable,
+            configurable: desc.configurable,
+            removable: desc.removable,
+        }
+    }
+}
+
 impl PluginController {
     pub fn source_providers(&self) -> Vec<(String, SourceProviderSpec)> {
         if self.safe_mode {
@@ -54,6 +91,58 @@ impl PluginController {
             return Vec::new();
         }
         self.window.source_summaries()
+    }
+
+    /// Returns the unified catalog of browsable plugin media sources in stable plugin
+    /// catalog order, combining live `media_sources()` with persisted `source_summaries()`
+    /// for `Dormant`/`Loading` plugins without duplicating entries already published live.
+    pub fn browsable_media_sources(&self) -> Vec<PluginMediaSource<'_>> {
+        if self.safe_mode {
+            return Vec::new();
+        }
+        let live = self.window.media_sources();
+        let summaries = self.window.source_summaries();
+        let mut out = Vec::with_capacity(live.len());
+        let mut seen = BTreeSet::new();
+        for info in self.window.list() {
+            let pid = info.id.as_str();
+            for &(lpid, pname, desc) in &live {
+                if lpid == pid && seen.insert((pid, desc.id.as_str())) {
+                    out.push(PluginMediaSource::from_descriptor(pid, pname, desc));
+                }
+            }
+            if self.window.is_ready(pid) && info.sources.as_ref().is_some_and(|s| s.dynamic) {
+                continue;
+            }
+            let manifest = info
+                .binding
+                .as_ref()
+                .map(|b| b.manifest.as_ref())
+                .or(info.manifest.as_deref());
+            let pname = manifest.map_or(pid, |m| m.name.as_str());
+            let is_provider = manifest.is_some_and(|m| m.source_provider.is_some());
+            for &(spid, _, entries) in &summaries {
+                if spid != pid {
+                    continue;
+                }
+                for summary in entries {
+                    if seen.insert((pid, summary.entry_id.as_str())) {
+                        out.push(PluginMediaSource {
+                            plugin_id: pid,
+                            plugin_name: pname,
+                            id: &summary.entry_id,
+                            name: &summary.display_name,
+                            subtitle: None,
+                            icon: summary.icon.as_deref(),
+                            standalone: is_provider,
+                            configurable: is_provider,
+                            removable: is_provider,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.

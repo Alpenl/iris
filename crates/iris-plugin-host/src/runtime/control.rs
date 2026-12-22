@@ -178,6 +178,7 @@ impl Control {
             match command {
                 HostCommand::SetSources { sources } => {
                     self.sources = sources.clone();
+                    self.dynamic_sources = true;
                 }
                 HostCommand::Log { level, message } => {
                     let redacted = logging::redact_text(message);

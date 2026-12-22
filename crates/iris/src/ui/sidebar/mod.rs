@@ -490,9 +490,9 @@ impl WindowShell {
 
     pub(in crate::ui) fn plugin_has_sources(&self, plugin_id: &str) -> bool {
         self.plugins()
-            .media_sources()
+            .browsable_media_sources()
             .iter()
-            .any(|(p, _, _)| *p == plugin_id)
+            .any(|s| s.plugin_id == plugin_id)
     }
 
     /// Plugin whose sidebar panel is on screen, if any.

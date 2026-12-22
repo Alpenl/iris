@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use iris_api::CommandSpec;
-use iris_api::v2::source::{PlaylistEntry, SourceDescriptor};
+use iris_api::v2::source::PlaylistEntry;
 use iris_core::catalog::{CatalogItem, QueueItem};
 use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
@@ -14,7 +14,7 @@ use iris_plugin_host::PluginStatus;
 
 use crate::catalog::CatalogController;
 pub use crate::catalog::default_sidebar_mode;
-use crate::plugins::PluginController;
+use crate::plugins::{PluginController, PluginMediaSource};
 
 /// Effective watch progress ratio (`0.0..=1.0`) for a playlist item, preferring real `Store`
 /// progress records (`watched_ratio` / `progress_ratio`) and falling back to plugin metadata
@@ -94,24 +94,14 @@ pub fn browse_home_recent_items(
         .collect()
 }
 
-/// Whether a media source represents an independent user-managed location
-/// (e.g. a WebDAV server) promoted directly into Browse Home 「位置」 rather
-/// than folded under its plugin's group.
-pub fn is_standalone_location_source(desc: &SourceDescriptor) -> bool {
-    desc.configurable || desc.removable
-}
-
 /// An entry in Browse Home 「位置」 contributed by media-source plugins:
-/// either an independent user-managed location (e.g. a WebDAV server) or
-/// a plugin whose non-configurable sources fold into one location with tabs.
+/// either an independent user-managed location (e.g. a WebDAV server, whether
+/// live or persisted as a dormant summary) or a plugin whose non-standalone
+/// sources fold into one location with tabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowseLocation<'a> {
     /// One standalone server/location promoted directly into 「位置」.
-    Standalone {
-        plugin_id: &'a str,
-        plugin_name: &'a str,
-        source: &'a SourceDescriptor,
-    },
+    Standalone(PluginMediaSource<'a>),
     /// One plugin's sources folded into a single 「位置」 entry.
     PluginGroup(PluginLocation<'a>),
 }
@@ -119,37 +109,31 @@ pub enum BrowseLocation<'a> {
 impl<'a> BrowseLocation<'a> {
     pub fn plugin_id(&self) -> &'a str {
         match self {
-            Self::Standalone { plugin_id, .. } => plugin_id,
+            Self::Standalone(source) => source.plugin_id,
             Self::PluginGroup(group) => group.plugin_id,
         }
     }
 }
 
-/// Organizes `(plugin_id, plugin_name, source)` triples into Browse Home 「位置」
-/// entries, promoting configurable/removable sources (such as WebDAV servers) to
-/// top-level entries while folding multi-tab plugin sources by `plugin_id`.
-pub fn browse_locations<'a>(
-    sources: &[(&'a str, &'a str, &'a SourceDescriptor)],
-) -> Vec<BrowseLocation<'a>> {
+/// Organizes unified [`PluginMediaSource`] entries into Browse Home 「位置」
+/// entries, promoting standalone user-managed sources (such as live or dormant
+/// WebDAV servers) to top-level entries while folding multi-tab plugin sources
+/// by `plugin_id`.
+pub fn browse_locations<'a>(sources: &[PluginMediaSource<'a>]) -> Vec<BrowseLocation<'a>> {
     let mut out: Vec<BrowseLocation<'a>> = Vec::new();
-    for &(pid, pname, desc) in sources {
-        if is_standalone_location_source(desc) {
-            out.push(BrowseLocation::Standalone {
-                plugin_id: pid,
-                plugin_name: pname,
-                source: desc,
-            });
-        } else if let Some(BrowseLocation::PluginGroup(loc)) = out
-            .iter_mut()
-            .find(|entry| matches!(entry, BrowseLocation::PluginGroup(g) if g.plugin_id == pid))
-        {
-            loc.sources.push(desc);
+    for &source in sources {
+        if source.standalone {
+            out.push(BrowseLocation::Standalone(source));
+        } else if let Some(BrowseLocation::PluginGroup(loc)) = out.iter_mut().find(|entry| {
+            matches!(entry, BrowseLocation::PluginGroup(g) if g.plugin_id == source.plugin_id)
+        }) {
+            loc.sources.push(source);
         } else {
             out.push(BrowseLocation::PluginGroup(PluginLocation {
-                plugin_id: pid,
-                plugin_name: pname,
-                icon: desc.icon.as_deref(),
-                sources: vec![desc],
+                plugin_id: source.plugin_id,
+                plugin_name: source.plugin_name,
+                icon: source.icon,
+                sources: vec![source],
             }));
         }
     }
@@ -163,8 +147,8 @@ pub struct PluginLocation<'a> {
     pub plugin_name: &'a str,
     /// Icon of the plugin's first source.
     pub icon: Option<&'a str>,
-    /// Sources in manifest order.
-    pub sources: Vec<&'a SourceDescriptor>,
+    /// Sources in catalog/manifest order.
+    pub sources: Vec<PluginMediaSource<'a>>,
 }
 
 /// A plugin command shown in the playlist page's action button row.
@@ -798,11 +782,19 @@ fn plugin_playlist_source_title<'a>(plugins: &'a PluginController, pid: &str) ->
             )
     })?;
     let has_sources = info.has_capability(iris_api::v2::Capability::MediaSource)
-        && (info.sources.as_ref().is_some_and(|s| !s.sources.is_empty())
-            || info
-                .manifest
-                .as_ref()
-                .is_some_and(|m| !m.sources.is_empty()));
+        && if let Some(snapshot) = info.sources.as_ref().filter(|s| s.dynamic) {
+            !snapshot.sources.is_empty()
+        } else {
+            info.sources.as_ref().is_some_and(|s| !s.sources.is_empty())
+                || info
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.sources.is_empty())
+                || info
+                    .source_summaries
+                    .values()
+                    .any(|entries| !entries.is_empty())
+        };
     if has_sources {
         return Some(
             info.manifest
@@ -818,6 +810,7 @@ fn plugin_playlist_source_title<'a>(plugins: &'a PluginController, pid: &str) ->
 
 #[cfg(test)]
 mod tests {
+    use iris_api::v2::source::SourceDescriptor;
     use iris_core::catalog::SidebarMode;
 
     use super::*;
@@ -868,20 +861,19 @@ mod tests {
         let bili_later = src("later", "哔哩哔哩 · 稍后再看", Some("clock"));
 
         let list = [
-            ("iris.webdav", "WebDAV 远程存储", &nas_a),
-            ("bili", "哔哩哔哩", &bili_fav),
-            ("iris.webdav", "WebDAV 远程存储", &nas_b),
-            ("bili", "哔哩哔哩", &bili_later),
+            PluginMediaSource::from_descriptor("iris.webdav", "WebDAV 远程存储", &nas_a),
+            PluginMediaSource::from_descriptor("bili", "哔哩哔哩", &bili_fav),
+            PluginMediaSource::from_descriptor("iris.webdav", "WebDAV 远程存储", &nas_b),
+            PluginMediaSource::from_descriptor("bili", "哔哩哔哩", &bili_later),
         ];
         let locs = browse_locations(&list);
         assert_eq!(locs.len(), 3);
         assert!(matches!(
             locs[0],
-            BrowseLocation::Standalone {
-                plugin_id: "iris.webdav",
-                source,
-                ..
-            } if source.id == "home-nas" && source.name == "家里的 NAS"
+            BrowseLocation::Standalone(source)
+                if source.plugin_id == "iris.webdav"
+                    && source.id == "home-nas"
+                    && source.name == "家里的 NAS"
         ));
         assert!(matches!(
             &locs[1],
@@ -889,11 +881,58 @@ mod tests {
         ));
         assert!(matches!(
             locs[2],
-            BrowseLocation::Standalone {
-                plugin_id: "iris.webdav",
-                source,
-                ..
-            } if source.id == "work-dav"
+            BrowseLocation::Standalone(source)
+                if source.plugin_id == "iris.webdav" && source.id == "work-dav"
+        ));
+    }
+
+    #[test]
+    fn browse_locations_promotes_dormant_provider_summaries_and_groups_non_provider_summaries() {
+        let dormant_webdav = PluginMediaSource {
+            plugin_id: "iris.webdav",
+            plugin_name: "WebDAV 远程存储",
+            id: "6pan",
+            name: "6盘",
+            subtitle: None,
+            icon: Some("globe"),
+            standalone: true,
+            configurable: true,
+            removable: true,
+        };
+        let dormant_tab_a = PluginMediaSource {
+            plugin_id: "vendor.tabs",
+            plugin_name: "云端媒体库",
+            id: "movies",
+            name: "电影",
+            subtitle: None,
+            icon: Some("folder"),
+            standalone: false,
+            configurable: false,
+            removable: false,
+        };
+        let dormant_tab_b = PluginMediaSource {
+            plugin_id: "vendor.tabs",
+            plugin_name: "云端媒体库",
+            id: "series",
+            name: "剧集",
+            subtitle: None,
+            icon: Some("folder"),
+            standalone: false,
+            configurable: false,
+            removable: false,
+        };
+
+        let locs = browse_locations(&[dormant_webdav, dormant_tab_a, dormant_tab_b]);
+        assert_eq!(locs.len(), 2);
+        assert_eq!(locs[0], BrowseLocation::Standalone(dormant_webdav));
+        assert!(matches!(
+            &locs[1],
+            BrowseLocation::PluginGroup(g)
+                if g.plugin_id == "vendor.tabs"
+                    && g.plugin_name == "云端媒体库"
+                    && g.sources.len() == 2
+                    && g.sources[0].id == "movies"
+                    && g.sources[1].id == "series"
         ));
     }
 

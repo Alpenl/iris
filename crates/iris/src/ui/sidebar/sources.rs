@@ -127,10 +127,10 @@ pub(super) fn render_plugin_panel_page(
     let has_sources = m.plugin_has_sources(plugin_id);
     let name = m
         .plugins()
-        .media_sources()
+        .browsable_media_sources()
         .into_iter()
-        .find(|(p, _, _)| *p == plugin_id)
-        .map(|(_, n, _)| n.to_owned())
+        .find(|s| s.plugin_id == plugin_id)
+        .map(|s| s.plugin_name.to_owned())
         .or_else(|| {
             m.plugins()
                 .sidebar_panels()
@@ -241,10 +241,10 @@ impl WindowShell {
         }
         let first = self
             .plugins()
-            .media_sources()
+            .browsable_media_sources()
             .into_iter()
-            .find(|(p, _, _)| *p == plugin_id)
-            .map(|(_, _, d)| d.id.clone());
+            .find(|s| s.plugin_id == plugin_id)
+            .map(|s| s.id.to_owned());
         if let Some(sid) = first {
             self.browse_plugin_source(plugin_id, &sid, None, None, None, cx);
         }
@@ -360,33 +360,25 @@ fn locations_section(model: &Entity<WindowShell>, row_h: f32, t: ThemeTokens, cx
             }
         }));
 
-    let media_sources = m.plugins().media_sources();
+    let media_sources = m.plugins().browsable_media_sources();
     let locations = iris_app::sidebar_pages::browse_locations(&media_sources);
     let plugin_rows: Vec<Stateful<Div>> = locations
         .into_iter()
-        .filter(|loc_item| match loc_item {
-            BrowseLocation::Standalone { plugin_id, .. } => m.app.plugin_surface_visible(plugin_id),
-            BrowseLocation::PluginGroup(g) => m.app.plugin_surface_visible(g.plugin_id),
-        })
+        .filter(|loc_item| m.app.plugin_surface_visible(loc_item.plugin_id()))
         .map(|loc_item| match loc_item {
-            BrowseLocation::Standalone {
-                plugin_id,
-                source: descriptor,
-                ..
-            } => {
-                let pid = plugin_id.to_owned();
-                let sid = descriptor.id.clone();
-                let sname = descriptor.name.clone();
-                let configurable = descriptor.configurable;
-                let removable = descriptor.removable;
-                let glyph =
-                    super::super::plugin_runtime::source_icon_for_name(descriptor.icon.as_deref());
+            BrowseLocation::Standalone(source) => {
+                let pid = source.plugin_id.to_owned();
+                let sid = source.id.to_owned();
+                let sname = source.name.to_owned();
+                let configurable = source.configurable;
+                let removable = source.removable;
+                let glyph = super::super::plugin_runtime::source_icon_for_name(source.icon);
                 let is_active = active_source
                     .as_ref()
-                    .is_some_and(|(p, s)| p == plugin_id && s == &descriptor.id);
+                    .is_some_and(|(p, s)| p == source.plugin_id && s == source.id);
                 let health_dot = m
                     .plugins()
-                    .source_health(plugin_id, &descriptor.id)
+                    .source_health(source.plugin_id, source.id)
                     .map(|h| {
                         let col = match h {
                             SourceHealth::Connected => super::super::plugin_ui::connected_green(t),

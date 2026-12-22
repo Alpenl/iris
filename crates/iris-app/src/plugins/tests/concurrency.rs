@@ -1376,3 +1376,343 @@ fn thumbnail_cache_refetches_when_cached_binding_dies_and_fences_stale_fetch() {
         "needs_widget_fetch must return true when cached entry belongs to a dead/replaced binding"
     );
 }
+
+#[test]
+fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wake_on_browse() {
+    use std::io::{Cursor, Write};
+
+    use iris_api::v2::source::SourceEntrySummary;
+    use iris_core::vault::CredentialVault;
+    use iris_plugin_host::{PluginHost, PluginStatus};
+
+    use crate::plugins::PluginController;
+    use crate::sidebar_pages::{BrowseLocation, browse_locations};
+
+    let init_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![
+            HostCommand::SetSources {
+                sources: vec![SourceDescriptor {
+                    id: "6pan".into(),
+                    name: "6盘".into(),
+                    subtitle: Some("https://dav.example/6pan".into()),
+                    badge: Some("WebDAV".into()),
+                    icon: Some("globe".into()),
+                    supports_search: true,
+                    requires_auth: false,
+                    auth_command_id: None,
+                    configurable: true,
+                    removable: true,
+                }],
+            },
+            HostCommand::PublishSourceSummaries {
+                source_id: "webdav".into(),
+                folder_id: None,
+                entries: vec![SourceEntrySummary {
+                    entry_id: "6pan".into(),
+                    display_name: "6盘".into(),
+                    icon: Some("globe".into()),
+                }],
+            },
+        ],
+    })
+    .unwrap();
+    let browse_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::ProvideSourcePage {
+            request_id: Id(999_999_991),
+            page: Box::new(SourcePage {
+                source_id: "6pan".into(),
+                folder_id: None,
+                parent_id: None,
+                title: "6盘".into(),
+                entries: vec![SourceEntry {
+                    id: "/movie.mp4".into(),
+                    name: "movie.mp4".into(),
+                    kind: iris_api::SourceEntryKind::Video,
+                    size: None,
+                    modified_secs: None,
+                    duration: None,
+                    subtitle: None,
+                    variants: Vec::new(),
+                    thumbnail: None,
+                    badge: None,
+                    description: None,
+                    watched_ratio: None,
+                    actions: Vec::new(),
+                    playable_folder: false,
+                }],
+                next_page: None,
+                authenticated: true,
+                auth_hint: None,
+                filters: Vec::new(),
+                breadcrumbs: Vec::new(),
+            }),
+        }],
+    })
+    .unwrap()
+    .replace("999999991", "{{REQ}}");
+    let clear_sources_reply = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: Vec::new(),
+        }],
+    })
+    .unwrap();
+
+    let wat = build_routed_wat(
+        &[
+            (b"source_b", &browse_reply),
+            (b"clear_sr", &clear_sources_reply),
+        ],
+        &init_reply,
+    );
+    let wasm = wat::parse_str(&wat).expect("valid WAT");
+    let manifest = serde_json::json!({
+        "id": "demo.dav_dormant",
+        "name": "Demo WebDAV",
+        "version": "0.1.0",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": iris_api::PLUGIN_API_VERSION,
+        "entry": "plugin.wasm",
+        "permissions": ["media_source"],
+        "source_provider": {
+            "label": "Demo WebDAV",
+            "short_name": "WebDAV",
+            "add_command_id": "add_server"
+        },
+        "commands": [
+            {"id": "add_server", "title": "Add WebDAV"},
+            {"id": "clear_sr", "title": "Clear Dynamic Sources"}
+        ],
+    });
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("plugin.json", opts).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    zip.start_file("plugin.wasm", opts).unwrap();
+    zip.write_all(&wasm).unwrap();
+    let pkg_bytes = zip.finish().unwrap().into_inner();
+
+    let dir = super::support::TempDir::new("dormant-webdav-summaries");
+    // Session 1: install and activate so `PublishSourceSummaries` persists to disk.
+    {
+        let host =
+            PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host 1");
+        let (mut ctrl, _wake) =
+            PluginController::open_window(host, &[], "graphite", Instant::now());
+        let mut player = super::support::FakePlayer::default();
+        let mut store = iris_core::store::Store::load_from_dir(&dir.0);
+        let settings = iris_core::settings::Settings::default();
+        let mut active_source = ActiveSource::Local;
+
+        let pkg_path = dir.0.join("demo.dav_dormant.irisplugin");
+        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+        let _ = ctrl.review_package_path(pkg_path);
+        wait_until("review summary ready", || {
+            let _ = ctrl.poll(
+                PluginContext {
+                    player: &mut player,
+                    store: &mut store,
+                    settings: &settings,
+                    active_source: &mut active_source,
+                    ownership: None,
+                },
+                Instant::now(),
+            );
+            ctrl.review_summary().is_some()
+        });
+        let _ = ctrl.approve_host_consent();
+        wait_until("installed dormant", || {
+            let _ = ctrl.poll(
+                PluginContext {
+                    player: &mut player,
+                    store: &mut store,
+                    settings: &settings,
+                    active_source: &mut active_source,
+                    ownership: None,
+                },
+                Instant::now(),
+            );
+            ctrl.list().iter().any(|p| p.id == "demo.dav_dormant")
+        });
+        ctrl.activate_plugin("demo.dav_dormant").unwrap();
+        wait_until("live sources and summaries persisted", || {
+            let _ = ctrl.poll(
+                PluginContext {
+                    player: &mut player,
+                    store: &mut store,
+                    settings: &settings,
+                    active_source: &mut active_source,
+                    ownership: None,
+                },
+                Instant::now(),
+            );
+            !ctrl.media_sources().is_empty() && !ctrl.source_summaries().is_empty()
+        });
+        ctrl.shutdown();
+    }
+
+    // Session 2 (restart): `demo.dav_dormant` starts Dormant with 0 Wasm instantiations.
+    let host2 =
+        PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).expect("host 2");
+    let (mut ctrl2, _wake2) = PluginController::open_window(host2, &[], "graphite", Instant::now());
+    let mut player2 = super::support::FakePlayer::default();
+    let mut store2 = iris_core::store::Store::load_from_dir(&dir.0);
+    let settings2 = iris_core::settings::Settings::default();
+    let mut active_source2 = ActiveSource::Local;
+    wait_until("dormant plugin discovered with persisted summaries", || {
+        let _ = ctrl2.poll(
+            PluginContext {
+                player: &mut player2,
+                store: &mut store2,
+                settings: &settings2,
+                active_source: &mut active_source2,
+                ownership: None,
+            },
+            Instant::now(),
+        );
+        ctrl2
+            .list()
+            .iter()
+            .any(|p| p.id == "demo.dav_dormant" && p.status == PluginStatus::Dormant)
+            && !ctrl2.source_summaries().is_empty()
+    });
+
+    assert_eq!(ctrl2.telemetry().wasm_instantiations, 0);
+    assert!(
+        ctrl2
+            .media_sources()
+            .iter()
+            .all(|(pid, _, _)| *pid != "demo.dav_dormant"),
+        "dormant plugin with dynamic servers has no live media_sources before wake"
+    );
+
+    // Unified browsable catalog surfaces the dormant summary immediately as a standalone location.
+    let browsable = ctrl2.browsable_media_sources();
+    let dav_entries: Vec<_> = browsable
+        .iter()
+        .filter(|s| s.plugin_id == "demo.dav_dormant")
+        .collect();
+    assert_eq!(dav_entries.len(), 1);
+    assert_eq!(dav_entries[0].id, "6pan");
+    assert_eq!(dav_entries[0].name, "6盘");
+    assert_eq!(dav_entries[0].plugin_name, "Demo WebDAV");
+    assert_eq!(dav_entries[0].icon, Some("globe"));
+    assert!(dav_entries[0].standalone);
+    assert!(dav_entries[0].configurable);
+    assert!(dav_entries[0].removable);
+
+    let locations = browse_locations(&browsable);
+    assert!(
+        locations.iter().any(|loc| matches!(
+            loc,
+            BrowseLocation::Standalone(s)
+                if s.plugin_id == "demo.dav_dormant" && s.id == "6pan" && s.name == "6盘"
+        )),
+        "Browse Home locations must expose dormant WebDAV summary as standalone row: {locations:?}"
+    );
+
+    // Clicking/browsing the dormant summary wakes the plugin on demand and loads entries.
+    let (started, _) = ctrl2.browse_source(
+        &mut active_source2,
+        SourceBrowseParams {
+            plugin_id: "demo.dav_dormant",
+            source_id: "6pan",
+            folder_id: None,
+            page: None,
+            query: None,
+        },
+        Instant::now(),
+    );
+    assert!(started);
+    wait_until("dormant plugin woke and delivered browse page", || {
+        let _ = ctrl2.poll(
+            PluginContext {
+                player: &mut player2,
+                store: &mut store2,
+                settings: &settings2,
+                active_source: &mut active_source2,
+                ownership: None,
+            },
+            Instant::now(),
+        );
+        matches!(
+            &active_source2,
+            ActiveSource::Plugin(ps)
+                if ps.plugin_id == "demo.dav_dormant"
+                    && ps.source_id == "6pan"
+                    && !ps.loading
+                    && ps.has_loaded
+        )
+    });
+    assert!(ctrl2.telemetry().wasm_instantiations >= 1);
+
+    // Once awake, live `SourceDescriptor` replaces the dormant summary without duplication.
+    let live_browsable = ctrl2.browsable_media_sources();
+    let dav_live: Vec<_> = live_browsable
+        .iter()
+        .filter(|s| s.plugin_id == "demo.dav_dormant")
+        .collect();
+    assert_eq!(dav_live.len(), 1);
+    assert_eq!(dav_live[0].id, "6pan");
+    assert_eq!(dav_live[0].subtitle, Some("https://dav.example/6pan"));
+    assert_eq!(
+        ctrl2
+            .source_entries("6pan")
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["movie.mp4"]
+    );
+
+    // Live `SetSources { sources: [] }` becomes the single source of truth once published,
+    // hiding stale persisted `source_summaries` even if the plugin has not re-published summaries.
+    let _ = ctrl2.invoke_command(
+        PluginContext {
+            player: &mut player2,
+            store: &mut store2,
+            settings: &settings2,
+            active_source: &mut active_source2,
+            ownership: None,
+        },
+        "demo.dav_dormant",
+        "clear_sr",
+        Instant::now(),
+    );
+    wait_until("live empty SetSources hides stale summaries", || {
+        let _ = ctrl2.poll(
+            PluginContext {
+                player: &mut player2,
+                store: &mut store2,
+                settings: &settings2,
+                active_source: &mut active_source2,
+                ownership: None,
+            },
+            Instant::now(),
+        );
+        ctrl2
+            .media_sources()
+            .iter()
+            .all(|(pid, _, _)| *pid != "demo.dav_dormant")
+    });
+    assert!(
+        ctrl2
+            .source_summaries()
+            .iter()
+            .any(|(pid, _, entries)| *pid == "demo.dav_dormant" && !entries.is_empty()),
+        "stale persisted summaries are still present in store"
+    );
+    let after_clear = ctrl2.browsable_media_sources();
+    assert!(
+        after_clear
+            .iter()
+            .all(|s| s.plugin_id != "demo.dav_dormant"),
+        "live SetSources {{ sources: [] }} must hide stale summaries: {after_clear:?}"
+    );
+    assert!(
+        browse_locations(&after_clear)
+            .iter()
+            .all(|loc| loc.plugin_id() != "demo.dav_dormant")
+    );
+
+    ctrl2.shutdown();
+}

@@ -6,7 +6,6 @@ use gpui::{
     MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
-use iris_app::sidebar_pages::is_standalone_location_source;
 use iris_app::{PluginSourceView, SourceError, SourceErrorKind, SourceHealth, UiLocale};
 
 use super::super::home_crumb;
@@ -555,24 +554,23 @@ pub(super) fn source_banner(
         .sidebar_panels()
         .iter()
         .any(|(p, _)| *p == ps.plugin_id);
-    let all_sources = m.plugins().media_sources();
+    let all_sources = m.plugins().browsable_media_sources();
     let active_desc = all_sources
         .iter()
-        .find(|(p, _, d)| *p == ps.plugin_id && d.id == ps.source_id)
-        .map(|(_, _, d)| *d);
-    let standalone = active_desc.is_some_and(is_standalone_location_source);
+        .find(|s| s.plugin_id == ps.plugin_id && s.id == ps.source_id);
+    let standalone = active_desc.is_some_and(|s| s.standalone);
     let sources: Vec<(String, String)> = all_sources
         .iter()
-        .filter(|(p, _, _)| *p == ps.plugin_id)
-        .map(|(_, _, d)| {
+        .filter(|s| s.plugin_id == ps.plugin_id)
+        .map(|s| {
             (
-                d.id.clone(),
-                iris_app::sidebar_pages::source_tab_label(&d.name).to_owned(),
+                s.id.to_owned(),
+                iris_app::sidebar_pages::source_tab_label(s.name).to_owned(),
             )
         })
         .collect();
-    let configurable = active_desc.is_some_and(|d| d.configurable);
-    let removable = active_desc.is_some_and(|d| d.removable);
+    let configurable = active_desc.is_some_and(|s| s.configurable);
+    let removable = active_desc.is_some_and(|s| s.removable);
 
     let crumbs = render_source_breadcrumbs(model, ps, standalone, exclusive, loc, t);
     let tools = render_source_tools(

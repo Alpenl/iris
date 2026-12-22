@@ -1352,10 +1352,11 @@ impl Worker {
             return Ok(());
         }
         let sources = running.control.sources();
+        let dynamic = running.control.has_dynamic_sources();
         if running
             .sources
             .as_ref()
-            .is_some_and(|s| s.sources == sources)
+            .is_some_and(|s| s.dynamic == dynamic && s.sources == sources)
         {
             return Ok(());
         }
@@ -1366,6 +1367,7 @@ impl Worker {
         )?;
         running.sources = Some(Arc::new(SourceSnapshot {
             sources: sources.to_vec(),
+            dynamic,
             _lease: lease,
         }));
         self.dirty = true;
