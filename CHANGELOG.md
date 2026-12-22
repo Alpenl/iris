@@ -2,6 +2,15 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.56] — 2026-12-22
+
+- Add an inline After Playback mode picker directly to the viewport right-click menu.
+- Copy saved video and photo screenshots to the clipboard by default, with a setting to toggle clipboard copy under Playback → Screenshots.
+- Support multiple keyboard shortcuts per action in Settings → Shortcuts (`extra_bindings`), and allow hold-to-boost on any unmodified key bound to seek forward.
+- Add hold-to-boost toggle and speed-rate controls directly inside the playback dock Speed popover while keeping mouse-wheel speed scrolling unchanged.
+- Normalize container and short video codec names in Media Info, distinguish stream average bitrate from live bitrate, split dropped frames into VO and decoder counts, and add a transparent text-only Stats HUD toggled with `Shift+I`.
+- Raise the safe volume boost ceiling to 200% with piecewise volume-bar precision, surface the Volume Boost toggle in the Audio popover, and support right-clicking the volume control to reset to 100%.
+
 ## [v0.0.55] — 2026-12-22
 
 - Replace the Windows PowerShell update swap script with a native Rust swap helper for faster, self-contained updates.
