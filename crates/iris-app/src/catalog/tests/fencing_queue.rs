@@ -1171,8 +1171,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         Kind::Video
     )));
     rig.catalog.set_queue_order(QueueOrder::RepeatAll);
-    rig.catalog
-        .flush_on_shutdown(None, true, false, false, Instant::now());
+    rig.catalog.flush_on_shutdown(None, true, false, false);
 
     let queue_file = rig.data_dir().join("queue.json");
     let disk_raw = std::fs::read_to_string(&queue_file).unwrap();
@@ -1185,7 +1184,6 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        Instant::now(),
     );
     assert!(!restarted.is_queue_write_blocked());
     assert_eq!(restarted.queue_order(), QueueOrder::RepeatAll);
@@ -1231,7 +1229,6 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        Instant::now(),
     );
     assert!(cleared.queue().is_empty());
 
@@ -1244,7 +1241,6 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        Instant::now(),
     );
     assert!(blocked.is_queue_write_blocked());
     assert_eq!(
@@ -1258,7 +1254,7 @@ fn persistent_queue_survives_restart_preserves_corrupt_files_and_imports_m3u8() 
         Kind::Video,
     ));
     assert_eq!(blocked.save_queue(), Err(QueueStoreError::WriteBlocked));
-    blocked.flush_on_shutdown(None, true, false, false, Instant::now());
+    blocked.flush_on_shutdown(None, true, false, false);
     assert_eq!(
         std::fs::read_to_string(&queue_file).unwrap(),
         corrupt_payload

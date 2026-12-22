@@ -50,7 +50,6 @@ impl CatalogRig {
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         Self {
             dir,
@@ -1299,7 +1298,6 @@ fn catalog_cache_coherence_lazy_index_favorites_and_unicode_search() {
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
 
     let folder = dir.0.join("media");

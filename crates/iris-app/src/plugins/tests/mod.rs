@@ -50,7 +50,6 @@ fn late_decode_cannot_claim_media_opened_during_the_next_prepare() {
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let mut app = AppModel::from_parts(
         PlaybackOrchestrator::new(support::FakePlayer::default(), now),
@@ -1115,6 +1114,14 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
     );
     let mut rig = AppRig::new("stop-playback-cleanup");
     rig.install_zip("demo.stopper", &zip);
+    let stopped_clip = rig.dir.0.join("stopped_clip.mkv");
+    std::fs::write(&stopped_clip, b"video").unwrap();
+    rig.player.progress = Some(crate::plugins::PlayerProgress::Local {
+        path: stopped_clip.clone(),
+        pos: 77.0,
+        dur: 200.0,
+        eof: false,
+    });
 
     let now = Instant::now();
     let installed = rig
@@ -1174,6 +1181,11 @@ fn stop_playback_advances_media_cancels_pending_resolve_and_clears_stream_meta()
     assert!(rig.ctrl.pending_intents().is_empty());
     assert!(rig.ctrl.active_stream_meta().is_none());
     assert!(rig.player.ops.contains(&RecordedOp::Stop));
+    assert_eq!(
+        iris_core::store::Store::load_from_dir(&rig.dir.0).resume_path(&stopped_clip),
+        77.0,
+        "StopPlayback must flush playback progress to records.tsv before stopping"
+    );
 
     // CORE-31: `sync_media_open_state` also clears stale `active_stream_meta` when no scoped stream exists.
     rig.ctrl.stream.active_stream_meta = Some(ActiveStreamMeta {

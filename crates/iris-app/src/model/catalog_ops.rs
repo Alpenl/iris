@@ -73,25 +73,25 @@ impl<S: SessionPort> AppModel<S> {
         self.playback.cancel_in_flight_load(was_remote)
     }
 
-    pub fn save_current_progress_sync(&mut self, now: Instant) {
+    pub fn save_current_progress_sync(&mut self) {
+        self.playback.clear_ready_seek_progress_flush();
         let progress = self.playback.session().progress();
         self.catalog.save_progress_sync(
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
-            now,
         );
     }
 
-    pub fn maybe_periodic_store_flush(&mut self, now: Instant) -> Option<StoreFlushIntent> {
+    pub fn flush_current_progress(&mut self) -> Option<StoreFlushIntent> {
+        self.playback.clear_ready_seek_progress_flush();
         let progress = self.playback.session().progress();
-        self.catalog.maybe_periodic_flush(
+        self.catalog.flush_progress(
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
-            now,
         )
     }
 

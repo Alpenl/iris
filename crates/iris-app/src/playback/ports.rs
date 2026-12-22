@@ -436,6 +436,9 @@ pub struct PlaybackEventReport {
     /// Edge-triggered (`!was_actively_playing && now_actively_playing`) for timed (`Video` /
     /// `Audio`) playback, suppressed while a media load is pending or this window yielded.
     pub became_actively_playing: bool,
+    /// Event-driven `records.tsv` persistence trigger (`true` on pause transition or
+    /// post-seek position settlement when not scrubbing, loading, or at EOF).
+    pub should_flush_progress: bool,
     pub should_flush_subtitles: bool,
     pub sleep_prevent_active: bool,
     /// `Some(Some(info))` updates OS Now Playing, `Some(None)` clears it, `None` keeps prior state (throttled).

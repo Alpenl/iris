@@ -14,8 +14,8 @@ use super::ports::{
 };
 use super::state::{
     NOW_PLAYING_MIN_INTERVAL, PlaybackClaimState, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
-    VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing, should_prevent_display_sleep,
-    should_recover_after_gpu_reset,
+    SeekProgressFlush, VOLUME_ANNOUNCE_WINDOW, compute_now_playing, is_actively_playing,
+    should_prevent_display_sleep, should_recover_after_gpu_reset,
 };
 
 struct FolderSkipGuardContext {
@@ -81,10 +81,16 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     if let Some(active) = self.folder_playback.as_mut() {
                         active.awaiting_seek = false;
                     }
+                    self.seek_progress_flush = SeekProgressFlush::AwaitingPosition;
                     changes.seeked = true;
                     clock_changed = true;
                 }
-                SessionEvent::Position(t) => saw_position = Some(*t),
+                SessionEvent::Position(t) => {
+                    saw_position = Some(*t);
+                    if self.seek_progress_flush == SeekProgressFlush::AwaitingPosition {
+                        self.seek_progress_flush = SeekProgressFlush::Ready;
+                    }
+                }
                 SessionEvent::Duration(_) => changes.duration_changed = true,
                 SessionEvent::Seekable(value) => {
                     if let Some(active) = self.folder_playback.as_mut() {
@@ -118,7 +124,11 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                     changes.volume_changed = true;
                 }
                 SessionEvent::Buffering(_) => changes.buffering_changed = true,
-                SessionEvent::Loaded | SessionEvent::Reconfigured => {
+                SessionEvent::Loaded => {
+                    self.seek_progress_flush = SeekProgressFlush::Idle;
+                    changes.loaded_or_reconfigured = true;
+                }
+                SessionEvent::Reconfigured => {
                     changes.loaded_or_reconfigured = true;
                 }
                 SessionEvent::CacheDuration(_) => saw_cache_duration = true,
@@ -310,6 +320,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         if saw_paused_true && paused {
             self.playback_claim.acknowledge_pause();
         }
+        let flush_ready_seek =
+            !scrub_seeking && self.seek_progress_flush == SeekProgressFlush::Ready;
+        if flush_ready_seek {
+            self.seek_progress_flush = SeekProgressFlush::Idle;
+        }
+        let became_paused = !was_paused && paused;
+        let should_flush_progress = !media_load_pending
+            && !scoped_released
+            && !scrub_seeking
+            && !ended
+            && eof_outcome == EofOutcome::None
+            && (became_paused || flush_ready_seek);
 
         PlaybackEventReport {
             changes,
@@ -321,6 +343,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             cache_end,
             clock_changed,
             became_actively_playing,
+            should_flush_progress,
             should_flush_subtitles,
             sleep_prevent_active,
             now_playing_updated,
@@ -350,6 +373,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         self.deferred_osd.clear();
         self.speed_ramp = None;
         self.eof_advance_guard.reset();
+        self.seek_progress_flush = SeekProgressFlush::Idle;
     }
 
     /// Starts a local path or multi-file queue preparation, advancing `load_generation`.

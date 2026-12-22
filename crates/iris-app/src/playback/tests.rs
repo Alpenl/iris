@@ -3165,3 +3165,212 @@ fn sticky_osd_flags_error_stop_resets_and_cancelled_load_folder_skip() {
     );
     assert_eq!(skip_ctrl.session().commands, ["SeekAbsolute(180)"]);
 }
+
+#[test]
+fn event_driven_progress_flush_triggers_on_pause_and_settled_seek_only() {
+    let t0 = Instant::now();
+    let mut sess = FakeSession {
+        local_path: Some(PathBuf::from("/tmp/movie.mkv")),
+        ..Default::default()
+    };
+    sess.state.duration = 200.0;
+    sess.state.paused = false;
+    let mut ctrl = PlaybackOrchestrator::new(sess, t0);
+
+    // 1. Steady-state playback ticks across 60 seconds never request a progress flush.
+    for step in 1..=60 {
+        let now = t0 + Duration::from_secs(step);
+        let report = ctrl.process_session_updates(
+            vec![
+                SessionEvent::Position(step as f64),
+                SessionEvent::CacheDuration(18.0),
+            ],
+            false,
+            false,
+            false,
+            OnEof::Pause,
+            now,
+        );
+        assert!(
+            !report.should_flush_progress,
+            "steady playback tick at {step}s must not trigger records.tsv flush"
+        );
+    }
+
+    // 2. Transitioning playing -> paused flushes once; redundant Paused(true) and unpause do not.
+    let paused = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(61),
+    );
+    assert!(paused.should_flush_progress);
+    let redundant_pause = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(62),
+    );
+    assert!(!redundant_pause.should_flush_progress);
+    let unpaused = ctrl.process_session_updates(
+        vec![SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(63),
+    );
+    assert!(!unpaused.should_flush_progress);
+
+    // 3. Split seek batches: `[Position(old), Seek]` waits for post-seek `Position`, then flushes once.
+    let pre_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(63.5), SessionEvent::Seek],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(64),
+    );
+    assert!(
+        !pre_seek.should_flush_progress,
+        "pre-seek position before Seek must not flush stale timestamp"
+    );
+    let post_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(110.0)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(65),
+    );
+    assert!(post_seek.should_flush_progress);
+    let after_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Position(110.5)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(66),
+    );
+    assert!(!after_seek.should_flush_progress);
+
+    // 4. Same-batch `[Seek, Position(new)]` flushes immediately.
+    let same_batch_seek = ctrl.process_session_updates(
+        vec![SessionEvent::Seek, SessionEvent::Position(125.0)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(67),
+    );
+    assert!(same_batch_seek.should_flush_progress);
+
+    // 5. Timeline scrub drag (`scrub_seeking == true`) suppresses flushes during drag,
+    //    then flushes once on release (either via final exact seek or next settled tick).
+    for pos in [130.0, 140.0, 150.0] {
+        let drag = ctrl.process_session_updates(
+            vec![SessionEvent::Seek, SessionEvent::Position(pos)],
+            false,
+            false,
+            true,
+            OnEof::Pause,
+            t0 + Duration::from_secs(68),
+        );
+        assert!(
+            !drag.should_flush_progress,
+            "scrub drag at {pos}s must not write records.tsv"
+        );
+    }
+    let settled_after_drag = ctrl.process_session_updates(
+        vec![SessionEvent::Position(150.1)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(69),
+    );
+    assert!(settled_after_drag.should_flush_progress);
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(150.5)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(70),
+            )
+            .should_flush_progress
+    );
+
+    // Explicit flush on non-drag scrub release consumes `Ready` without double-flushing later.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Seek, SessionEvent::Position(155.0)],
+        false,
+        false,
+        true,
+        OnEof::Pause,
+        t0 + Duration::from_secs(71),
+    );
+    ctrl.clear_ready_seek_progress_flush();
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(155.2)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(72),
+            )
+            .should_flush_progress
+    );
+
+    // 6. EOF uses sync save (`eof_outcome != None`), so `should_flush_progress` stays false
+    //    even if `Paused(true)` arrives alongside `Ended(true)`.
+    let eof = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(true), SessionEvent::Paused(true)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(73),
+    );
+    assert_eq!(eof.eof_outcome, EofOutcome::SaveAndSettle);
+    assert!(!eof.should_flush_progress);
+
+    // 7. Pending media load or media switch resets any stale armed seek flush.
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Ended(false), SessionEvent::Paused(false)],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(74),
+    );
+    let _ = ctrl.process_session_updates(
+        vec![SessionEvent::Seek],
+        true,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_secs(75),
+    );
+    ctrl.on_media_open_succeeded(PhotoDefault::Fit);
+    assert!(
+        !ctrl
+            .process_session_updates(
+                vec![SessionEvent::Position(10.0)],
+                false,
+                false,
+                false,
+                OnEof::Pause,
+                t0 + Duration::from_secs(76),
+            )
+            .should_flush_progress
+    );
+}

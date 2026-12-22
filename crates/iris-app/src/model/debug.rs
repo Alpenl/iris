@@ -503,7 +503,6 @@ mod tests {
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let mut app = AppModel::from_parts(
             PlaybackOrchestrator::new(NoopSession::default(), now),

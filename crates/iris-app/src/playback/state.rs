@@ -293,6 +293,17 @@ impl EofAdvanceGuard {
     }
 }
 
+/// Tracks post-seek position settlement so `records.tsv` flushes once after a
+/// discrete seek or scrub release without writing stale pre-seek timestamps or
+/// spamming disk during timeline drags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SeekProgressFlush {
+    #[default]
+    Idle,
+    AwaitingPosition,
+    Ready,
+}
+
 /// Single authoritative owner of playback session state, `load_generation` fencing,
 /// deferred external subtitles, stats and audio-device caches, track/volume OSD
 /// announcement flags, and Now Playing throttle state.
@@ -318,6 +329,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) subtitle_revision_seq: u64,
     pub(super) ownership: SessionOwnership,
     pub(super) playback_claim: PlaybackClaimState,
+    pub(super) seek_progress_flush: SeekProgressFlush,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -375,6 +387,16 @@ impl<S> PlaybackOrchestrator<S> {
             subtitle_revision_seq: 1,
             ownership: SessionOwnership::new(),
             playback_claim: PlaybackClaimState::Active,
+            seek_progress_flush: SeekProgressFlush::Idle,
+        }
+    }
+
+    /// Consumes a scrub-deferred seek flush after an explicit progress save (e.g.
+    /// non-drag timeline release, window blur, file switch, or shutdown) while leaving
+    /// an in-flight `AwaitingPosition` seek armed for its incoming post-seek timestamp.
+    pub(crate) fn clear_ready_seek_progress_flush(&mut self) {
+        if self.seek_progress_flush == SeekProgressFlush::Ready {
+            self.seek_progress_flush = SeekProgressFlush::Idle;
         }
     }
 

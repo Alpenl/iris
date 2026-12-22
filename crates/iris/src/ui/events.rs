@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Task, Window};
 use iris_app::{
     EofOutcome, LocalOpenIntent, MediaOpenCommit, NowPlayingSnapshot, OpenMediaBatchAction,
-    SAVE_EVERY, StoreFlushIntent, SubtitleFlushOutcome,
+    StoreFlushIntent, SubtitleFlushOutcome,
 };
 use iris_core::library::Kind;
 use iris_core::player::{self, SessionUpdate};
@@ -75,8 +75,8 @@ impl WindowShell {
         if report.became_actively_playing {
             WindowManager::defer_claim_active_playback(self.window_id, cx);
         }
-        if self.catalog().last_save().elapsed() >= SAVE_EVERY {
-            self.save_progress_periodic(cx);
+        if report.should_flush_progress {
+            self.flush_progress_async(cx);
         }
 
         if changes.loaded_or_reconfigured && self.overlays.info_open {
@@ -213,11 +213,11 @@ impl WindowShell {
 
     pub(super) fn save_progress_sync(&mut self) {
         self.catalog_ui.store_flush = None;
-        self.app.save_current_progress_sync(Instant::now());
+        self.app.save_current_progress_sync();
     }
 
-    fn save_progress_periodic(&mut self, cx: &mut Context<Self>) {
-        if let Some(intent) = self.app.maybe_periodic_store_flush(Instant::now()) {
+    pub(in crate::ui) fn flush_progress_async(&mut self, cx: &mut Context<Self>) {
+        if let Some(intent) = self.app.flush_current_progress() {
             self.spawn_store_flush(intent, cx);
         }
     }

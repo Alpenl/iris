@@ -360,7 +360,6 @@ fn safe_mode_orchestration_fail_closed_disable_inventory_and_native_photo_annota
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let mut mock_session =
         MockAppSession::new(photo_file.clone(), Rc::new(RefCell::new(Vec::new())));
@@ -521,7 +520,6 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let playback = PlaybackOrchestrator::new(
             MockAppSession::new(media.clone(), Rc::new(RefCell::new(Vec::new()))),
@@ -636,15 +634,12 @@ fn custom_workbench_is_window_local_preserves_normal_size_and_tears_down_on_faul
     );
 
     // 5. Persisting shutdown state while in mini workbench writes 1280x800 (NEVER 360x220!).
-    win_a.persist_shutdown_state(
-        Some(WindowStateSnapshot {
-            normal_origin: Some((50.0, 50.0)),
-            normal_size: Some((360.0, 220.0)),
-            maximized: false,
-            fullscreen: false,
-        }),
-        now,
-    );
+    win_a.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((50.0, 50.0)),
+        normal_size: Some((360.0, 220.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
     let saved = Settings::load_from(&settings_file);
     assert_eq!(saved.window_width, Some(1280.0));
     assert_eq!(saved.window_height, Some(800.0));
@@ -770,7 +765,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     app.playback.session_mut().state.speed = 1.5;
 
     // 2. Shutdown persistence while automation owns speed MUST NOT overwrite user's 1.0x baseline!
-    app.persist_shutdown_state(None, now);
+    app.persist_shutdown_state(None);
     assert_eq!(Settings::load_from(&settings_file).speed, Some(1.0));
 
     // 3. Competing Plugin B tries to set speed 2.0x -> ConflictPending (NO last-writer-wins!).
@@ -796,7 +791,7 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert!(pb_suppressed.is_none());
 
     // Shutdown AFTER manual takeover DOES persist user's 1.5x speed!
-    app.persist_shutdown_state(None, now);
+    app.persist_shutdown_state(None);
     assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
 
     // 5. Conflict resolution persists across media change.

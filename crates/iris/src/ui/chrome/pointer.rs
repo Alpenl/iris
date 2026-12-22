@@ -728,6 +728,8 @@ impl WindowShell {
             && let Some(ratio) = self.update_seek_preview(x)
         {
             self.seek_to_ratio(ratio, true);
+        } else {
+            self.flush_progress_async(cx);
         }
         self.schedule_seek_preview_timeout(None, cx);
         self.touch_dock_if_visible(cx);

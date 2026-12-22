@@ -191,6 +191,7 @@ impl SessionPort for MockAppSession {
                 self.loaded = true;
                 self.state.ended = false;
             }
+            SessionEvent::Position(pos) => self.state.time_pos = *pos,
             SessionEvent::Paused(paused) => self.state.paused = *paused,
             SessionEvent::Ended(ended) => self.state.ended = *ended,
             SessionEvent::SubTextChanged(text) => {
@@ -387,7 +388,6 @@ fn build_test_app_model(
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let playback = PlaybackOrchestrator::new(MockAppSession::new(media_file.clone(), trace), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, startup.workbench);
@@ -834,7 +834,6 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
                 fullscreen: false,
             }),
             true,
-            now,
             || trace.borrow_mut().push("sleep_preventer_off"),
             || trace.borrow_mut().push("media_keys_drop"),
             || trace.borrow_mut().push("video_surface_drop"),
@@ -885,18 +884,14 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     let dir = TempAppDir::new("window-mode-shutdown");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, settings_file, _, _) = build_test_app_model(&dir, Rc::clone(&trace));
-    let now = Instant::now();
 
     // Fullscreen takes precedence over maximized on shutdown persistence.
-    app.persist_shutdown_state(
-        Some(WindowStateSnapshot {
-            normal_origin: Some((180.0, 110.0)),
-            normal_size: Some((1400.0, 820.0)),
-            maximized: true,
-            fullscreen: true,
-        }),
-        now,
-    );
+    app.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((180.0, 110.0)),
+        normal_size: Some((1400.0, 820.0)),
+        maximized: true,
+        fullscreen: true,
+    }));
     let saved = Settings::load_from(&settings_file);
     assert_eq!(saved.window_x, Some(180.0));
     assert_eq!(saved.window_y, Some(110.0));
@@ -908,15 +903,12 @@ fn shutdown_persists_fullscreen_and_respects_disabled_remember_window_size() {
     // Turning off `remember_window_size` prevents later shutdowns from mutating window geometry.
     assert!(app.workbench_mut().set_remember_window_size(false).changed);
     app.shutdown_plugins();
-    app.persist_shutdown_state(
-        Some(WindowStateSnapshot {
-            normal_origin: Some((0.0, 0.0)),
-            normal_size: Some((900.0, 600.0)),
-            maximized: false,
-            fullscreen: false,
-        }),
-        now,
-    );
+    app.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((0.0, 0.0)),
+        normal_size: Some((900.0, 600.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
     let after_disabled = Settings::load_from(&settings_file);
     assert!(!after_disabled.remember_window_size);
     assert_eq!(after_disabled.window_width, Some(1400.0));
@@ -2711,7 +2703,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
         AppModel::from_parts(playback, catalog, plugins, wb)
@@ -2769,7 +2760,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             fullscreen: false,
         }),
         false,
-        Instant::now(),
         || trace_a.borrow_mut().push("sleep_off"),
         || trace_a.borrow_mut().push("media_keys_off"),
         || trace_a.borrow_mut().push("surface_drop"),
@@ -2811,7 +2801,6 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
             fullscreen: false,
         }),
         true,
-        Instant::now(),
         || trace_b.borrow_mut().push("sleep_off"),
         || trace_b.borrow_mut().push("media_keys_off"),
         || trace_b.borrow_mut().push("surface_drop"),
@@ -2864,7 +2853,6 @@ fn multi_window_reconcile_plugin_presets_protects_attaching_and_overflow_windows
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
         let playback = PlaybackOrchestrator::new(MockAppSession::new(media.clone(), trace), now);
@@ -3158,12 +3146,12 @@ fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     assert_ne!(app.privacy_epoch(), epoch);
     assert!(!app.playback.accept_prepared_load(generation));
     assert!(app.push_queue_item(item("after")));
-    app.persist_shutdown_state(None, Instant::now());
+    app.persist_shutdown_state(None);
     let saved = iris_core::store::QueueStore::load_from(&path);
     assert_eq!(saved.items(), &[item("before"), item("after")]);
     assert_eq!(Store::load_from_dir(&store).resume_path(&media), 0.);
     app.finish_media_open();
-    app.save_current_progress_sync(Instant::now());
+    app.save_current_progress_sync();
     assert!(Store::load_from_dir(&store).resume_path(&media) > 60.);
     app.shutdown_plugins();
     drop(app);
@@ -3222,7 +3210,7 @@ fn privacy_backup_switch_does_not_make_private_playback_a_public_return_target()
         matches!(app.step_media(1, false, Instant::now()), StepAction::OpenMediaUri { uri, .. } if uri == public.uri)
     );
     assert!(app.catalog.queue_return_anchor().is_none());
-    app.persist_shutdown_state(None, Instant::now());
+    app.persist_shutdown_state(None);
     assert_eq!(
         iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
         &[public]
@@ -3266,7 +3254,6 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
             SidebarMode::Browse,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         ),
         plugins,
         wb,
@@ -3336,7 +3323,6 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     let dir = TempAppDir::new("privacy-queue");
     let trace = Rc::new(RefCell::new(Vec::new()));
     let (mut app, _, store_dir, media) = build_test_app_model(&dir, trace);
-    let now = Instant::now();
     let queue_file = store_dir.join("queue.json");
 
     let clip_a = dir.join("secret-a.mp4");
@@ -3386,14 +3372,13 @@ fn privacy_mode_keeps_queue_json_memory_only_across_mutations_and_shutdown() {
     );
 
     // Sync progress and full shutdown must also keep queue.json untouched in privacy mode.
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     assert!(!queue_file.exists());
     let mut coord = WindowShutdownCoordinator::default();
     assert!(app.shutdown_with_coordinator_and_persist(
         &mut coord,
         None,
         false,
-        now,
         || {},
         || {},
         || {},
@@ -3455,7 +3440,6 @@ fn write_blocked_configs_reports_corrupt_queue_records_recent_and_import_guards_
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let trace = Rc::new(RefCell::<Vec<&'static str>>::default());
     let playback = PlaybackOrchestrator::new(MockAppSession::new(media, trace), now);
@@ -3563,7 +3547,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
     app.process_session_updates(vec![SessionEvent::Position(0.)], false, now);
     assert_eq!(app.playback.session().commands, ["SeekAbsolute(35.0)"]);
     app.playback.session_mut().state.time_pos = 67.;
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     let resume = app.catalog.resume_for_local(true, Some(&media));
     assert_eq!(resume, 67.);
 
@@ -3598,7 +3582,7 @@ fn folder_skip_single_and_batch_preserve_resume_until_a_real_eof() {
             shuffle: false
         }
     );
-    app.save_current_progress_sync(now);
+    app.save_current_progress_sync();
     assert_eq!(Store::load_from_dir(&profile).resume_path(&media), 0.);
     assert!(matches!(
         app.step_media_with_mode(1, false, false, now),
@@ -3688,7 +3672,6 @@ fn safe_mode_profile_import_preserves_plugin_theme_and_skips_plugin_preset_repla
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let playback = PlaybackOrchestrator::new(MockAppSession::new(media, Default::default()), now);
     let mut app = AppModel::from_parts(playback, catalog, plugins, wb);
@@ -4157,4 +4140,159 @@ fn app_model_syncs_last_non_loop_on_eof_stashes_workbench_exits_and_cancels_in_f
     );
 
     app.shutdown_plugins();
+}
+
+#[test]
+fn event_driven_progress_persistence_zero_steady_writes_and_flushes_on_all_boundaries() {
+    use std::time::Duration;
+
+    let dir = TempAppDir::new("event-driven-progress");
+    let (mut app, _, store_dir, media) = build_test_app_model(&dir, Rc::default());
+    let records_file = store_dir.join("records.tsv");
+    let now = Instant::now();
+    app.playback.session_mut().state.duration = 240.0;
+    app.playback.session_mut().state.time_pos = 0.0;
+    app.playback.session_mut().state.paused = false;
+    app.playback.session_mut().state.ended = false;
+
+    // 1. Steady-state playback ticks across 30s produce ZERO `records.tsv` writes.
+    for sec in 1..=30 {
+        let report = app.process_session_updates(
+            vec![SessionEvent::Position(sec as f64)],
+            false,
+            now + Duration::from_secs(sec),
+        );
+        assert!(!report.should_flush_progress);
+        assert_eq!(report.eof_outcome, EofOutcome::None);
+    }
+    assert!(
+        !records_file.exists(),
+        "steady playback must perform 0 records.tsv writes"
+    );
+    assert!(!app.catalog().store().is_dirty());
+
+    // 2. Pause triggers an async flush persisting 30.0s.
+    let pause_report = app.process_session_updates(
+        vec![SessionEvent::Paused(true)],
+        false,
+        now + Duration::from_secs(31),
+    );
+    assert!(pause_report.should_flush_progress);
+    let pause_intent = app
+        .flush_current_progress()
+        .expect("pause must schedule async StoreFlushIntent");
+    let pause_receipt = pause_intent.run();
+    assert!(pause_receipt.succeeded());
+    assert!(app.complete_store_flush(pause_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 30.0);
+
+    // 3. Redundant window blur immediately after pause performs 0 writes.
+    assert!(app.flush_current_progress().is_none());
+
+    // 4. Unpause + steady playback to 48s triggers 0 writes; window blur flushes 48.0s.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Paused(false)],
+            false,
+            now + Duration::from_secs(32),
+        )
+        .should_flush_progress
+    );
+    for sec in 31..=48 {
+        assert!(
+            !app.process_session_updates(
+                vec![SessionEvent::Position(sec as f64)],
+                false,
+                now + Duration::from_secs(sec + 2),
+            )
+            .should_flush_progress
+        );
+    }
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 30.0);
+    let blur_intent = app
+        .flush_current_progress()
+        .expect("window blur must schedule async StoreFlushIntent");
+    let blur_receipt = blur_intent.run();
+    assert!(blur_receipt.succeeded());
+    assert!(app.complete_store_flush(blur_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 48.0);
+
+    // 5. Seek flushes settled post-seek position (92.0s) without flushing stale pre-seek (55.0s).
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(55.0), SessionEvent::Seek],
+            false,
+            now + Duration::from_secs(60),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 48.0);
+    let seek_report = app.process_session_updates(
+        vec![SessionEvent::Position(92.0)],
+        false,
+        now + Duration::from_secs(61),
+    );
+    assert!(seek_report.should_flush_progress);
+    let seek_intent = app
+        .flush_current_progress()
+        .expect("settled seek must schedule async StoreFlushIntent");
+    let seek_receipt = seek_intent.run();
+    assert!(seek_receipt.succeeded());
+    assert!(app.complete_store_flush(seek_receipt).is_none());
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 92.0);
+
+    // 6. File switch / open-next flushes synchronously before replacing media.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(105.0)],
+            false,
+            now + Duration::from_secs(75),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 92.0);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 105.0);
+
+    // 7. EOF flushes synchronously and clears the completed video's resume point.
+    let eof_report = app.process_session_updates(
+        vec![SessionEvent::Ended(true)],
+        false,
+        now + Duration::from_secs(80),
+    );
+    assert_ne!(eof_report.eof_outcome, EofOutcome::None);
+    assert!(!eof_report.should_flush_progress);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 0.0);
+
+    // 8. Playback stop (`StopPlayback` / `stop_active_playback`) persists current position.
+    let _ = app.process_session_updates(
+        vec![SessionEvent::Ended(false), SessionEvent::Position(77.0)],
+        false,
+        now + Duration::from_secs(90),
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 0.0);
+    app.save_current_progress_sync();
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 77.0);
+
+    // 9. Window close / app quit flushes latest steady-state progress synchronously.
+    assert!(
+        !app.process_session_updates(
+            vec![SessionEvent::Position(111.0)],
+            false,
+            now + Duration::from_secs(120),
+        )
+        .should_flush_progress
+    );
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 77.0);
+    let mut coord = WindowShutdownCoordinator::default();
+    assert!(app.shutdown_with_coordinator_and_persist(
+        &mut coord,
+        None,
+        false,
+        || {},
+        || {},
+        || {},
+    ));
+    assert_eq!(Store::load_from_dir(&store_dir).resume_path(&media), 111.0);
 }

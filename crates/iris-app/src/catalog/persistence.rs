@@ -1,9 +1,8 @@
-//! Media-record persistence (`Store`), periodic/async [`StoreFlushIntent`] +
+//! Media-record persistence (`Store`), event-driven async [`StoreFlushIntent`] +
 //! [`StoreFlushReceipt`] state machine, write-failure dirty-bit retention,
 //! mutation-during-flush continuation, private-identity filtering, and sync shutdown flush.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use iris_api::v2::ErrorCode;
 use iris_core::library::Kind;
@@ -18,9 +17,6 @@ use crate::plugins::{
     should_record_progress,
 };
 use crate::state_util::CoalescingJobSlot;
-
-/// Interval between periodic background progress flushes during active playback.
-pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 /// Background `records.tsv` flush intent emitted by [`CatalogController`].
 ///
@@ -124,27 +120,23 @@ impl CatalogController {
         changed
     }
 
-    /// Evaluates whether `SAVE_EVERY` has elapsed since `last_save`; if so, records `progress`
-    /// and initiates a [`StoreFlushIntent`] (or falls back to synchronous `Store::save()` when
-    /// non-progress edits such as favorites or recent entries require full sync).
-    pub fn maybe_periodic_flush(
+    /// Records `progress` and initiates a background [`StoreFlushIntent`] when `Store` is dirty
+    /// (or falls back to synchronous `Store::save()` when non-progress edits such as favorites or
+    /// recent entries require full sync). Invoked on discrete persistence boundaries (pause,
+    /// settled seek, window blur) so steady-state playback performs zero `records.tsv` writes.
+    pub fn flush_progress(
         &mut self,
         progress: Option<PlayerProgress>,
         resume_playback: bool,
         scoped_released: bool,
         privacy_mode: bool,
-        now: Instant,
     ) -> Option<StoreFlushIntent> {
-        if now.saturating_duration_since(self.last_save) < SAVE_EVERY {
-            return None;
-        }
         self.record_progress(
             progress,
             resume_playback,
             scoped_released,
             privacy_mode || self.current_media_private,
         );
-        self.last_save = now;
         self.begin_store_flush()
     }
 
@@ -175,7 +167,7 @@ impl CatalogController {
     /// - Always forwards `receipt` to `Store::finish_progress_flush` (which strictly fences on
     ///   `flush_id`) so `Store::active_flush` can never deadlock even if local state diverged.
     /// - Stale receipts (superseded by synchronous `save()` or `flush_on_shutdown()`) are ignored.
-    /// - Failed writes are retried on later ticks. Corrupt records block writes until refresh.
+    /// - Failed writes retain dirty bits for subsequent persistence events. Corrupt records block writes until refresh.
     /// - Successful writes that observed concurrent mutations (`mutated_during_flush`) immediately
     ///   emit a follow-up [`StoreFlushIntent`] (or sync save) so new edits are persisted promptly.
     pub fn complete_store_flush(&mut self, receipt: StoreFlushReceipt) -> Option<StoreFlushIntent> {
@@ -199,14 +191,12 @@ impl CatalogController {
         resume_playback: bool,
         scoped_released: bool,
         privacy_mode: bool,
-        now: Instant,
     ) {
         self.save_progress_with(
             progress,
             resume_playback,
             scoped_released,
             privacy_mode,
-            now,
             Store::save,
         );
     }
@@ -220,14 +210,12 @@ impl CatalogController {
         resume_playback: bool,
         scoped_released: bool,
         privacy_mode: bool,
-        now: Instant,
     ) {
         self.save_progress_with(
             progress,
             resume_playback,
             scoped_released,
             privacy_mode,
-            now,
             Store::save_on_shutdown,
         );
     }
@@ -296,7 +284,6 @@ impl CatalogController {
         resume_playback: bool,
         scoped_released: bool,
         privacy_mode: bool,
-        now: Instant,
         save: fn(&mut Store),
     ) {
         self.record_progress(
@@ -310,7 +297,6 @@ impl CatalogController {
             self.reconcile_plugin_store_edits();
         }
         let _ = self.save_queue_if_allowed(privacy_mode);
-        self.last_save = now;
     }
 
     /// Records a newly opened media item or local folder into `recent.tsv` while strictly

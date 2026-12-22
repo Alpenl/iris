@@ -1,7 +1,7 @@
 //! Headless [`CatalogController`] vertical slice: single authoritative owner of
 //! directory catalog browsing, filter/sort/search state, monotonic async request
 //! generations, cross-source [`PlayQueue`], pinned [`LocationStore`] bookmarks,
-//! and [`Store`] persistence (`last_save`, flush intents, and completion receipts).
+//! and [`Store`] persistence (event-driven flush intents and completion receipts).
 //!
 //! Intentionally free of `gpui` types (`RenderImage`, `Task`, `UniformListScrollHandle`),
 //! window visibility flags, and UI repaint scheduling policies.
@@ -17,7 +17,6 @@ mod taken;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use iris_base::net::http_client::HttpCancel;
 use iris_core::bookmarks::{LocationStore, PinnedBookmark};
@@ -37,7 +36,7 @@ pub use navigation::{
     BookmarkAction, DirectStreamTarget, OpenBatchPlan, OpenMediaBatchAction, StepAction,
     StepOptions, can_step_queue, parse_direct_stream_input, plan_open_paths, resolve_queue_paths,
 };
-pub use persistence::{SAVE_EVERY, StoreFlushIntent, StoreFlushReceipt};
+pub use persistence::{StoreFlushIntent, StoreFlushReceipt};
 pub use photo_filter::{PhotoColorFilter, PhotoFilter, PhotoRatingFilter};
 pub use photo_prefetch::{
     CachedPhotoEntry, DEFAULT_PHOTO_CACHE_BYTES, PhotoPrefetchPlan, PhotoPrefetchRole,
@@ -258,25 +257,18 @@ pub struct CatalogController {
     queue_store: QueueStore,
     locations: LocationStore,
     store: Store,
-    last_save: Instant,
     locale: UiLocale,
 }
 
 impl CatalogController {
     /// Loads [`LocationStore`] and [`Store`] from the default application data directory.
-    pub fn load(
-        sidebar_mode: SidebarMode,
-        sort_by: SortBy,
-        sort_order: SortOrder,
-        now: Instant,
-    ) -> Self {
+    pub fn load(sidebar_mode: SidebarMode, sort_by: SortBy, sort_order: SortOrder) -> Self {
         Self::with_stores(
             LocationStore::load(),
             Store::load(),
             sidebar_mode,
             sort_by,
             sort_order,
-            now,
         )
     }
 
@@ -288,7 +280,6 @@ impl CatalogController {
         sidebar_mode: SidebarMode,
         sort_by: SortBy,
         sort_order: SortOrder,
-        now: Instant,
     ) -> Self {
         let favorites = store.favorites();
         let favorite_count = favorites.len();
@@ -322,7 +313,6 @@ impl CatalogController {
             queue_store,
             locations,
             store,
-            last_save: now,
             locale: UiLocale::default(),
         }
     }
@@ -459,10 +449,6 @@ impl CatalogController {
 
     pub fn store(&self) -> &Store {
         &self.store
-    }
-
-    pub fn last_save(&self) -> Instant {
-        self.last_save
     }
 
     pub fn has_remote_load(&self) -> bool {

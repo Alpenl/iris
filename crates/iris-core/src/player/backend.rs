@@ -117,6 +117,16 @@ pub(super) fn disable_optional_mpv_scripts(mpv: &mut Mpv) -> Result<()> {
     Ok(())
 }
 
+/// Lightweight in-memory read-ahead cache applied per-file to local video/audio
+/// loads so `libmpv` batches disk reads instead of issuing ~128 KiB reads every
+/// second (`cache=auto` disables caching for local files by default).
+pub(super) const LOCAL_MEDIA_CACHE_OPTIONS: [(&str, &str); 4] = [
+    ("cache", "yes"),
+    ("cache-on-disk", "no"),
+    ("demuxer-max-bytes", "32MiB"),
+    ("demuxer-readahead-secs", "20"),
+];
+
 fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
     let mut mpv = Mpv::create()?;
     for (k, v) in [
@@ -128,6 +138,7 @@ fn create_with_options(headless: bool, paused: bool) -> Result<Arc<Mpv>> {
         ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"),
         ("config", "no"),
+        ("cache-on-disk", "no"),
         ("volume-max", "100"),
         ("terminal", "no"),
         ("access-references", "no"),
@@ -1647,5 +1658,266 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         session.shutdown();
+    }
+
+    #[test]
+    fn local_media_enables_in_memory_readahead_without_clobbering_photos_or_network_streams() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::media_uri::MediaUri;
+        use crate::player::{ScopedPlayback, ScopedStream};
+        use crate::settings::Settings;
+
+        struct StubScopedStream {
+            url: String,
+            stopped: AtomicBool,
+        }
+
+        impl ScopedStream for StubScopedStream {
+            fn root_url(&self) -> anyhow::Result<String> {
+                Ok(self.url.clone())
+            }
+            fn is_cancelled(&self) -> bool {
+                self.stopped.load(Ordering::Acquire)
+            }
+            fn advance_seek(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&self) {
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = crate::test_util::TestDir::new("local-readahead-cache");
+        let y4m_body = format!(
+            "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(10)
+        );
+        let video_path = dir.join("clip.y4m");
+        let audio_path = dir.join("track.mkv");
+        let photo_path = dir.join("still.y4m");
+        std::fs::write(&video_path, &y4m_body).unwrap();
+        std::fs::write(&audio_path, build_zlib_subtitle_mkv("hi", "hi")).unwrap();
+        std::fs::write(&photo_path, &y4m_body).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&server_done);
+        let server_bytes = y4m_body.into_bytes();
+        let server_thread = thread::spawn(move || {
+            while !done_flag.load(Ordering::Acquire) {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = socket.set_nonblocking(false);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut byte = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+                    if socket.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_bytes.len()
+                );
+                let _ = socket.write_all(&server_bytes);
+            }
+        });
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        let wait_loaded = |session: &mut Session,
+                           events: &mut futures::channel::mpsc::UnboundedReceiver<
+            crate::player::SessionUpdate,
+        >,
+                           label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.is_loaded() {
+                while let Ok(update) = events.try_recv() {
+                    session.apply_update(&update);
+                }
+                session.flush_deferred();
+                assert!(Instant::now() < deadline, "{label} load timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Baseline defaults before any load: disk cache is globally disabled, `cache=auto`.
+        let default_cache = session.mpv.get_property_string("cache").unwrap();
+        let default_max_bytes = session
+            .mpv
+            .get_property_string("demuxer-max-bytes")
+            .unwrap();
+        let default_readahead = session
+            .mpv
+            .get_property_f64("demuxer-readahead-secs")
+            .unwrap();
+        assert_eq!(default_cache, "auto");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        let expected_local_max_bytes = (32u64 * 1024 * 1024).to_string();
+        assert_ne!(default_max_bytes, expected_local_max_bytes);
+        assert!((default_readahead - 20.0).abs() > 1.0);
+
+        // 1. Local video enables in-memory 32MiB / 20s read-ahead cache (`cache-on-disk=no`).
+        session
+            .load(&video_path, Some(Kind::Video), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local video");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            expected_local_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - 20.0)
+                .abs()
+                < 0.01
+        );
+
+        // 2. Local audio enables the exact same in-memory read-ahead cache.
+        session
+            .load(&audio_path, Some(Kind::Audio), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local audio");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            expected_local_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - 20.0)
+                .abs()
+                < 0.01
+        );
+
+        // 3. Switching to a local photo restores baseline cache defaults (no read-ahead leak).
+        session
+            .load(&photo_path, Some(Kind::Photo), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local photo");
+        assert_eq!(
+            session.mpv.get_property_string("cache").unwrap(),
+            default_cache
+        );
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            default_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - default_readahead)
+                .abs()
+                < 0.01
+        );
+
+        // 4. Local video -> WebDAV / plugin scoped network stream restores mpv's network cache
+        //    defaults without leaking or downgrading `demuxer-max-bytes` / `demuxer-readahead-secs`.
+        session
+            .load(&video_path, Some(Kind::Video), None, 0.0, true)
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "local video before scoped");
+        assert_eq!(session.mpv.get_property_string("cache").unwrap(), "yes");
+
+        let scoped_url = format!("http://{addr}/clip.y4m");
+        let stream = Arc::new(StubScopedStream {
+            url: scoped_url.clone(),
+            stopped: AtomicBool::new(false),
+        });
+        let playback = Arc::new(ScopedPlayback {
+            url: scoped_url,
+            profile: None,
+            kind: Kind::Video,
+            title: "WebDAV Clip".into(),
+            is_live: false,
+            photo: None,
+            attachments: Vec::new(),
+            chapters: None,
+            stream,
+        });
+        session
+            .open_scoped(
+                playback,
+                MediaUri::Plugin {
+                    plugin_id: "iris.webdav".into(),
+                    source_id: "nas".into(),
+                    entry_id: "/clip.y4m".into(),
+                },
+                &Settings::default(),
+                0.0,
+            )
+            .unwrap();
+        wait_loaded(&mut session, &mut events, "scoped webdav stream");
+        assert_eq!(
+            session.mpv.get_property_string("cache").unwrap(),
+            default_cache
+        );
+        assert_eq!(
+            session.mpv.get_property_string("cache-on-disk").unwrap(),
+            "no"
+        );
+        assert_eq!(
+            session
+                .mpv
+                .get_property_string("demuxer-max-bytes")
+                .unwrap(),
+            default_max_bytes
+        );
+        assert!(
+            (session
+                .mpv
+                .get_property_f64("demuxer-readahead-secs")
+                .unwrap()
+                - default_readahead)
+                .abs()
+                < 0.01
+        );
+
+        session.shutdown();
+        server_done.store(true, Ordering::Release);
+        let _ = server_thread.join();
     }
 }

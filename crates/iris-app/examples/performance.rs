@@ -70,7 +70,6 @@ fn sample(root: &Path) -> Result<Value> {
         SidebarMode::Browse,
         SortBy::Name,
         SortOrder::Asc,
-        now,
     );
     let (scan, scan_ms) = timed(|| library::scan_local_or_share(&folder));
     ensure!(scan.entries.len() == COUNT);

@@ -129,7 +129,6 @@ impl AppModel<Session> {
             preset_sidebar_mode.unwrap_or(SidebarMode::Browse),
             workbench.settings.sort_by,
             workbench.settings.sort_order,
-            now,
         );
         if let Some(mode) = preset_sidebar_mode {
             catalog.set_sidebar_mode(mode);
@@ -163,7 +162,6 @@ impl AppModel<Session> {
             SidebarMode::Browse,
             workbench.settings.sort_by,
             workbench.settings.sort_order,
-            now,
         );
         let mut model = Self::from_parts_with_mode(
             playback,
@@ -508,18 +506,14 @@ impl<S: SessionPort> AppModel<S> {
 
     /// Phase 1b of two-phase native window shutdown: flushes `Store` playback progress
     /// synchronously and commits `volume`, `speed`, and window geometry/mode to `settings.conf`.
-    pub fn persist_shutdown_state(
-        &mut self,
-        window_state_to_save: Option<WindowStateSnapshot>,
-        now: Instant,
-    ) {
+    pub fn persist_shutdown_state(&mut self, window_state_to_save: Option<WindowStateSnapshot>) {
+        self.playback.clear_ready_seek_progress_flush();
         let progress = self.playback.session().progress();
         self.catalog.flush_on_shutdown(
             progress,
             self.workbench.settings.resume_playback,
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
-            now,
         );
         let (volume, speed) = {
             let st = self.playback.session().state();
@@ -603,13 +597,11 @@ impl<S: SessionPort> AppModel<S> {
     /// guaranteeing that `drop_video_surface_first` completes strictly BEFORE `Session::shutdown()`.
     /// Multi-window app quit flushes playback progress on every window while persisting
     /// `settings.conf` only for the focused/MRU window (`persist_settings = true`).
-    #[allow(clippy::too_many_arguments)]
     pub fn shutdown_with_coordinator_and_persist(
         &mut self,
         coordinator: &mut WindowShutdownCoordinator,
         window_state_to_save: Option<WindowStateSnapshot>,
         persist_settings: bool,
-        now: Instant,
         disable_sleep_preventer: impl FnOnce(),
         release_media_keys: impl FnOnce(),
         drop_video_surface_first: impl FnOnce(),
@@ -625,6 +617,7 @@ impl<S: SessionPort> AppModel<S> {
         if session.is_loaded() && !state.paused && !state.ended {
             let _ = session.execute(Command::SetPaused(true));
         }
+        self.playback.clear_ready_seek_progress_flush();
         let effective_window_state = sanitize_window_state_for_custom_workbench(
             window_state_to_save,
             self.custom_workbench.as_ref(),
@@ -657,7 +650,6 @@ impl<S: SessionPort> AppModel<S> {
                     workbench.settings.resume_playback,
                     plugins.scoped_released(),
                     workbench.settings.privacy_mode,
-                    now,
                 );
                 if persist_settings {
                     let st = playback.session().state();

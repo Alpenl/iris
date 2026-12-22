@@ -1067,7 +1067,6 @@ mod tests {
                 SidebarMode::Playlist,
                 SortBy::Name,
                 SortOrder::Asc,
-                now,
             );
             let entries: Vec<Entry> = source_titles
                 .iter()

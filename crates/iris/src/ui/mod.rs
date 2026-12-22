@@ -660,6 +660,7 @@ impl WindowShell {
                     this.end_photo_peek(None, cx);
                     this.photo_transfer.cancel_clipboard();
                     this.app.playback_mut().reset_speed_shortcut_ramp();
+                    this.flush_progress_async(cx);
                 }
                 this.sync_window_and_viewport(window, cx);
                 this.notify_ui(cx);
@@ -1508,7 +1509,6 @@ impl WindowShell {
             &mut self.shutdown,
             window_state_to_save,
             persist_settings,
-            Instant::now(),
             || sleep_preventer.set_active(false),
             || {
                 media_keys.take();

@@ -613,8 +613,15 @@ impl Session {
         let mut owned_opts: Vec<(&'static str, String)> = Vec::new();
         if kind == Kind::Photo {
             owned_opts.extend(self.photo_load_options(photo.as_ref()));
-        } else if matches!(kind, Kind::Video | Kind::Audio) && resume.is_finite() && resume > 0. {
-            owned_opts.push(("start", format!("{resume:.3}")));
+        } else if matches!(kind, Kind::Video | Kind::Audio) {
+            owned_opts.extend(
+                backend::LOCAL_MEDIA_CACHE_OPTIONS
+                    .iter()
+                    .map(|&(k, v)| (k, v.to_owned())),
+            );
+            if resume.is_finite() && resume > 0. {
+                owned_opts.push(("start", format!("{resume:.3}")));
+            }
         }
         if !self.mpv_has_zlib
             && photo.is_none()

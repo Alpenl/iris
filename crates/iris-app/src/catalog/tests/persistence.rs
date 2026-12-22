@@ -6,7 +6,7 @@ use iris_core::media_uri::MediaUri;
 use iris_core::store::Store;
 
 use super::CatalogRig;
-use crate::catalog::{BookmarkAction, SAVE_EVERY};
+use crate::catalog::BookmarkAction;
 use crate::plugins::PlayerProgress;
 
 fn hex_ascii(s: &str) -> String {
@@ -131,7 +131,6 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
     std::fs::write(&ep1, b"1").unwrap();
     std::fs::write(&ep2, b"2").unwrap();
 
-    let t0 = rig.catalog.last_save();
     let prog1 = Some(PlayerProgress::Local {
         path: ep1.clone(),
         pos: 42.0,
@@ -139,22 +138,11 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         eof: false,
     });
 
-    // 1. `< SAVE_EVERY` does not flush; `>= SAVE_EVERY` records progress and emits `StoreFlushIntent`.
-    assert!(
-        rig.catalog
-            .maybe_periodic_flush(
-                prog1.clone(),
-                true,
-                false,
-                false,
-                t0 + SAVE_EVERY - Duration::from_millis(1)
-            )
-            .is_none()
-    );
+    // 1. `flush_progress` records progress and emits an async `StoreFlushIntent` immediately.
     let intent_1 = rig
         .catalog
-        .maybe_periodic_flush(prog1, true, false, false, t0 + SAVE_EVERY)
-        .expect("periodic flush intent emitted");
+        .flush_progress(prog1, true, false, false)
+        .expect("event-driven flush intent emitted");
     assert!(rig.catalog.is_store_flush_in_flight());
 
     // 2. Concurrent mutation during `intent_1` marks `mutated_during_store_flush` and chains `intent_2` on receipt!
@@ -215,7 +203,6 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         true,
         false,
         false,
-        t0 + Duration::from_secs(12),
     );
     assert!(!rig.catalog.is_store_flush_in_flight());
 
@@ -282,8 +269,7 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         rig.catalog
             .toggle_favorite(&fav_ep2, &rig.plugins, None, None)
     );
-    rig.catalog
-        .save_progress_sync(None, true, false, false, t0 + Duration::from_secs(20));
+    rig.catalog.save_progress_sync(None, true, false, false);
     assert!(
         rig.catalog.store().is_dirty(),
         "sync save failure must also retain dirty bits"
@@ -344,7 +330,6 @@ fn store_flush_intent_receipt_continuation_write_failure_retry_privacy_and_shutd
         true,
         false,
         false,
-        t0 + Duration::from_secs(25),
     );
     assert!(!rig.catalog.store().is_dirty());
 
@@ -423,7 +408,6 @@ fn flush_on_shutdown_waits_for_a_briefly_held_records_lock() {
         true,
         false,
         false,
-        std::time::Instant::now(),
     );
     release.join().unwrap();
 
@@ -474,7 +458,6 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
     std::fs::write(&secret_clip, b"secret").unwrap();
     std::fs::create_dir_all(&secret_folder).unwrap();
 
-    let t0 = rig.catalog.last_save();
     let existing_uri = MediaUri::Local(existing.clone());
     let secret_uri = MediaUri::Local(secret_clip.clone());
     let folder_uri = MediaUri::Local(secret_folder.clone());
@@ -492,7 +475,6 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
         true,
         false,
         false,
-        t0 + Duration::from_secs(1),
     );
 
     // Enable privacy_mode == true: opening files, folders, and flushing progress must NOT write.
@@ -522,29 +504,13 @@ fn privacy_mode_suppresses_recent_and_progress_writes_without_wiping_existing_re
     );
     assert!(
         rig.catalog
-            .maybe_periodic_flush(
-                secret_prog.clone(),
-                true,
-                false,
-                true,
-                t0 + SAVE_EVERY + Duration::from_secs(5),
-            )
+            .flush_progress(secret_prog.clone(), true, false, true)
             .is_none()
     );
-    rig.catalog.save_progress_sync(
-        secret_prog.clone(),
-        true,
-        false,
-        true,
-        t0 + SAVE_EVERY + Duration::from_secs(10),
-    );
-    rig.catalog.flush_on_shutdown(
-        secret_prog,
-        true,
-        false,
-        true,
-        t0 + SAVE_EVERY + Duration::from_secs(15),
-    );
+    rig.catalog
+        .save_progress_sync(secret_prog.clone(), true, false, true);
+    rig.catalog
+        .flush_on_shutdown(secret_prog, true, false, true);
 
     // Disk records from before privacy mode remain intact; no secret file/folder/progress leaked.
     let reloaded = Store::load_from_dir(&rig.data_dir());
@@ -592,7 +558,6 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     std::fs::write(&ep1, b"1").unwrap();
     std::fs::write(&ep2, b"2").unwrap();
 
-    let t0 = rig.catalog.last_save();
     let prog1 = Some(PlayerProgress::Local {
         path: ep1.clone(),
         pos: 40.0,
@@ -601,7 +566,7 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     });
     let intent1 = rig
         .catalog
-        .maybe_periodic_flush(prog1, true, false, false, t0 + SAVE_EVERY)
+        .flush_progress(prog1, true, false, false)
         .expect("flush #1 starts");
     assert!(rig.catalog.is_store_flush_in_flight());
     assert!(rig.catalog.store().is_dirty());
@@ -609,13 +574,7 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     // Case A: Synchronous save while flush #1 is in flight commits on disk, aborts flush #1,
     // and receipt #1 is still forwarded safely to `Store::finish_progress_flush` so subsequent
     // async flushes NEVER deadlock `prepare_progress_flush`.
-    rig.catalog.save_progress_sync(
-        None,
-        true,
-        false,
-        false,
-        t0 + SAVE_EVERY + Duration::from_secs(1),
-    );
+    rig.catalog.save_progress_sync(None, true, false, false);
     assert!(!rig.catalog.is_store_flush_in_flight());
     assert!(!rig.catalog.store().is_dirty());
     let receipt1 = intent1.run();
@@ -632,10 +591,9 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
         dur: 120.0,
         eof: false,
     });
-    let t_flush2 = t0 + SAVE_EVERY * 2 + Duration::from_secs(2);
     let intent2 = rig
         .catalog
-        .maybe_periodic_flush(prog2, true, false, false, t_flush2)
+        .flush_progress(prog2, true, false, false)
         .expect("flush #2 starts");
     assert!(rig.catalog.is_store_flush_in_flight());
 
@@ -646,31 +604,20 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
         eof: false,
     });
     let lock = iris_base::fs_util::lock_file(&rig.data_dir().join("records.lock")).unwrap();
-    rig.catalog.save_progress_sync(
-        prog3.clone(),
-        true,
-        false,
-        false,
-        t_flush2 + Duration::from_secs(1),
-    );
+    rig.catalog
+        .save_progress_sync(prog3.clone(), true, false, false);
     assert!(
         rig.catalog.is_store_flush_in_flight(),
         "WouldBlock save must keep flush #2 slot occupied"
     );
     assert!(
         rig.catalog
-            .maybe_periodic_flush(
-                prog3.clone(),
-                true,
-                false,
-                false,
-                t_flush2 + SAVE_EVERY + Duration::from_secs(2)
-            )
+            .flush_progress(prog3.clone(), true, false, false)
             .is_none(),
         "overlapping flush must be blocked until receipt #2 settles"
     );
     // Run aborted flush #2, then release lock and settle receipt #2 -> slot clears without
-    // tight-looping on failure, and the next periodic tick launches flush #3 without deadlock!
+    // tight-looping on failure, and the next persistence event launches flush #3 without deadlock!
     let receipt2 = intent2.run();
     assert!(!receipt2.succeeded());
     drop(lock);
@@ -678,14 +625,8 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     assert!(!rig.catalog.is_store_flush_in_flight());
     let cont = rig
         .catalog
-        .maybe_periodic_flush(
-            prog3,
-            true,
-            false,
-            false,
-            t_flush2 + SAVE_EVERY * 2 + Duration::from_secs(3),
-        )
-        .expect("next tick schedules flush #3 cleanly without deadlock");
+        .flush_progress(prog3, true, false, false)
+        .expect("next flush schedules flush #3 cleanly without deadlock");
     let receipt3 = cont.run();
     assert!(receipt3.succeeded());
     assert!(rig.catalog.complete_store_flush(receipt3).is_none());
@@ -703,13 +644,7 @@ fn store_flush_state_keeps_in_flight_fenced_when_clean_blocked_or_wouldblock() {
     });
     let intent4 = rig
         .catalog
-        .maybe_periodic_flush(
-            prog4,
-            true,
-            false,
-            false,
-            t_flush2 + SAVE_EVERY * 3 + Duration::from_secs(5),
-        )
+        .flush_progress(prog4, true, false, false)
         .expect("flush #4 starts");
     rig.catalog.reconcile_plugin_store_edits();
     assert!(
@@ -755,11 +690,10 @@ fn privacy_guard_holds_progress_and_suppression_for_active_private_media() {
 }
 
 #[test]
-fn periodic_flush_is_noop_while_paused_or_position_unchanged() {
+fn event_flush_is_noop_when_position_unchanged_or_within_deadband() {
     let mut rig = CatalogRig::new("catalog-paused-noop-flush");
     let clip = rig.dir.0.join("paused.mkv");
     std::fs::write(&clip, b"video").unwrap();
-    let t0 = rig.catalog.last_save();
     let initial = Some(PlayerProgress::Local {
         path: clip.clone(),
         pos: 42.0,
@@ -769,7 +703,7 @@ fn periodic_flush_is_noop_while_paused_or_position_unchanged() {
 
     let first = rig
         .catalog
-        .maybe_periodic_flush(initial.clone(), true, false, false, t0 + SAVE_EVERY)
+        .flush_progress(initial.clone(), true, false, false)
         .expect("initial progress flushes once");
     let receipt = first.run();
     assert!(receipt.succeeded());
@@ -779,16 +713,16 @@ fn periodic_flush_is_noop_while_paused_or_position_unchanged() {
     let records_path = rig.data_dir().join("records.tsv");
     let saved = std::fs::read_to_string(&records_path).unwrap();
 
-    // Repeated periodic ticks while paused (identical position) or within the 0.25s deadband
-    // must not schedule any flush or touch `records.tsv`.
+    // Repeated persistence events (e.g. blur after pause) with identical position or within
+    // the 0.25s deadband must not schedule any flush or touch `records.tsv`.
     assert!(
         rig.catalog
-            .maybe_periodic_flush(initial, true, false, false, t0 + SAVE_EVERY * 2)
+            .flush_progress(initial, true, false, false)
             .is_none()
     );
     assert!(
         rig.catalog
-            .maybe_periodic_flush(
+            .flush_progress(
                 Some(PlayerProgress::Local {
                     path: clip,
                     pos: 42.15,
@@ -798,7 +732,6 @@ fn periodic_flush_is_noop_while_paused_or_position_unchanged() {
                 true,
                 false,
                 false,
-                t0 + SAVE_EVERY * 3,
             )
             .is_none()
     );

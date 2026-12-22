@@ -1016,7 +1016,6 @@ mod tests {
             SidebarMode::Playlist,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         let entries: Vec<Entry> = ["a", "b", "c", "d"]
             .into_iter()
@@ -1075,7 +1074,6 @@ mod tests {
             iris_core::catalog::SidebarMode::Browse,
             iris_core::library::SortBy::Name,
             iris_core::library::SortOrder::Asc,
-            std::time::Instant::now(),
         );
         let uri = MediaUri::Local(clip.clone());
         catalog.record_media_opened(Some(uri.clone()), true, None, false);
@@ -1187,7 +1185,6 @@ mod tests {
             SidebarMode::Playlist,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         catalog.set_local_directory(
             LocalDirectory {
@@ -1265,7 +1262,6 @@ mod tests {
             SidebarMode::Playlist,
             SortBy::Name,
             SortOrder::Asc,
-            now,
         );
         catalog.set_local_directory(
             LocalDirectory {
