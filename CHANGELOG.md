@@ -2,6 +2,18 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.57] — 2026-12-23
+
+- Sync Windows viewport sizing, DPI, and restore bounds cleanly across multi-monitor fullscreen switches.
+- Fix custom plugin workbench component slot scoping and horizontal toolbar layout width.
+- Cloak Windows windows via DWM before video-surface teardown on close so the video frame and window chrome vanish together without empty-frame residue.
+- Switch the bottom control bar to an auto-hiding hover overlay during fullscreen playback (including `Standard` + `Always`) so video fills the entire screen without pillarboxing.
+- Add standard bottom-up `CF_DIB` alongside `PNG` and `CF_DIBV5` on Windows screenshot clipboard copies for broad Windows 11 Clipboard History (`Win+V`) and desktop app compatibility, allow shared read access while decoding freshly saved screenshots, and surface clear feedback when Privacy Mode pauses clipboard writes or when 100% volume reaches the default ceiling before enabling 200% boost.
+- Map `0–100%` volume linearly in amplitude (`20%` ≈ `-14 dB`, matching browser and mainstream media players) while preserving the `100–200%` boost ceiling.
+- Display the normalized video codec badge (such as `H.264`, `HEVC`, `AV1`, `VP9`) alongside resolution and decode mode in the title bar.
+- Allow dragging any unzoomed non-fullscreen viewport area to move the window in both standard and frameless modes, and add DPI-aware Windows magnetic window edge snapping to monitor work areas and sibling Iris windows (hold `Shift` to bypass).
+- Snap centered 1:1 Windows native photo rendering to whole physical pixels under fractional DPI scaling so 1 px details stay crisp.
+
 ## [v0.0.56] — 2026-12-22
 
 - Add an inline After Playback mode picker directly to the viewport right-click menu.
