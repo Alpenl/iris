@@ -614,14 +614,25 @@ jobs:
 
           sdk = Path(os.environ["RUNNER_TEMP"]) / "media-sdk"
           manifest = json.loads((sdk / "compliance/build-manifest.json").read_bytes())
-          exe = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/iris.exe"
+          target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+          exe = target_dir / "debug/iris.exe"
+          updater = target_dir / "debug/iris-updater.exe"
           with tempfile.TemporaryDirectory() as stage:
               try:
-                  graph = windows_dependencies(exe, sdk / "prefix", manifest, Path(stage), debug_executable=True)
+                  graph = windows_dependencies(
+                      exe,
+                      sdk / "prefix",
+                      manifest,
+                      Path(stage),
+                      debug_executable=True,
+                      standalone_executables=(updater,),
+                  )
               except RuntimeError:
                   print("Debug executable imports:", sorted(set(imports_pe(exe))))
+                  if updater.is_file():
+                      print("Debug updater imports:", sorted(set(imports_pe(updater))))
                   raise
-              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host.")
+              print(f"Checked {len(graph)} Windows binaries, including the dynamically linked debug host and iris-updater.exe.")
           PYTHON
       - name: Report acceptance coverage for this build
         if: ${{ !cancelled() && (steps.plugin_runtime.outcome == 'success' || steps.plugin_runtime.outcome == 'failure') }}
@@ -652,7 +663,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_DEBUG: '0'
-        run: cargo check --locked --release -p iris
+        run: cargo check --locked --release -p iris -p iris-updater
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         run: python -B scripts/check-project.py --future-incompat-report target/.future-incompat-report.json
       - name: Prune workspace artifacts before cache save

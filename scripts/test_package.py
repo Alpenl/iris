@@ -657,6 +657,26 @@ class WindowsSigningTests(unittest.TestCase):
                     )
                     self.assertEqual(verify[:4], [sdk_signtool.resolve(), "verify", "/pa", "/all"])
 
+    def test_windows_sign_payload_signs_both_iris_and_updater_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            payload = root / "Iris"
+            payload.mkdir()
+            executable = payload / "iris.exe"
+            updater = payload / "iris-updater.exe"
+            media_dll = payload / "mpv-2.dll"
+            for f in (executable, updater, media_dll):
+                f.write_bytes(b"MZ")
+            with patch.object(package, "_windows_signer", return_value=["signtool", "-File"]), \
+                 patch.object(package, "run") as run:
+                record = package.sign_payload(
+                    payload, executable, payload, payload, {}, "windows-x86_64", "release",
+                    "0.0.54", True, root,
+                )
+            self.assertEqual(record["signing"], "authenticode-verified")
+            signed_files = [call.args[0][-1] for call in run.call_args_list]
+            self.assertEqual(signed_files, [executable, updater, media_dll])
+
     def test_windows_signtool_resolves_trusted_sdk_and_override_and_ignores_cwd(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1108,6 +1128,54 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
             with patch.object(package, "imports_pe", return_value=["other.dll"]):
                 with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL other"):
                     package.windows_dependencies(*args, debug_executable=True)
+
+    def test_windows_stage_payload_and_standalone_updater_import_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            built = root / "unsigned/iris.exe"
+            updater_src = root / "unsigned/iris-updater.exe"
+            built.parent.mkdir()
+            built.write_bytes(b"MZ-app")
+            updater_src.write_bytes(b"MZ-updater")
+
+            with self.assertRaisesRegex(RuntimeError, "Windows swap helper binary missing"):
+                package.stage_payload(root / "bad-payload", built, True, "0.0.54")
+
+            payload = root / "Iris"
+            exe, frameworks = package.stage_payload(payload, built, True, "0.0.54", updater=updater_src)
+            self.assertEqual(exe, payload / "iris.exe")
+            self.assertEqual(frameworks, payload)
+            self.assertEqual((payload / "iris-updater.exe").read_bytes(), b"MZ-updater")
+
+            prefix = root / "sdk"
+            prefix.mkdir()
+            media = prefix / "mpv.dll"
+            media.write_bytes(b"verified")
+            manifest = {"files": {"mpv.dll": package.sha(media)}}
+            updater = payload / "iris-updater.exe"
+
+            with patch.object(package, "imports_pe", side_effect=[["KERNEL32.dll"], ["KERNEL32.dll", "shell32.dll"]]):
+                graph = package.windows_dependencies(
+                    exe, prefix, manifest, payload, standalone_executables=(updater,)
+                )
+            self.assertEqual(graph, {"iris.exe": ["KERNEL32.dll"], "iris-updater.exe": ["KERNEL32.dll", "shell32.dll"]})
+
+            with patch.object(package, "imports_pe", side_effect=[["KERNEL32.dll"], ["mpv.dll"]]):
+                with self.assertRaisesRegex(RuntimeError, "must not import media SDK DLL mpv.dll"):
+                    package.windows_dependencies(
+                        exe, prefix, manifest, payload, standalone_executables=(updater,)
+                    )
+
+            with patch.object(package, "imports_pe", side_effect=[["KERNEL32.dll"], ["VCRUNTIME140.dll"]]):
+                with self.assertRaisesRegex(RuntimeError, "Unapproved external DLL VCRUNTIME140.dll"):
+                    package.windows_dependencies(
+                        exe, prefix, manifest, payload, standalone_executables=(updater,)
+                    )
+            with patch.object(package, "imports_pe", side_effect=[["KERNEL32.dll"], ["VCRUNTIME140.dll"]]):
+                graph = package.windows_dependencies(
+                    exe, prefix, manifest, payload, debug_executable=True, standalone_executables=(updater,)
+                )
+                self.assertEqual(graph["iris-updater.exe"], ["VCRUNTIME140.dll"])
 
     def test_windows_display_profile_and_accessibility_use_system_imports(self):
         for dll in ("Mscms.DLL", "UIAutomationCore.DLL"):

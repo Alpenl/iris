@@ -27,8 +27,9 @@ class VerifyPayload(unittest.TestCase):
         folder.mkdir()
         with zipfile.ZipFile(self.zip, "w") as z:
             z.writestr("Iris/iris.exe", b"app")
+            z.writestr("Iris/iris-updater.exe", b"helper")
             z.writestr("Iris/mpv.dll", b"media")
-        for f, body in (("iris.exe", b"app"), ("mpv.dll", b"media"),
+        for f, body in (("iris.exe", b"app"), ("iris-updater.exe", b"helper"), ("mpv.dll", b"media"),
                         ("unins000.exe", b"u"), ("unins000.dat", b"u")):
             (folder / f).write_bytes(body)
         payload.verify_installed(self.zip, folder, windows=True)
@@ -41,6 +42,15 @@ class VerifyPayload(unittest.TestCase):
             payload.verify_installed(self.zip, folder, windows=True)
         (folder / "mpv.dll").unlink()
         with self.assertRaisesRegex(ValueError, "missing=.*mpv.dll"):
+            payload.verify_installed(self.zip, folder, windows=True)
+
+    def test_windows_archive_requires_native_updater_helper(self):
+        folder = self.root / "Iris"
+        folder.mkdir()
+        with zipfile.ZipFile(self.zip, "w") as z:
+            z.writestr("Iris/iris.exe", b"app")
+        (folder / "iris.exe").write_bytes(b"app")
+        with self.assertRaisesRegex(ValueError, "iris-updater\\.exe"):
             payload.verify_installed(self.zip, folder, windows=True)
 
     def test_no_alias_or_traversal_or_links(self):

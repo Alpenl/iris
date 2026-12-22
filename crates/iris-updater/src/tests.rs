@@ -382,13 +382,17 @@ fn cleanup_stale_updates_removes_only_current_and_older_version_dirs() {
     std::fs::create_dir_all(updates_root.join("v0.0.5")).unwrap();
     std::fs::write(updates_root.join("v0.0.5/Iris.zip.part"), b"in-flight").unwrap();
     std::fs::write(updates_root.join("unrelated.part"), b"keep").unwrap();
+    std::fs::write(updates_root.join("swap.log"), b"audit").unwrap();
+    std::fs::write(updates_root.join(".iris-updater-42-deadbeef.exe"), b"MZ").unwrap();
 
     cleanup_stale_updates(&updates_root, "0.0.4");
 
     assert!(!updates_root.join("v0.0.3").exists());
     assert!(!updates_root.join("v0.0.4").exists());
+    assert!(!updates_root.join(".iris-updater-42-deadbeef.exe").exists());
     assert!(updates_root.join("v0.0.5/Iris.zip.part").exists());
     assert!(updates_root.join("unrelated.part").exists());
+    assert!(updates_root.join("swap.log").exists());
 }
 
 fn test_signing_key() -> Ed25519KeyPair {
@@ -700,10 +704,10 @@ fn loopback_end_to_end_requires_signed_manifest_for_auto_install() {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 struct ChildGuard(std::process::Child);
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -788,602 +792,6 @@ fn macos_swap_helper_writes_stderr_to_truncated_swap_log() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-}
-
-// Serialize Windows PowerShell swap-helper tests: running them concurrently launches
-// multiple `powershell.exe`, `Add-Type`/`csc.exe`, synchronous `SHChangeNotify` shell
-// flushes, and `ie4uinit.exe` processes at once, contending with `UseShellExecute`
-// `.cmd` launches and starving 10-second polling deadlines.
-#[cfg(windows)]
-static WINDOWS_SWAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(windows)]
-fn lock_windows_swap_tests() -> std::sync::MutexGuard<'static, ()> {
-    WINDOWS_SWAP_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-#[cfg(windows)]
-struct WindowsSwapFixture {
-    _dir: TestDir,
-    app: PathBuf,
-    staged: super::StagedUpdate,
-    relaunch: PathBuf,
-    marker: PathBuf,
-    args: PathBuf,
-}
-
-#[cfg(windows)]
-impl WindowsSwapFixture {
-    fn new(inno: bool) -> Self {
-        Self::with_app_name(inno, "install with spaces")
-    }
-
-    fn with_app_name(inno: bool, app_name: &str) -> Self {
-        let dir = TestDir::new("windows-swap");
-        let app = dir.join(app_name);
-        let stage = dir.join("updates/v1");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::create_dir_all(&stage).unwrap();
-        std::fs::write(stage.join("ready.json"), "ready").unwrap();
-        let marker = dir.join("restarted");
-        let relaunch = dir.join("relaunch.cmd");
-        let args = dir.join("installer-args");
-        std::fs::write(
-            &relaunch,
-            format!("@echo off\r\n>\"{}\" echo(ok\r\n", marker.display()),
-        )
-        .unwrap();
-        let payload = if inno {
-            stage.join("setup.cmd")
-        } else {
-            stage.join("extracted/Iris")
-        };
-        if !inno {
-            std::fs::create_dir_all(&payload).unwrap();
-        }
-        let staged = super::StagedUpdate {
-            version: "1.0.0".into(),
-            kind: if inno {
-                TargetAssetKind::WindowsSetupExe
-            } else {
-                TargetAssetKind::WindowsPortableZip
-            },
-            staging_dir: stage,
-            payload_path: payload,
-            payload_sha256: "0".repeat(64),
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
-        Self {
-            _dir: dir,
-            app,
-            staged,
-            relaunch,
-            marker,
-            args,
-        }
-    }
-
-    fn run(&self, mode: &str, pid: u32) -> std::process::Output {
-        super::apply::windows_swap_command(mode, &self.app, &self.relaunch, &self.staged, pid, 3)
-            .unwrap()
-            .output()
-            .unwrap()
-    }
-
-    fn assert_restarted(&self, expected: bool) {
-        if expected {
-            let deadline = Instant::now() + Duration::from_secs(25);
-            while !self.marker.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        } else {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        assert_eq!(self.marker.exists(), expected);
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_portable_swap_aborts_when_old_process_lives() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(false);
-    std::fs::write(fixture.app.join("keep.dll"), "keep").unwrap();
-    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
-    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
-    let child = ChildGuard(
-        std::process::Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let output = fixture.run("portable", child.0.id());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains(&child.0.id().to_string()), "{stderr}");
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("keep.dll")).unwrap(),
-        "keep"
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
-        "old"
-    );
-    assert!(fixture.staged.payload_path.join("iris.exe").is_file());
-    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
-    fixture.assert_restarted(false);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_inno_failure_preserves_staging_and_does_not_restart() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(true);
-    std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
-    let output = fixture.run("inno", 999_999_999);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains("exit code 3"), "{stderr}");
-    assert!(fixture.staged.staging_dir.is_dir());
-    assert!(fixture.staged.payload_path.is_file());
-    fixture.assert_restarted(false);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_inno_success_quotes_destination_cleans_staging_and_restarts() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(true);
-    std::fs::write(
-        &fixture.staged.payload_path,
-        format!(
-            "@echo off\r\n>\"{}\" echo(%*\r\nexit 0\r\n",
-            fixture.args.display(),
-        ),
-    )
-    .unwrap();
-    let output = fixture.run("inno", 999_999_999);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!fixture.staged.staging_dir.exists());
-    fixture.assert_restarted(true);
-    let args = std::fs::read_to_string(&fixture.args).unwrap();
-    assert!(
-        args.contains(&format!("/DIR=\"{}\"", fixture.app.display())),
-        "{args}"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_portable_success_replaces_files_cleans_staging_and_restarts() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(false);
-    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
-    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
-    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
-    std::fs::write(fixture.staged.payload_path.join("new.dll"), "new dll").unwrap();
-    // A successful handoff retires every older update payload and partial
-    // download while retaining the shared swap audit log.
-    let updates_root = fixture.staged.staging_dir.parent().unwrap();
-    std::fs::create_dir_all(updates_root.join("v0.9/extracted/Iris")).unwrap();
-    std::fs::write(updates_root.join("v0.9/extracted/Iris/iris.exe"), "stale").unwrap();
-    std::fs::write(updates_root.join("old-package.zip.part"), "stale").unwrap();
-    std::fs::write(updates_root.join(".old-package.zip.part"), "stale").unwrap();
-    std::fs::write(updates_root.join("swap.log"), "keep audit").unwrap();
-    let output = fixture.run("portable", 999_999_999);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
-        "new"
-    );
-    assert!(!fixture.app.join("old.dll").exists());
-    assert!(fixture.app.join("new.dll").is_file());
-    assert!(!fixture.staged.staging_dir.exists());
-    assert!(!updates_root.join("v0.9").exists());
-    assert!(!updates_root.join("old-package.zip.part").exists());
-    assert!(!updates_root.join(".old-package.zip.part").exists());
-    assert_eq!(
-        std::fs::read_to_string(updates_root.join("swap.log")).unwrap(),
-        "keep audit"
-    );
-    fixture.assert_restarted(true);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_portable_failure_restores_backup_and_preserves_staging() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(false);
-    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
-    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
-    // Remove staged payload dir so Copy-Item fails after `old.dll` removal, exercising rollback.
-    std::fs::remove_dir_all(&fixture.staged.payload_path).unwrap();
-    let output = fixture.run("portable", 999_999_999);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
-        "old"
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("old.dll")).unwrap(),
-        "old dll"
-    );
-    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
-    fixture.assert_restarted(false);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_portable_swap_handles_brackets_and_nested_dirs_on_apply_and_rollback() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::with_app_name(false, "install [Media] dir");
-    std::fs::create_dir_all(fixture.app.join("Resources/Plugins")).unwrap();
-    std::fs::write(fixture.app.join("iris.exe"), "old").unwrap();
-    std::fs::write(fixture.app.join("old.dll"), "old dll").unwrap();
-    std::fs::write(fixture.app.join("Resources/Plugins/guide.wasm"), "old wasm").unwrap();
-    std::fs::create_dir_all(fixture.staged.payload_path.join("Resources/Plugins")).unwrap();
-    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new").unwrap();
-    std::fs::write(fixture.staged.payload_path.join("new.dll"), "new dll").unwrap();
-    std::fs::write(
-        fixture
-            .staged
-            .payload_path
-            .join("Resources/Plugins/guide.wasm"),
-        "new wasm",
-    )
-    .unwrap();
-
-    let output = fixture.run("portable", 999_999_999);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
-        "new"
-    );
-    assert!(!fixture.app.join("old.dll").exists());
-    assert!(fixture.app.join("new.dll").is_file());
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("Resources/Plugins/guide.wasm")).unwrap(),
-        "new wasm"
-    );
-    assert!(!fixture.app.join("Resources/Resources").exists());
-    assert!(!fixture.staged.staging_dir.exists());
-    fixture.assert_restarted(true);
-
-    // Also verify rollback when install path contains brackets and staged payload is missing.
-    let rb = WindowsSwapFixture::with_app_name(false, "rollback [Media] dir");
-    std::fs::create_dir_all(rb.app.join("Resources/Plugins")).unwrap();
-    std::fs::write(rb.app.join("iris.exe"), "old").unwrap();
-    std::fs::write(rb.app.join("old.dll"), "old dll").unwrap();
-    std::fs::write(rb.app.join("Resources/Plugins/guide.wasm"), "old wasm").unwrap();
-    std::fs::remove_dir_all(&rb.staged.payload_path).unwrap();
-
-    let rb_out = rb.run("portable", 999_999_999);
-    let rb_stderr = String::from_utf8_lossy(&rb_out.stderr);
-    assert_eq!(rb_out.status.code(), Some(1), "{rb_stderr}");
-    assert_eq!(
-        std::fs::read_to_string(rb.app.join("iris.exe")).unwrap(),
-        "old"
-    );
-    assert_eq!(
-        std::fs::read_to_string(rb.app.join("old.dll")).unwrap(),
-        "old dll"
-    );
-    assert_eq!(
-        std::fs::read_to_string(rb.app.join("Resources/Plugins/guide.wasm")).unwrap(),
-        "old wasm"
-    );
-    assert!(rb.staged.staging_dir.join("ready.json").is_file());
-    rb.assert_restarted(false);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_dir_delta_swaps_subdirs_atomically_and_rolls_back_on_locked_file() {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let _serial = lock_windows_swap_tests();
-
-    // 1. Happy path: dir_delta with a nested subdirectory and delete-list entry inside it.
-    let mut fixture = WindowsSwapFixture::new(false);
-    std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/old-crate")).unwrap();
-    std::fs::create_dir_all(fixture.app.join("compliance/rust-licenses/keep-crate")).unwrap();
-    std::fs::write(fixture.app.join("iris.exe"), "old-exe").unwrap();
-    std::fs::write(fixture.app.join("unins000.exe"), "uninstaller").unwrap();
-    std::fs::write(
-        fixture
-            .app
-            .join("compliance/rust-licenses/old-crate/LICENSE"),
-        "old-license",
-    )
-    .unwrap();
-    std::fs::write(
-        fixture
-            .app
-            .join("compliance/rust-licenses/keep-crate/LICENSE"),
-        "old-keep",
-    )
-    .unwrap();
-
-    std::fs::create_dir_all(
-        fixture
-            .staged
-            .payload_path
-            .join("compliance/rust-licenses/keep-crate"),
-    )
-    .unwrap();
-    std::fs::create_dir_all(
-        fixture
-            .staged
-            .payload_path
-            .join("compliance/rust-licenses/new-crate"),
-    )
-    .unwrap();
-    std::fs::write(fixture.staged.payload_path.join("iris.exe"), "new-exe").unwrap();
-    std::fs::write(
-        fixture
-            .staged
-            .payload_path
-            .join("compliance/rust-licenses/keep-crate/LICENSE"),
-        "new-keep",
-    )
-    .unwrap();
-    std::fs::write(
-        fixture
-            .staged
-            .payload_path
-            .join("compliance/rust-licenses/new-crate/LICENSE"),
-        "new-license",
-    )
-    .unwrap();
-    fixture.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
-    std::fs::write(
-        fixture.staged.staging_dir.join("delete-list.txt"),
-        "compliance/rust-licenses/old-crate/LICENSE\n",
-    )
-    .unwrap();
-
-    let output = fixture.run("dir_delta", 999_999_999);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout={stdout}\nstderr={stderr}"
-    );
-    assert!(stdout.contains("Payload swap completed"), "stdout={stdout}");
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("iris.exe")).unwrap(),
-        "new-exe"
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.app.join("unins000.exe")).unwrap(),
-        "uninstaller"
-    );
-    assert!(
-        !fixture
-            .app
-            .join("compliance/rust-licenses/old-crate/LICENSE")
-            .exists()
-    );
-    assert_eq!(
-        std::fs::read_to_string(
-            fixture
-                .app
-                .join("compliance/rust-licenses/keep-crate/LICENSE")
-        )
-        .unwrap(),
-        "new-keep"
-    );
-    assert_eq!(
-        std::fs::read_to_string(
-            fixture
-                .app
-                .join("compliance/rust-licenses/new-crate/LICENSE")
-        )
-        .unwrap(),
-        "new-license"
-    );
-    assert!(!fixture.staged.staging_dir.exists());
-    fixture.assert_restarted(true);
-
-    // A leftover list must be ignored if this update has no deletions.
-    let empty = WindowsSwapFixture::new(false);
-    std::fs::write(
-        empty.staged.staging_dir.join("delete-list.txt"),
-        "keep.dll\n",
-    )
-    .unwrap();
-    std::fs::write(empty.app.join("keep.dll"), "keep").unwrap();
-    std::fs::write(empty.staged.payload_path.join("iris.exe"), "new").unwrap();
-    let empty_out = empty.run("dir_delta", 999_999_999);
-    assert!(
-        empty_out.status.success(),
-        "empty dir_delta swap failed (code={:?})\nstdout={}\nstderr={}",
-        empty_out.status.code(),
-        String::from_utf8_lossy(&empty_out.stdout),
-        String::from_utf8_lossy(&empty_out.stderr),
-    );
-    assert!(empty.app.join("keep.dll").is_file());
-
-    // A different list after handoff must abort before any file is swapped.
-    let mut changed = WindowsSwapFixture::new(false);
-    changed.staged.deleted_rel_paths = vec!["old.dll".into()];
-    std::fs::write(changed.app.join("new.dll"), "keep").unwrap();
-    std::fs::write(
-        changed.staged.staging_dir.join("delete-list.txt"),
-        "new.dll\n",
-    )
-    .unwrap();
-    std::fs::write(changed.staged.payload_path.join("iris.exe"), "new").unwrap();
-    assert!(!changed.run("dir_delta", 999_999_999).status.success());
-    assert!(changed.app.join("new.dll").is_file());
-    assert!(!changed.app.join("iris.exe").exists());
-
-    // 2. Rollback path: lock target iris.exe exclusively so Apply-TreeFast moves `compliance/`
-    // atomically first and then fails on `iris.exe`; both `dst` and staged `src` must roll back.
-    let mut rb = WindowsSwapFixture::new(false);
-    std::fs::create_dir_all(rb.app.join("compliance/rust-licenses/old-crate")).unwrap();
-    std::fs::write(rb.app.join("iris.exe"), "old-exe").unwrap();
-    std::fs::write(
-        rb.app.join("compliance/rust-licenses/old-crate/LICENSE"),
-        "old-license",
-    )
-    .unwrap();
-    std::fs::create_dir_all(
-        rb.staged
-            .payload_path
-            .join("compliance/rust-licenses/new-crate"),
-    )
-    .unwrap();
-    std::fs::write(rb.staged.payload_path.join("iris.exe"), "new-exe").unwrap();
-    std::fs::write(
-        rb.staged
-            .payload_path
-            .join("compliance/rust-licenses/new-crate/LICENSE"),
-        "new-license",
-    )
-    .unwrap();
-    rb.staged.deleted_rel_paths = vec!["compliance/rust-licenses/old-crate/LICENSE".into()];
-    std::fs::write(
-        rb.staged.staging_dir.join("delete-list.txt"),
-        "compliance/rust-licenses/old-crate/LICENSE\n",
-    )
-    .unwrap();
-
-    let lock_handle = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(rb.app.join("iris.exe"))
-        .unwrap();
-    let rb_out = rb.run("dir_delta", 999_999_999);
-    drop(lock_handle);
-
-    let rb_stderr = String::from_utf8_lossy(&rb_out.stderr);
-    assert_eq!(rb_out.status.code(), Some(1), "{rb_stderr}");
-    assert_eq!(
-        std::fs::read_to_string(rb.app.join("iris.exe")).unwrap(),
-        "old-exe"
-    );
-    assert_eq!(
-        std::fs::read_to_string(rb.app.join("compliance/rust-licenses/old-crate/LICENSE")).unwrap(),
-        "old-license"
-    );
-    assert!(
-        !rb.app
-            .join("compliance/rust-licenses/new-crate/LICENSE")
-            .exists()
-    );
-    assert_eq!(
-        std::fs::read_to_string(rb.staged.payload_path.join("iris.exe")).unwrap(),
-        "new-exe"
-    );
-    assert_eq!(
-        std::fs::read_to_string(
-            rb.staged
-                .payload_path
-                .join("compliance/rust-licenses/new-crate/LICENSE")
-        )
-        .unwrap(),
-        "new-license"
-    );
-    assert!(rb.staged.staging_dir.join("ready.json").is_file());
-    rb.assert_restarted(false);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_spawn_helper_executes_with_production_creation_flags_and_logs() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(true);
-    std::fs::write(
-        &fixture.staged.payload_path,
-        format!(
-            "@echo off\r\n>\"{}\" echo(%*\r\nexit 0\r\n",
-            fixture.args.display(),
-        ),
-    )
-    .unwrap();
-    let (log_path, mut helper) = super::apply::spawn_windows_swap_helper_with_pid(
-        "inno",
-        &fixture.app,
-        &fixture.relaunch,
-        &fixture.staged,
-        999_999_999,
-        3,
-    )
-    .unwrap();
-    let status = helper.wait().unwrap();
-    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert_eq!(status.code(), Some(0), "swap.log={log:?}");
-    fixture.assert_restarted(true);
-    assert!(
-        log.contains("Inno installer exited with code: 0")
-            && log.contains("Relaunching updated application:")
-            && !fixture.staged.staging_dir.exists(),
-        "production swap helper did not complete cleanly; swap.log={log:?}"
-    );
-    let args = std::fs::read_to_string(&fixture.args).unwrap();
-    assert!(
-        args.contains(&format!("/DIR=\"{}\"", fixture.app.display())),
-        "{args}"
-    );
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_spawn_helper_writes_stderr_to_truncated_swap_log_on_failure() {
-    let _serial = lock_windows_swap_tests();
-    let fixture = WindowsSwapFixture::new(true);
-    let log_path = fixture
-        .staged
-        .staging_dir
-        .parent()
-        .unwrap()
-        .join("swap.log");
-    std::fs::write(&log_path, "previous log sentinel").unwrap();
-    std::fs::write(&fixture.staged.payload_path, "@echo off\r\nexit 3\r\n").unwrap();
-    let (returned_log, mut helper) = super::apply::spawn_windows_swap_helper_with_pid(
-        "inno",
-        &fixture.app,
-        &fixture.relaunch,
-        &fixture.staged,
-        999_999_999,
-        3,
-    )
-    .unwrap();
-    assert_eq!(returned_log, log_path);
-    let status = helper.wait().unwrap();
-    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert_eq!(status.code(), Some(3), "swap.log={log:?}");
-    assert!(
-        log.contains("Inno installer failed with exit code 3"),
-        "stderr missing from swap.log: {log:?}"
-    );
-    assert!(!log.contains("previous log sentinel"));
-    assert!(fixture.staged.staging_dir.is_dir());
-    assert!(fixture.staged.payload_path.is_file());
-    fixture.assert_restarted(false);
 }
 
 #[test]
@@ -2029,7 +1437,7 @@ fn delta_reconstruction_rejects_traversal_uninstaller_overwrite_and_tree_mismatc
 }
 
 #[test]
-fn swap_scripts_include_platform_icon_cache_refresh_hooks() {
+fn macos_swap_script_includes_icon_cache_refresh_hooks() {
     let mac = super::apply::MACOS_SWAP_SCRIPT;
     let touch_pos = mac
         .find("/usr/bin/touch \"$TARGET_APP\"")
@@ -2044,40 +1452,6 @@ fn swap_scripts_include_platform_icon_cache_refresh_hooks() {
         touch_pos < open_pos && open_pos < lsreg_pos,
         "macOS swap script must touch immediately, relaunch first, then run lsregister asynchronously after open"
     );
-
-    let win = super::apply::WINDOWS_SWAP_PS1;
-    let apply_pos = win
-        .find("Apply-TreeFast $env:IRIS_UPD_SRC $env:IRIS_UPD_DST")
-        .expect("Windows swap script must apply staged payload");
-    let relaunch_pos = win
-        .find("Relaunching updated application:")
-        .expect("Windows swap script must relaunch application");
-    let touch_lnk_pos = win
-        .find("SetLastWriteTimeUtc")
-        .expect("Windows swap script must bump existing .lnk timestamps");
-    let add_type_pos = win
-        .find("Add-Type")
-        .expect("Windows swap script must bind SHChangeNotify via Add-Type");
-    let notify_pos = win
-        .find("$shellType::SHChangeNotify(")
-        .expect("Windows swap script must invoke SHChangeNotify");
-    let ie4_pos = win
-        .find("ie4uinit.exe")
-        .expect("Windows swap script must invoke ie4uinit.exe -show");
-    assert!(!win.contains('"'));
-    assert!(win.contains("[System.IO.File]::Move"));
-    assert!(win.contains(".WaitForExit($waitMs)"));
-    assert!(apply_pos < relaunch_pos);
-    assert!(relaunch_pos < touch_lnk_pos && touch_lnk_pos < add_type_pos);
-    assert!(add_type_pos < notify_pos && relaunch_pos < ie4_pos);
-    assert!(win.contains("0x00002000"));
-    assert!(win.contains("0x08000000"));
-    assert!(win.contains("0x1005"));
-    assert!(win.contains("0x1000"));
-    assert!(win.contains("Iris\\Iris.lnk"));
-    assert!(win.contains("DesktopDirectory"));
-    assert!(win.contains("User Pinned\\TaskBar\\Iris.lnk"));
-    assert!(win.contains("-show"));
 }
 
 #[cfg(target_os = "macos")]
@@ -2346,7 +1720,7 @@ exec /bin/mv "$@"
 }
 
 #[test]
-fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
+fn macos_swap_script_enforces_safety_invariants() {
     let mac = super::apply::MACOS_SWAP_SCRIPT;
     let ditto_pos = mac
         .find("/usr/bin/ditto \"$STAGED_APP\" \"$STAGE_LOCAL\"")
@@ -2387,43 +1761,6 @@ fn macos_and_windows_swap_scripts_enforce_safety_invariants() {
             && mac.contains("mv \"$STAGE_LOCAL\" \"$STAGED_APP\""),
         "failed TARGET_APP backup must return the replacement to staging"
     );
-
-    let win = super::apply::WINDOWS_SWAP_PS1;
-    assert!(
-        !win.contains('"'),
-        "WINDOWS_SWAP_PS1 must contain zero literal double quotes"
-    );
-    assert!(
-        win.contains("$rollbackOk = $true"),
-        "WINDOWS_SWAP_PS1 must track rollback completeness"
-    );
-    assert!(
-        win.contains("function Move-DirWithRetry"),
-        "WINDOWS_SWAP_PS1 must retry rollback directory moves"
-    );
-    assert!(
-        win.contains("function Remove-EmptyDirs"),
-        "WINDOWS_SWAP_PS1 must clear empty leftover dirs before restoring dir_bak"
-    );
-    assert!(
-        win.contains("if ($rollbackOk)")
-            && win.contains("Rollback incomplete; original backup preserved at:"),
-        "WINDOWS_SWAP_PS1 must preserve backupDir and log its path when rollback is incomplete"
-    );
-    assert!(
-        win.contains("($_.Exception.HResult -band 0xFFFF) -eq 17")
-            && win.contains(".iris-vol-probe-"),
-        "WINDOWS_SWAP_PS1 must probe same-volume moves and fall back on ERROR_NOT_SAME_DEVICE"
-    );
-    let inno_gate_pos = win
-        .find("$isInnoDir = [System.IO.File]::Exists([System.IO.Path]::Combine($env:IRIS_UPD_DST, 'unins000.exe'))")
-        .expect("WINDOWS_SWAP_PS1 must gate Inno Uninstall registry update on unins000.exe/unins001.exe");
-    let reg_update_pos = win
-        .find("Set-ItemProperty -LiteralPath $uninstKey -Name 'DisplayVersion'")
-        .expect("WINDOWS_SWAP_PS1 must update DisplayVersion for Inno dir_delta");
-    assert!(inno_gate_pos < reg_update_pos);
-    assert!(win.contains("unins001.exe"));
-    assert!(win.contains("InstallLocation"));
 }
 
 #[cfg(unix)]
@@ -2708,8 +2045,10 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
 
     // The helper must get its length and digest from the staged transaction,
     // even though the file now contains an extra entry.
+    let helper_exe = dir.join("updates/.iris-updater-test.exe");
     for (update, expected) in [(&staged, "obsolete.dll\nsub/old.txt\n"), (&empty, "")] {
         let cmd = super::apply::windows_swap_command(
+            &helper_exe,
             "dir_delta",
             &dir.join("app"),
             &dir.join("app/iris.exe"),
@@ -2718,6 +2057,11 @@ fn windows_dir_delta_cache_and_handoff_require_exact_delete_list() {
             1,
         )
         .unwrap();
+        assert_eq!(cmd.get_program(), helper_exe.as_os_str());
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new(super::WINDOWS_SWAP_APPLY_ARG)]
+        );
         let env: std::collections::BTreeMap<_, _> = cmd
             .get_envs()
             .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))

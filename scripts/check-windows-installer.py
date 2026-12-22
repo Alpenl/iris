@@ -95,13 +95,14 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
         primary_error = None
         try:
             run_setup(installer, f"/DIR={dest}", "/NOICONS")
-            if not exe.is_file() or not (dest / "unins000.exe").is_file() or not key_exists(UNINSTALL):
+            if not exe.is_file() or not (dest / "iris-updater.exe").is_file() or not (dest / "unins000.exe").is_file() or not key_exists(UNINSTALL):
                 raise RuntimeError("Installation is incomplete")
             if portable is not None:
                 from release.verify_payload import verify_installed
                 verify_installed(portable, dest, windows=True)
             if signed:
                 verify_signed(exe)
+                verify_signed(dest / "iris-updater.exe")
                 verify_signed(dest / "unins000.exe")
             if value(REGISTRATION, "Iris") != (CAPABILITIES, winreg.REG_SZ):
                 raise RuntimeError("Missing RegisteredApplications entry")

@@ -67,6 +67,8 @@ def verify_installed(archive: Path, folder: Path, *, windows: bool) -> None:
     executable = "iris.exe" if windows else "Contents/MacOS/iris"
     if executable not in expected or (not windows and not expected[executable][1]):
         raise ValueError("missing app executable or executable mode")
+    if windows and "iris-updater.exe" not in expected:
+        raise ValueError("missing Windows swap helper executable: iris-updater.exe")
     actual = {}
     for path in folder.rglob("*"):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):
