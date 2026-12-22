@@ -95,3 +95,51 @@ fn photo_transfer_reencodes_pixels_with_exif_applied_once_and_no_private_tags() 
         }
     }
 }
+
+#[test]
+fn decode_saved_screenshot_reads_supported_formats_and_rejects_cancelled_or_invalid() {
+    let dir = std::env::temp_dir().join(format!("iris-decode-saved-shot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let source = RgbaImage::from_raw(
+        2,
+        2,
+        vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    )
+    .unwrap();
+    let cancelled = AtomicBool::new(false);
+
+    for (fmt, name) in [
+        (ScreenshotFormat::Png, "shot.png"),
+        (ScreenshotFormat::Webp, "shot.webp"),
+        (ScreenshotFormat::Jpg, "shot.jpg"),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, encode(&source, fmt).unwrap()).unwrap();
+        let decoded = decode_saved_screenshot(&path, &cancelled).unwrap();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        if fmt != ScreenshotFormat::Jpg {
+            assert_eq!(decoded, source);
+        }
+        assert!(ClipboardData::image(&decoded).is_some());
+    }
+
+    // Cancelled flag, relative path, empty file, and corrupt payload fail safely.
+    let png_path = dir.join("shot.png");
+    let tripped = AtomicBool::new(true);
+    assert!(decode_saved_screenshot(&png_path, &tripped).is_none());
+    assert!(decode_saved_screenshot(Path::new("shot.png"), &cancelled).is_none());
+
+    let empty_path = dir.join("empty.png");
+    std::fs::write(&empty_path, b"").unwrap();
+    assert!(decode_saved_screenshot(&empty_path, &cancelled).is_none());
+
+    let corrupt_path = dir.join("corrupt.png");
+    std::fs::write(&corrupt_path, b"not an image").unwrap();
+    assert!(decode_saved_screenshot(&corrupt_path, &cancelled).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

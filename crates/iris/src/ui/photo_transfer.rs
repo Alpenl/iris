@@ -1,11 +1,13 @@
 //! Per-window user requests. Image and screenshot work follows the visible
 //! media. A folder export owns a frozen selection, independent of navigation.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures::lock::Mutex;
 use gpui::{Context, PathPromptOptions, Window};
+use iris_app::CompletedScreenshot;
 use iris_core::geometry::OrientationTransform;
 use iris_core::locale::UiLocale;
 use iris_core::photo::FileVersion;
@@ -80,10 +82,49 @@ enum ExportOutcome {
     Finished(CopyReport),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenshotClipboardOutcome {
+    Copied,
+    Disabled,
+    Skipped,
+}
+
+fn screenshot_saved_toast(
+    loc: UiLocale,
+    file_name: Option<&str>,
+    outcome: ScreenshotClipboardOutcome,
+) -> String {
+    let base = match outcome {
+        ScreenshotClipboardOutcome::Copied => loc.pick(
+            "截图已保存并复制到剪贴板",
+            "Screenshot saved and copied to clipboard",
+        ),
+        ScreenshotClipboardOutcome::Disabled => loc.pick("截图已保存", "Screenshot saved"),
+        ScreenshotClipboardOutcome::Skipped => loc.pick(
+            "截图已保存（未复制到剪贴板）",
+            "Screenshot saved (clipboard skipped)",
+        ),
+    };
+    match file_name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("{base} · {name}"),
+        None => base.to_owned(),
+    }
+}
+
+const fn screenshot_failed_toast(loc: UiLocale) -> &'static str {
+    loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry")
+}
+
+struct PendingVideoScreenshot {
+    epoch: u64,
+    clipboard: Option<(Clipboard, Arc<AtomicBool>)>,
+}
+
 #[derive(Default)]
 pub(super) struct PhotoTransfer {
     clipboard: CancelSlot,
     screenshot: CancelSlot,
+    video_screenshots: BTreeMap<u64, PendingVideoScreenshot>,
     export: ExportState,
     next_export_id: u64,
 }
@@ -104,12 +145,29 @@ impl PhotoTransfer {
 
     pub(super) fn clear(&mut self) {
         self.cancel_current();
+        self.video_screenshots.clear();
         match std::mem::take(&mut self.export) {
             ExportState::Idle => {}
             ExportState::Running { cancelled, .. } | ExportState::Cancelling { cancelled, .. } => {
                 cancelled.store(true, Ordering::Release);
             }
         }
+    }
+
+    fn register_video_screenshot(&mut self, receipt: u64, epoch: u64, board: Option<Clipboard>) {
+        if receipt == 0 {
+            return;
+        }
+        let clipboard = board.map(|board| {
+            let flag = self.clipboard.arm();
+            (board, flag)
+        });
+        self.video_screenshots
+            .insert(receipt, PendingVideoScreenshot { epoch, clipboard });
+    }
+
+    fn take_video_screenshot(&mut self, receipt: u64) -> Option<PendingVideoScreenshot> {
+        self.video_screenshots.remove(&receipt)
     }
 
     pub(super) fn exporting(&self) -> bool {
@@ -302,7 +360,121 @@ impl WindowShell {
         .detach();
     }
 
-    pub(super) fn save_native_screenshot(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn register_video_screenshot(&mut self, receipt: u64, board: Option<Clipboard>) {
+        self.photo_transfer
+            .register_video_screenshot(receipt, self.app.privacy_epoch(), board);
+    }
+
+    pub(super) fn handle_completed_video_screenshot(
+        &mut self,
+        completed: CompletedScreenshot,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.photo_transfer.take_video_screenshot(completed.id) else {
+            return;
+        };
+        if pending.epoch != self.app.privacy_epoch() {
+            if let Some((_, flag)) = pending.clipboard {
+                let _ = self.photo_transfer.clipboard.complete(&flag);
+            }
+            return;
+        }
+        let loc = self.ui_locale();
+        if let Some(code) = completed.error {
+            if let Some((_, flag)) = pending.clipboard {
+                let _ = self.photo_transfer.clipboard.complete(&flag);
+            }
+            log::warn!("screenshot failed with mpv error {code}");
+            self.show_error_toast(screenshot_failed_toast(loc), cx);
+            return;
+        }
+        let file_name = completed
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        if !completed.copy_to_clipboard || self.settings().privacy_mode {
+            if let Some((_, flag)) = pending.clipboard {
+                let _ = self.photo_transfer.clipboard.complete(&flag);
+            }
+            self.show_toast(
+                screenshot_saved_toast(
+                    loc,
+                    file_name.as_deref(),
+                    ScreenshotClipboardOutcome::Disabled,
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some((board, clip_flag)) = pending.clipboard else {
+            self.show_toast(
+                screenshot_saved_toast(
+                    loc,
+                    file_name.as_deref(),
+                    ScreenshotClipboardOutcome::Skipped,
+                ),
+                cx,
+            );
+            return;
+        };
+        if clip_flag.load(Ordering::Acquire) {
+            self.show_toast(
+                screenshot_saved_toast(
+                    loc,
+                    file_name.as_deref(),
+                    ScreenshotClipboardOutcome::Skipped,
+                ),
+                cx,
+            );
+            return;
+        }
+        let path = completed.path;
+        let cancelled = clip_flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            let _guard = PIXELS.lock().await;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let rgba = photo_transfer::decode_saved_screenshot(&path, &cancelled)?;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            ClipboardData::image(&rgba)
+        });
+        let epoch = pending.epoch;
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let data = task.await;
+            let _ = window_handle.update(cx, |_, window, app| {
+                let _ = this.update(app, |this, cx| {
+                    if epoch != this.app.privacy_epoch() {
+                        let _ = this.photo_transfer.clipboard.complete(&clip_flag);
+                        return;
+                    }
+                    let allow_publish = window.is_window_active() && !this.settings().privacy_mode;
+                    let outcome = finish_screenshot_clipboard(
+                        &mut this.photo_transfer,
+                        &clip_flag,
+                        allow_publish,
+                        data,
+                        |payload| board.publish(window, payload),
+                    );
+                    this.show_toast(
+                        screenshot_saved_toast(this.ui_locale(), file_name.as_deref(), outcome),
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_native_screenshot(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let loc = self.ui_locale();
         if !self.can_copy_photo_pixels() || self.photos.comparing() {
             self.show_error_toast(
@@ -321,10 +493,20 @@ impl WindowShell {
         let full = (plane.pixels.size == plane.pixels.source).then_some(plane.pixels);
         let custom = self.settings().screenshot_dir.trim().to_owned();
         let format = self.settings().screenshot_format;
+        let copy_requested = self.settings().screenshot_copy_clipboard;
         let generation = self.playback().load_generation();
         let epoch = self.app.privacy_epoch();
         let flag = self.photo_transfer.screenshot.arm();
         let cancelled = flag.clone();
+        let clipboard = if copy_requested && window.is_window_active() {
+            Clipboard::snapshot().map(|board| {
+                let clip_flag = self.photo_transfer.clipboard.arm();
+                (board, clip_flag)
+            })
+        } else {
+            None
+        };
+        let clip_cancelled = clipboard.as_ref().map(|(_, f)| f.clone());
         let task = cx.background_executor().spawn(async move {
             let _guard = PIXELS.lock().await;
             if cancelled.load(Ordering::Acquire) {
@@ -355,22 +537,35 @@ impl WindowShell {
                 }
             };
             std::fs::create_dir_all(target.parent()?).ok()?;
-            source.save_screenshot(&target, &bytes, &cancelled).ok()
+            source.save_screenshot(&target, &bytes, &cancelled).ok()?;
+            // Disk save is already durable; clipboard preparation must never fail the save.
+            let clip_data = clip_cancelled
+                .as_ref()
+                .filter(|f| !f.load(Ordering::Acquire))
+                .and_then(|_| ClipboardData::image(&rgba));
+            Some(clip_data)
         });
-        cx.spawn(async move |this, cx| {
-            let saved = task.await.is_some();
-            let _ = this.update(cx, |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
                 if !this.photo_transfer.screenshot.complete(&flag) {
+                    if let Some((_, clip_flag)) = clipboard {
+                        let _ = this.photo_transfer.clipboard.complete(&clip_flag);
+                    }
                     return;
                 }
                 if epoch != this.app.privacy_epoch()
                     || generation != this.playback().load_generation()
                 {
+                    if let Some((_, clip_flag)) = clipboard {
+                        let _ = this.photo_transfer.clipboard.complete(&clip_flag);
+                    }
                     return;
                 }
-                if saved {
-                    this.show_toast(loc.pick("截图已保存", "Screenshot saved"), cx);
-                } else {
+                let Some(clip_data) = saved else {
+                    if let Some((_, clip_flag)) = clipboard {
+                        let _ = this.photo_transfer.clipboard.complete(&clip_flag);
+                    }
                     this.show_error_toast(
                         loc.pick(
                             "截图失败，请检查原图或保存目录",
@@ -378,7 +573,18 @@ impl WindowShell {
                         ),
                         cx,
                     );
-                }
+                    return;
+                };
+                let allow_publish = window.is_window_active() && this.can_copy_photo();
+                let outcome = resolve_native_screenshot_clipboard(
+                    &mut this.photo_transfer,
+                    copy_requested,
+                    clipboard,
+                    allow_publish,
+                    clip_data,
+                    |board, payload| board.publish(window, payload),
+                );
+                this.show_toast(screenshot_saved_toast(loc, None, outcome), cx);
             });
         })
         .detach();
@@ -524,6 +730,46 @@ impl WindowShell {
     }
 }
 
+fn finish_screenshot_clipboard<T>(
+    transfer: &mut PhotoTransfer,
+    clip_flag: &Arc<AtomicBool>,
+    allow_publish: bool,
+    payload: Option<T>,
+    publish: impl FnOnce(T) -> bool,
+) -> ScreenshotClipboardOutcome {
+    if transfer.clipboard.complete(clip_flag)
+        && allow_publish
+        && let Some(data) = payload
+        && publish(data)
+    {
+        ScreenshotClipboardOutcome::Copied
+    } else {
+        ScreenshotClipboardOutcome::Skipped
+    }
+}
+
+fn resolve_native_screenshot_clipboard<B, T>(
+    transfer: &mut PhotoTransfer,
+    copy_requested: bool,
+    clipboard: Option<(B, Arc<AtomicBool>)>,
+    allow_publish: bool,
+    payload: Option<T>,
+    publish: impl FnOnce(B, T) -> bool,
+) -> ScreenshotClipboardOutcome {
+    if !copy_requested {
+        if let Some((_, clip_flag)) = clipboard {
+            let _ = transfer.clipboard.complete(&clip_flag);
+        }
+        return ScreenshotClipboardOutcome::Disabled;
+    }
+    let Some((board, clip_flag)) = clipboard else {
+        return ScreenshotClipboardOutcome::Skipped;
+    };
+    finish_screenshot_clipboard(transfer, &clip_flag, allow_publish, payload, |data| {
+        publish(board, data)
+    })
+}
+
 fn export_message(loc: UiLocale, report: &CopyReport, cancelled: bool) -> String {
     let CopyReport {
         copied,
@@ -606,5 +852,256 @@ mod tests {
             export_message(UiLocale::ZhHans, &result, false),
             "已复制 3 张，同名改名 1 张，失败 2 张"
         );
+    }
+
+    #[test]
+    fn screenshot_toast_copy_preserves_saved_prefix_and_distinguishes_clipboard_outcomes() {
+        for outcome in [
+            ScreenshotClipboardOutcome::Copied,
+            ScreenshotClipboardOutcome::Disabled,
+            ScreenshotClipboardOutcome::Skipped,
+        ] {
+            let en_photo = screenshot_saved_toast(UiLocale::En, None, outcome);
+            assert!(
+                en_photo.starts_with("Screenshot saved"),
+                "unexpected EN native toast: {en_photo}"
+            );
+            let en_video = screenshot_saved_toast(UiLocale::En, Some("Iris-clip.png"), outcome);
+            assert!(en_video.starts_with("Screenshot saved"));
+            assert!(en_video.ends_with(" · Iris-clip.png"));
+            let zh_video = screenshot_saved_toast(UiLocale::ZhHans, Some("Iris-clip.png"), outcome);
+            assert!(zh_video.starts_with("截图已保存"));
+            assert!(zh_video.ends_with(" · Iris-clip.png"));
+        }
+        assert_eq!(
+            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Copied),
+            "Screenshot saved and copied to clipboard"
+        );
+        assert_eq!(
+            screenshot_saved_toast(UiLocale::ZhHans, None, ScreenshotClipboardOutcome::Copied),
+            "截图已保存并复制到剪贴板"
+        );
+        assert_eq!(
+            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Disabled),
+            "Screenshot saved"
+        );
+        assert_eq!(
+            screenshot_saved_toast(UiLocale::En, None, ScreenshotClipboardOutcome::Skipped),
+            "Screenshot saved (clipboard skipped)"
+        );
+    }
+
+    #[test]
+    fn video_screenshot_clipboard_pipeline_honors_setting_guards_superseding_and_fallbacks() {
+        use image::{Rgba, RgbaImage};
+        use iris_core::settings::ScreenshotFormat;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-ui-video-shot-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let source = RgbaImage::from_pixel(4, 2, Rgba([12, 34, 56, 255]));
+        let saved_png = dir.join("Iris-clip-1.png");
+        std::fs::write(
+            &saved_png,
+            photo_transfer::encode(&source, ScreenshotFormat::Png).unwrap(),
+        )
+        .unwrap();
+
+        let mut transfer = PhotoTransfer::default();
+
+        // 1. Enabled path: saved file decodes, builds ClipboardData, and publishes cleanly.
+        let clip_flag = transfer.clipboard.arm();
+        let rgba = photo_transfer::decode_saved_screenshot(&saved_png, &clip_flag).unwrap();
+        let data = ClipboardData::image(&rgba);
+        let mut published = 0usize;
+        let outcome = finish_screenshot_clipboard(&mut transfer, &clip_flag, true, data, |_| {
+            published += 1;
+            true
+        });
+        assert_eq!(outcome, ScreenshotClipboardOutcome::Copied);
+        assert_eq!(published, 1);
+
+        // 2. Publish failure (e.g. clipboard revision changed) falls back to Skipped while keeping file.
+        let clip_flag_fail = transfer.clipboard.arm();
+        let rgba_fail =
+            photo_transfer::decode_saved_screenshot(&saved_png, &clip_flag_fail).unwrap();
+        let outcome_fail = finish_screenshot_clipboard(
+            &mut transfer,
+            &clip_flag_fail,
+            true,
+            ClipboardData::image(&rgba_fail),
+            |_| false,
+        );
+        assert_eq!(outcome_fail, ScreenshotClipboardOutcome::Skipped);
+        assert!(saved_png.is_file());
+
+        // 3. Missing/corrupt file fallback produces None payload -> Skipped without invoking publisher.
+        let missing = dir.join("missing.png");
+        let clip_flag_missing = transfer.clipboard.arm();
+        let payload_missing = photo_transfer::decode_saved_screenshot(&missing, &clip_flag_missing)
+            .and_then(|img| ClipboardData::image(&img));
+        assert!(payload_missing.is_none());
+        let mut publish_called = false;
+        let outcome_missing = finish_screenshot_clipboard(
+            &mut transfer,
+            &clip_flag_missing,
+            true,
+            payload_missing,
+            |_| {
+                publish_called = true;
+                true
+            },
+        );
+        assert_eq!(outcome_missing, ScreenshotClipboardOutcome::Skipped);
+        assert!(!publish_called);
+
+        // 4. Window blur cancels clipboard publication without affecting disk save.
+        let clip_flag_blur = transfer.clipboard.arm();
+        transfer.cancel_clipboard();
+        assert!(clip_flag_blur.load(Ordering::Acquire));
+        assert!(photo_transfer::decode_saved_screenshot(&saved_png, &clip_flag_blur).is_none());
+        let outcome_blur =
+            finish_screenshot_clipboard(&mut transfer, &clip_flag_blur, true, Some(()), |()| true);
+        assert_eq!(outcome_blur, ScreenshotClipboardOutcome::Skipped);
+
+        // 5. Rapid double screenshot supersedes #1 so only #2 publishes to clipboard.
+        let flag_1 = transfer.clipboard.arm();
+        let flag_2 = transfer.clipboard.arm();
+        assert!(flag_1.load(Ordering::Acquire));
+        assert!(!flag_2.load(Ordering::Acquire));
+        let mut published_ids = Vec::new();
+        assert_eq!(
+            finish_screenshot_clipboard(&mut transfer, &flag_1, true, Some(1u8), |id| {
+                published_ids.push(id);
+                true
+            }),
+            ScreenshotClipboardOutcome::Skipped
+        );
+        assert_eq!(
+            finish_screenshot_clipboard(&mut transfer, &flag_2, true, Some(2u8), |id| {
+                published_ids.push(id);
+                true
+            }),
+            ScreenshotClipboardOutcome::Copied
+        );
+        assert_eq!(published_ids, vec![2]);
+
+        // 6. Privacy clear drops pending video screenshot entries cleanly.
+        transfer.register_video_screenshot(42, 7, None);
+        assert!(transfer.take_video_screenshot(42).is_some());
+        transfer.register_video_screenshot(43, 7, None);
+        transfer.clear();
+        assert!(transfer.take_video_screenshot(43).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_photo_screenshot_publishes_clipboard_when_enabled_and_preserves_file_on_fallback() {
+        use image::{Rgba, RgbaImage};
+        use iris_core::settings::ScreenshotFormat;
+
+        let dir =
+            std::env::temp_dir().join(format!("iris-ui-native-shot-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("photo.png");
+        let src_img = RgbaImage::from_pixel(3, 2, Rgba([200, 100, 50, 255]));
+        std::fs::write(
+            &src_path,
+            photo_transfer::encode(&src_img, ScreenshotFormat::Png).unwrap(),
+        )
+        .unwrap();
+
+        let source = LocalPhoto::capture(src_path, None).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let rgba =
+            photo_transfer::pixels(&source, None, OrientationTransform::IDENTITY, &cancelled)
+                .unwrap();
+        let encoded = photo_transfer::encode(&rgba, ScreenshotFormat::Png).unwrap();
+
+        let mut transfer = PhotoTransfer::default();
+
+        // 1. Enabled: saves screenshot file AND publishes ClipboardData::image(&rgba).
+        let out_enabled = dir.join("shot-enabled.png");
+        source
+            .save_screenshot(&out_enabled, &encoded, &cancelled)
+            .unwrap();
+        let clip_flag = transfer.clipboard.arm();
+        let mut published = 0usize;
+        let outcome = resolve_native_screenshot_clipboard(
+            &mut transfer,
+            true,
+            Some(("board", clip_flag)),
+            true,
+            ClipboardData::image(&rgba),
+            |_, _| {
+                published += 1;
+                true
+            },
+        );
+        assert!(out_enabled.is_file());
+        assert_eq!(outcome, ScreenshotClipboardOutcome::Copied);
+        assert_eq!(published, 1);
+
+        // 2. Disabled: saves screenshot file and never touches clipboard publisher.
+        let out_disabled = dir.join("shot-disabled.png");
+        source
+            .save_screenshot(&out_disabled, &encoded, &cancelled)
+            .unwrap();
+        let mut disabled_published = false;
+        let outcome_disabled = resolve_native_screenshot_clipboard(
+            &mut transfer,
+            false,
+            None::<(&str, Arc<AtomicBool>)>,
+            true,
+            None::<ClipboardData>,
+            |_, _| {
+                disabled_published = true;
+                true
+            },
+        );
+        assert!(out_disabled.is_file());
+        assert_eq!(outcome_disabled, ScreenshotClipboardOutcome::Disabled);
+        assert!(!disabled_published);
+
+        // 3. Clipboard publish failure preserves the saved screenshot file on disk.
+        let out_fallback = dir.join("shot-fallback.png");
+        source
+            .save_screenshot(&out_fallback, &encoded, &cancelled)
+            .unwrap();
+        let clip_flag_fail = transfer.clipboard.arm();
+        let outcome_fallback = resolve_native_screenshot_clipboard(
+            &mut transfer,
+            true,
+            Some(("board", clip_flag_fail)),
+            true,
+            ClipboardData::image(&rgba),
+            |_, _| false,
+        );
+        assert!(out_fallback.is_file());
+        assert_eq!(std::fs::read(&out_fallback).unwrap(), encoded);
+        assert_eq!(outcome_fallback, ScreenshotClipboardOutcome::Skipped);
+
+        // 4. Inactive window or missing clipboard snapshot skips clipboard without losing saved file.
+        let out_inactive = dir.join("shot-inactive.png");
+        source
+            .save_screenshot(&out_inactive, &encoded, &cancelled)
+            .unwrap();
+        let outcome_inactive = resolve_native_screenshot_clipboard(
+            &mut transfer,
+            true,
+            None::<(&str, Arc<AtomicBool>)>,
+            false,
+            None::<ClipboardData>,
+            |_, _| panic!("publisher must not run without clipboard snapshot"),
+        );
+        assert!(out_inactive.is_file());
+        assert_eq!(outcome_inactive, ScreenshotClipboardOutcome::Skipped);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

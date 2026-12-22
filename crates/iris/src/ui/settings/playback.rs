@@ -232,6 +232,7 @@ fn render_video_page(
     let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
     let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
     let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
+    let (clip_t, clip_h) = s_media::screenshot_copy_clipboard_copy(loc);
     let (fmt_t, fmt_h) = s_media::screenshot_format_copy(loc);
 
     vstack(14.)
@@ -378,6 +379,20 @@ fn render_video_page(
                 None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_screenshot_subs()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            clip_t,
+            clip_h,
+            toggle(
+                "set-shot-copy-clipboard",
+                s.screenshot_copy_clipboard,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_screenshot_copy_clipboard()
                 }),
             ),
             t,

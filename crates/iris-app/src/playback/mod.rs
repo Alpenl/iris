@@ -20,7 +20,7 @@ pub use crate::i18n::{
     player_action_error_label, track_label, video_eq_profile_label,
 };
 pub use ports::{
-    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
+    CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
     PlaybackActionOutcome, PlaybackDomainChanges, PlaybackEventReport, PlayerProgress, SessionPort,
     SubtitleFlushOutcome, controlled_state_key_for_command,
 };

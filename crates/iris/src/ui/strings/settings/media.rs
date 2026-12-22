@@ -423,6 +423,18 @@ pub(in crate::ui) const fn screenshot_subs_copy(loc: UiLocale) -> (&'static str,
     )
 }
 
+pub(in crate::ui) const fn screenshot_copy_clipboard_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("截图同时复制到剪贴板", "Copy screenshot to clipboard"),
+        loc.pick(
+            "保存视频或照片截图后同步写入系统剪贴板，便于直接粘贴分享",
+            "Also copy saved video and photo screenshots to the system clipboard for instant pasting",
+        ),
+    )
+}
+
 pub(in crate::ui) const fn screenshot_format_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("截图保存格式", "Screenshot Format"),

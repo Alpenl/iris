@@ -14,8 +14,8 @@ use iris_core::media_uri::MediaUri;
 use iris_core::ownership::ControlledStateKey;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
-    PlaybackState, ScopedPlayback, Session, SessionEvent, SessionUpdate, Track, TrackKind,
-    coalesce_updates,
+    PlaybackState, ScopedPlayback, ScreenshotCompletion, Session, SessionEvent, SessionUpdate,
+    Track, TrackKind, coalesce_updates,
 };
 use iris_core::settings::{Hwdec, OnEof, Settings, SubLang};
 
@@ -51,6 +51,14 @@ pub trait SessionPort {
     fn current_title(&self) -> Option<&str>;
     fn may_share_current_identity(&self) -> bool;
     fn execute(&mut self, command: Command) -> Result<()>;
+
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot { path, with_subs })?;
+        Ok(0)
+    }
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        Vec::new()
+    }
 
     fn coalesce_updates(batch: Vec<Self::Update>) -> Vec<Self::Update> {
         batch
@@ -256,6 +264,14 @@ impl SessionPort for Session {
         Session::execute(self, command)
     }
 
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        Session::request_screenshot(self, path, with_subs)
+    }
+
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        Session::take_completed_screenshots(self)
+    }
+
     fn set_hwdec(&mut self, hwdec: Hwdec) {
         Session::set_hwdec(self, hwdec);
     }
@@ -422,6 +438,15 @@ pub struct NowPlayingSnapshot {
     pub is_video: bool,
 }
 
+/// Completed mpv `screenshot-to-file` command paired with whether clipboard copy was requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedScreenshot {
+    pub id: u64,
+    pub path: PathBuf,
+    pub copy_to_clipboard: bool,
+    pub error: Option<i32>,
+}
+
 /// Structured report produced from a coalesced batch of [`SessionUpdate`]s.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackEventReport {
@@ -448,6 +473,7 @@ pub struct PlaybackEventReport {
     /// end-of-file (not suppressed by scrub/seek, frame-step, live/photo, or `loop-file`).
     pub eof_natural_settle: bool,
     pub osd_messages: Vec<String>,
+    pub completed_screenshots: Vec<CompletedScreenshot>,
     pub error_code: Option<i32>,
 }
 

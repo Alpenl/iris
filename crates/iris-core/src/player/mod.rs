@@ -46,7 +46,8 @@ pub use machine::coalesce_updates;
 pub use model::{
     AspectMode, AudioDevice, BackendDiagnostics, Chapter, Command, MAX_SUB_TEXT_BYTES, MediaStats,
     PlaybackState, PlayerActionError, RemoteMediaRequest, RemoteSubtitle, SPEED_STEPS,
-    SessionEvent, SessionUpdate, Track, TrackKind, format_time, step_speed, step_speed_by_cents,
+    ScreenshotCompletion, SessionEvent, SessionUpdate, Track, TrackKind, format_time, step_speed,
+    step_speed_by_cents,
 };
 pub use prepare::{Prepared, UnreadablePhoto, prepare, prepare_queue};
 pub use preview::{
@@ -724,6 +725,22 @@ impl Session {
     pub fn flush_deferred(&mut self) {
         let ops = self.machine.take_deferred_refresh_ops();
         let _ = self.run_ops(ops);
+    }
+
+    /// Requests a tracked asynchronous `screenshot-to-file` command and returns
+    /// its mpv command receipt identifier. Completion is reported via
+    /// [`Self::take_completed_screenshots`] once mpv delivers `CommandReply`.
+    pub fn request_screenshot(&mut self, path: std::path::PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot { path, with_subs })?;
+        self.machine
+            .take_last_screenshot_receipt()
+            .ok_or_else(|| anyhow!("screenshot command did not produce a receipt"))
+    }
+
+    /// Drains all completed mpv screenshot commands observed during recent
+    /// [`Self::apply_update`] / [`Self::apply`] calls.
+    pub fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        self.machine.take_completed_screenshots()
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]

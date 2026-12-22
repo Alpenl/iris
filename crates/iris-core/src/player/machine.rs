@@ -19,21 +19,47 @@ use crate::settings::{Hwdec, OnEof};
 use super::CommandReceipts;
 use super::MonitorLutFilter;
 use super::enhance::ExternalTrack;
-use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest};
+use super::model::{AspectMode, Chapter, PlaybackState, RemoteMediaRequest, ScreenshotCompletion};
 use super::relay::PlaybackRelay;
 use super::scoped::{ScopedAttachment, ScopedPlayback, ScopedStream};
 
 pub use reduce::coalesce_updates;
+
+/// Maximum number of concurrent in-flight mpv `screenshot-to-file` commands tracked per session.
+pub(in crate::player) const MAX_PENDING_SCREENSHOTS: usize = 32;
+
+/// In-flight mpv `screenshot-to-file` command awaiting `MPV_EVENT_COMMAND_REPLY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::player) struct PendingScreenshot {
+    pub id: u64,
+    pub path: PathBuf,
+    /// Set when `QueueOverflow` rebinds this entry to a trailing `ignore` barrier receipt.
+    pub barrier_receipt: Option<u64>,
+}
 
 /// Declarative mpv side effect emitted by [`PlayerMachine`] transitions and
 /// executed by the thin `Mpv` adapter on `Session`.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::player) enum MpvOp {
     CommandAsync(Vec<String>),
-    CommandWithReply { receipt: u64, args: Vec<String> },
+    CommandWithReply {
+        receipt: u64,
+        args: Vec<String>,
+    },
+    ScreenshotWithReply {
+        receipt: u64,
+        path: String,
+        flags: &'static str,
+    },
     CommandSync(Vec<String>),
-    SetPropertyString { name: String, value: String },
-    SetPropertyF64Async { name: String, value: f64 },
+    SetPropertyString {
+        name: String,
+        value: String,
+    },
+    SetPropertyF64Async {
+        name: String,
+        value: f64,
+    },
     RestoreAttachmentPolicy,
     DisableHlsPolicy,
     SyncVideoParams,
@@ -322,6 +348,9 @@ pub(in crate::player) struct PlayerMachine {
     eof_paused: bool,
     seekable: Option<bool>,
     receipts: CommandReceipts,
+    pub(in crate::player) pending_screenshots: Vec<PendingScreenshot>,
+    pub(in crate::player) last_screenshot_receipt: Option<u64>,
+    pub(in crate::player) completed_screenshots: Vec<ScreenshotCompletion>,
 }
 
 impl PlayerMachine {
@@ -334,6 +363,61 @@ impl PlayerMachine {
             eof_paused: false,
             seekable: None,
             receipts,
+            pending_screenshots: Vec::new(),
+            last_screenshot_receipt: None,
+            completed_screenshots: Vec::new(),
+        }
+    }
+
+    pub fn has_pending_screenshots(&self) -> bool {
+        !self.pending_screenshots.is_empty()
+    }
+
+    pub fn rollback_pending_screenshot(&mut self, receipt: u64) {
+        self.pending_screenshots.retain(|p| p.id != receipt);
+        if self.last_screenshot_receipt == Some(receipt) {
+            self.last_screenshot_receipt = None;
+        }
+    }
+
+    pub fn take_last_screenshot_receipt(&mut self) -> Option<u64> {
+        self.last_screenshot_receipt.take()
+    }
+
+    pub fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        std::mem::take(&mut self.completed_screenshots)
+    }
+
+    pub fn push_completed_screenshot(&mut self, completion: ScreenshotCompletion) {
+        self.completed_screenshots.push(completion);
+    }
+
+    pub fn rebind_pending_screenshots_to_barrier(&mut self, barrier: u64) {
+        for pending in &mut self.pending_screenshots {
+            pending.barrier_receipt = Some(barrier);
+        }
+    }
+
+    pub fn take_barrier_screenshots(&mut self, barrier: u64) -> Vec<PendingScreenshot> {
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < self.pending_screenshots.len() {
+            if self.pending_screenshots[i].barrier_receipt == Some(barrier) {
+                matched.push(self.pending_screenshots.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        matched
+    }
+
+    pub fn fail_all_pending_screenshots(&mut self, error: i32) {
+        for pending in self.pending_screenshots.drain(..) {
+            self.completed_screenshots.push(ScreenshotCompletion {
+                id: pending.id,
+                path: pending.path,
+                error: Some(error),
+            });
         }
     }
 

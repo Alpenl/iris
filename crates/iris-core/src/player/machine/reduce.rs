@@ -16,7 +16,7 @@ use crate::settings::{
 };
 
 use super::super::enhance::ExternalTrack;
-use super::super::model::{SessionEvent, SessionUpdate, TrackKind};
+use super::super::model::{ScreenshotCompletion, SessionEvent, SessionUpdate, TrackKind};
 use super::super::mpv_path;
 use super::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp, PlayerMachine};
 
@@ -150,7 +150,19 @@ impl PlayerMachine {
         let mut reattach = Vec::new();
         match event {
             SessionEvent::Seek | SessionEvent::QueueOverflow | SessionEvent::PlaybackRestart => {}
-            SessionEvent::CommandReply { id, .. } => {
+            SessionEvent::CommandReply { id, error } => {
+                if let Some(pos) = self
+                    .pending_screenshots
+                    .iter()
+                    .position(|p| p.barrier_receipt.is_none() && p.id == *id)
+                {
+                    let pending = self.pending_screenshots.remove(pos);
+                    self.completed_screenshots.push(ScreenshotCompletion {
+                        id: pending.id,
+                        path: pending.path,
+                        error: (*error < 0).then_some(*error),
+                    });
+                }
                 let scoped_done = match &mut self.source {
                     MediaSourceState::Loaded {
                         transport: LoadedTransport::PluginScoped { in_flight_adds, .. },

@@ -124,6 +124,8 @@ pub struct Settings {
     pub screenshot_format: ScreenshotFormat,
     /// Optional custom screenshot save directory (empty uses platform Pictures/Desktop default).
     pub screenshot_dir: String,
+    /// Automatically copy saved screenshots to the system clipboard.
+    pub screenshot_copy_clipboard: bool,
     /// Keep window floating above other apps.
     pub always_on_top_mode: AlwaysOnTopMode,
     /// Show bottom thumbnail filmstrip when browsing photos.
@@ -227,6 +229,7 @@ impl Default for Settings {
             screenshot_subs: true,
             screenshot_format: ScreenshotFormat::Png,
             screenshot_dir: String::new(),
+            screenshot_copy_clipboard: true,
             always_on_top_mode: AlwaysOnTopMode::Never,
             photo_filmstrip: true,
             disabled_plugins: Vec::new(),
@@ -663,6 +666,7 @@ const FIELDS: &[Field] = &[
     field!(screenshot_subs: bool),
     field!(screenshot_format: enum),
     field!(screenshot_dir: opt_text max 1024),
+    field!(screenshot_copy_clipboard: bool),
     field!(always_on_top_mode: enum),
     field!(photo_filmstrip: bool),
     field!(disabled_plugins: ids),
@@ -849,6 +853,7 @@ mod tests {
             screenshot_subs: false,
             screenshot_format: ScreenshotFormat::Webp,
             screenshot_dir: "/tmp/iris-shots".into(),
+            screenshot_copy_clipboard: false,
             always_on_top_mode: AlwaysOnTopMode::Always,
             photo_filmstrip: false,
             disabled_plugins: vec!["foo".into(), "bar".into()],
@@ -1022,7 +1027,7 @@ mod tests {
              middle_click = toggle_fullscreen\nvideo_double_click = toggle_fullscreen\n\
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
-             screenshot_subs = true\nscreenshot_format = png\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
+             screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
@@ -1597,5 +1602,32 @@ mod tests {
             invalid.settings.hold_speed_boost_rate,
             HoldSpeedBoostRate::Three
         );
+    }
+
+    #[test]
+    fn screenshot_copy_clipboard_roundtrips_with_true_default_and_rejects_invalid_values() {
+        let dir = crate::test_util::TestDir::new("settings-screenshot-copy-clipboard");
+        let file = dir.join("settings.conf");
+
+        assert!(Settings::default().screenshot_copy_clipboard);
+
+        for enabled in [false, true] {
+            let s = Settings {
+                screenshot_copy_clipboard: enabled,
+                ..Settings::default()
+            };
+            s.save_to(&file).unwrap();
+            let raw = std::fs::read_to_string(&file).unwrap();
+            assert!(raw.contains(&format!("screenshot_copy_clipboard = {enabled}\n")));
+            let loaded = Settings::load_from_checked(&file);
+            assert!(!loaded.is_write_blocked());
+            assert_eq!(loaded.settings.screenshot_copy_clipboard, enabled);
+        }
+
+        // Invalid boolean token falls back cleanly to default `true` without blocking writes.
+        std::fs::write(&file, "screenshot_copy_clipboard = maybe\n").unwrap();
+        let invalid = Settings::load_from_checked(&file);
+        assert!(!invalid.is_write_blocked());
+        assert!(invalid.settings.screenshot_copy_clipboard);
     }
 }

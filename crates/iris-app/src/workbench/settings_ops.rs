@@ -679,6 +679,20 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
+    pub fn set_screenshot_copy_clipboard(&mut self, enabled: bool) -> WorkbenchDomainChanges {
+        if self.settings.screenshot_copy_clipboard == enabled {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.screenshot_copy_clipboard = enabled;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_screenshot_copy_clipboard(&mut self) -> WorkbenchDomainChanges {
+        let next = !self.settings.screenshot_copy_clipboard;
+        self.set_screenshot_copy_clipboard(next)
+    }
+
     pub(crate) fn set_sub_lang(&mut self, val: SubLang) -> WorkbenchDomainChanges {
         self.settings.sub_lang = val;
         self.save_settings();

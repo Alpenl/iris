@@ -7,7 +7,7 @@ use crate::logging;
 use crate::settings::{DEFAULT_MAX_VOLUME, MAX_SPEED, MIN_SPEED};
 
 use super::machine::{EnhancementView, LoadedTransport, MediaSourceState, MpvOp};
-use super::model::SessionEvent;
+use super::model::{ScreenshotCompletion, SessionEvent};
 use super::{Session, backend, scoped};
 
 // Property-change notifications can still describe the previous file at FILE_LOADED.
@@ -39,6 +39,25 @@ impl Session {
 
         let mut plugin_reply_done = false;
         if let SessionEvent::CommandReply { id, error } = event {
+            for item in self.machine.take_barrier_screenshots(*id) {
+                let resolved_err = if *error < 0 {
+                    Some(*error)
+                } else if item
+                    .path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                {
+                    None
+                } else {
+                    Some(-1)
+                };
+                self.machine
+                    .push_completed_screenshot(ScreenshotCompletion {
+                        id: item.id,
+                        path: item.path,
+                        error: resolved_err,
+                    });
+            }
             self.enhancements
                 .retired_luts
                 .retain(|(rid, _)| *rid != *id);
@@ -146,6 +165,20 @@ impl Session {
                         }
                     }
                 }
+                MpvOp::ScreenshotWithReply {
+                    receipt,
+                    path,
+                    flags,
+                } => match self
+                    .mpv
+                    .command_with_reply(receipt, &["screenshot-to-file", &path, flags])
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.machine.rollback_pending_screenshot(receipt);
+                        Err(err.into())
+                    }
+                },
                 MpvOp::CommandSync(args) => {
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                     self.mpv.command(&refs).map_err(Into::into)
@@ -353,8 +386,29 @@ impl Session {
         }
     }
 
+    fn reconcile_pending_screenshots_after_overflow(&mut self) {
+        if !self.machine.has_pending_screenshots() {
+            return;
+        }
+        match self.receipts.next().and_then(|receipt| {
+            self.mpv
+                .command_with_reply(receipt, &["ignore"])
+                .map(|()| receipt)
+                .map_err(anyhow::Error::from)
+        }) {
+            Ok(barrier) => {
+                self.machine.rebind_pending_screenshots_to_barrier(barrier);
+            }
+            Err(err) => {
+                log::debug!("mpv overflow screenshot barrier fallback: {err}");
+                self.machine.fail_all_pending_screenshots(-1);
+            }
+        }
+    }
+
     fn resync_after_overflow(&mut self) {
         self.reconcile_retired_luts_after_overflow();
+        self.reconcile_pending_screenshots_after_overflow();
         let Some(expected_id) = self.machine.source.entry_id() else {
             self.enhancements
                 .tracks
@@ -642,4 +696,91 @@ fn loaded_event_restores_subtitle_scale_and_position_after_media_promotion() {
     session.shutdown();
     assert!(scale.is_some_and(|value| (value - 1.4).abs() < 0.001));
     assert!(position.is_some_and(|value| (value - 135.).abs() < 0.5));
+}
+
+#[test]
+fn request_screenshot_waits_for_mpv_command_reply_before_reporting_completion() {
+    use std::time::{Duration, Instant};
+
+    use crate::library::Kind;
+
+    let dir = crate::test_util::TestDir::new("screenshot-reply");
+    let clip_path = dir.join("clip.y4m");
+    std::fs::write(
+        &clip_path,
+        format!(
+            "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
+            format!("FRAME\n{}", "x".repeat(384)).repeat(5)
+        ),
+    )
+    .unwrap();
+
+    let mut session = Session::new_headless(true).unwrap();
+    let mut events = session.events().unwrap();
+    session
+        .load(&clip_path, Some(Kind::Video), None, 0.0, true)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.is_loaded() {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        assert!(Instant::now() < deadline, "clip load timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let out_path = dir.join("frame.png");
+    let receipt = session.request_screenshot(out_path.clone(), false).unwrap();
+    assert_ne!(receipt, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let completion = loop {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        if let Some(done) = session.take_completed_screenshots().into_iter().next() {
+            break done;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "screenshot CommandReply timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(completion.id, receipt);
+    assert_eq!(completion.path, out_path);
+    // With `vo=null` (headless), mpv either writes a valid file (error == None) or
+    // reports an explicit mpv command error (error == Some(code < 0)) — never hangs.
+    if completion.error.is_none() {
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    // Invalid destination directory must complete with a negative mpv error code.
+    let bad_path = dir.join("missing-dir").join("frame.png");
+    let bad_receipt = session.request_screenshot(bad_path.clone(), false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let bad_completion = loop {
+        while let Ok(update) = events.try_recv() {
+            session.apply_update(&update);
+        }
+        session.flush_deferred();
+        if let Some(done) = session.take_completed_screenshots().into_iter().next() {
+            break done;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bad screenshot CommandReply timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(bad_completion.id, bad_receipt);
+    assert_eq!(bad_completion.path, bad_path);
+    assert!(bad_completion.error.is_some_and(|code| code < 0));
+
+    session.shutdown();
 }

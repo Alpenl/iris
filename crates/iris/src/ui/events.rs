@@ -193,6 +193,10 @@ impl WindowShell {
             self.show_osd(osd, cx);
         }
 
+        for completed in report.completed_screenshots {
+            self.handle_completed_video_screenshot(completed, cx);
+        }
+
         if let Some(code) = report.error_code {
             let loc = self.ui_locale();
             let msg = super::strings::errors::mpv_error(loc, code);

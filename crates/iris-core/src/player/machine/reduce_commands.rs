@@ -6,7 +6,9 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::library::Kind;
-use crate::player::machine::{MpvOp, PlayerMachine};
+use crate::player::machine::{
+    MAX_PENDING_SCREENSHOTS, MediaSourceState, MpvOp, PendingScreenshot, PlayerMachine,
+};
 use crate::player::model::{AspectMode, Command, PlayerActionError, sanitize_audio_device};
 use crate::player::mpv_path;
 use crate::settings::{
@@ -518,18 +520,28 @@ impl PlayerMachine {
         ]
     }
 
-    fn reduce_screenshot(&self, path: &Path, with_subs: bool) -> Result<Vec<MpvOp>> {
+    fn reduce_screenshot(&mut self, path: &Path, with_subs: bool) -> Result<Vec<MpvOp>> {
         // The compositor owns the current pixels. Asking an idle mpv
         // instance for a screenshot can never capture this photo.
-        if matches!(self.source, super::MediaSourceState::NativePhoto { .. }) {
+        if matches!(self.source, MediaSourceState::NativePhoto { .. }) {
             return Err(anyhow::anyhow!("no mpv frame for a native photo"));
         }
+        if self.pending_screenshots.len() >= MAX_PENDING_SCREENSHOTS {
+            return Err(anyhow::anyhow!("too many screenshots already in flight"));
+        }
         let target = mpv_path(path)?;
+        let receipt = self.receipts.next()?;
         let flags = if with_subs { "subtitles" } else { "video" };
-        Ok(vec![MpvOp::cmd_async(&[
-            "screenshot-to-file",
-            target,
+        self.pending_screenshots.push(PendingScreenshot {
+            id: receipt,
+            path: path.to_path_buf(),
+            barrier_receipt: None,
+        });
+        self.last_screenshot_receipt = Some(receipt);
+        Ok(vec![MpvOp::ScreenshotWithReply {
+            receipt,
+            path: target.to_owned(),
             flags,
-        ])])
+        }])
     }
 }

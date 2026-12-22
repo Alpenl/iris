@@ -13,7 +13,7 @@ use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::player::{
     AspectMode, AudioDevice, Chapter, Command, MediaStats, PlaybackState, PlayerActionError,
-    SessionEvent, Track, TrackKind,
+    ScreenshotCompletion, SessionEvent, Track, TrackKind,
 };
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME,
@@ -21,11 +21,11 @@ use iris_core::settings::{
 };
 
 use super::{
-    EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot, PendingSubtitles,
-    PlaybackClaimState, PlaybackDomainChanges, PlaybackOrchestrator, STATS_REFRESH_INTERVAL,
-    SessionPort, SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW, WindowShutdownCoordinator,
-    is_actively_playing, should_prevent_display_sleep, should_recover_after_gpu_reset,
-    split_open_paths,
+    CompletedScreenshot, EofOutcome, EqChannel, MediaKeyInput, MediaKeyOutcome, NowPlayingSnapshot,
+    PendingSubtitles, PlaybackClaimState, PlaybackDomainChanges, PlaybackOrchestrator,
+    STATS_REFRESH_INTERVAL, SessionPort, SubtitleFlushOutcome, VOLUME_ANNOUNCE_WINDOW,
+    WindowShutdownCoordinator, is_actively_playing, should_prevent_display_sleep,
+    should_recover_after_gpu_reset, split_open_paths,
 };
 
 struct FakeSession {
@@ -49,6 +49,9 @@ struct FakeSession {
     failed: bool,
     async_pause: bool,
     shutdowns: Cell<usize>,
+    next_screenshot_id: u64,
+    pending_screenshots: Vec<(u64, PathBuf)>,
+    completed_screenshots: Vec<ScreenshotCompletion>,
 }
 
 impl Default for FakeSession {
@@ -86,6 +89,9 @@ impl Default for FakeSession {
             failed: false,
             async_pause: false,
             shutdowns: Cell::new(0),
+            next_screenshot_id: 0,
+            pending_screenshots: Vec::new(),
+            completed_screenshots: Vec::new(),
         }
     }
 }
@@ -206,6 +212,20 @@ impl SessionPort for FakeSession {
             SessionEvent::SecondarySubtitles(vis) => self.state.secondary_subs_visible = *vis,
             SessionEvent::AudioDelay(d) => self.state.audio_delay = *d,
             SessionEvent::SubPos(pos) => self.state.sub_pos = *pos,
+            SessionEvent::CommandReply { id, error } => {
+                if let Some(pos) = self
+                    .pending_screenshots
+                    .iter()
+                    .position(|(rid, _)| rid == id)
+                {
+                    let (rid, path) = self.pending_screenshots.remove(pos);
+                    self.completed_screenshots.push(ScreenshotCompletion {
+                        id: rid,
+                        path,
+                        error: (*error < 0).then_some(*error),
+                    });
+                }
+            }
             _ => {}
         }
         Some(ev)
@@ -416,6 +436,21 @@ impl SessionPort for FakeSession {
 
     fn recover_unloaded_after_gpu_reset(&mut self, _settings: &Settings, zoom: f64, pan: [f64; 2]) {
         self.recovered.push((zoom, pan));
+    }
+
+    fn request_screenshot(&mut self, path: PathBuf, with_subs: bool) -> Result<u64> {
+        self.execute(Command::Screenshot {
+            path: path.clone(),
+            with_subs,
+        })?;
+        self.next_screenshot_id += 1;
+        let id = self.next_screenshot_id;
+        self.pending_screenshots.push((id, path));
+        Ok(id)
+    }
+
+    fn take_completed_screenshots(&mut self) -> Vec<ScreenshotCompletion> {
+        std::mem::take(&mut self.completed_screenshots)
     }
 
     fn shutdown(&self) {
@@ -761,8 +796,10 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     );
     assert_eq!(r_vol.osd_messages, vec!["音量 · 42%"]);
 
-    let shot = ctrl.screenshot(PathBuf::from("/tmp/Iris-x.png"), true);
-    assert!(shot.osd.is_none() && shot.error.is_none());
+    let shot_id = ctrl
+        .screenshot(PathBuf::from("/tmp/Iris-x.png"), true, true)
+        .unwrap();
+    assert_ne!(shot_id, 0);
     assert_eq!(
         ctrl.session().commands,
         vec![
@@ -782,9 +819,8 @@ fn explicit_track_speed_volume_and_screenshot_commands_resolve_osd_in_the_app_la
     assert!(ctrl.deferred_osd.volume.is_none());
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
     assert!(
-        ctrl.screenshot(PathBuf::from("/tmp/x.png"), false)
-            .error
-            .is_some()
+        ctrl.screenshot(PathBuf::from("/tmp/x.png"), false, false)
+            .is_err()
     );
     // A failed command drops its OSD instead of relying on the caller to
     // check `error` first.
@@ -3845,4 +3881,84 @@ fn reset_volume_restores_100_when_muted_quiet_or_boosted_and_emits_osd() {
     assert_eq!(boost_off.osd.as_deref(), Some("Volume Boost · Off"));
     assert_eq!(ctrl.session().state().max_volume, DEFAULT_MAX_VOLUME);
     assert_eq!(ctrl.session().state().volume, DEFAULT_MAX_VOLUME);
+}
+
+#[test]
+fn screenshot_completion_propagates_clipboard_flag_and_errors_via_command_reply() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    let path_copy = PathBuf::from("/tmp/Iris-copy.png");
+    let path_disk = PathBuf::from("/tmp/Iris-disk.jpg");
+    let path_fail = PathBuf::from("/tmp/Iris-fail.webp");
+
+    let id_copy = ctrl.screenshot(path_copy.clone(), true, true).unwrap();
+    let id_disk = ctrl.screenshot(path_disk.clone(), false, false).unwrap();
+    let id_fail = ctrl.screenshot(path_fail.clone(), true, true).unwrap();
+
+    // Synchronous failure does not record a pending clipboard entry.
+    ctrl.session_mut().fail_next = Some(PlayerActionError::NoVisualMedia);
+    assert!(
+        ctrl.screenshot(PathBuf::from("/tmp/Iris-err.png"), false, true)
+            .is_err()
+    );
+    assert_eq!(ctrl.pending_screenshot_clipboard.len(), 3);
+
+    // Out-of-order mpv CommandReply events resolve each screenshot with its own clipboard flag.
+    let report = ctrl.process_session_updates(
+        vec![
+            SessionEvent::CommandReply {
+                id: id_disk,
+                error: 0,
+            },
+            SessionEvent::CommandReply {
+                id: id_fail,
+                error: -13,
+            },
+            SessionEvent::CommandReply {
+                id: id_copy,
+                error: 0,
+            },
+        ],
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(
+        report.completed_screenshots,
+        vec![
+            CompletedScreenshot {
+                id: id_disk,
+                path: path_disk,
+                copy_to_clipboard: false,
+                error: None,
+            },
+            CompletedScreenshot {
+                id: id_fail,
+                path: path_fail,
+                copy_to_clipboard: true,
+                error: Some(-13),
+            },
+            CompletedScreenshot {
+                id: id_copy,
+                path: path_copy,
+                copy_to_clipboard: true,
+                error: None,
+            },
+        ]
+    );
+    assert!(ctrl.pending_screenshot_clipboard.is_empty());
+
+    // Subsequent batch has no stale completions.
+    let next = ctrl.process_session_updates(
+        Vec::new(),
+        false,
+        false,
+        false,
+        OnEof::Pause,
+        t0 + Duration::from_millis(100),
+    );
+    assert!(next.completed_screenshots.is_empty());
 }

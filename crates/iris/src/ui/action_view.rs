@@ -340,7 +340,7 @@ impl WindowShell {
     pub(super) fn take_screenshot(
         &mut self,
         _: &TakeScreenshot,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session = self.playback_view();
@@ -393,7 +393,7 @@ impl WindowShell {
         let ext = self.settings().screenshot_format.extension();
         let filename = format!("Iris-{stem}-{}.{ext}", format_screenshot_stamp());
         if session.native_photo_rotation().is_some() {
-            self.save_native_screenshot(PathBuf::from(filename), cx);
+            self.save_native_screenshot(PathBuf::from(filename), window, cx);
             return;
         }
         let custom_dir = self.settings().screenshot_dir.trim();
@@ -412,22 +412,29 @@ impl WindowShell {
         };
         let out = dir.join(filename);
         let with_subs = self.settings().screenshot_subs;
-        if let Some(e) = self
+        let copy_to_clipboard =
+            self.settings().screenshot_copy_clipboard && !self.settings().privacy_mode;
+        let clipboard = if copy_to_clipboard && window.is_window_active() {
+            platform::photo_transfer::Clipboard::snapshot()
+        } else {
+            None
+        };
+        let receipt = match self
             .app
             .playback_mut()
-            .screenshot(out.clone(), with_subs)
-            .error
+            .screenshot(out, with_subs, copy_to_clipboard)
         {
-            log::warn!("screenshot failed: {e:#}");
-            self.show_error_toast(
-                loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
-                cx,
-            );
-            return;
-        }
-        let name = out.file_name().unwrap_or_default().to_string_lossy();
-        let prefix = loc.pick("已请求截图", "Screenshot requested");
-        self.show_toast(format!("{prefix} · {name}"), cx);
+            Ok(receipt) => receipt,
+            Err(e) => {
+                log::warn!("screenshot failed: {e:#}");
+                self.show_error_toast(
+                    loc.pick("截图失败，请稍后重试", "Screenshot failed; please retry"),
+                    cx,
+                );
+                return;
+            }
+        };
+        self.register_video_screenshot(receipt, clipboard);
     }
 
     pub(super) fn cycle_aspect(&mut self, _: &CycleAspect, _: &mut Window, cx: &mut Context<Self>) {

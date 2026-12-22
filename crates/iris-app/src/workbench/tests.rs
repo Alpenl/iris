@@ -1480,3 +1480,42 @@ fn secondary_window_cloned_from_compact_preset_syncs_external_runtime_baseline()
             .should_pin(false)
     );
 }
+
+#[test]
+fn screenshot_copy_clipboard_persists_and_syncs_across_sibling_windows() {
+    let dir = TempWorkbenchDir::new("screenshot-copy-clipboard");
+    let settings_file = dir.join("settings.conf");
+    let keymap_file = dir.join("keymap.json");
+
+    let mut win_a =
+        StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone()).workbench;
+    let mut win_b = win_a.clone_for_secondary_window().workbench;
+
+    // Default is true and setting true again is idempotent.
+    assert!(win_a.settings().screenshot_copy_clipboard);
+    assert!(win_b.settings().screenshot_copy_clipboard);
+    assert_eq!(
+        win_a.set_screenshot_copy_clipboard(true),
+        WorkbenchDomainChanges::empty()
+    );
+
+    // Disabling persists to disk and propagates to sibling windows via sync snapshot.
+    let disabled = win_a.set_screenshot_copy_clipboard(false);
+    assert!(disabled.changed);
+    assert!(!win_a.settings().screenshot_copy_clipboard);
+    assert!(!Settings::load_from(&settings_file).screenshot_copy_clipboard);
+
+    let synced = win_b.apply_sync_snapshot(&win_a.export_sync_snapshot());
+    assert!(synced.changed);
+    assert!(!win_b.settings().screenshot_copy_clipboard);
+
+    // Toggling back on persists and syncs back to Window A.
+    let toggled = win_b.toggle_screenshot_copy_clipboard();
+    assert!(toggled.changed);
+    assert!(win_b.settings().screenshot_copy_clipboard);
+    assert!(Settings::load_from(&settings_file).screenshot_copy_clipboard);
+
+    let synced_back = win_a.apply_sync_snapshot(&win_b.export_sync_snapshot());
+    assert!(synced_back.changed);
+    assert!(win_a.settings().screenshot_copy_clipboard);
+}

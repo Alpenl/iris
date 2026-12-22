@@ -1780,3 +1780,194 @@ fn exit_transitions_reset_all_per_media_fields_symmetrically_and_capture_failed_
         _ => panic!("expected Failed variant"),
     }
 }
+
+#[test]
+fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
+    use crate::player::model::ScreenshotCompletion;
+
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    machine.begin_load(
+        1,
+        identity("file:///clip.mkv", Kind::Video),
+        false,
+        OpeningTransport::Local,
+        false,
+    );
+    let _ = machine.promote_opening_to_loaded();
+    if let MediaSourceState::Loaded { dirty, .. } = &mut machine.source {
+        dirty.tracks = false;
+    }
+
+    // 1. With subtitles (`subtitles` flag) and without subtitles (`video` flag) allocate distinct receipts.
+    let path_a = PathBuf::from("/tmp/Iris-a.png");
+    let ops_a = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_a.clone(),
+            with_subs: true,
+        })
+        .unwrap()
+        .unwrap();
+    let receipt_a = machine.take_last_screenshot_receipt().unwrap();
+    assert_eq!(
+        ops_a,
+        vec![MpvOp::ScreenshotWithReply {
+            receipt: receipt_a,
+            path: "/tmp/Iris-a.png".into(),
+            flags: "subtitles",
+        }]
+    );
+
+    let path_b = PathBuf::from("/tmp/Iris-b.jpg");
+    let ops_b = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_b.clone(),
+            with_subs: false,
+        })
+        .unwrap()
+        .unwrap();
+    let receipt_b = machine.take_last_screenshot_receipt().unwrap();
+    assert_ne!(receipt_a, receipt_b);
+    assert_eq!(
+        ops_b,
+        vec![MpvOp::ScreenshotWithReply {
+            receipt: receipt_b,
+            path: "/tmp/Iris-b.jpg".into(),
+            flags: "video",
+        }]
+    );
+
+    // 2. Successful CommandReply completes only its matching screenshot and leaves track dirty flag clean.
+    let (ops, _) = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_a,
+            error: 0,
+        },
+        EnhancementView::default(),
+    );
+    assert!(ops.is_empty());
+    if let MediaSourceState::Loaded { dirty, .. } = &machine.source {
+        assert!(!dirty.tracks);
+    } else {
+        panic!("expected Loaded state");
+    }
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_a,
+            path: path_a,
+            error: None,
+        }]
+    );
+    assert!(machine.take_completed_screenshots().is_empty());
+
+    // 3. Negative mpv CommandReply error surfaces verbatim on completion.
+    let _ = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_b,
+            error: -13,
+        },
+        EnhancementView::default(),
+    );
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_b,
+            path: path_b,
+            error: Some(-13),
+        }]
+    );
+    assert!(!machine.has_pending_screenshots());
+
+    // 4. Rollback removes a failed synchronous dispatch without completing it.
+    let path_c = PathBuf::from("/tmp/Iris-c.png");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_c,
+            with_subs: false,
+        })
+        .unwrap();
+    let receipt_c = machine.last_screenshot_receipt.unwrap();
+    machine.rollback_pending_screenshot(receipt_c);
+    assert!(!machine.has_pending_screenshots());
+    assert_eq!(machine.take_last_screenshot_receipt(), None);
+
+    // 5. Overflow barrier rebinds pending screenshots so direct reply is ignored and barrier drains them.
+    let path_d = PathBuf::from("/tmp/Iris-d.webp");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_d.clone(),
+            with_subs: true,
+        })
+        .unwrap();
+    let receipt_d = machine.take_last_screenshot_receipt().unwrap();
+    machine.rebind_pending_screenshots_to_barrier(999);
+    let _ = machine.reduce_event(
+        &SessionEvent::CommandReply {
+            id: receipt_d,
+            error: 0,
+        },
+        EnhancementView::default(),
+    );
+    assert!(machine.take_completed_screenshots().is_empty());
+    let drained = machine.take_barrier_screenshots(999);
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].id, receipt_d);
+    assert_eq!(drained[0].path, path_d);
+    assert!(!machine.has_pending_screenshots());
+
+    // 6. Fallback failure resolves all pending screenshots when barrier cannot be queued.
+    let path_e = PathBuf::from("/tmp/Iris-e.png");
+    let _ = machine
+        .reduce_pure_command(&Command::Screenshot {
+            path: path_e.clone(),
+            with_subs: false,
+        })
+        .unwrap();
+    let receipt_e = machine.take_last_screenshot_receipt().unwrap();
+    machine.fail_all_pending_screenshots(-1);
+    assert!(!machine.has_pending_screenshots());
+    assert_eq!(
+        machine.take_completed_screenshots(),
+        vec![ScreenshotCompletion {
+            id: receipt_e,
+            path: path_e,
+            error: Some(-1),
+        }]
+    );
+
+    // 7. In-flight bound rejects bursts beyond MAX_PENDING_SCREENSHOTS.
+    for i in 0..super::MAX_PENDING_SCREENSHOTS {
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from(format!("/tmp/Iris-{i}.png")),
+                with_subs: false,
+            })
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from("/tmp/Iris-overflow.png"),
+                with_subs: false,
+            })
+            .unwrap()
+            .is_err()
+    );
+    machine.fail_all_pending_screenshots(-1);
+    let _ = machine.take_completed_screenshots();
+
+    // 8. NativePhoto rejects mpv screenshot commands.
+    machine.source = MediaSourceState::NativePhoto {
+        identity: identity("file:///photo.png", Kind::Photo),
+    };
+    assert!(
+        machine
+            .reduce_pure_command(&Command::Screenshot {
+                path: PathBuf::from("/tmp/Iris-native.png"),
+                with_subs: false,
+            })
+            .unwrap()
+            .is_err()
+    );
+}

@@ -258,6 +258,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
+        title_zh: "截图同时复制到剪贴板",
+        title_en: "Copy Screenshot to Clipboard",
+        keywords: "截图 复制 剪贴板 粘贴 图片 视频 照片 screenshot copy clipboard paste image video photo",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Photo)),
         title_zh: "照片默认视图、双击与缩略图条",
         title_en: "Default Photo View, Double-Click & Filmstrip",
@@ -1166,6 +1173,14 @@ mod tests {
             (
                 workspace::audit_subtitle_translate_label(UiLocale::ZhHans),
                 workspace::audit_subtitle_translate_label(UiLocale::En),
+            ),
+            (
+                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).0,
+                media::screenshot_copy_clipboard_copy(UiLocale::En).0,
+            ),
+            (
+                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).1,
+                media::screenshot_copy_clipboard_copy(UiLocale::En).1,
             ),
             (
                 workspace::diag_lifecycle_heading(UiLocale::ZhHans),

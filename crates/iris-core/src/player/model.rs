@@ -308,6 +308,14 @@ pub struct BackendDiagnostics {
     pub paused: bool,
 }
 
+/// Completion outcome for an asynchronous mpv `screenshot-to-file` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotCompletion {
+    pub id: u64,
+    pub path: PathBuf,
+    pub error: Option<i32>,
+}
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub enum SessionEvent {

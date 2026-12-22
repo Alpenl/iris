@@ -9,8 +9,8 @@ use iris_core::player::{Command, SessionEvent, TrackKind};
 use iris_core::settings::{OnEof, PhotoDefault, Settings};
 
 use super::ports::{
-    EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges, PlaybackEventReport, SessionPort,
-    SubtitleFlushOutcome,
+    CompletedScreenshot, EofOutcome, NowPlayingSnapshot, PlaybackDomainChanges,
+    PlaybackEventReport, SessionPort, SubtitleFlushOutcome,
 };
 use super::speed_boost::SpeedBoostCancelReason;
 use super::state::{
@@ -142,6 +142,23 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             }
         }
         self.session.flush_deferred();
+        let completed_screenshots: Vec<CompletedScreenshot> = self
+            .session
+            .take_completed_screenshots()
+            .into_iter()
+            .map(|item| {
+                let copy_to_clipboard = self
+                    .pending_screenshot_clipboard
+                    .remove(&item.id)
+                    .unwrap_or(false);
+                CompletedScreenshot {
+                    id: item.id,
+                    path: item.path,
+                    copy_to_clipboard,
+                    error: item.error,
+                }
+            })
+            .collect();
         if changes.loaded_or_reconfigured {
             self.bump_all_subtitle_track_revisions(true);
         } else if changes.subtitle_track_changed {
@@ -358,6 +375,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             eof_outcome,
             eof_natural_settle,
             osd_messages,
+            completed_screenshots,
             error_code,
         }
     }

@@ -333,6 +333,7 @@ pub struct PlaybackOrchestrator<S = Session> {
     pub(super) ownership: SessionOwnership,
     pub(super) playback_claim: PlaybackClaimState,
     pub(super) seek_progress_flush: SeekProgressFlush,
+    pub(super) pending_screenshot_clipboard: BTreeMap<u64, bool>,
 }
 
 impl PlaybackOrchestrator<Session> {
@@ -392,6 +393,7 @@ impl<S> PlaybackOrchestrator<S> {
             ownership: SessionOwnership::new(),
             playback_claim: PlaybackClaimState::Active,
             seek_progress_flush: SeekProgressFlush::Idle,
+            pending_screenshot_clipboard: BTreeMap::new(),
         }
     }
 

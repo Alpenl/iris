@@ -1,6 +1,8 @@
 //! Prepare pixels on the worker. Only the final native pasteboard handoff
 //! needs the GPUI window. Never pass through the source file's metadata.
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::path::Path;
 #[cfg(feature = "devtools")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,6 +165,71 @@ fn decode_rgba(bytes: &[u8], format: image::ImageFormat) -> Option<DynamicImage>
         super::decode_image_bytes(bytes, format, super::MAX_SOURCE_DIM, 200 << 20)?;
     image.apply_orientation(orientation);
     Some(image)
+}
+
+/// Safely reads and decodes a freshly saved mpv screenshot (PNG, JPEG, or WebP)
+/// without following symlinks/reparse points and honoring cancellation.
+pub(crate) fn decode_saved_screenshot(path: &Path, cancelled: &AtomicBool) -> Option<RgbaImage> {
+    if cancelled.load(Ordering::Acquire) || !path.is_absolute() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let length = meta.len();
+    if length == 0 || length > 256 << 20 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length as usize).ok()?;
+    bytes.resize(length as usize, 0);
+    for chunk in bytes.chunks_mut(128 << 10) {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        file.read_exact(chunk).ok()?;
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let rgba = decode_rgba(&bytes, format)?.into_rgba8();
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(rgba)
 }
 
 pub(crate) fn encode(image: &RgbaImage, format: ScreenshotFormat) -> Option<Vec<u8>> {

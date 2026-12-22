@@ -1198,9 +1198,21 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         }
     }
 
-    /// Requests an mpv screenshot. No OSD: the shell reports the outcome as a toast.
-    pub fn screenshot(&mut self, path: PathBuf, with_subs: bool) -> PlaybackActionOutcome {
-        self.execute_with_osd(Command::Screenshot { path, with_subs }, None)
+    /// Requests a tracked mpv screenshot and returns its command receipt id.
+    /// Completion arrives on [`super::PlaybackEventReport::completed_screenshots`]
+    /// once mpv finishes writing and flushing the file.
+    pub fn screenshot(
+        &mut self,
+        path: PathBuf,
+        with_subs: bool,
+        copy_to_clipboard: bool,
+    ) -> anyhow::Result<u64> {
+        let receipt = self.session.request_screenshot(path, with_subs)?;
+        if receipt != 0 {
+            self.pending_screenshot_clipboard
+                .insert(receipt, copy_to_clipboard);
+        }
+        Ok(receipt)
     }
 
     pub fn seek_percent(&mut self, pct: f64, exact: bool) -> anyhow::Result<()> {
