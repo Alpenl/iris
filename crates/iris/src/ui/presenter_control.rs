@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Bounds, Context, DisplayId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, WindowHandle, canvas, div, point, px, size,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window, WindowHandle, canvas, div, point, px, size,
 };
 use iris_core::catalog::CatalogItemKind;
+use iris_core::keymap::{Keymap, canonical_binding, normalize_gpui_keystroke};
 use iris_core::library::Kind;
 use iris_core::player::format_time;
 use iris_core::settings::DEFAULT_MAX_VOLUME;
@@ -170,6 +171,26 @@ fn next_presenter_speed(current: f64) -> f64 {
     PRESENTER_SPEED_STEPS[0]
 }
 
+/// Returns the display index whose fullscreen shortcut in the user's keymap matches `key`.
+fn fullscreen_display_for_key(keymap: &Keymap, key: &Keystroke) -> Option<usize> {
+    let mods = key.modifiers;
+    let typed = canonical_binding(&normalize_gpui_keystroke(
+        &key.key,
+        mods.platform,
+        mods.control,
+        mods.alt,
+        mods.shift,
+    )?)?;
+    ["fullscreen_display_1", "fullscreen_display_2"]
+        .iter()
+        .position(|action| {
+            keymap
+                .effective_keys(action)
+                .iter()
+                .any(|spec| canonical_binding(spec).as_ref() == Some(&typed))
+        })
+}
+
 /// Standalone compact GPUI window for controlling a fullscreen parent `IrisWindow`
 /// from another display.
 pub(in crate::ui) struct PresenterControlWindow {
@@ -239,6 +260,17 @@ impl PresenterControlWindow {
             let _ = handle.update(cx, |iris, window, cx| {
                 iris.shell_entity().update(cx, |shell, cx| {
                     shell.exit_presenter_fullscreen(window, cx);
+                });
+            });
+        });
+    }
+
+    fn throw_parent_to_display(&mut self, display_index: usize, cx: &mut Context<Self>) {
+        let handle = self.parent_handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    shell.fullscreen_on_display(display_index, window, cx);
                 });
             });
         });
@@ -342,6 +374,14 @@ impl PresenterControlWindow {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let display = self
+            .parent_shell(cx)
+            .and_then(|shell| fullscreen_display_for_key(shell.read(cx).keymap(), &ev.keystroke));
+        if let Some(display) = display {
+            self.throw_parent_to_display(display, cx);
+            cx.stop_propagation();
+            return;
+        }
         let mods = ev.keystroke.modifiers;
         if mods.control || mods.alt || mods.platform {
             return;
@@ -399,7 +439,7 @@ impl PresenterControlWindow {
                 });
                 cx.stop_propagation();
             }
-            "escape" | "f11" | "f12" => {
+            "escape" => {
                 self.exit_parent_fullscreen(cx);
                 cx.stop_propagation();
             }
@@ -1007,12 +1047,13 @@ impl Render for PresenterControlWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, DisplayId, point, px, size};
+    use gpui::{Bounds, DisplayId, Keystroke, point, px, size};
+    use iris_core::keymap::Keymap;
 
     use super::{
         PRESENTER_DEFAULT_H, PRESENTER_DEFAULT_W, PresenterThrowPlan,
-        clamp_presenter_window_bounds, next_presenter_speed, plan_presenter_throw,
-        pointer_bar_ratio,
+        clamp_presenter_window_bounds, fullscreen_display_for_key, next_presenter_speed,
+        plan_presenter_throw, pointer_bar_ratio,
     };
 
     fn disp(raw: u64) -> DisplayId {
@@ -1065,6 +1106,21 @@ mod tests {
                 return_display: Some(screen1),
             }
         );
+    }
+
+    #[test]
+    fn presenter_fullscreen_keys_follow_the_keymap_and_leave_escape_to_exit() {
+        let display = |keymap: &Keymap, key| {
+            fullscreen_display_for_key(keymap, &Keystroke::parse(key).unwrap())
+        };
+        let mut keymap = Keymap::default();
+        assert_eq!(display(&keymap, "f11"), Some(0));
+        assert_eq!(display(&keymap, "f12"), Some(1));
+        assert_eq!(display(&keymap, "escape"), None);
+        assert_eq!(display(&keymap, "shift-f11"), None);
+
+        assert!(keymap.add_binding("fullscreen_display_1", "alt-9".into()));
+        assert_eq!(display(&keymap, "alt-9"), Some(0));
     }
 
     #[test]
