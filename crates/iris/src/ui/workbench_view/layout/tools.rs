@@ -160,12 +160,18 @@ pub(super) fn switch(
     )
 }
 
+const PICKER_WIDTH: f32 = 72.;
+const TOOL_GAP: f32 = 6.;
+// Leave room for the timer, reset and switch in three columns at a 960 px
+// window. Long titles are elided and controls can wrap inside their column.
+const COMPACT_TOOL_WIDTH: f32 = 274.;
+
 fn inline_count(width: f32, available: usize) -> usize {
-    // Reserve an always reachable picker; a compact tool can wrap within its own column.
-    (((width - 72.) / 330.).floor() as usize)
+    (((width - PICKER_WIDTH) / (COMPACT_TOOL_WIDTH + TOOL_GAP)).floor() as usize)
         .max(1)
         .min(available)
 }
+
 fn tool_button(
     ctx: &LayoutNodeCtx<'_>,
     id: SharedString,
@@ -227,14 +233,23 @@ fn tool_button(
 fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> AnyElement {
     let shell = ctx.model.read(cx);
     let loc = shell.ui_locale();
+    // Use the space below the tools before scrolling the header. Each cell
+    // holds an elided provider label and two independently focusable actions.
+    let gap = 4.;
+    let cell_w = if ctx.allocated_w >= 2. * 420. + gap {
+        (ctx.allocated_w - gap) / 2.
+    } else {
+        ctx.allocated_w
+    };
     let mut list = div()
         .id(ctx.rctx.element_id("picker", slot))
-        .max_w(px(ctx.allocated_w))
+        .w(px(ctx.allocated_w))
+        .max_w_full()
         .max_h(px(ctx.allocated_h.clamp(64., 216.)))
         .overflow_y_scroll()
         .flex()
-        .flex_col()
-        .gap(px(4.));
+        .flex_wrap()
+        .gap(px(gap));
     for item in all {
         let key = item.key.clone();
         let identity = (slot.to_owned(), key.clone());
@@ -254,13 +269,17 @@ fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> A
             &format!("{slot}:{}:{}", key.plugin, key.contribution),
         );
         let row = div()
+            .w(px(cell_w))
+            .max_w_full()
+            .flex_shrink_0()
             .flex()
             .flex_wrap()
+            .justify_end()
             .items_center()
-            .gap(px(4.))
+            .gap(px(gap))
             .child(
                 ellipsis_text_lines(format!("{} · {}", key.plugin, item.title), 1)
-                    .w(px((ctx.allocated_w - 154.).clamp(96., 240.))),
+                    .w(px((cell_w - 180.).clamp(96., 240.))),
             )
             .child(tool_button(
                 ctx,
@@ -382,7 +401,7 @@ pub(super) fn render_slot(
         .flex_wrap()
         .items_center()
         .justify_end()
-        .gap(px(6.))
+        .gap(px(TOOL_GAP))
         .text_size(t.text_sm)
         .text_color(t.text);
     let more = tool_button(
@@ -415,7 +434,7 @@ pub(super) fn render_slot(
         .filter(|c| !choices.hidden.contains(&(slot.clone(), c.key.clone())))
         .collect::<Vec<_>>();
     let count = inline_count(ctx.allocated_w, visible.len());
-    let width = ((ctx.allocated_w - 72.) / (count.max(1) as f32))
+    let width = ((ctx.allocated_w - PICKER_WIDTH) / count.max(1) as f32 - TOOL_GAP)
         .max(128.)
         .min(ctx.allocated_w);
     let selected = visible
@@ -624,7 +643,13 @@ mod tests {
     #[test]
     fn time_does_not_wrap_and_only_full_tools_are_mounted() {
         assert_eq!(duration(25 * 3600 * 1000 + 1234), "25:00:01");
-        assert_eq!(inline_count(1062., 6), 3);
+        // Skyline reserves eight pixels at either edge.
+        assert_eq!(inline_count(564. - 16., 6), 1);
+        assert_eq!(inline_count(911., 6), 2);
+        assert_eq!(inline_count(912., 6), 3);
+        assert_eq!(inline_count(960. - 16., 6), 3);
+        assert_eq!(inline_count(1180. - 16., 6), 3);
+        assert_eq!(inline_count(1180. - 16., 2), 2);
         assert_eq!(inline_count(270., 6), 1);
         assert_eq!(inline_count(270., 0), 0);
     }

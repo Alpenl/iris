@@ -1924,13 +1924,16 @@ def check_tool_capacity(session, examples, buttons, movie):
                           for axis, size in (("x", "w"), ("y", "h"))), f"overlapping tool controls: {targets}")
 
     before = plugin_counters(session)
-    session.resize(1180, 720)
     reply(session, "workbench open example.skyline")
     state = wait(lambda: reply(session, "workbench"), lambda v: v in ("- true 1", "example.skyline false 1"),
                  "reopen skyline")
     if state == "- true 1":
         key(session, "enter")
-    wide = wait(visible, lambda v: len(v) == 3, "three inline tools")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "example.skyline false 1", "skyline ready")
+    # Size the actual workbench, after restoring the previous host window.
+    wide_window = session.resize(960, 640)["window"]
+    print(f"Workbench tool capacity window {wide_window}", flush=True)
+    wide = wait(visible, lambda v: len(v) == 3, f"three inline tools at {wide_window}")
     check(wide == ["addon.quick", "addon.timer0", "addon.timer1"], wide)
     check_separate_targets()
     check(session.pause_playback(), "pause capacity fixture")
@@ -1966,8 +1969,8 @@ def check_tool_capacity(session, examples, buttons, movie):
     hit("close_picker")
     find("more_components")
     check(session.get_prop("pause") == "yes", "picker restored focus to playback")
-    session.resize(564, 720)
-    narrow = wait(visible, lambda v: v == ["addon.timer3"], "one narrow tool")
+    narrow_window = session.resize(564, 640)["window"]
+    narrow = wait(visible, lambda v: v == ["addon.timer3"], f"one narrow tool at {narrow_window}")
     hit("more_components")
     find("close_picker")
     check_separate_targets()
@@ -1979,7 +1982,8 @@ def check_tool_capacity(session, examples, buttons, movie):
     check(video_rect(session) and session.media_is_ready(movie), "capacity displaced video")
     reply(session, "workbench exit")
     wait(lambda: reply(session, "workbench"), lambda v: v == "- false 1", "capacity exit")
-    return dict(wide=wide, candidates=candidates, narrow=narrow, before=before, after=after)
+    return dict(wide=wide, wide_window=wide_window, candidates=candidates,
+                narrow=narrow, narrow_window=narrow_window, before=before, after=after)
 
 
 def check_workbench_suite(binary, examples, movie, output=None):

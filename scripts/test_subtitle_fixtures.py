@@ -1,6 +1,8 @@
 """Unit tests for pure-Python Contract 3 subtitle & component-slot fixtures and CLI wiring."""
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -167,7 +169,8 @@ class SubtitleFixturesTests(unittest.TestCase):
 
             with patch.dict(suite.__globals__, check_startup_recovery=failed,
                             check_plugin_lifecycle=lambda *_: {"verified": True}, IrisHarnessSession=failed):
-                with self.assertRaises(ExceptionGroup) as errors:
+                with (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+                      self.assertRaises(ExceptionGroup) as errors):
                     suite(root / "iris", root, video, output)
             receipt = json.loads(output.read_bytes())
             self.assertEqual(len(errors.exception.exceptions), 7)
