@@ -489,6 +489,18 @@ impl NativePhotos {
         true
     }
 
+    /// A viewport update still sees the previous media while LocalOpen owns
+    /// the next decode. Only a settled non-photo transition ends the viewer.
+    /// Return whether the renderer has an old plane to remove.
+    fn sync_non_photo(&mut self, local_open_pending: bool) -> bool {
+        if local_open_pending {
+            return false;
+        }
+        let had_surface = self.has_active();
+        self.clear_viewer();
+        had_surface
+    }
+
     /// Resets all viewer-scoped photo state (current frame, animation, comparison pin,
     /// view-preservation toggle, peek zoom snapshot, rejection marker, navigation direction,
     /// and cached/in-flight decodes). Leaves `background` untouched because it caches the
@@ -787,9 +799,10 @@ impl WindowShell {
                 // Leaving photo playback for Video, Audio, or Stopped resets all
                 // viewer-scoped photo state even when the previous photo used mpv
                 // fallback (`active == None`).
-                let had_surface = self.photos.has_active();
-                self.photos.clear_viewer();
-                if had_surface && let Some(video) = self.active().video.borrow_mut().as_mut() {
+                let opening = self.playback().pending_path().is_some();
+                if self.photos.sync_non_photo(opening)
+                    && let Some(video) = self.active().video.borrow_mut().as_mut()
+                {
                     video.set_photos(&[]);
                 }
                 return;
@@ -1189,6 +1202,24 @@ mod viewer_state_tests {
     use iris_core::geometry::ImageView;
 
     #[test]
+    fn repaint_during_first_photo_open_does_not_revoke_its_decode() {
+        let mut photos = NativePhotos::default();
+        let path = std::path::Path::new("first.png");
+        let request = photos.request(path);
+        assert!(!photos.sync_non_photo(true));
+        assert!(request.scope.live());
+        assert_eq!(photos.cache.cancelled, 0);
+
+        // A committed non-photo or an explicit history clear still revokes work.
+        assert!(!photos.sync_non_photo(false));
+        assert!(!request.scope.live());
+        let next = photos.request(path);
+        assert!(next.scope.live());
+        photos.clear_history();
+        assert!(!next.scope.live());
+    }
+
+    #[test]
     fn clear_viewer_resets_all_viewer_scoped_fields() {
         let mut photos = NativePhotos::default();
         photos.keep_view = true;
@@ -1215,7 +1246,7 @@ mod viewer_state_tests {
             rejected: Some(std::sync::Arc::downgrade(&px)),
         });
 
-        photos.clear_viewer();
+        assert!(photos.sync_non_photo(false));
 
         assert!(photos.active.is_none());
         assert!(!photos.comparing());
