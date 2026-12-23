@@ -563,6 +563,13 @@ impl VideoSurfaceBackend for MacVideoSurface {
             let _: () = msg_send![layer, setAsynchronous: NO];
             let _: () = msg_send![layer, setOpaque: YES];
             let _: () = msg_send![layer, setNeedsDisplayOnBoundsChange: YES];
+            // While a reallocated buffer awaits its first GL draw (live resize), CA
+            // composites this background. Without it the opaque layer flashes
+            // uninitialized memory, which reads as a solid red frame on some GPUs
+            // (issue #320).
+            let black: id = msg_send![class!(NSColor), blackColor];
+            let bg: id = msg_send![black, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: bg];
             let p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
             if !p3.is_null() {
                 let _: () = msg_send![layer, setColorspace: p3];
@@ -831,8 +838,12 @@ impl VideoSurfaceBackend for MacVideoSurface {
             if unchanged {
                 return;
             }
-            // Publish visibility without reading mutable layer geometry on CA threads.
-            self.state.drawable.store(false, Ordering::Release);
+            // Keep the drawable published across the frame change and arm `force` up
+            // front: CA's synchronous live-resize draw then repaints the reallocated
+            // buffer with mpv content instead of compositing uninitialized memory,
+            // which flashed as a solid red frame (issue #320). `draw` only touches GL
+            // state and never reads the view geometry being mutated here.
+            self.state.force.store(true, Ordering::Release);
             let frame = NSRect::new(
                 cocoa::foundation::NSPoint::new(x, ay),
                 cocoa::foundation::NSSize::new(w, h),
