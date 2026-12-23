@@ -5,13 +5,13 @@
 //! macOS (`IS_MACOS`):
 //! - Left: runtime-sized native `NSWindow` traffic lights + blue Pin light → (`SidebarToggle` when `Side::Left`)
 //! - Middle: pointer-threshold drag area with `IRIS` (responsive `vX.Y.Z`) + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
+//! - Right: `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`)
 //!
 //! Windows (`!IS_MACOS`):
 //! - Left: compact `☰` in-window App Menu → (`SidebarToggle` when `Side::Left`)
 //! - Middle: `WindowControlArea::Drag` (leaving top 4px unobstructed for `HTTOP` when windowed)
 //!   containing `IRIS` (responsive `vX.Y.Z`) + divider + filename-prioritized breadcrumb
-//! - Right: `[UpdatePill?]` `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
+//! - Right: `[PresetPill]` `[Frameless]` `[Settings]` (`[SidebarToggle]` when `Side::Right`) |
 //!   compact 40px Win11 caption strip: `[Pin]` + OS trio when windowed, or
 //!   `[Minimize]` `[Exit Fullscreen]` `[Close]` in fullscreen.
 
@@ -132,9 +132,6 @@ pub(super) fn render_titlebar(
             model, m, compact, t, cx,
         ))
         .children(controls::render_workbench_controls(
-            model, m, modal_open, compact, t,
-        ))
-        .children(controls::render_update_pill(
             model, m, modal_open, compact, t,
         ))
         .child(controls::render_preset_pill(

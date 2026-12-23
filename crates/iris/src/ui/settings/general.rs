@@ -23,7 +23,7 @@ use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
 use super::backup::render_backup_section;
 use super::file_associations::render_file_associations_section;
-use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::{ThemeFonts, ThemeTokens};
 
 const VIEWS: [GeneralView; 2] = [GeneralView::Basic, GeneralView::DataBackup];
@@ -54,7 +54,7 @@ fn language_section(
 ) -> AnyElement {
     setting_row(
         s_str::LANGUAGE_ROW_TITLE,
-        s_str::language_row_desc(loc, IS_MACOS),
+        "",
         segmented(
             "set-locale",
             &[
@@ -84,10 +84,10 @@ fn startup_window_section(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let (win_t, win_h) = s_str::window_startup_copy(loc);
+    let win_t = s_str::window_startup_title(loc);
     setting_row(
         win_t,
-        win_h,
+        "",
         segmented(
             "set-win-startup",
             &s_str::window_startup_options(loc),
@@ -197,7 +197,7 @@ fn reveal_path_row(
                     .flex_1()
                     .font_family(mono)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+                    .text_color(t.text_dim),
             ),
         )
 }
@@ -253,7 +253,7 @@ fn data_section(
                 row.child(
                     div()
                         .text_size(t.text_xs)
-                        .text_color(if active { t.danger } else { t.text_faint })
+                        .text_color(if active { t.danger } else { t.text_dim })
                         .child(message),
                 )
             }))

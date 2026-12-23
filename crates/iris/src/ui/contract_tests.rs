@@ -2597,56 +2597,8 @@ fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts()
 }
 
 #[test]
-fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanly() {
-    use gpui::Action;
-    use iris_core::keymap::{Keymap, KeymapScheme};
-    use iris_core::library::Kind;
-
-    use super::actions::ToggleStatsHud;
-    use super::build_root_key_context;
-    use super::viewport::build_viewport_key_context;
-    use super::views::should_repaint_playback;
-
-    // 1. OverlayState keeps Info card and Stats HUD mutually exclusive, shares a single
-    //    `stats_overlay_open()` polling predicate, clears cleanly on media leave, and peels on Esc.
-    let mut ov = OverlayState::default();
-    let mut buf = TextInputBuffers::default();
-    assert!(!ov.stats_overlay_open());
-
-    assert!(ov.toggle_stats_hud());
-    assert!(ov.stats_hud_open);
-    assert!(!ov.info_open);
-    assert!(ov.stats_overlay_open());
-
-    // Opening Info card closes Stats HUD cleanly.
-    assert!(ov.toggle_info_card());
-    assert!(ov.info_open);
-    assert!(!ov.stats_hud_open);
-    assert!(ov.stats_overlay_open());
-
-    // Opening Stats HUD closes Info card cleanly.
-    assert!(ov.toggle_stats_hud());
-    assert!(ov.stats_hud_open);
-    assert!(!ov.info_open);
-    assert!(ov.stats_overlay_open());
-
-    // Escape dismisses Stats HUD cleanly.
-    assert_eq!(
-        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
-        EscapeStep::CloseInfo
-    );
-    assert!(!ov.stats_hud_open);
-    assert!(!ov.stats_overlay_open());
-
-    // Leaving media (`close_stats_overlays`) hides whichever stats surface was active.
-    assert!(ov.toggle_stats_hud());
-    ov.close_stats_overlays();
-    assert!(!ov.stats_hud_open);
-    assert!(!ov.info_open);
-    assert!(!ov.stats_overlay_open());
-
-    // 2. Refreshing MediaStats triggers repaint even when dock/settings/popovers are hidden.
-    assert!(should_repaint_playback(
+fn refreshed_media_stats_repaint_while_the_rest_of_the_shell_is_hidden() {
+    assert!(super::views::should_repaint_playback(
         &iris_app::PlaybackDomainChanges::default(),
         false,
         true,
@@ -2654,48 +2606,4 @@ fn stats_hud_and_info_card_stay_mutually_exclusive_share_polling_and_bind_cleanl
         false,
         false,
     ));
-
-    // 3. `toggle_stats_hud` binds to `shift-i` in `Viewport` context across all 4 built-in
-    //    schemes and respects modal/recording/typing firewalls.
-    crate::with_test_app(|cx| {
-        for &scheme in KeymapScheme::ALL {
-            let mut km = Keymap::default();
-            km.scheme = scheme;
-            let bindings = super::actions::runtime_bindings(&km, cx);
-            let hud_bindings: Vec<_> = bindings
-                .iter()
-                .filter(|b| ToggleStatsHud.partial_eq(b.action()))
-                .collect();
-            assert_eq!(
-                hud_bindings.len(),
-                1,
-                "expected single runtime binding for toggle_stats_hud in {scheme:?}"
-            );
-            let pred = hud_bindings[0].predicate().expect("Viewport predicate");
-            for kind in [Some(Kind::Video), Some(Kind::Audio), Some(Kind::Photo)] {
-                let active_ctx = [
-                    build_root_key_context(false, false, false),
-                    build_viewport_key_context(false, false, false, kind, false),
-                ];
-                assert!(
-                    pred.depth_of(&active_ctx).is_some(),
-                    "toggle_stats_hud should match in {scheme:?} for {kind:?}"
-                );
-            }
-            for (recording, modal, typing) in [
-                (true, true, false),
-                (false, true, false),
-                (false, false, true),
-            ] {
-                let blocked_ctx = [
-                    build_root_key_context(recording, modal, typing),
-                    build_viewport_key_context(modal, false, typing, Some(Kind::Video), false),
-                ];
-                assert!(
-                    pred.depth_of(&blocked_ctx).is_none(),
-                    "toggle_stats_hud must be blocked during ({recording}, {modal}, {typing})"
-                );
-            }
-        }
-    });
 }

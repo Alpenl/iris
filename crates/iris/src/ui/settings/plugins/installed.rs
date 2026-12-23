@@ -155,7 +155,7 @@ pub(super) fn render_safe_mode_plugins(
                         .flex_wrap()
                         .gap_y(px(SPACE_XS))
                         .child(section_label(s_ws::safe_mode_inventory_heading(loc), t))
-                        .child(div().text_size(t.text_xs).text_color(t.text_faint).child(
+                        .child(div().text_size(t.text_xs).text_color(t.text_dim).child(
                             s_ws::safe_mode_inventory_summary(
                                 loc,
                                 inv.plugins.len(),
@@ -244,7 +244,7 @@ fn render_safe_mode_plugin_row(
             .border_color(t.line)
             .bg(t.window_bg)
             .text_size(t.text_xs)
-            .text_color(t.text_faint)
+            .text_color(t.text_dim)
             .child(s_ws::safe_mode_already_disabled_btn(loc))
             .into_any_element()
     } else {
@@ -334,7 +334,7 @@ fn render_safe_mode_plugin_row(
                                     .flex_none()
                                     .font_family(mono_font.clone())
                                     .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
+                                    .text_color(t.text_dim)
                                     .child(format!("v{ver}")),
                             )
                         }),
@@ -344,7 +344,7 @@ fn render_safe_mode_plugin_row(
                         .w_full()
                         .font_family(mono_font)
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint),
+                        .text_color(t.text_dim),
                 )
                 .child(
                     div()
@@ -391,7 +391,7 @@ fn render_safe_mode_plugin_row(
                     d.child(
                         div()
                             .text_size(t.text_xs)
-                            .text_color(t.text_faint)
+                            .text_color(t.text_dim)
                             .child(s_ws::safe_mode_official_readonly_note(loc)),
                     )
                 }),
@@ -507,7 +507,7 @@ fn render_installed_empty(
         .child(
             div()
                 .text_size(t.text_sm)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .text_center()
                 .child(s_ws::plugins_empty_hint(loc)),
         )
@@ -610,7 +610,7 @@ fn render_plugin_row(
                                     .flex_none()
                                     .font_family(mono_font)
                                     .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
+                                    .text_color(t.text_dim)
                                     .child(format!("v{}", f.version())),
                             )
                         }),
@@ -619,7 +619,7 @@ fn render_plugin_row(
                     hstack(0.)
                         .w_full()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(div().flex_none().child(format!(
                             "{} · {} · ",
                             f.kind_label(loc),
@@ -645,7 +645,7 @@ fn render_plugin_row(
             div()
                 .flex_none()
                 .text_size(t.text_lg)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child("›"),
         )
         .into_any_element()

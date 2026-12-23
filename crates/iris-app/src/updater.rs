@@ -367,8 +367,7 @@ impl UpdaterController {
         if state_changed && matches!(self.relaunch, RelaunchState::Verifying(_)) {
             self.relaunch = RelaunchState::Idle;
         }
-        let titlebar_visible_changed =
-            state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
+        let titlebar_visible_changed = self.state.offered_update() != next.offered_update();
 
         let loc = self.locale;
         let toast = match &next {
@@ -387,10 +386,10 @@ impl UpdaterController {
                 let msg = if replacement.can_replace_in_place() {
                     match loc {
                         UiLocale::ZhHans => {
-                            format!("发现新版本 v{ver}，可在标题栏或设置中一键下载更新")
+                            format!("发现新版本 v{ver}，点右上角的设置按钮下载")
                         }
                         UiLocale::En => format!(
-                            "Version v{ver} is available — download from the titlebar or Settings"
+                            "Version v{ver} is available — click the Settings button to download"
                         ),
                     }
                 } else {
@@ -404,31 +403,18 @@ impl UpdaterController {
                 Some((msg, false))
             }
             UpdaterState::ReadyToRestart {
-                info,
-                staged,
-                replacement,
+                info, replacement, ..
             } => {
                 let ver = &info.version;
                 let msg = if replacement.can_replace_in_place() {
-                    if staged.used_delta {
-                        match loc {
-                            UiLocale::ZhHans => {
-                                format!(
-                                    "新版本 v{ver} 已通过增量更新准备就绪，点击标题栏即可重启完成更新"
-                                )
-                            }
-                            UiLocale::En => format!(
-                                "Version v{ver} is ready via incremental update — click the titlebar to restart"
-                            ),
+                    match loc {
+                        UiLocale::ZhHans => {
+                            format!("新版本 v{ver} 已下载好，点右上角的设置按钮重启更新")
                         }
-                    } else {
-                        match loc {
-                            UiLocale::ZhHans => {
-                                format!("新版本 v{ver} 已准备就绪，点击标题栏即可重启完成更新")
-                            }
-                            UiLocale::En => format!(
-                                "Version v{ver} is ready — click the titlebar to restart and update"
-                            ),
+                        UiLocale::En => {
+                            format!(
+                                "Version v{ver} is ready — click the Settings button to restart"
+                            )
                         }
                     }
                 } else {
@@ -467,8 +453,7 @@ impl UpdaterController {
         if state_changed && matches!(self.relaunch, RelaunchState::Verifying(_)) {
             self.relaunch = RelaunchState::Idle;
         }
-        let titlebar_visible_changed =
-            state_changed && (shows_in_titlebar(&self.state) || shows_in_titlebar(&next));
+        let titlebar_visible_changed = self.state.offered_update() != next.offered_update();
         self.state = next;
         UpdaterTransition {
             titlebar_visible_changed,
@@ -534,8 +519,7 @@ impl UpdaterController {
                 retry_info: Some(info.clone()),
                 manual: true,
             };
-            let titlebar_visible_changed =
-                shows_in_titlebar(&self.state) || shows_in_titlebar(&next);
+            let titlebar_visible_changed = self.state.offered_update() != next.offered_update();
             self.state = next;
             return Some((
                 UpdateApplyAction::Unavailable(toast.into()),
@@ -617,15 +601,6 @@ impl UpdaterController {
     pub(crate) fn set_active_job_id_for_test(&mut self, job_id: Option<u64>) {
         self.active_job_id = job_id;
     }
-}
-
-fn shows_in_titlebar(state: &UpdaterState) -> bool {
-    matches!(
-        state,
-        UpdaterState::Available { .. }
-            | UpdaterState::Downloading { .. }
-            | UpdaterState::ReadyToRestart { .. }
-    )
 }
 
 #[cfg(test)]

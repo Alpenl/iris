@@ -43,7 +43,7 @@ l10n! {
         browse_directory_btn => ("浏览社区目录 →", "Browse Directory →");
         plugins_dir_label => ("插件目录", "Plugins Folder");
         manual_install_title => ("手动安装", "Manual Install");
-        manual_install_hint => ("从 GitHub 仓库或本地 .irisplugin 安装包安装，安装前都会弹出权限审核。", "Install from a GitHub repository or a local .irisplugin package; every install opens a permission review first.");
+        manual_install_hint => ("安装前会先让你确认权限", "You review permissions before anything installs");
     }
 }
 
@@ -458,7 +458,7 @@ l10n! {
         plugin_no_perms => ("未授予任何权限", "No permissions granted");
         plugin_updates_title => ("来源与更新", "Source & Updates");
         plugin_remove_title => ("删除插件", "Remove Plugin");
-        plugin_remove_hint => ("从 Iris 中移除此插件；确认时可选择保留登录凭据与偏好设置。", "Removes the plugin from Iris; you can keep its credentials and preferences when confirming.");
+        plugin_remove_hint => ("确认时可选择保留登录与偏好设置", "You can keep its sign-in and preferences when confirming");
         plugin_start_btn => ("在此窗口启动", "Start in this window");
         plugin_settings_btn => ("插件设置", "Settings");
         plugin_remove_btn => ("删除", "Remove");
@@ -470,11 +470,11 @@ pub(in crate::ui) const fn developer_mode_copy(loc: UiLocale) -> (&'static str, 
     match loc {
         UiLocale::ZhHans => (
             "开发者模式",
-            "给插件作者用：从本地开发目录载入插件，改完一键热重载。载入仍会弹出权限审核，权限变多时重新审核。只载入你自己写或信任的代码。",
+            "给插件作者用：从本地文件夹载入插件。只载入你自己写或信任的代码",
         ),
         UiLocale::En => (
             "Developer Mode",
-            "For plugin authors: load a plugin from a local dev folder and hot-reload it after edits. Loading still opens a permission review, and a reload that asks for more permissions is reviewed again. Only load code you wrote or trust.",
+            "For plugin authors: load a plugin from a local folder. Only load code you wrote or trust",
         ),
     }
 }
@@ -749,7 +749,7 @@ l10n! {
         unbound_label => ("未绑定", "Unbound");
 
         // ── Plugin capability audit & community directory ─────────────────────────────
-        capability_audit_hint => ("按高敏感能力分组汇总已安装插件获得的权限，点击插件可查看详情。", "Installed plugins grouped by granted high-signal capabilities. Click a plugin to open its details.");
+        capability_audit_hint => ("已安装的插件各自能做什么，点插件看详情", "What each installed plugin can do. Click one for details");
     }
 }
 
@@ -775,7 +775,7 @@ l10n! {
         expand_btn => ("展开", "Expand");
         collapse_btn => ("收起", "Collapse");
         plugin_directory_title => ("社区目录", "Community Directory");
-        plugin_directory_hint => ("经审核收录的插件与主题，作者各自维护仓库；安装前同样校验 SHA-256 并弹出权限审核。想收录自己的插件，到 iris-plugins/.github 提 PR", "Reviewed plugins and themes, each maintained in its author's own repository; installs still verify SHA-256 and ask for permission review. To list yours, open a PR on iris-plugins/.github");
+        plugin_directory_hint => ("收录前经过审核，安装前会先让你确认权限", "Reviewed before listing; you review permissions before installing");
     }
 }
 
@@ -803,8 +803,8 @@ pub(in crate::ui) const fn plugin_dir_kind_label(
 l10n! {
     pub(in crate::ui), {
         plugin_dir_search_placeholder => ("搜索插件名称、标签、作者或 ID", "Search by name, tag, author, or ID");
-        plugin_dir_loading_hint => ("正在从 GitHub CDN 拉取并校验社区目录…", "Fetching and validating community directory from GitHub CDN…");
-        plugin_dir_not_loaded_hint => ("点击「刷新目录」加载社区主题包与插件清单", "Click Refresh to load the community theme & plugin index");
+        plugin_dir_loading_hint => ("正在加载目录…", "Loading directory…");
+        plugin_dir_not_loaded_hint => ("点「刷新目录」加载", "Click Refresh to load");
         plugin_dir_no_matches_hint => ("没有匹配的目录条目", "No matching directory entries");
         /// Installed directory entries link to the plugin's detail page.
         plugin_dir_installed_btn => ("已安装 ›", "Installed ›");

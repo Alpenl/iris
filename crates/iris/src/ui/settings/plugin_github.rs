@@ -149,7 +149,7 @@ pub(super) fn render_plugin_github_row(
                     .flex_1()
                     .font_family(mono_font)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+                    .text_color(t.text_dim),
             ),
         );
     }

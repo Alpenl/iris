@@ -157,7 +157,7 @@ class Commands(unittest.TestCase):
             ["ui::state::tests::filmstrip_clear", "ui::contract_tests::thumb_cache_lru",
              "ui::contract_tests::photo_ratings", "ui::viewport::tests::photo_zoom",
              "ui::viewport_cards::filmstrip_tests::label", "ui::info::tests::photo_format",
-             "ui::context_menu::tests::photo_menu", "ui::native_photo::tests::cancel",
+             "ui::native_photo::tests::cancel",
              "platform::photo::tests::photo_budget"],
         ]
         outputs = [libtest(*group) for group in groups]

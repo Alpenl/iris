@@ -272,7 +272,7 @@ impl RenderOnce for BackupSection {
                     .child(
                         div()
                             .text_size(t.text_xs)
-                            .text_color(t.text_faint)
+                            .text_color(t.text_dim)
                             .child(s_bk::backup_section_hint(loc)),
                     ),
             )

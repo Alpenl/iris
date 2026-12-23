@@ -48,7 +48,7 @@ pub(in crate::ui) fn setting_row(
                     d.child(
                         div()
                             .text_size(t.text_sm)
-                            .text_color(t.text_faint)
+                            .text_color(t.text_dim)
                             .child(desc),
                     )
                 }),

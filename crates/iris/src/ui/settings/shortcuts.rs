@@ -366,7 +366,7 @@ fn scheme_header(
             ))
             .w_full()
             .text_size(t.text_xs)
-            .text_color(t.text_faint),
+            .text_color(t.text_dim),
         )
 }
 
@@ -1005,7 +1005,7 @@ pub(super) fn settings_shortcuts(
                 div()
                     .py(px(crate::theme::SPACE_LG))
                     .text_size(t.text_sm)
-                    .text_color(t.text_faint)
+                    .text_color(t.text_dim)
                     .child(s_ws::shortcut_no_matches(loc)),
             )
         })
@@ -1339,7 +1339,7 @@ fn render_shortcut_recorder_row(
                             } else {
                                 t.line_strong
                             })
-                            .text_color(if is_rec_empty { t.accent } else { t.text_faint })
+                            .text_color(if is_rec_empty { t.accent } else { t.text_dim })
                             .hover(|s| s.bg(t.hover).border_color(t.accent))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(model_listener(model, move |this, _, w, cx| {

@@ -142,7 +142,7 @@ fn render_windows_file_associations(
         .child(
             div()
                 .text_size(t.text_sm)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(desc),
         )
         .when_some(other_path, |d, p| {
@@ -154,7 +154,7 @@ fn render_windows_file_associations(
                         .flex_1()
                         .font_family(mono_font)
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .tooltip(tip(full_tip, None)),
                 ),
             )
@@ -189,7 +189,7 @@ fn render_macos_file_associations(
         .child(
             div()
                 .text_size(t.text_sm)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(s_str::file_assoc_macos_desc(loc, ext_count)),
         )
         .child(

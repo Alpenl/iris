@@ -5,7 +5,7 @@ use iris_core::settings::AutoUpdateMode;
 
 // ── Software Version & Auto-Update section ────────────────────────────────────
 
-l10n!(pub(in crate::ui) update_section_label => ("软件版本与自动更新", "Software Version & Auto-Update"););
+l10n!(pub(in crate::ui) update_section_label => ("版本与更新", "Version & Updates"););
 
 pub(in crate::ui) fn client_version_title(loc: UiLocale, ver: &str) -> String {
     match loc {
@@ -17,24 +17,21 @@ pub(in crate::ui) fn client_version_title(loc: UiLocale, ver: &str) -> String {
 pub(in crate::ui) const fn update_idle_desc(loc: UiLocale, mode: AutoUpdateMode) -> &'static str {
     match mode {
         AutoUpdateMode::AutoDownload => loc.pick(
-            "启动后自动检查 GitHub Releases 正式版，并在后台静默下载与 SHA-256 校验",
-            "Checks GitHub Releases on launch, silently downloading and SHA-256 verifying updates",
+            "启动后自动下载新版本，点重启才会更新",
+            "New versions download after launch and install when you restart from here",
         ),
         AutoUpdateMode::NotifyOnly => loc.pick(
-            "启动后自动检查新版本并提示，需手动确认后下载",
-            "Checks for releases on launch and notifies you before downloading",
+            "启动后有新版本会提醒，由你决定下载",
+            "Tells you about new versions; you choose when to download",
         ),
-        AutoUpdateMode::Off => loc.pick(
-            "已关闭自动检查，可随时点击右侧按钮手动检查更新",
-            "Automatic checks are off; click the button to check manually anytime",
-        ),
+        AutoUpdateMode::Off => loc.pick("不会自动检查", "Automatic checks are off"),
     }
 }
 
 l10n! {
     pub(in crate::ui), {
         update_check_btn => ("检查更新", "Check Updates");
-        update_checking_desc => ("正在连接更新源检查最新稳定版本…", "Contacting release feed for the latest stable version…");
+        update_checking_desc => ("正在检查…", "Checking…");
         update_checking_btn => ("检查中…", "Checking…");
     }
 }
@@ -51,40 +48,20 @@ l10n!(pub(in crate::ui) update_recheck_btn => ("重新检查", "Check Again"););
 pub(in crate::ui) fn update_available_download_desc(
     loc: UiLocale,
     ver: &str,
-    delta_bytes: Option<u64>,
-    full_bytes: Option<u64>,
+    download_bytes: Option<u64>,
 ) -> String {
-    if let Some(delta_sz) = delta_bytes.filter(|&sz| sz > 0) {
-        let delta_mib = delta_sz as f64 / (1024.0 * 1024.0);
-        if let Some(full_sz) = full_bytes.filter(|&sz| sz > delta_sz) {
-            let full_mib = full_sz as f64 / (1024.0 * 1024.0);
-            return match loc {
-                UiLocale::ZhHans => format!(
-                    "发现新版本 v{ver}（增量更新 {delta_mib:.1} MiB，原包 {full_mib:.1} MiB），点击右侧按钮后台下载"
-                ),
-                UiLocale::En => format!(
-                    "Version v{ver} is available (incremental {delta_mib:.1} MiB vs {full_mib:.1} MiB full). Click to download in the background."
-                ),
-            };
-        }
-        return match loc {
-            UiLocale::ZhHans => {
-                format!("发现新版本 v{ver}（增量更新 {delta_mib:.1} MiB），点击右侧按钮后台下载")
-            }
-            UiLocale::En => format!(
-                "Version v{ver} is available (incremental {delta_mib:.1} MiB). Click to download in the background."
-            ),
-        };
-    }
-    match loc {
-        UiLocale::ZhHans => format!("发现新版本 v{ver}，点击右侧按钮后台下载并校验更新包"),
-        UiLocale::En => {
-            format!("Version v{ver} is available. Click to download and verify in the background.")
-        }
+    let size = download_bytes
+        .filter(|&bytes| bytes > 0)
+        .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+    match (loc, size) {
+        (UiLocale::ZhHans, Some(mib)) => format!("有新版本 v{ver}（{mib:.1} MiB）"),
+        (UiLocale::ZhHans, None) => format!("有新版本 v{ver}"),
+        (UiLocale::En, Some(mib)) => format!("Version v{ver} is available ({mib:.1} MiB)"),
+        (UiLocale::En, None) => format!("Version v{ver} is available"),
     }
 }
 
-l10n!(pub(in crate::ui) update_download_btn => ("下载并准备更新", "Download Update"););
+l10n!(pub(in crate::ui) update_download_btn => ("下载更新", "Download Update"););
 
 pub(in crate::ui) fn update_available_fallback_desc(
     loc: UiLocale,
@@ -110,68 +87,28 @@ pub(in crate::ui) fn update_downloading_desc(
     ver: &str,
     downloaded: u64,
     total: Option<u64>,
-    is_delta: bool,
 ) -> String {
     let dl_mib = downloaded as f64 / (1024.0 * 1024.0);
-    if let Some(tot) = total.filter(|&tot| tot > 0) {
-        let tot_mib = tot as f64 / (1024.0 * 1024.0);
-        let pct = (downloaded.saturating_mul(100) / tot).min(100);
-        match (loc, is_delta) {
-            (UiLocale::ZhHans, true) => format!(
-                "正在后台下载增量更新 v{ver}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…"
-            ),
-            (UiLocale::ZhHans, false) => format!(
-                "正在后台下载 v{ver}（{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%），不打断当前播放…"
-            ),
-            (UiLocale::En, true) => format!(
-                "Downloading incremental update v{ver} ({dl_mib:.1} / {tot_mib:.1} MiB · {pct}%) without interrupting playback…"
-            ),
-            (UiLocale::En, false) => format!(
-                "Downloading v{ver} in background ({dl_mib:.1} / {tot_mib:.1} MiB · {pct}%) without interrupting playback…"
-            ),
+    let progress = match total.filter(|&total| total > 0) {
+        Some(total) => {
+            let tot_mib = total as f64 / (1024.0 * 1024.0);
+            let pct = (downloaded.saturating_mul(100) / total).min(100);
+            format!("{dl_mib:.1} / {tot_mib:.1} MiB · {pct}%")
         }
-    } else {
-        match (loc, is_delta) {
-            (UiLocale::ZhHans, true) => {
-                format!("正在后台下载增量更新 v{ver}（已接收 {dl_mib:.1} MiB）…")
-            }
-            (UiLocale::ZhHans, false) => {
-                format!("正在后台下载 v{ver}（已接收 {dl_mib:.1} MiB）…")
-            }
-            (UiLocale::En, true) => {
-                format!("Downloading incremental update v{ver} ({dl_mib:.1} MiB received)…")
-            }
-            (UiLocale::En, false) => {
-                format!("Downloading v{ver} in background ({dl_mib:.1} MiB received)…")
-            }
-        }
+        None => format!("{dl_mib:.1} MiB"),
+    };
+    match loc {
+        UiLocale::ZhHans => format!("正在下载 v{ver}（{progress}），不影响播放"),
+        UiLocale::En => format!("Downloading v{ver} ({progress}); playback is not interrupted"),
     }
 }
 
 l10n!(pub(in crate::ui) update_downloading_btn => ("下载中…", "Downloading…"););
 
-pub(in crate::ui) fn update_ready_restart_desc(
-    loc: UiLocale,
-    ver: &str,
-    used_delta: bool,
-) -> String {
-    match (loc, used_delta) {
-        (UiLocale::ZhHans, true) => {
-            format!("新版本 v{ver} 已通过增量更新校验就绪，重启即可自动完成替换")
-        }
-        (UiLocale::ZhHans, false) => {
-            format!("新版本 v{ver} 已通过 SHA-256 校验并解压就绪，重启即可自动完成替换")
-        }
-        (UiLocale::En, true) => {
-            format!(
-                "Version v{ver} is verified via incremental update and ready. Restart to apply automatically."
-            )
-        }
-        (UiLocale::En, false) => {
-            format!(
-                "Version v{ver} is verified (SHA-256) and unpacked. Restart to apply automatically."
-            )
-        }
+pub(in crate::ui) fn update_ready_restart_desc(loc: UiLocale, ver: &str) -> String {
+    match loc {
+        UiLocale::ZhHans => format!("新版本 v{ver} 已下载好，重启后更新"),
+        UiLocale::En => format!("Version v{ver} is downloaded. Restart to update."),
     }
 }
 
@@ -184,13 +121,13 @@ pub(in crate::ui) fn update_ready_fallback_desc(
 ) -> String {
     let why = reason.unwrap_or_else(|| {
         loc.pick(
-            "当前目录只读，请定位已校验更新包手动替换",
-            "Install folder is read-only; reveal the verified package to replace manually",
+            "安装位置不能写入，请手动替换",
+            "the install folder is read-only; replace it manually",
         )
     });
     match loc {
-        UiLocale::ZhHans => format!("新版本 v{ver} 已校验完成（{why}）"),
-        UiLocale::En => format!("Version v{ver} verified ({why})"),
+        UiLocale::ZhHans => format!("新版本 v{ver} 已下载好（{why}）"),
+        UiLocale::En => format!("Version v{ver} is downloaded ({why})"),
     }
 }
 
@@ -202,21 +139,7 @@ pub(in crate::ui) const fn update_retry_btn(loc: UiLocale, has_retry: bool) -> &
     }
 }
 
-l10n!(pub(in crate::ui) auto_update_policy_title => ("自动检查与更新策略", "Auto-Update Policy"););
-
-pub(in crate::ui) const fn auto_update_policy_hint(loc: UiLocale, is_macos: bool) -> &'static str {
-    if is_macos {
-        loc.pick(
-            "后台静默校验更新包并支持原地覆盖替换（自动清理 macOS 隔离属性免输 xattr）",
-            "Verifies updates in the background and applies them in place (clears macOS quarantine automatically)",
-        )
-    } else {
-        loc.pick(
-            "后台静默校验更新包并支持自动安装或便携目录原地替换",
-            "Verifies updates in the background and applies them in place automatically",
-        )
-    }
-}
+l10n!(pub(in crate::ui) auto_update_policy_title => ("自动更新", "Auto-Update"););
 
 pub(in crate::ui) const fn auto_update_options(
     loc: UiLocale,
@@ -246,11 +169,11 @@ l10n! {
 
 pub(in crate::ui) fn file_assoc_registered_desc(loc: UiLocale, ext_count: usize) -> String {
     match loc {
-        UiLocale::ZhHans => format!(
-            "当前程序已向当前用户注册全部 {ext_count} 种音视频与图片格式，可在 Windows「默认应用」中将 Iris 设为默认播放器"
-        ),
+        UiLocale::ZhHans => {
+            format!("已支持打开 {ext_count} 种格式，在 Windows「默认应用」里选 Iris 即可设为默认")
+        }
         UiLocale::En => format!(
-            "Registered all {ext_count} video, audio, and photo formats for this user. Set Iris as default in Windows Default Apps."
+            "Iris can open {ext_count} formats. Choose it in Windows Default Apps to make it the default."
         ),
     }
 }
@@ -258,19 +181,17 @@ pub(in crate::ui) fn file_assoc_registered_desc(loc: UiLocale, ext_count: usize)
 l10n! {
     pub(in crate::ui), {
         file_assoc_other_path_badge => ("指向其他位置", "Other Location");
-        file_assoc_other_path_desc => ("当前系统文件关联指向其他目录的 Iris 程序，点击下方按钮可更新为当前程序并打开默认应用设置", "Current file associations point to another Iris executable. Click below to update to this build and open Default Apps.");
+        file_assoc_other_path_desc => ("现在关联的是另一个位置的 Iris，点下方按钮改为当前这个", "Files open with another copy of Iris. Click below to switch to this one.");
         file_assoc_unregistered_badge => ("未注册", "Not Registered");
     }
 }
 
 pub(in crate::ui) fn file_assoc_unregistered_desc(loc: UiLocale, ext_count: usize) -> String {
     match loc {
-        UiLocale::ZhHans => format!(
-            "尚未写入当前用户（HKCU）文件关联；支持全部 {ext_count} 种音视频与图片格式，无需管理员权限"
-        ),
-        UiLocale::En => format!(
-            "Per-user (HKCU) file associations are not registered yet. Supports {ext_count} media formats with no admin rights required."
-        ),
+        UiLocale::ZhHans => format!("注册后可用 Iris 打开 {ext_count} 种格式，不需要管理员权限"),
+        UiLocale::En => {
+            format!("Register to open {ext_count} formats with Iris. No admin rights needed.")
+        }
     }
 }
 
@@ -323,12 +244,10 @@ l10n! {
 
 pub(in crate::ui) fn file_assoc_macos_desc(loc: UiLocale, ext_count: usize) -> String {
     match loc {
-        UiLocale::ZhHans => format!(
-            "Iris 应用包已声明 {ext_count} 种音视频与图片格式支持，macOS 由系统访达统一管理默认应用："
-        ),
-        UiLocale::En => format!(
-            "The Iris app bundle declares {ext_count} video, audio, and photo formats. macOS manages default apps in Finder:"
-        ),
+        UiLocale::ZhHans => format!("Iris 能打开 {ext_count} 种格式。要设为默认，在访达里操作："),
+        UiLocale::En => {
+            format!("Iris can open {ext_count} formats. To make it the default, use Finder:")
+        }
     }
 }
 
@@ -341,14 +260,14 @@ l10n! {
         about_links_section_label => ("项目与社区链接", "Project & Community Links");
         about_open_link_btn => ("打开", "Open");
         about_repo_title => ("GitHub 主仓库", "GitHub Repository");
-        about_repo_desc => ("查看源码、架构文档与开发进度", "Browse source code, architecture docs, and roadmap");
+        about_repo_desc => ("源码与开发进度", "Source code and progress");
         about_org_title => ("插件组织（iris-plugins）", "Plugin Organization (iris-plugins)");
-        about_org_desc => ("社区插件仓库、目录索引与插件开发模板", "Community plugins, directory registry, and plugin templates");
+        about_org_desc => ("社区插件与开发模板", "Community plugins and templates");
         about_releases_title => ("版本发布与更新日志", "Releases & Changelog");
-        about_releases_desc => ("下载各平台安装包、便携包与对应源码归档", "Download platform installers, portable zips, and source archives");
+        about_releases_desc => ("各版本安装包与更新内容", "Installers and release notes");
         about_issues_title => ("问题反馈与功能建议", "Issues & Feature Requests");
-        about_issues_desc => ("提交 Bug 报告或参与新功能讨论", "Report bugs or suggest improvements on GitHub");
+        about_issues_desc => ("报告问题或提建议", "Report a problem or suggest an idea");
         about_security_title => ("安全漏洞私密报告", "Report a Security Vulnerability");
-        about_security_desc => ("通过 GitHub Security Advisories 私密提交安全问题", "Privately report security issues via GitHub Security Advisories");
+        about_security_desc => ("只有维护者能看到", "Only the maintainers can see it");
     }
 }

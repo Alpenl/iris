@@ -80,15 +80,13 @@ impl WindowShell {
         }
 
         if (changes.loaded_or_reconfigured || changes.audio_track_changed)
-            && self.overlays.stats_overlay_open()
+            && self.overlays.info_open
         {
             self.app.playback_mut().refresh_cached_stats(true, now);
             stats_refreshed = true;
         }
         if let Some(t) = report.position {
-            if self.overlays.stats_overlay_open()
-                && self.app.playback_mut().refresh_stats_if_due(now)
-            {
+            if self.overlays.info_open && self.app.playback_mut().refresh_stats_if_due(now) {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
@@ -282,7 +280,7 @@ impl WindowShell {
         let _ = self.cancel_workbench_interactions(iris_app::DialCancelReason::MediaChanged, cx);
         self.video_preview.clear_hover();
         if stopped {
-            self.overlays.close_stats_overlays();
+            self.overlays.close_info_card();
             self.stop_slideshow();
             self.photos.clear_viewer();
         }
@@ -326,7 +324,7 @@ impl WindowShell {
             WindowManager::broadcast_store_sync(wid, cx);
             WindowManager::maybe_flush_deferred_github_updates(cx);
         });
-        if self.overlays.stats_overlay_open() {
+        if self.overlays.info_open {
             self.app
                 .playback_mut()
                 .refresh_cached_stats(true, Instant::now());
@@ -444,7 +442,7 @@ impl WindowShell {
                 } else {
                     let queue_active = self.app.photo_queue_active();
                     self.catalog_ui.gallery.hide_on_failed_open(queue_active);
-                    self.overlays.close_stats_overlays();
+                    self.overlays.close_info_card();
                 }
                 if let Some(snapshot) = now_playing {
                     self.apply_now_playing_snapshot(snapshot, cx);

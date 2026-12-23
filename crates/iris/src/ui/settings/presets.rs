@@ -100,7 +100,7 @@ fn render_active_card(
                         .child(
                             div()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint)
+                                .text_color(t.text_dim)
                                 .child(p_str::active_card_label(loc)),
                         )
                         .child(
@@ -359,7 +359,7 @@ pub(super) fn render_presets_page(
                 .child(
                     div()
                         .text_size(t.text_sm)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(p_str::settings_hint(loc)),
                 ),
         )
@@ -373,7 +373,7 @@ pub(super) fn render_presets_page(
                         surface_card(SPACE_XS, t).p(px(SPACE_MD)).child(
                             div()
                                 .text_size(t.text_sm)
-                                .text_color(t.text_faint)
+                                .text_color(t.text_dim)
                                 .child(p_str::custom_empty_hint(loc)),
                         ),
                     )

@@ -161,11 +161,7 @@ fn video_equalizer_section(
             ][index];
             setting_row(
                 channel.label(loc),
-                if value == 0 {
-                    s_media::video_equalizer_original_value(loc)
-                } else {
-                    s_media::video_equalizer_adjusted_value(loc)
-                },
+                "",
                 stepper_for(
                     id,
                     if value == 0 {
@@ -207,7 +203,7 @@ fn video_equalizer_section(
         .child(
             div()
                 .text_size(t.text_sm)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(s_media::video_equalizer_hint(loc)),
         )
         .children(rows)
@@ -223,17 +219,17 @@ fn render_video_page(
 ) -> AnyElement {
     let shot_dir_desc = s_media::screenshot_dir_desc(loc, &s.screenshot_dir, IS_MACOS);
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
-    let (eof_t, eof_h) = s_media::on_eof_copy(loc);
+    let eof_t = s_media::on_eof_title(loc);
     let (step_t, step_h) = s_media::seek_step_copy(loc);
     let (hw_t, hw_h) = s_media::hwdec_copy(loc);
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
-    let (res_t, res_h) = s_media::resume_playback_copy(loc);
+    let res_t = s_media::resume_playback_title(loc);
     let (simul_t, simul_h) = s_media::simultaneous_playback_copy(loc);
     let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
     let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
-    let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
-    let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
-    let (clip_t, clip_h) = s_media::screenshot_copy_clipboard_copy(loc);
+    let hold_rate_t = s_media::hold_speed_boost_rate_title(loc);
+    let subs_t = s_media::screenshot_subs_title(loc);
+    let clip_t = s_media::screenshot_copy_clipboard_title(loc);
     let (fmt_t, fmt_h) = s_media::screenshot_format_copy(loc);
 
     vstack(14.)
@@ -241,7 +237,7 @@ fn render_video_page(
         .child(section_label(s_media::video_playback_section(loc), t))
         .child(setting_row(
             eof_t,
-            eof_h,
+            "",
             segmented(
                 "set-eof",
                 &s_media::on_eof_options(loc),
@@ -277,7 +273,7 @@ fn render_video_page(
         ))
         .child(setting_row(
             res_t,
-            res_h,
+            "",
             toggle(
                 "set-resume",
                 s.resume_playback,
@@ -333,7 +329,7 @@ fn render_video_page(
         ))
         .child(setting_row(
             hold_rate_t,
-            hold_rate_h,
+            "",
             segmented(
                 "set-hold-speed-rate",
                 &s_media::hold_speed_boost_rate_options(),
@@ -386,7 +382,7 @@ fn render_video_page(
         .child(section_label(s_media::video_screenshots_section(loc), t))
         .child(setting_row(
             subs_t,
-            subs_h,
+            "",
             toggle(
                 "set-shot-subs",
                 s.screenshot_subs,
@@ -403,7 +399,7 @@ fn render_video_page(
             if s.privacy_mode {
                 s_media::screenshot_copy_clipboard_privacy_hint(loc)
             } else {
-                clip_h
+                ""
             },
             toggle(
                 "set-shot-copy-clipboard",
@@ -471,19 +467,19 @@ fn render_gestures_page(
     t: ThemeTokens,
 ) -> AnyElement {
     let mouse_opts = s_media::mouse_action_options(loc);
-    let (click_t, click_h) = s_media::single_click_pause_copy(loc);
-    let (wheel_t, wheel_h) = s_media::video_wheel_copy(loc);
-    let (ctrl_t, ctrl_h) = s_media::ctrl_wheel_copy(loc, IS_MACOS);
-    let (shift_t, shift_h) = s_media::shift_wheel_copy(loc);
-    let (dbl_t, dbl_h) = s_media::video_dbl_copy(loc);
-    let (mid_t, mid_h) = s_media::middle_click_copy(loc);
-    let (side_t, side_h) = s_media::side_buttons_copy(loc);
+    let click_t = s_media::single_click_pause_title(loc);
+    let wheel_t = s_media::video_wheel_title(loc);
+    let ctrl_t = s_media::ctrl_wheel_title(loc, IS_MACOS);
+    let shift_t = s_media::shift_wheel_title(loc);
+    let dbl_t = s_media::video_dbl_title(loc);
+    let mid_t = s_media::middle_click_title(loc);
+    let side_t = s_media::side_buttons_title(loc);
 
     vstack(14.)
         .w_full()
         .child(setting_row(
             click_t,
-            click_h,
+            "",
             toggle(
                 "set-click-pause",
                 s.single_click_pause,
@@ -497,7 +493,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             wheel_t,
-            wheel_h,
+            "",
             segmented(
                 "set-wheel",
                 &s_media::video_wheel_options(loc),
@@ -513,7 +509,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             ctrl_t,
-            ctrl_h,
+            "",
             segmented(
                 "set-ctrl-wheel",
                 &s_media::ctrl_wheel_options(loc),
@@ -529,7 +525,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             shift_t,
-            shift_h,
+            "",
             segmented(
                 "set-shift-wheel",
                 &s_media::shift_wheel_options(loc),
@@ -545,7 +541,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             dbl_t,
-            dbl_h,
+            "",
             segmented(
                 "set-vid-dbl",
                 &mouse_opts,
@@ -561,7 +557,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             mid_t,
-            mid_h,
+            "",
             segmented(
                 "set-mid-click",
                 &mouse_opts,
@@ -577,7 +573,7 @@ fn render_gestures_page(
         ))
         .child(setting_row(
             side_t,
-            side_h,
+            "",
             segmented(
                 "set-side-btns",
                 &s_media::side_buttons_options(loc),
@@ -600,15 +596,15 @@ fn render_photo_page(
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
-    let (photo_def_t, photo_def_h) = s_media::photo_default_copy(loc);
-    let (photo_dbl_t, photo_dbl_h) = s_media::photo_dbl_copy(loc);
-    let (strip_t, strip_h) = s_media::photo_filmstrip_copy(loc);
+    let photo_def_t = s_media::photo_default_title(loc);
+    let photo_dbl_t = s_media::photo_dbl_title(loc);
+    let strip_t = s_media::photo_filmstrip_title(loc);
 
     vstack(14.)
         .w_full()
         .child(setting_row(
             photo_def_t,
-            photo_def_h,
+            "",
             segmented(
                 "set-photo-default",
                 &s_media::photo_default_options(loc),
@@ -624,7 +620,7 @@ fn render_photo_page(
         ))
         .child(setting_row(
             photo_dbl_t,
-            photo_dbl_h,
+            "",
             segmented(
                 "set-photo-dbl",
                 &s_media::photo_dbl_options(loc),
@@ -640,7 +636,7 @@ fn render_photo_page(
         ))
         .child(setting_row(
             strip_t,
-            strip_h,
+            "",
             toggle(
                 "set-filmstrip",
                 s.photo_filmstrip,

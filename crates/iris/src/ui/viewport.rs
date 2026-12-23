@@ -1104,7 +1104,6 @@ pub(in crate::ui) fn render_viewport(
     let show_filmstrip = m.photo_filmstrip_visible();
     let dir_side = m.settings().directory_side;
     let info_open = m.overlays.info_open;
-    let stats_hud_open = m.overlays.stats_hud_open;
     let dir_popup = m.overlays.dir_popup;
     let floating_sidebar_open = m.floating_sidebar_open();
     let bottom_drawer_open = m.bottom_drawer_open();
@@ -1271,14 +1270,6 @@ pub(in crate::ui) fn render_viewport(
                 model, fullscreen, window, cx,
             ))
         })
-        .when(
-            stats_hud_open && has_media && !gallery && !failed_photo,
-            |d| {
-                d.children(super::info::render_stats_hud_overlay(
-                    model, fullscreen, window, cx,
-                ))
-            },
-        )
         .when(show_filmstrip, |d| {
             d.children(super::viewport_cards::render_photo_filmstrip(
                 model, window, t, cx,

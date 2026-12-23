@@ -130,7 +130,7 @@ fn render_theme_card(
                 ellipsis_text(th.display_description(loc))
                     .flex_1()
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+                    .text_color(t.text_dim),
             ),
         )
         .into_any_element()
@@ -143,12 +143,14 @@ fn section_heading(title: &'static str, hint: &'static str, t: ThemeTokens) -> D
         .flex_1()
         .min_w(px(SECTION_HEADING_MIN_W))
         .child(div().text_size(t.text_md).text_color(t.text).child(title))
-        .child(
-            div()
-                .text_size(t.text_sm)
-                .text_color(t.text_faint)
-                .child(hint),
-        )
+        .when(!hint.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim)
+                    .child(hint),
+            )
+        })
 }
 
 fn bordered_section(t: ThemeTokens) -> Div {
@@ -222,11 +224,7 @@ fn theme_section(
                 .w_full()
                 .flex_wrap()
                 .gap_y(px(THEME_ROW_GAP))
-                .child(section_heading(
-                    s_str::theme_section_title(loc),
-                    s_str::theme_section_hint(loc),
-                    t,
-                ))
+                .child(section_heading(s_str::theme_section_title(loc), "", t))
                 .child(actions),
         )
         .child(vstack(6.).w_full().children(theme_rows))
@@ -256,7 +254,7 @@ fn theme_section(
                     .child(
                         div()
                             .text_size(t.text_xs)
-                            .text_color(t.text_faint)
+                            .text_color(t.text_dim)
                             .child(s_str::enabled_plugin_themes_label(loc)),
                     )
                     .child(
@@ -293,7 +291,7 @@ fn window_layout_section(
                 .child(
                     div()
                         .text_size(t.text_sm)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_str::window_layout_section_hint(loc)),
                 ),
         )
@@ -325,7 +323,7 @@ fn window_layout_section(
         ))
         .child(setting_row(
             s_str::timeline_visibility_label(loc),
-            s_str::timeline_visibility_hint(loc),
+            "",
             segmented(
                 "set-timeline-visibility",
                 &s_str::timeline_visibility_options(loc),
@@ -338,7 +336,7 @@ fn window_layout_section(
         ))
         .child(setting_row(
             s_str::always_on_top_label(loc),
-            s_str::always_on_top_hint(loc),
+            "",
             segmented(
                 "set-always-on-top-mode",
                 &s_str::always_on_top_options(loc),
@@ -403,7 +401,7 @@ fn ui_size_row(
     let options = UiSize::ALL.map(|v| (crate::ui::strings::presets::ui_size_name(v, loc), v));
     setting_row(
         s_str::ui_size_title(loc),
-        s_str::ui_size_detail(loc, f32::from(t.text_md), f32::from(t.icon_md)),
+        s_str::ui_size_hint(loc),
         hstack(8.)
             .child(segmented(
                 "set-ui-size",
@@ -516,7 +514,7 @@ fn render_layout_overlays_page(
         ))
         .child(setting_row(
             s_str::sidebar_row_density_title(loc),
-            s_str::sidebar_row_density_hint(loc),
+            "",
             segmented(
                 "set-sidebar-row-density",
                 &s_str::sidebar_row_density_options(loc),

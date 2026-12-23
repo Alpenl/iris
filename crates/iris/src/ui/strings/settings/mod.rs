@@ -158,8 +158,8 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::ThemeFonts)),
-        title_zh: "控制栏精修工具（逐帧步进与 A-B 循环）",
-        title_en: "Dock Precision Controls (Frame-Step & A-B Loop)",
+        title_zh: "控制栏上的逐帧与 A-B 按钮",
+        title_en: "Frame-Step & A-B Buttons on the Control Bar",
         keywords: "逐帧 上一帧 下一帧 ab A-B 循环 精修 工作台 控制栏 frame step loop precision dock",
     },
     SettingsSearchEntry {
@@ -210,8 +210,8 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
         sub_view: Some(SettingsSubView::Appearance(AppearanceView::LayoutOverlays)),
-        title_zh: "OSD 提示位置与自动隐藏延迟",
-        title_en: "OSD Position & Auto-Hide Delay",
+        title_zh: "提示位置与自动隐藏延迟",
+        title_en: "Message Position & Auto-Hide Delay",
         keywords: "osd 提示 全屏 悬浮 隐藏 光标 anchor hide fullscreen floating cursor delay",
     },
     SettingsSearchEntry {
@@ -385,20 +385,6 @@ l10n! {
 
 // ── General & Appearance tabs ─────────────────────────────────────────────────
 
-pub(in crate::ui) const fn language_row_desc(loc: UiLocale, is_macos: bool) -> &'static str {
-    if is_macos {
-        loc.pick(
-            "切换应用界面与原生菜单语言，实时生效无需重启",
-            "Switch interface and native menu language live without restarting",
-        )
-    } else {
-        loc.pick(
-            "切换应用界面语言，实时生效无需重启",
-            "Switch interface language live without restarting",
-        )
-    }
-}
-
 l10n!(pub(in crate::ui) locale_system_label => ("跟随系统", "System"););
 
 pub(in crate::ui) fn locale_switched_toast(active: UiLocale, pref: AppLocale) -> String {
@@ -431,18 +417,15 @@ l10n! {
     pub(in crate::ui), {
         plugin_theme_override_badge => ("插件主题生效中", "Plugin Theme Active");
         theme_section_title => ("色彩与面板主题", "Color & Panel Themes");
-        theme_section_hint => ("内置深色 / 浅色工作台配色与已授权插件主题，实时无重启切换", "Built-in dark / light palettes and granted plugin themes, applied live");
         enabled_plugin_themes_label => ("已授权的插件主题", "Granted Plugin Themes");
         window_layout_section_title => ("窗口与控制栏", "Window & Controls");
-        window_layout_section_hint => ("无边框播放时，将指针移到顶部可显示工具栏，拖动画面可移动窗口。展开停靠侧栏后，工具栏保持显示。", "In frameless playback, move to the top to show the toolbar or drag the picture to move the window. The toolbar stays visible with a docked sidebar.");
+        window_layout_section_hint => ("无边框时，指针移到顶部显示工具栏，拖动画面移动窗口", "When frameless, move to the top for the toolbar; drag the picture to move the window");
         window_frame_label => ("窗口", "Window");
         dock_style_label => ("控制栏", "Controls");
         timeline_visibility_label => ("进度条显示", "Timeline Visibility");
-        timeline_visibility_hint => ("选择进度条跟随悬停、始终显示或完全隐藏", "Show the timeline on hover, always, or never");
-        dock_precision_controls_label => ("控制栏精修工具", "Dock Precision Controls");
-        dock_precision_controls_hint => ("在底部控制栏显示逐帧步进（-1f / +1f）与 A-B 循环按钮", "Show frame-step (-1f / +1f) and A-B loop buttons on the dock");
+        dock_precision_controls_label => ("逐帧与 A-B 按钮", "Frame-Step & A-B Buttons");
+        dock_precision_controls_hint => ("显示在控制栏上", "Shown on the control bar");
         always_on_top_label => ("窗口置顶", "Always on Top");
-        always_on_top_hint => ("选择窗口置顶的时机", "Choose when the window stays above other apps");
     }
 }
 
@@ -489,23 +472,14 @@ pub(in crate::ui) const fn always_on_top_options(
     ]
 }
 
-pub(in crate::ui) fn ui_size_detail(loc: UiLocale, text: f32, icon: f32) -> String {
-    format!(
-        "{} · {} {text} px · {} {icon} px",
-        ui_size_hint(loc),
-        loc.pick("正文", "Text"),
-        loc.pick("图标", "Icons")
-    )
-}
-
 l10n! {
     pub(in crate::ui), {
         ui_size_title => ("界面大小", "Interface Size");
         ui_size_hint => ("文字、图标和按钮一起变，不影响画面和字幕", "Text, icons and buttons resize together; video and subtitles stay unchanged");
         sidebar_side_title => ("侧栏停靠位置", "Sidebar Dock Side");
-        sidebar_side_hint => ("全屏时将鼠标移到这一侧的屏幕边缘可展开侧栏，移回画面可收起", "Move the cursor to this screen edge in fullscreen to reveal the sidebar");
+        sidebar_side_hint => ("全屏时，指针移到这一侧边缘会展开侧栏", "In fullscreen, move the pointer to this edge to show the sidebar");
         windowed_edge_hover_sidebar_title => ("窗口边缘悬停展开侧栏", "Windowed Edge-Hover Sidebar");
-        windowed_edge_hover_sidebar_hint => ("窗口模式下侧栏收起时，悬停侧栏边缘自动展开、移开自动收起（全屏默认已开启）", "Auto-reveal the collapsed sidebar when hovering its edge in windowed mode, and auto-hide on leave (always enabled in fullscreen)");
+        windowed_edge_hover_sidebar_hint => ("侧栏收起时，指针移到窗口边缘会展开，移开就收起", "When collapsed, the sidebar opens at the window edge and hides when you leave");
     }
 }
 
@@ -519,10 +493,9 @@ pub(in crate::ui) const fn side_options(loc: UiLocale) -> [(&'static str, Side);
 l10n! {
     pub(in crate::ui), {
         sidebar_width_title => ("侧栏面板宽度", "Sidebar Width");
-        sidebar_width_hint => ("默认随窗口宽度自适应；可拖拽侧栏边缘手动调节，双击分隔边恢复自动", "Adapts automatically to window width; drag the sidebar edge to customize, or double-click the resize handle to restore Auto");
+        sidebar_width_hint => ("也可以直接拖侧栏边缘，双击边缘恢复自动", "Or drag the sidebar edge; double-click it to go back to Auto");
         sidebar_width_auto_label => ("自动", "Auto");
         sidebar_row_density_title => ("侧栏列表行高", "Sidebar List Height");
-        sidebar_row_density_hint => ("在 2× 大封面视图（16:9 缩略图与双行标题）与 1× 紧凑单行列表之间切换", "Switch between 2× large cover rows (16:9 thumbnails and 2-line titles) and 1× compact single-line rows");
     }
 }
 
@@ -541,14 +514,8 @@ pub(in crate::ui) const fn sidebar_row_density_options(
     ]
 }
 
-pub(in crate::ui) const fn window_startup_copy(loc: UiLocale) -> (&'static str, &'static str) {
-    (
-        loc.pick("启动窗口状态", "Startup Window State"),
-        loc.pick(
-            "重新打开时继承上次关闭的尺寸、位置、最大化与全屏状态，或以统一默认尺寸居中打开",
-            "Restore last window size, position, maximized, and fullscreen state on launch, or always open centered at the default size",
-        ),
-    )
+pub(in crate::ui) const fn window_startup_title(loc: UiLocale) -> &'static str {
+    loc.pick("启动窗口状态", "Startup Window State")
 }
 
 pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static str, bool); 2] {
@@ -561,7 +528,7 @@ pub(in crate::ui) const fn window_startup_options(loc: UiLocale) -> [(&'static s
 l10n! {
     pub(in crate::ui), {
         privacy_mode_title => ("隐私模式", "Privacy Mode");
-        privacy_mode_hint => ("开启后不再记录最近打开与播放进度，隐藏欢迎页及侧栏中的历史记录，并清理系统任务栏 / 最近文档列表（不会删除既有历史文件）", "Pause recording recent items and playback progress, hide history lists in the welcome screen and sidebar, and clear OS taskbar / recent documents (keeps existing saved records intact)");
+        privacy_mode_hint => ("不再记录播放历史，并隐藏已有记录；系统的最近列表会清空，Iris 里的记录保留", "Stops recording history and hides it. The system's recent list is cleared; records in Iris are kept");
     }
 }
 
@@ -602,7 +569,7 @@ pub(in crate::ui) const fn recent_history_clear_error(
 l10n! {
     pub(in crate::ui), {
         fit_window_to_video_title => ("窗口贴合视频", "Fit Window to Video");
-        fit_window_to_video_hint => ("窗口模式下按视频比例调整尺寸并在拖边缩放时保持比例（仅视频；展开侧栏浏览时自动暂停）", "Match windowed frame to video aspect ratio and lock proportion while resizing (video only; paused while sidebar is open)");
+        fit_window_to_video_hint => ("窗口跟随视频比例，不留黑边；侧栏展开时暂停", "The window follows the video's shape, with no black bars; paused while the sidebar is open");
     }
 }
 
@@ -617,8 +584,8 @@ pub(in crate::ui) const fn fit_window_to_video_options(
 
 l10n! {
     pub(in crate::ui), {
-        osd_anchor_title => ("OSD 提示位置", "OSD Position");
-        osd_anchor_hint => ("音量、倍速与提示消息在视口中的停靠锚点", "Viewport anchor for volume, speed, and status OSD notifications");
+        osd_anchor_title => ("提示位置", "Message Position");
+        osd_anchor_hint => ("音量、倍速等提示出现在画面的哪里", "Where volume, speed and other messages appear");
     }
 }
 
@@ -637,21 +604,21 @@ pub(in crate::ui) const fn osd_anchor_options(loc: UiLocale) -> [(&'static str, 
 l10n! {
     pub(in crate::ui), {
         fullscreen_hide_title => ("自动隐藏延迟", "Controls Auto-Hide Delay");
-        fullscreen_hide_hint => ("鼠标静止多久后自动隐藏播放控制栏与光标", "Idle delay before auto-hiding the playback controls and cursor");
+        fullscreen_hide_hint => ("鼠标不动多久后隐藏控制栏和指针", "How long the mouse rests before controls and pointer hide");
         custom_fonts_title => ("界面与等宽字体", "UI & Monospace Fonts");
-        custom_fonts_hint => ("留空时使用内置 Space Grotesk / IBM Plex Mono，可填写系统已安装字体家族名", "Leave blank for built-in Space Grotesk / IBM Plex Mono, or enter an installed font family");
+        custom_fonts_hint => ("填写已安装的字体名，留空用内置字体", "Enter an installed font, or leave blank for the built-in one");
         apply_fonts_btn => ("应用字体", "Apply Fonts");
         fonts_applied_toast => ("已应用字体设置", "Applied font settings");
         fonts_reset_toast => ("已恢复默认内置字体", "Restored built-in fonts");
-        ui_font_label => ("界面字体 (UI Font)", "UI Font");
+        ui_font_label => ("界面字体", "UI Font");
         ui_font_placeholder => ("默认：Space Grotesk", "Default: Space Grotesk");
-        mono_font_label => ("等宽字体 (Mono Font)", "Monospace Font");
+        mono_font_label => ("等宽字体", "Monospace Font");
         mono_font_placeholder => ("默认：IBM Plex Mono", "Default: IBM Plex Mono");
         config_paths_section_label => ("配置与日志路径", "Config & Log Paths");
         history_cleanup_section_label => ("历史清理", "History Cleanup");
         config_dir_title => ("配置与数据目录", "Config & Data Folder");
-        runtime_log_title => ("运行日志（自动轮转）", "Runtime Log (Rotating)");
-        events_log_title => ("结构化诊断事件（JSONL）", "Structured Diagnostic Events (JSONL)");
+        runtime_log_title => ("运行日志", "Runtime Log");
+        events_log_title => ("诊断事件", "Diagnostic Events");
     }
 }
 
@@ -692,7 +659,7 @@ pub(in crate::ui) fn log_write_notice(
 l10n! {
     pub(in crate::ui), {
         recent_history_title => ("最近打开记录", "Recent History");
-        recent_history_hint => ("管理欢迎页、侧栏「继续观看」与系统任务栏 / 最近文档中的历史记录，支持清理失效本地条目或全部清除", "Manage recent items shown on the welcome screen, Continue Watching sidebar, and OS taskbar / recent documents; prune missing local files or clear all");
+        recent_history_hint => ("「清理失效」只移除文件已不在的记录", "Prune Missing only removes records whose files are gone");
         prune_missing_btn => ("清理失效", "Prune Missing");
     }
 }
@@ -715,7 +682,7 @@ pub(in crate::ui) fn pruned_missing_toast(loc: UiLocale, count: usize) -> String
 l10n! {
     pub(in crate::ui), {
         progress_history_title => ("播放进度历史", "Playback Progress History");
-        progress_history_hint => ("清除所有本地与远程媒体的续播时间点，收藏列表不受影响", "Clear saved resume timestamps for local and remote media; favorites stay intact");
+        progress_history_hint => ("清除后所有视频从头播放，收藏不受影响", "Everything plays from the start again; favorites stay");
         clear_progress_btn => ("清除进度", "Clear Progress");
         clear_progress_failed => ("无法清空播放进度，请检查记录文件后重试", "Could not clear progress. Check the records file and retry.");
     }
@@ -744,16 +711,15 @@ mod tests {
 
     use super::{
         AppearanceView, GeneralView, LANGUAGE_ROW_TITLE, SETTINGS_SEARCH_INDEX, SettingsSubView,
-        appearance_view_label, auto_update_options, auto_update_policy_hint,
-        config_paths_section_label, dock_precision_controls_hint, dock_precision_controls_label,
-        dock_style_options, fit_window_to_video_hint, fit_window_to_video_options,
-        general_view_label, history_cleanup_section_label, language_row_desc,
-        locale_switched_toast, media, osd_anchor_options, prune_missing_btn, pruned_missing_toast,
-        search_target_badge, side_options, sidebar_row_density_hint, sidebar_row_density_options,
-        sidebar_row_density_title, sidebar_width_auto_label, sidebar_width_hint, sub_view_label,
-        tab_label, timeline_visibility_hint, timeline_visibility_label,
-        timeline_visibility_options, update_idle_desc, window_frame_options, window_startup_copy,
-        window_startup_options, windowed_edge_hover_sidebar_hint,
+        appearance_view_label, auto_update_options, config_paths_section_label,
+        dock_precision_controls_hint, dock_precision_controls_label, dock_style_options,
+        fit_window_to_video_hint, fit_window_to_video_options, general_view_label,
+        history_cleanup_section_label, locale_switched_toast, media, osd_anchor_options,
+        prune_missing_btn, pruned_missing_toast, search_target_badge, side_options,
+        sidebar_row_density_options, sidebar_row_density_title, sidebar_width_auto_label,
+        sidebar_width_hint, sub_view_label, tab_label, timeline_visibility_label,
+        timeline_visibility_options, update_idle_desc, window_frame_options,
+        window_startup_options, window_startup_title, windowed_edge_hover_sidebar_hint,
         windowed_edge_hover_sidebar_title, workspace,
     };
     use crate::ui::settings::SETTINGS_TABS;
@@ -956,34 +922,22 @@ mod tests {
         {
             assert!(!lbl.is_empty() && !has_cjk(lbl), "CJK in EN option: {lbl}");
         }
-        let (startup_t, startup_h) = window_startup_copy(UiLocale::En);
+        let startup_t = window_startup_title(UiLocale::En);
         assert!(!startup_t.is_empty() && !has_cjk(startup_t));
-        assert!(!startup_h.is_empty() && !has_cjk(startup_h));
         for is_macos in [true, false] {
             let ph = workspace::shortcut_filter_placeholder(UiLocale::En, is_macos);
             assert!(!ph.is_empty() && !has_cjk(ph));
-            let lang_en = language_row_desc(UiLocale::En, is_macos);
-            let lang_zh = language_row_desc(UiLocale::ZhHans, is_macos);
-            assert!(!lang_en.is_empty() && !has_cjk(lang_en) && !lang_zh.is_empty());
-            let upd_en = auto_update_policy_hint(UiLocale::En, is_macos);
-            let upd_zh = auto_update_policy_hint(UiLocale::ZhHans, is_macos);
-            assert!(!upd_en.is_empty() && !has_cjk(upd_en) && !upd_zh.is_empty());
             let shot_en = media::screenshot_dir_desc(UiLocale::En, "", is_macos);
             let shot_zh = media::screenshot_dir_desc(UiLocale::ZhHans, "", is_macos);
             assert!(!shot_en.is_empty() && !has_cjk(&shot_en) && !shot_zh.is_empty());
-            let (wheel_t, wheel_h) = media::ctrl_wheel_copy(UiLocale::En, is_macos);
+            let wheel_t = media::ctrl_wheel_title(UiLocale::En, is_macos);
             assert!(!wheel_t.is_empty() && !has_cjk(wheel_t));
-            assert!(!wheel_h.is_empty() && !has_cjk(wheel_h));
             if is_macos {
                 assert!(ph.contains("⌘P"));
-                assert!(lang_en.contains("native menu"));
-                assert!(upd_en.contains("macOS"));
                 assert!(shot_en.contains("Desktop") && !shot_en.contains("Pictures"));
                 assert!(wheel_t.contains('⌘') && !wheel_t.contains("Ctrl"));
             } else {
                 assert!(ph.contains("Ctrl+P") && !ph.contains('⌘'));
-                assert!(!lang_en.contains("native menu"));
-                assert!(!upd_en.contains("macOS") && !upd_zh.contains("xattr"));
                 assert!(shot_en.contains("Pictures") && !shot_en.contains("Desktop"));
                 assert!(wheel_t.contains("Ctrl") && !wheel_t.contains('⌘'));
             }
@@ -998,14 +952,12 @@ mod tests {
             sidebar_width_hint(UiLocale::En),
             sidebar_width_auto_label(UiLocale::En),
             sidebar_row_density_title(UiLocale::En),
-            sidebar_row_density_hint(UiLocale::En),
             windowed_edge_hover_sidebar_title(UiLocale::En),
             windowed_edge_hover_sidebar_hint(UiLocale::En),
             fit_window_to_video_hint(UiLocale::En),
             dock_precision_controls_label(UiLocale::En),
             dock_precision_controls_hint(UiLocale::En),
             timeline_visibility_label(UiLocale::En),
-            timeline_visibility_hint(UiLocale::En),
             workspace::shortcut_filter_all(UiLocale::En),
             workspace::plugin_dir_fetching_btn(UiLocale::En),
         ] {
@@ -1013,10 +965,10 @@ mod tests {
         }
         let (_, sub_scale_help) = media::sub_scale_copy(UiLocale::En);
         let (_, sub_pos_help) = media::sub_pos_copy(UiLocale::En);
-        assert!(sub_scale_help.contains("PGS/SUP"));
-        assert!(sub_scale_help.contains("ASS/SSA"));
-        assert!(sub_pos_help.contains("PGS/SUP"));
-        assert!(sub_pos_help.contains("ASS/SSA"));
+        assert!(sub_scale_help.contains("image subtitles"));
+        assert!(sub_scale_help.contains("ASS"));
+        assert!(sub_pos_help.contains("image subtitles"));
+        assert!(sub_pos_help.contains("ASS"));
         assert!(!fit_window_to_video_hint(UiLocale::En).contains("Minimal"));
         assert!(!fit_window_to_video_hint(UiLocale::ZhHans).contains("极简"));
         for s in [
@@ -1182,12 +1134,8 @@ mod tests {
                 workspace::audit_subtitle_translate_label(UiLocale::En),
             ),
             (
-                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).0,
-                media::screenshot_copy_clipboard_copy(UiLocale::En).0,
-            ),
-            (
-                media::screenshot_copy_clipboard_copy(UiLocale::ZhHans).1,
-                media::screenshot_copy_clipboard_copy(UiLocale::En).1,
+                media::screenshot_copy_clipboard_title(UiLocale::ZhHans),
+                media::screenshot_copy_clipboard_title(UiLocale::En),
             ),
             (
                 workspace::diag_lifecycle_heading(UiLocale::ZhHans),

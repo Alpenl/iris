@@ -354,7 +354,7 @@ fn render_global_search_results(
             div()
                 .py(px(16.))
                 .text_size(t.text_sm)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(s_str::search_empty_hint(loc))
                 .into_any_element(),
         );

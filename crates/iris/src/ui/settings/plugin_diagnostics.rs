@@ -220,7 +220,7 @@ fn render_lifecycle_telemetry(
                         .flex_1()
                         .min_w_0()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::diag_lifecycle_heading(loc)),
                 )
                 .child(badge_pill(
@@ -282,7 +282,7 @@ fn render_log_row(
                 .flex_none()
                 .font_family(mono_font.clone())
                 .text_size(t.text_xs)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .whitespace_nowrap()
                 .child(prefix),
         )
@@ -440,7 +440,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                     .child(
                         div()
                             .text_size(t.text_xs)
-                            .text_color(t.text_faint)
+                            .text_color(t.text_dim)
                             .child(s_ws::diag_quotas_heading(loc)),
                     )
                     .child(
@@ -466,7 +466,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint)
+                                .text_color(t.text_dim)
                                 .child(s_ws::diag_recent_logs_heading(
                                     loc,
                                     log_count,
@@ -490,7 +490,7 @@ pub(super) fn render_plugin_diagnostics_panel(
                         .rounded(t.radius_sm)
                         .bg(t.panel)
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::diag_empty_logs(loc))
                         .into_any_element()
                 } else {

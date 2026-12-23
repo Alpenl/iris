@@ -47,7 +47,6 @@ actions!(
         ToggleAlwaysOnTop,
         ToggleWindowFrame,
         ToggleInfo,
-        ToggleStatsHud,
         CyclePreset,
         TogglePrivacyMode,
         TakeScreenshot,
@@ -201,7 +200,6 @@ fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>
         "toggle_always_on_top" => Box::new(ToggleAlwaysOnTop),
         "toggle_window_frame" => Box::new(ToggleWindowFrame),
         "toggle_info" => Box::new(ToggleInfo),
-        "toggle_stats_hud" => Box::new(ToggleStatsHud),
         "cycle_preset" => Box::new(CyclePreset),
         "toggle_privacy_mode" => Box::new(TogglePrivacyMode),
         "take_screenshot" => Box::new(TakeScreenshot),
@@ -577,7 +575,6 @@ impl WindowShell {
                 self.toggle_window_frame_action(&ToggleWindowFrame, window, cx)
             }
             "toggle_info" => self.toggle_info(&ToggleInfo, window, cx),
-            "toggle_stats_hud" => self.toggle_stats_hud(&ToggleStatsHud, window, cx),
             "cycle_preset" => self.cycle_preset_action(&CyclePreset, window, cx),
             "toggle_privacy_mode" => self.toggle_privacy_mode(&TogglePrivacyMode, window, cx),
             "take_screenshot" => self.take_screenshot(&TakeScreenshot, window, cx),
@@ -719,7 +716,6 @@ pub(super) fn bind_window_actions(
             WindowShell::toggle_window_frame_action,
         ))
         .on_action(model_listener(model, WindowShell::toggle_info))
-        .on_action(model_listener(model, WindowShell::toggle_stats_hud))
         .on_action(model_listener(model, WindowShell::cycle_preset_action))
         .on_action(model_listener(model, WindowShell::toggle_privacy_mode))
         .on_action(model_listener(model, WindowShell::activate_preset_action))
@@ -945,7 +941,6 @@ pub(crate) fn app_menus(locale: UiLocale) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action(action_title(locale, "toggle_directory"), ToggleDirectory),
         MenuItem::action(chrome::media_info_label(locale), ToggleInfo),
-        MenuItem::action(action_title(locale, "toggle_stats_hud"), ToggleStatsHud),
     ];
     if !platform::IS_MACOS {
         view_items.push(MenuItem::action(

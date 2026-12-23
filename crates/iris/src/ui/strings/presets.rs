@@ -7,7 +7,7 @@ use iris_core::locale::UiLocale;
 use iris_core::preset::{PresetOrigin, WorkspacePreset};
 use iris_core::settings::{DockStyle, WindowFrame};
 
-use crate::theme::builtin_theme_id;
+use crate::theme::{BUILTIN_THEMES, builtin_theme_id};
 
 l10n!(pub(in crate::ui) default_preset_name => ("默认工作区", "Default Workspace"););
 
@@ -60,7 +60,6 @@ l10n! {
         reapply_active_action => ("↺ 还原到预设初始状态", "↺ Reset Preset Changes");
         manage_presets_action => ("管理全部预设…", "Manage Presets…");
         return_default_preset_action => ("退回默认预设", "Return to Default Preset");
-        switch_preset_action => ("切换预设…", "Switch Preset…");
 
         // ── Save / Edit dialogs ───────────────────────────────────────────────────────
         save_dialog_title => ("保存为新预设", "Save as New Preset");
@@ -110,7 +109,7 @@ l10n! {
 
         // ── Settings -> Appearance -> Presets ─────────────────────────────────────────
         settings_heading => ("工作区预设与插件模式", "Workspace Presets & Plugin Modes");
-        settings_hint => ("一键切换界面、布局、播放偏好与插件模式；切回「默认工作区」始终还原你的个人基线设置。", "Switch appearance, layout, playback preferences, and plugin modes in one click; returning to Default always restores your personal baseline.");
+        settings_hint => ("一次切换整套界面与播放设置；切回「默认工作区」就恢复你自己的设置", "Switch a whole set of layout and playback settings at once; Default brings back your own");
         active_card_label => ("当前生效预设", "Active Preset");
         save_current_btn => ("保存当前为新预设", "Save Current as Preset");
         switch_btn => ("切换", "Switch");
@@ -134,15 +133,13 @@ pub(in crate::ui) fn preset_summary_tags(loc: UiLocale, preset: &WorkspacePreset
     let mut tags = Vec::new();
     if let Some(layout) = &preset.layout {
         if let Some(theme_id) = &layout.theme_id {
-            let label = match builtin_theme_id(theme_id).unwrap_or(theme_id) {
-                "graphite" => loc.pick("石墨", "Graphite").to_owned(),
-                "oled" => "OLED".to_owned(),
-                "glacier" => loc.pick("冰川", "Glacier").to_owned(),
-                "studio" => loc.pick("工作室", "Studio").to_owned(),
-                "daylight" => loc.pick("日光", "Daylight").to_owned(),
-                "paper" => loc.pick("纸张", "Paper").to_owned(),
-                id if id.starts_with("plugin:") => loc.pick("插件主题", "Plugin Theme").to_owned(),
-                other => other.to_owned(),
+            let id = builtin_theme_id(theme_id).unwrap_or(theme_id);
+            let label = match BUILTIN_THEMES.iter().find(|theme| theme.id == id) {
+                Some(theme) => theme.display_name(loc).to_owned(),
+                None if id.starts_with("plugin:") => {
+                    loc.pick("插件主题", "Plugin Theme").to_owned()
+                }
+                None => id.to_owned(),
             };
             tags.push(label);
         }
@@ -570,10 +567,6 @@ mod tests {
             (
                 return_default_preset_action(UiLocale::ZhHans),
                 return_default_preset_action(UiLocale::En),
-            ),
-            (
-                switch_preset_action(UiLocale::ZhHans),
-                switch_preset_action(UiLocale::En),
             ),
             (
                 stream_guard_title(UiLocale::ZhHans),

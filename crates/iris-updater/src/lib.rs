@@ -346,6 +346,18 @@ pub enum UpdaterState {
     },
 }
 
+impl UpdaterState {
+    /// The newer release that is available, downloading, or ready to install.
+    pub const fn offered_update(&self) -> Option<&ReleaseUpdateInfo> {
+        match self {
+            Self::Available { info, .. }
+            | Self::Downloading { info, .. }
+            | Self::ReadyToRestart { info, .. } => Some(info),
+            Self::Idle | Self::Checking { .. } | Self::UpToDate { .. } | Self::Error { .. } => None,
+        }
+    }
+}
+
 /// Asynchronous event emitted by the `iris-updater` background worker thread.
 #[derive(Clone, Debug)]
 pub enum UpdaterEvent {

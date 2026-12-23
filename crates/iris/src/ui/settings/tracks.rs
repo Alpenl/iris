@@ -106,8 +106,8 @@ fn sub_style_section(
         || s.sub_ass_override != AssOverride::No;
     let font_seed = s.sub_font.clone();
     let (font_t, font_h) = s_media::sub_font_copy(loc);
-    let (border_t, border_h) = s_media::sub_border_copy(loc);
-    let (shadow_t, shadow_h) = s_media::sub_shadow_copy(loc);
+    let border_t = s_media::sub_border_title(loc);
+    let shadow_t = s_media::sub_shadow_title(loc);
     let (box_t, box_h) = s_media::sub_back_opacity_copy(loc);
     let (ass_t, ass_h) = s_media::sub_ass_override_copy(loc);
 
@@ -167,7 +167,7 @@ fn sub_style_section(
                                 .child(
                                     div()
                                         .text_size(t.text_sm)
-                                        .text_color(t.text_faint)
+                                        .text_color(t.text_dim)
                                         .child(font_h),
                                 ),
                         )
@@ -240,7 +240,7 @@ fn sub_style_section(
         )
         .child(setting_row(
             border_t,
-            border_h,
+            "",
             stepper_for(
                 "set-sub-border",
                 format!("{:.1}", s.sub_border_size),
@@ -261,7 +261,7 @@ fn sub_style_section(
         ))
         .child(setting_row(
             shadow_t,
-            shadow_h,
+            "",
             stepper_for(
                 "set-sub-shadow",
                 format!("{:.1}", s.sub_shadow_offset),
@@ -328,7 +328,7 @@ fn audio_processing_section(
     t: ThemeTokens,
 ) -> AnyElement {
     let (ch_t, ch_h) = s_media::audio_channels_copy(loc);
-    let (eq_t, eq_h) = s_media::audio_eq_copy(loc);
+    let eq_t = s_media::audio_eq_title(loc);
     vstack(10.)
         .w_full()
         .child(section_label(s_media::audio_processing_section(loc), t))
@@ -351,7 +351,7 @@ fn audio_processing_section(
         ))
         .child(setting_row(
             eq_t,
-            eq_h,
+            "",
             segmented(
                 "set-audio-eq",
                 &s_media::audio_eq_options(loc),
@@ -462,8 +462,8 @@ fn render_audio_page(
         s.audio_device.as_str()
     };
     let (boost_t, boost_h) = s_media::volume_boost_copy(loc);
-    let (pitch_t, pitch_h) = s_media::pitch_correction_copy(loc);
-    let (dev_t, dev_h) = s_media::audio_device_copy(loc);
+    let pitch_t = s_media::pitch_correction_title(loc);
+    let dev_t = s_media::audio_device_title(loc);
 
     vstack(14.)
         .w_full()
@@ -482,7 +482,7 @@ fn render_audio_page(
         ))
         .child(setting_row(
             pitch_t,
-            pitch_h,
+            "",
             toggle(
                 "set-pitch-corr",
                 s.audio_pitch_correction,
@@ -498,12 +498,7 @@ fn render_audio_page(
                 .child(
                     vstack(2.)
                         .child(div().text_size(t.text_md).text_color(t.text).child(dev_t))
-                        .child(
-                            div()
-                                .text_size(t.text_sm)
-                                .text_color(t.text_faint)
-                                .child(dev_h),
-                        ),
+                        .child(div().text_size(t.text_sm).text_color(t.text_dim).child("")),
                 )
                 .child(
                     vstack(4.)
@@ -560,7 +555,7 @@ fn render_audio_page(
                                                         .flex_1()
                                                         .font_family(mono_font.clone())
                                                         .text_size(t.text_xs)
-                                                        .text_color(t.text_faint),
+                                                        .text_color(t.text_dim),
                                                 ),
                                             )
                                         }),

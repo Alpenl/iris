@@ -686,7 +686,6 @@ pub(super) struct OverlayState {
     pub(super) info_pinned: bool,
     pub(super) info_pos: Option<(f32, f32)>,
     pub(super) info_drag: Option<(f32, f32, f32, f32)>,
-    pub(super) stats_hud_open: bool,
     pub(super) info_scroll: ScrollHandle,
     pub(super) popover: Option<PopoverKind>,
     pub(super) popover_index: Option<usize>,
@@ -728,7 +727,6 @@ impl Default for OverlayState {
             info_pinned: false,
             info_pos: None,
             info_drag: None,
-            stats_hud_open: false,
             info_scroll: ScrollHandle::new(),
             popover: None,
             popover_index: None,
@@ -762,39 +760,19 @@ pub(super) enum PluginModalLayer {
 }
 
 impl OverlayState {
-    /// Returns whether any media stats surface (Media Info card or Stats HUD) is active.
-    pub(super) fn stats_overlay_open(&self) -> bool {
-        self.info_open || self.stats_hud_open
-    }
-
-    /// Closes both the Media Info card and the Stats HUD overlay.
-    pub(super) fn close_stats_overlays(&mut self) {
+    pub(super) fn close_info_card(&mut self) {
         self.info_open = false;
         self.info_drag = None;
-        self.stats_hud_open = false;
     }
 
-    /// Toggles the floating Media Info card, closing the Stats HUD when opening so
-    /// the two stats surfaces remain mutually exclusive.
+    /// Toggles the floating Media Info card and returns whether it is now open.
     pub(super) fn toggle_info_card(&mut self) -> bool {
-        self.info_open = !self.info_open;
         if self.info_open {
-            self.stats_hud_open = false;
+            self.close_info_card();
         } else {
-            self.info_drag = None;
+            self.info_open = true;
         }
         self.info_open
-    }
-
-    /// Toggles the transparent on-screen Stats HUD, closing the Media Info card when
-    /// opening so the two stats surfaces never overlap.
-    pub(super) fn toggle_stats_hud(&mut self) -> bool {
-        self.stats_hud_open = !self.stats_hud_open;
-        if self.stats_hud_open {
-            self.info_open = false;
-            self.info_drag = None;
-        }
-        self.stats_hud_open
     }
 
     pub(super) fn has_menu_or_modal(&self) -> bool {
@@ -1269,15 +1247,11 @@ impl OverlayState {
                     self.dir_popup = DirectoryPopup::Hidden;
                     EscapeStep::CloseDirPopup
                 } else if is_fullscreen {
-                    // Fullscreen `Esc` exits fullscreen directly and keeps Media Info /
-                    // Stats HUD open across the transition (#319).
+                    // Fullscreen `Esc` exits fullscreen directly and keeps Media Info
+                    // open across the transition (#319).
                     EscapeStep::ExitFullscreen
-                } else if (self.info_open && !self.info_pinned) || self.stats_hud_open {
-                    if !self.info_pinned {
-                        self.info_open = false;
-                        self.info_drag = None;
-                    }
-                    self.stats_hud_open = false;
+                } else if self.info_open && !self.info_pinned {
+                    self.close_info_card();
                     EscapeStep::CloseInfo
                 } else {
                     EscapeStep::Noop

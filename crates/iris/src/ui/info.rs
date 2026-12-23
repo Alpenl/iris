@@ -1,9 +1,9 @@
-//! Media details card (`I` / `⌘I`) and transparent on-screen Stats HUD (`Shift+I` / `⇧I`).
+//! Media details card (`I` / `⌘I`).
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
@@ -18,10 +18,6 @@ use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
 
 const MAX_PANEL_WIDTH: f32 = 330.;
-const MAX_STATS_HUD_WIDTH: f32 = 460.;
-const STATS_HUD_SCRIM: u32 = 0x090A0D6E;
-const STATS_HUD_LABEL: u32 = 0xC9D1D9CC;
-const STATS_HUD_VALUE: u32 = 0xF5F7FAFF;
 
 fn photo_format(
     loc: UiLocale,
@@ -510,13 +506,10 @@ fn append_audio_info_rows(
 }
 
 struct InfoPanelGeometry {
-    side_margin: f32,
-    default_top: f32,
     left: f32,
     top: f32,
     panel_w: f32,
     panel_h: f32,
-    hud_max_w: f32,
     max_h: f32,
 }
 
@@ -543,7 +536,6 @@ struct InfoPanelViewportMetrics {
     video_w: f32,
     video_h: f32,
     panel_w: f32,
-    hud_max_w: f32,
     measured_h: f32,
     drag_min_top: f32,
     default_top: f32,
@@ -588,7 +580,6 @@ fn info_panel_viewport_metrics(
     let default_top = pres.inspector_top(fullscreen, &t);
     let avail_w = (video_w - side_margin * 2.).max(0.);
     let panel_w = avail_w.clamp(140., MAX_PANEL_WIDTH).min(video_w);
-    let hud_max_w = avail_w.clamp(160., MAX_STATS_HUD_WIDTH).min(video_w);
     let measured_h = m
         .chrome
         .probes
@@ -607,7 +598,6 @@ fn info_panel_viewport_metrics(
         video_w,
         video_h,
         panel_w,
-        hud_max_w,
         measured_h,
         drag_min_top,
         default_top,
@@ -648,13 +638,10 @@ fn compute_info_panel_geometry(
     let max_h = (vp.video_h - top - reserve).clamp(80., upper_h);
     let panel_h = vp.measured_h.min(max_h);
     InfoPanelGeometry {
-        side_margin: vp.side_margin,
-        default_top: vp.default_top,
         left,
         top,
         panel_w: vp.panel_w,
         panel_h,
-        hud_max_w: vp.hud_max_w,
         max_h,
     }
 }
@@ -768,8 +755,7 @@ pub(super) fn render_info_overlay(
             m.key_hint("toggle_info"),
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
-            this.overlays.info_open = false;
-            this.overlays.info_drag = None;
+            this.overlays.close_info_card();
             this.wake_cursor(cx);
             this.notify_ui(cx);
         }));
@@ -897,61 +883,6 @@ pub(super) fn render_info_overlay(
                 .inset_0()
                 .size_full(),
         )
-}
-
-/// Renders a lightweight, non-interactive, click-through top-left text-only stats HUD
-/// directly over the media viewport, sharing the single-source `MediaStats` formatter.
-pub(super) fn render_stats_hud_overlay(
-    model: &Entity<WindowShell>,
-    fullscreen: bool,
-    window: &Window,
-    cx: &App,
-) -> Option<impl IntoElement> {
-    let m = model.read(cx);
-    let loc = m.ui_locale();
-    let t = ThemeTokens::of(cx);
-    let mono_font = ThemeFonts::of(cx).mono;
-    let data = collect_info_panel_data(m, loc);
-    if data.rows.is_empty() {
-        return None;
-    }
-    let geom = compute_info_panel_geometry(m, fullscreen, window, t);
-    let label_color = rgba(STATS_HUD_LABEL);
-    let value_color = rgba(STATS_HUD_VALUE);
-
-    // Intentionally omit `.occlude()`, mouse listeners, and scroll handlers so all
-    // clicks, drags, right-clicks, and wheel events pass straight through to `#video`.
-    Some(
-        vstack(3.)
-            .absolute()
-            .top(px(geom.default_top))
-            .left(px(geom.side_margin))
-            .max_w(px(geom.hud_max_w))
-            .max_h(px(geom.max_h))
-            .overflow_hidden()
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(t.radius_md)
-            .bg(rgba(STATS_HUD_SCRIM))
-            .font_family(mono_font)
-            .text_size(t.text_xs)
-            .children(data.rows.into_iter().map(move |(key, value)| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(label_color)
-                            .child(key),
-                    )
-                    .child(ellipsis_text(value).text_color(value_color))
-            })),
-    )
 }
 
 #[cfg(test)]

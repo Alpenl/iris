@@ -61,7 +61,6 @@ KNOWN_MODULE_CYCLE_EDGES: dict[str, frozenset[tuple[str, str]]] = {
 KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset({
     ("chrome", "controls"),
     ("chrome", "info"),
-    ("context_menu", "controls"),
     ("context_menu", "nav"),
     ("context_menu", "window_manager"),
     ("controls", "chrome"),

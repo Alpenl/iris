@@ -79,7 +79,7 @@ fn render_link_row(link: AboutLink, loc: UiLocale, t: ThemeTokens, cx: &App) -> 
                         .child(
                             div()
                                 .text_size(t.text_xs)
-                                .text_color(t.text_faint)
+                                .text_color(t.text_dim)
                                 .child(link.desc),
                         )
                         .child(

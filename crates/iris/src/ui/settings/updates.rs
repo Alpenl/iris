@@ -13,7 +13,7 @@ use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{Button, ButtonSize, ButtonVariant, section_label, vstack};
 use super::super::strings::settings as s_str;
 use super::super::views::model_listener;
-use crate::platform::{IS_MACOS, reveal_in_file_manager_label};
+use crate::platform::reveal_in_file_manager_label;
 use crate::theme::ThemeTokens;
 
 pub(super) fn render_update_section(
@@ -74,10 +74,9 @@ pub(super) fn render_update_section(
                     s_str::update_available_download_desc(
                         loc,
                         &info.version,
-                        info.delta.as_ref().map(|d| d.size),
                         info.delta
                             .as_ref()
-                            .and_then(|d| d.full_size)
+                            .map(|d| d.size)
                             .or_else(|| info.asset.as_ref().and_then(|a| a.size)),
                     ),
                     download(s_str::update_download_btn(loc), ButtonVariant::Primary),
@@ -108,25 +107,17 @@ pub(super) fn render_update_section(
             info,
             downloaded_bytes,
             total_bytes,
-            is_delta,
+            ..
         } => (
-            s_str::update_downloading_desc(
-                loc,
-                &info.version,
-                *downloaded_bytes,
-                *total_bytes,
-                *is_delta,
-            ),
+            s_str::update_downloading_desc(loc, &info.version, *downloaded_bytes, *total_bytes),
             download(s_str::update_downloading_btn(loc), ButtonVariant::Secondary),
         ),
         UpdaterState::ReadyToRestart {
-            info,
-            staged,
-            replacement,
+            info, replacement, ..
         } => {
             if replacement.can_replace_in_place() {
                 (
-                    s_str::update_ready_restart_desc(loc, &info.version, staged.used_delta),
+                    s_str::update_ready_restart_desc(loc, &info.version),
                     Button::text(
                         "upd-restart-btn",
                         s_str::update_restart_btn(loc),
@@ -194,7 +185,7 @@ pub(super) fn render_update_section(
         .child(setting_row(title, desc, action_btn, t))
         .child(setting_row(
             s_str::auto_update_policy_title(loc),
-            s_str::auto_update_policy_hint(loc, IS_MACOS),
+            "",
             segmented(
                 "set-auto-update",
                 &s_str::auto_update_options(loc),

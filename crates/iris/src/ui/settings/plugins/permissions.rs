@@ -122,7 +122,7 @@ fn render_extended_audit_row(
         vec![
             div()
                 .text_size(t.text_xs)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(s_ws::audit_none_label(loc))
                 .into_any_element(),
         ]

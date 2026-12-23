@@ -348,7 +348,7 @@ fn render_detail_header(
                                             .flex_none()
                                             .font_family(mono_font.clone())
                                             .text_size(t.text_xs)
-                                            .text_color(t.text_faint)
+                                            .text_color(t.text_dim)
                                             .child(format!("v{}", f.version())),
                                     )
                                 })
@@ -358,7 +358,7 @@ fn render_detail_header(
                                             .flex_none()
                                             .font_family(mono_font.clone())
                                             .text_size(t.text_xs)
-                                            .text_color(t.text_faint)
+                                            .text_color(t.text_dim)
                                             .child(format!("API v{api_ver}")),
                                     )
                                 }),
@@ -369,7 +369,7 @@ fn render_detail_header(
                                     .flex_1()
                                     .font_family(mono_font)
                                     .text_size(t.text_xs)
-                                    .text_color(t.text_faint),
+                                    .text_color(t.text_dim),
                             ),
                         )
                         .child(
@@ -829,7 +829,7 @@ fn contribution_row(
                 .child(
                     div()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(desc.into()),
                 )
                 .when_some(extra, |d, el| {
@@ -849,7 +849,7 @@ fn render_permissions(f: &PluginFacts<'_>, loc: UiLocale, t: ThemeTokens, cx: &A
     let body = if grants.is_empty() {
         div()
             .text_size(t.text_sm)
-            .text_color(t.text_faint)
+            .text_color(t.text_dim)
             .child(s_ws::plugin_no_perms(loc))
             .into_any_element()
     } else {
@@ -927,7 +927,7 @@ fn render_removal(
     if f.official {
         return div()
             .text_size(t.text_xs)
-            .text_color(t.text_faint)
+            .text_color(t.text_dim)
             .child(s_ws::plugin_official_note(loc))
             .into_any_element();
     }
@@ -955,7 +955,7 @@ fn render_removal(
                 .child(
                     div()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::plugin_remove_hint(loc)),
                 ),
         )

@@ -55,7 +55,7 @@ pub(super) fn render_capability_audit(
                 vec![
                     div()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::audit_none_label(loc))
                         .into_any_element(),
                 ]
@@ -121,7 +121,7 @@ pub(super) fn render_capability_audit(
         .child(
             div()
                 .text_size(t.text_xs)
-                .text_color(t.text_faint)
+                .text_color(t.text_dim)
                 .child(s_ws::capability_audit_hint(loc)),
         )
         .child(
@@ -173,7 +173,7 @@ fn render_directory_header(
                 .child(
                     div()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::plugin_directory_hint(loc)),
                 ),
         )
@@ -380,7 +380,7 @@ fn render_directory_entry_card(
                             d.child(
                                 div()
                                     .text_size(t.text_xs)
-                                    .text_color(t.text_faint)
+                                    .text_color(t.text_dim)
                                     .child(author),
                             )
                         }),
@@ -399,7 +399,7 @@ fn render_directory_entry_card(
                     .flex_1()
                     .font_family(ctx.mono_font.clone())
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+                    .text_color(t.text_dim),
             ),
         )
         .when(!perm_pills.is_empty(), |d| {
@@ -510,7 +510,7 @@ pub(super) fn render_plugin_directory(
                 div()
                     .py(px(PAD_CARD))
                     .text_size(t.text_sm)
-                    .text_color(t.text_faint)
+                    .text_color(t.text_dim)
                     .child(hint),
             )
             .into_any_element();

@@ -15,7 +15,7 @@ use super::actions::{
     OpenFile, OpenFolder, OpenSettings, OpenStreamUrl, PreviousPhoto, RefreshDirectory, RotateCcw,
     RotateCw, TakeScreenshot, ToggleAlwaysOnTop, ToggleDirectory, ToggleFavorite, ToggleFilmstrip,
     ToggleFullscreen, ToggleHFlip, ToggleImageSize, ToggleInfo, TogglePrivacyMode, ToggleSearch,
-    ToggleStatsHud, ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
+    ToggleVFlip, ToggleWindowFrame, TriggerPluginCommand, ZoomIn, ZoomOut,
 };
 use super::chrome::DirectoryPopup;
 use super::state::{ActiveOverlayLayer, BrowsePage, BuiltinDialog, EscapeStep};
@@ -465,26 +465,6 @@ impl WindowShell {
             self.refresh_annotations(cx);
         } else {
             self.touch_dock_if_visible(cx);
-        }
-        self.notify_ui(cx);
-    }
-
-    pub(super) fn toggle_stats_hud(
-        &mut self,
-        _: &ToggleStatsHud,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let can_show = self.playback_view().current_media_uri().is_some()
-            && !self.gallery_open()
-            && !self.photo_open_failed();
-        if !can_show && !self.overlays.stats_hud_open {
-            return;
-        }
-        if self.overlays.toggle_stats_hud() {
-            self.app
-                .playback_mut()
-                .refresh_cached_stats(true, Instant::now());
         }
         self.notify_ui(cx);
     }

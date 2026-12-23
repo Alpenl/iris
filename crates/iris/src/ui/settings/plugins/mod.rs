@@ -388,7 +388,7 @@ fn render_discover(
                 .child(
                     div()
                         .text_size(t.text_xs)
-                        .text_color(t.text_faint)
+                        .text_color(t.text_dim)
                         .child(s_ws::manual_install_hint(loc)),
                 ),
         )
@@ -490,7 +490,7 @@ pub(super) fn render_plugins_dir_row(
                 div()
                     .flex_none()
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint)
+                    .text_color(t.text_dim)
                     .child(s_ws::plugins_dir_label(loc)),
             )
             .child(
@@ -498,7 +498,7 @@ pub(super) fn render_plugins_dir_row(
                     .flex_1()
                     .font_family(ThemeFonts::of(cx).mono)
                     .text_size(t.text_xs)
-                    .text_color(t.text_faint),
+                    .text_color(t.text_dim),
             )
             .child(
                 chip_button(

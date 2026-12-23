@@ -169,7 +169,6 @@ pub(crate) fn action_title(locale: UiLocale, id: &str) -> &'static str {
         "toggle_always_on_top" => locale.pick("切换窗口置顶", "Toggle Always on Top"),
         "toggle_window_frame" => locale.pick("切换无边框窗口", "Toggle Frameless Window"),
         "toggle_info" => media_info_label(locale),
-        "toggle_stats_hud" => locale.pick("统计信息浮层", "Toggle Stats HUD"),
         "cycle_preset" => locale.pick("循环切换工作区预设", "Cycle Workspace Preset"),
         "toggle_privacy_mode" => locale.pick("切换隐私模式", "Toggle Privacy Mode"),
         "open_palette" => locale.pick("打开命令面板…", "Command Palette…"),
@@ -284,9 +283,6 @@ pub(in crate::ui) fn action_search_keywords(id: &str) -> &'static str {
         "toggle_info" => {
             "info stats media codec fps photo image exif metadata camera lens exposure aperture shutter focal length iso 照片信息 图片详情 拍摄参数 相机 镜头 光圈 快门 焦距 感光度 拍摄时间 元数据 xq xiangqing tongji"
         }
-        "toggle_stats_hud" => {
-            "stats hud overlay osd info fps bitrate codec drop frame transparent text 统计信息 统计信息浮层 浮层 透明 文字 帧率 码率 丢帧 tjxx fc"
-        }
         "cycle_preset" => "preset workspace mode layout cycle ys yushe gongzuoqu moshi",
         "toggle_privacy_mode" => "privacy incognito private history clear ys yinsi wuhen lishi",
         "open_palette" => "command palette ml minglingmianban",
@@ -336,7 +332,6 @@ mod tests {
         for loc in [UiLocale::ZhHans, UiLocale::En] {
             for (id, queries) in [
                 ("toggle_info", ["EXIF", "photo metadata", "拍摄参数"]),
-                ("toggle_stats_hud", ["stats hud", "overlay", "统计信息"]),
                 ("toggle_image_size", ["100%", "actual size", "原图"]),
                 ("fit_image", ["fit window", "reset zoom", "适应窗口"]),
                 ("toggle_filmstrip", ["thumbnails", "filmstrip", "缩略图"]),
