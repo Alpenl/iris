@@ -259,6 +259,7 @@ impl PluginController {
         report: PollReport,
         now: Instant,
     ) -> PluginBatchOutcome {
+        self.reconcile_visit_providers();
         let PollReport {
             actions,
             effects,
@@ -761,6 +762,9 @@ impl PluginController {
             return out;
         }
         let pid = &binding.installed.plugin_id;
+        if let Some(result) = self.accept_visit_page(&binding.installed, request, &page, now) {
+            return result;
+        }
         let Some(append) =
             self.browse
                 .take_page(ctx.active_source, pid, request, &page.page.source_id, now)

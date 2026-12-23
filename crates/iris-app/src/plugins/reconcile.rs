@@ -11,7 +11,6 @@ use iris_plugin_host::{BeginSubtitleTranslationParams, SubtitleTransferGrant};
 
 use super::PluginController;
 use super::enhance::step_overlay_frame_inner;
-use super::lifecycle::PendingIntentKind;
 use super::ports::{PluginBatchOutcome, PluginContext, PluginSideEffect, SessionPort};
 use super::sources::{ActiveSource, SourceHealth};
 
@@ -96,85 +95,39 @@ impl PluginController {
         self.window.begin_subtitle_translation(params)
     }
 
-    /// Requests a declarative workbench region update (`DecorNode`s). If the plugin is `Dormant`
-    /// or `Loading`, activates it on demand and enqueues a [`super::ScopedPendingIntent`] that revalidates
-    /// digest/generation/capability before delivering at most once upon `Ready`.
+    /// Only the host owns the pending request; closing the instance cancels
+    /// it even while its window is attaching to an already loaded provider.
     pub fn request_workbench_region(
         &mut self,
+        instance: Id,
         plugin_id: &str,
         region_id: &str,
         canvas_size: [f32; 2],
         duration_secs: f64,
         chapters: &[ApiChapter],
-        now: Instant,
     ) -> Result<(), ErrorCode> {
         if self.safe_mode {
             return Err(ErrorCode::Denied);
         }
-        if !iris_api::is_valid_id(plugin_id)
-            || !iris_api::is_valid_id(region_id)
-            || !canvas_size[0].is_finite()
-            || !canvas_size[1].is_finite()
-            || canvas_size[0] <= 0.0
-            || canvas_size[1] <= 0.0
-            || !duration_secs.is_finite()
-            || duration_secs < 0.0
-        {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        let Some(info) = self.window.list().iter().find(|p| p.id == plugin_id) else {
-            return Err(ErrorCode::StaleHandle);
+        let info = self
+            .window
+            .list()
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        let chapters = if info.has_capability(Capability::ReadChapters) {
+            chapters
+        } else {
+            &[]
         };
-        if !info.enabled {
-            return Err(ErrorCode::StaleHandle);
-        }
-        if !chapters.is_empty() && !info.has_capability(Capability::ReadChapters) {
-            return Err(ErrorCode::Denied);
-        }
-        let has_region = info
-            .workbench
-            .as_ref()
-            .is_some_and(|bundle| bundle.has_region(region_id));
-        if !has_region {
-            return Err(ErrorCode::InvalidArgument);
-        }
-        // Pure declarative workbenches without Wasm code do not handle region requests.
-        let has_wasm = info
-            .manifest
-            .as_deref()
-            .is_some_and(|manifest| manifest.entry.is_some());
-        if !has_wasm {
-            return Ok(());
-        }
-        if self.window.is_ready(plugin_id) {
-            return self.window.request_workbench_region(
-                plugin_id,
-                region_id,
-                canvas_size,
-                duration_secs,
-                chapters,
-            );
-        }
-        match info.status {
-            iris_plugin_host::PluginStatus::Dormant
-            | iris_plugin_host::PluginStatus::Loading
-            | iris_plugin_host::PluginStatus::Ready => {
-                self.enqueue_pending_intent_for_plugin(
-                    plugin_id,
-                    PendingIntentKind::WorkbenchRegion {
-                        region_id: region_id.to_owned(),
-                        canvas_size,
-                        duration_secs,
-                        chapters: chapters.to_vec(),
-                    },
-                    now,
-                )?;
-                Ok(())
-            }
-            iris_plugin_host::PluginStatus::FaultSuspended => Err(ErrorCode::Denied),
-            iris_plugin_host::PluginStatus::Failed(code) => Err(code),
-            _ => Err(ErrorCode::StaleHandle),
-        }
+        self.window.request_workbench_region(
+            instance,
+            plugin_id,
+            region_id,
+            canvas_size,
+            duration_secs,
+            chapters,
+        )
     }
 
     /// Returns the currently active decorative nodes for `(plugin_id, region_id)`.

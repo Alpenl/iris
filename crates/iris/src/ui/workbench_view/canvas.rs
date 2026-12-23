@@ -13,7 +13,6 @@ use gpui::{
     StrokeOptions, Styled, TransformationMatrix, Window, canvas, div, point,
     prelude::FluentBuilder, px, radians, relative, rgba, svg,
 };
-use iris_api::v2::Id;
 use iris_api::{
     ArcSpec, ButtonShape, Color, DecorClock, DecorNode, RangeShape, TextFormat, TextSpec,
     ViewAction, ViewNode,
@@ -26,7 +25,7 @@ use super::super::plugin_ui::overlay::{
 };
 use super::super::views::model_listener;
 use super::{
-    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, WorkbenchButtonSpec, WorkbenchRenderCtx,
+    DEFAULT_RANGE_FILL, DEFAULT_RANGE_TRACK, RangeTarget, WorkbenchButtonSpec, WorkbenchRenderCtx,
     bind_workbench_button_interactions, resolve_button_icon_uri, resolve_decor_color,
     resolve_decor_svg_uri, resolve_localized_text, resolve_view_color,
 };
@@ -174,7 +173,7 @@ struct CanvasCollectCtx<'a> {
     next_child_id: usize,
     paint_ops: Vec<CanvasPaintOp>,
     overlay_elements: Vec<AnyElement>,
-    arc_ranges: Vec<(String, ArcSpec)>,
+    arc_ranges: Vec<(RangeTarget, ArcSpec)>,
 }
 
 /// Renders a `ViewNode::Canvas` using a shared aspect-fit `CanvasTransform` for both vector
@@ -182,6 +181,7 @@ struct CanvasCollectCtx<'a> {
 pub(super) fn render_canvas(
     model: &Entity<WindowShell>,
     rctx: &WorkbenchRenderCtx,
+    layout: Option<AnyElement>,
     spec: &CanvasSpec<'_>,
     cx: &gpui::App,
 ) -> AnyElement {
@@ -242,7 +242,6 @@ pub(super) fn render_canvas(
         .background
         .map(|c| resolve_view_color(Some(c), t.window_bg, t));
     let model_weak = model.downgrade();
-    let wb_id = rctx.workbench_instance_id;
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let probe = arc_ranges
@@ -430,9 +429,9 @@ pub(super) fn render_canvas(
                         let dragging_this = shell
                             .app
                             .active_custom_workbench()
-                            .filter(|wb| wb.workbench_instance_id == wb_id)
+                            .filter(|_| shell.accepts_range_input(&id_move))
                             .and_then(|wb| wb.range.dragging())
-                            .is_some_and(|d| d.is_arc() && d.target_id == id_move);
+                            .is_some_and(|d| d.is_arc() && d.target_id == id_move.key);
                         if !dragging_this {
                             return;
                         }
@@ -460,7 +459,7 @@ pub(super) fn render_canvas(
                         return;
                     }
                     let _ = weak_up.update(cx, |shell, cx| {
-                        shell.release_workbench_dial(wb_id, &id_up, tx.to_logical(ev.position), cx);
+                        shell.release_workbench_dial(&id_up, tx.to_logical(ev.position), cx);
                     });
                 });
             }
@@ -480,6 +479,7 @@ pub(super) fn render_canvas(
         .h(px(display_h))
         .when_some(bg_color, |d, bg| d.bg(bg))
         .child(vector_canvas)
+        .children(layout)
         .children(overlay_elements)
         .into_any_element()
 }
@@ -584,10 +584,11 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         .to_owned()
                 });
             let range_ctx = RangeOverlayCtx {
-                wb_id: ctx.rctx.workbench_instance_id,
-                media: ctx.shell.plugins().generation().media,
-                slot_scope: ctx.rctx.slot_scope.as_deref(),
-                node_id: id,
+                target: RangeTarget {
+                    pages: ctx.rctx.page_target(),
+                    media: ctx.shell.plugins().generation().media,
+                    key: ctx.rctx.scoped_node_id(id),
+                },
                 step: *step,
                 display_secs: ctx.playback.display_secs,
                 duration_secs: ctx.playback.duration_secs,
@@ -612,7 +613,7 @@ fn collect_canvas_child(ctx: &mut CanvasCollectCtx<'_>, node: &ViewNode) {
                         width: *width,
                     };
                     let eff_hit = hit_width.unwrap_or(*width * 3.0).max(*width);
-                    ctx.arc_ranges.push((id.clone(), arc));
+                    ctx.arc_ranges.push((range_ctx.target.clone(), arc));
 
                     // Track arc + active/preview progress sweep + thumb dot
                     ctx.paint_ops.push(CanvasPaintOp::Arc {
@@ -817,11 +818,8 @@ fn push_decor_node_paint_op(decor: &DecorNode, t: ThemeTokens, out: &mut Vec<Can
 
 // GPUI hashes the element path into the AccessKit node id. Reusing it after
 // a media change would route an old native slider to the new seek handler.
-fn range_element_id(wb_id: Id, media: Id, slot_scope: Option<&str>, node_id: &str) -> SharedString {
-    match slot_scope {
-        Some(scope) => format!("wb-range-{}-{}-slot-{scope}-{node_id}", wb_id.0, media.0).into(),
-        None => format!("wb-range-{}-{}-{node_id}", wb_id.0, media.0).into(),
-    }
+fn range_element_id(target: &RangeTarget) -> SharedString {
+    format!("wb-range-{}-{}", target.media.0, target.key).into()
 }
 
 /// AccessKit's Windows RangeValue provider sends absolute seconds. macOS
@@ -830,9 +828,7 @@ fn range_element_id(wb_id: Id, media: Id, slot_scope: Option<&str>, node_id: &st
 fn range_input(
     mut element: gpui::Stateful<gpui::Div>,
     model: &Entity<WindowShell>,
-    wb_id: Id,
-    media: Id,
-    node_id: &str,
+    target: &RangeTarget,
     step: f64,
 ) -> gpui::Stateful<gpui::Div> {
     use iris_app::DialAdjustment::{By, To};
@@ -842,7 +838,7 @@ fn range_input(
         AccessibleAction::SetValue,
     ] {
         let weak = model.downgrade();
-        let id = node_id.to_owned();
+        let id = target.clone();
         element = element.on_a11y_action(action, move |data, _, cx| {
             let adjustment = match (action, data) {
                 (AccessibleAction::Increment, _) => By(step),
@@ -853,11 +849,11 @@ fn range_input(
                 _ => return,
             };
             let _ = weak.update(cx, |shell, cx| {
-                shell.adjust_workbench_range(wb_id, media, &id, adjustment, cx);
+                shell.adjust_workbench_range(&id, adjustment, cx);
             });
         });
     }
-    let id = node_id.to_owned();
+    let id = target.clone();
     element.on_key_down(model_listener(
         model,
         move |shell, ev: &KeyDownEvent, _, cx| {
@@ -870,17 +866,14 @@ fn range_input(
                 "right" | "up" => step,
                 _ => return,
             };
-            shell.adjust_workbench_range(wb_id, media, &id, By(delta), cx);
+            shell.adjust_workbench_range(&id, By(delta), cx);
             cx.stop_propagation();
         },
     ))
 }
 
-struct RangeOverlayCtx<'a> {
-    wb_id: Id,
-    media: Id,
-    slot_scope: Option<&'a str>,
-    node_id: &'a str,
+struct RangeOverlayCtx {
+    target: RangeTarget,
     step: f64,
     display_secs: f64,
     duration_secs: f64,
@@ -893,7 +886,7 @@ struct RangeOverlayCtx<'a> {
 fn render_canvas_arc_range_overlay(
     model: &Entity<WindowShell>,
     shared_tx: Rc<Cell<Option<CanvasTransform>>>,
-    range: RangeOverlayCtx<'_>,
+    range: RangeOverlayCtx,
     arc: ArcSpec,
     hit_width: f32,
 ) -> AnyElement {
@@ -909,17 +902,10 @@ fn render_canvas_arc_range_overlay(
     } else {
         0.0
     };
-    let wb_id = range.wb_id;
-    let media = range.media;
-    let id_down = range.node_id.to_owned();
+    let id_down = range.target.clone();
 
     div()
-        .id(range_element_id(
-            wb_id,
-            media,
-            range.slot_scope,
-            range.node_id,
-        ))
+        .id(range_element_id(&range.target))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -939,11 +925,11 @@ fn render_canvas_arc_range_overlay(
             TextFormat::Time,
             range.display_secs,
         ))
-        .map(|element| range_input(element, model, wb_id, media, range.node_id, range.step))
+        .map(|element| range_input(element, model, &range.target, range.step))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if !shell.accepts_range_input(wb_id, media, &id_down) {
+                if !shell.accepts_range_input(&id_down) {
                     return;
                 }
                 let Some(tx) = shared_tx.get() else {
@@ -969,10 +955,16 @@ fn render_canvas_arc_range_overlay(
                 let started = shell
                     .app
                     .active_custom_workbench_mut()
-                    .filter(|wb| wb.workbench_instance_id == wb_id)
+                    .filter(|wb| wb.workbench_instance_id == id_down.pages.instance)
                     .is_some_and(|wb| {
                         wb.range.press_arc(
-                            &id_down, arc, hit_width, logical_pt, pos, duration, seekable,
+                            &id_down.key,
+                            arc,
+                            hit_width,
+                            logical_pt,
+                            pos,
+                            duration,
+                            seekable,
                             media_gen,
                         )
                     });
@@ -987,7 +979,7 @@ fn render_canvas_arc_range_overlay(
 /// Interactive + GPUI 0.3.0 AccessKit overlay for `ViewNode::Range` (`RangeShape::Bar`).
 fn render_canvas_bar_range_overlay(
     model: &Entity<WindowShell>,
-    range: RangeOverlayCtx<'_>,
+    range: RangeOverlayCtx,
     origin: [f32; 2],
     size_px: [f32; 2],
 ) -> AnyElement {
@@ -1004,11 +996,9 @@ fn render_canvas_bar_range_overlay(
     } else {
         0.0
     };
-    let wb_id = range.wb_id;
-    let media = range.media;
-    let id_down = range.node_id.to_owned();
-    let id_move = range.node_id.to_owned();
-    let id_up = range.node_id.to_owned();
+    let id_down = range.target.clone();
+    let id_move = range.target.clone();
+    let id_up = range.target.clone();
 
     let bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let b_probe = bar_bounds.clone();
@@ -1017,12 +1007,7 @@ fn render_canvas_bar_range_overlay(
     let weak_bar_capture = model.downgrade();
 
     div()
-        .id(range_element_id(
-            wb_id,
-            media,
-            range.slot_scope,
-            range.node_id,
-        ))
+        .id(range_element_id(&range.target))
         .absolute()
         .left(relative(left_rel))
         .top(relative(top_rel))
@@ -1066,7 +1051,8 @@ fn render_canvas_bar_range_overlay(
                             let matches_this =
                                 shell.app.active_custom_workbench().is_some_and(|wb| {
                                     wb.range.is_dragging_bar()
-                                        && wb.range.is_dragging_target(&id_cap_move)
+                                        && shell.accepts_range_input(&id_cap_move)
+                                        && wb.range.is_dragging_target(&id_cap_move.key)
                                 });
                             if !matches_this {
                                 return;
@@ -1075,7 +1061,7 @@ fn render_canvas_bar_range_overlay(
                                 let ratio = f64::from(f32::from(ev.position.x - bounds.origin.x))
                                     / f64::from(bw);
                                 if let Some(wb) = shell.app.active_custom_workbench_mut()
-                                    && wb.range.update_bar_ratio(&id_cap_move, ratio).is_some()
+                                    && wb.range.update_bar_ratio(&id_cap_move.key, ratio).is_some()
                                 {
                                     shell.notify_ui(cx);
                                 }
@@ -1098,12 +1084,11 @@ fn render_canvas_bar_range_overlay(
                             let matches_this =
                                 shell.app.active_custom_workbench().is_some_and(|wb| {
                                     wb.range.is_dragging_bar()
-                                        && wb.range.is_dragging_target(&id_cap_up)
+                                        && wb.range.is_dragging_target(&id_cap_up.key)
                                 });
                             if matches_this {
                                 commit_bar_drag_release(
                                     shell,
-                                    wb_id,
                                     &id_cap_up,
                                     bounds,
                                     ev.position.x,
@@ -1118,11 +1103,11 @@ fn render_canvas_bar_range_overlay(
             .inset_0()
             .size_full(),
         )
-        .map(|element| range_input(element, model, wb_id, media, range.node_id, range.step))
+        .map(|element| range_input(element, model, &range.target, range.step))
         .on_mouse_down(
             MouseButton::Left,
             model_listener(model, move |shell, ev: &MouseDownEvent, _, cx| {
-                if !shell.accepts_range_input(wb_id, media, &id_down) {
+                if !shell.accepts_range_input(&id_down) {
                     return;
                 }
                 let Some(bounds) = b_down.get() else { return };
@@ -1148,7 +1133,7 @@ fn render_canvas_bar_range_overlay(
                 if let Some(wb) = shell.app.active_custom_workbench_mut()
                     && wb
                         .range
-                        .press_bar(&id_down, ratio, duration, seekable, media_gen)
+                        .press_bar(&id_down.key, ratio, duration, seekable, media_gen)
                 {
                     shell.notify_ui(cx);
                 }
@@ -1184,8 +1169,7 @@ pub(super) fn flow_range_size(
 
 fn commit_bar_drag_release(
     shell: &mut WindowShell,
-    wb_id: Id,
-    target_id: &str,
+    target: &RangeTarget,
     bounds: Bounds<Pixels>,
     release_x: Pixels,
     cx: &mut gpui::Context<WindowShell>,
@@ -1200,19 +1184,17 @@ fn commit_bar_drag_release(
     let release_ratio = (bounds.size.width > px(0.)).then(|| {
         f64::from(f32::from(release_x - bounds.origin.x)) / f64::from(f32::from(bounds.size.width))
     });
-    let can_accept = release_ratio.is_some()
-        && seekable
-        && shell.accepts_range_input(wb_id, media_gen, target_id);
+    let can_accept = release_ratio.is_some() && seekable && shell.accepts_range_input(target);
     let outcome = {
         let Some(wb) = shell.app.active_custom_workbench_mut() else {
             return;
         };
-        if wb.workbench_instance_id != wb_id {
+        if wb.workbench_instance_id != target.pages.instance {
             return;
         }
         wb.range.release_bar(
             media_gen,
-            target_id,
+            &target.key,
             release_ratio,
             can_accept,
             duration,
@@ -1369,6 +1351,7 @@ pub(super) fn render_flow_region(
     render_canvas(
         model,
         rctx,
+        None,
         &CanvasSpec {
             node_id: Some(id),
             logical_size: sz,

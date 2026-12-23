@@ -4,7 +4,7 @@
 //! Single-controller workbench mutations live on [`crate::workbench::WorkbenchController`]
 //! via [`AppModel::workbench_mut`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ use crate::playback::{PlaybackActionOutcome, SessionPort};
 use crate::plugins::{
     ActiveCustomWorkbench, AuxiliaryAction, DialCancelReason, PluginBatchOutcome,
     PluginThemeOption, PluginThemeStatus, WorkbenchButtonState, WorkbenchConsentPrompt,
-    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageState,
+    WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPages,
     WorkbenchRangeState, build_workbench_consent_prompt,
 };
 use crate::workbench::{BackupImportOutcome, WorkbenchDomainChanges};
@@ -360,6 +360,7 @@ impl<S> AppModel<S> {
         // Preserve pre-enter normal window size ONCE across workbench-to-workbench switches.
         let mut closed_auxiliary = Vec::new();
         let preserved_normal_size = if let Some(prev) = self.custom_workbench.take() {
+            self.plugins.close_catalog_visits();
             closed_auxiliary = prev.open_auxiliary_targets();
             self.plugins
                 .close_workbench_instance(prev.workbench_instance_id);
@@ -380,17 +381,11 @@ impl<S> AppModel<S> {
             .and_then(|w| w.initial_size)
             .map(|[w, h]| (w, h));
         let active_locale = self.resolve_bundle_locale_tag(&bundle);
-        let pages = WorkbenchPageState::from_bundle(&bundle);
-        let mut region_nodes = BTreeMap::new();
-        for region_id in &bundle.derived_scope.region_ids {
-            let nodes = self
-                .plugins
-                .workbench_region_nodes(plugin_id, region_id)
-                .to_vec();
-            if !nodes.is_empty() {
-                region_nodes.insert(region_id.clone(), nodes);
-            }
-        }
+        let pages = bundle
+            .main_view
+            .as_ref()
+            .map(|view| WorkbenchPages::from_view(&view.root))
+            .unwrap_or_default();
         self.pending_workbench_exit = None;
         self.custom_workbench = Some(ActiveCustomWorkbench {
             plugin_id: plugin_id.to_owned(),
@@ -407,7 +402,6 @@ impl<S> AppModel<S> {
             auxiliary_open: BTreeSet::new(),
             range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
-            region_nodes,
         });
         self.last_workbench_fault_notice = None;
         Ok(WorkbenchEnterOutcome::Entered {
@@ -428,6 +422,7 @@ impl<S> AppModel<S> {
     ) -> Option<WorkbenchExitOutcome> {
         self.pending_workbench_exit = None;
         let mut wb = self.custom_workbench.take()?;
+        self.plugins.close_catalog_visits();
         wb.cancel_interactions(DialCancelReason::TargetReplaced);
         let closed_auxiliary = wb.open_auxiliary_targets();
         wb.auxiliary_open.clear();
@@ -512,7 +507,6 @@ impl<S> AppModel<S> {
                 .to_owned();
             return self.fallback_custom_workbench_on_fault(reason);
         }
-        wb.region_nodes.clear();
         match info.status {
             PluginStatus::FaultSuspended => {
                 let reason = self
@@ -531,12 +525,6 @@ impl<S> AppModel<S> {
                 return self.fallback_custom_workbench_on_fault(reason);
             }
             _ => {}
-        }
-        for region_id in &wb.bundle.derived_scope.region_ids {
-            let nodes = self.plugins.workbench_region_nodes(plugin_id, region_id);
-            if !nodes.is_empty() {
-                wb.region_nodes.insert(region_id.clone(), nodes.to_vec());
-            }
         }
         None
     }

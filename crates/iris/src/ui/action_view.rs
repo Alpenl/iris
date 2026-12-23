@@ -922,6 +922,8 @@ impl WindowShell {
                 self.wake_cursor(cx);
                 self.notify_ui(cx);
             }
+            EscapeStep::ExitFullscreen | EscapeStep::Noop
+                if self.dismiss_tool_picker(window, cx) => {}
             EscapeStep::ExitFullscreen | EscapeStep::Noop if self.photos.comparing() => {
                 self.toggle_photo_compare(cx);
             }

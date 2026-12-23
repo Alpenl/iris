@@ -84,6 +84,9 @@ impl Render for AuxiliaryWorkbenchWindow {
                 active_locale: wb.active_locale.clone(),
                 system_locale: crate::platform::system_locale_tag(),
                 tokens: t,
+                mount: None,
+                page_path: None,
+                page_id: None,
                 slot_scope: Some(format!("aux:{}", self.target_id)),
                 render_viewport: None,
             };

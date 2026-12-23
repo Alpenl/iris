@@ -49,6 +49,8 @@ pub(super) enum Message {
     },
     Event {
         bytes: Vec<u8>,
+        component: Option<super::component::Turn>,
+        preset_activation: bool,
         initialization: bool,
         user_initiated: bool,
         scope: EventScope,
@@ -348,6 +350,8 @@ impl Mailbox {
         }
         let generation = state.generation;
         state.events.push_back(Message::Event {
+            component: None,
+            preset_activation: false,
             bytes,
             initialization,
             user_initiated: false,
@@ -405,6 +409,8 @@ impl Mailbox {
         // Commit queue admission and version together. A concurrent read cannot
         // observe the new version before the context event is queued.
         state.events.push_back(Message::Event {
+            component: None,
+            preset_activation: false,
             bytes,
             initialization: false,
             user_initiated: false,
@@ -604,6 +610,8 @@ impl Mailbox {
             },
         );
         state.events.push_back(Message::Event {
+            component: None,
+            preset_activation: false,
             bytes,
             initialization: false,
             user_initiated: false,
@@ -755,6 +763,8 @@ pub(crate) fn is_global_command(command: &HostCommand) -> bool {
 
 pub(crate) fn command_name(command: &HostCommand) -> &'static str {
     match command {
+        HostCommand::ComponentResult { .. } => "ComponentResult",
+        HostCommand::ComponentState { .. } => "ComponentState",
         HostCommand::TogglePlayback => "TogglePlayback",
         HostCommand::SetPaused { .. } => "SetPaused",
         HostCommand::StopPlayback => "StopPlayback",

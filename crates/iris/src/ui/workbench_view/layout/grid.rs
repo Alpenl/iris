@@ -41,6 +41,7 @@ fn collect_media_source_items(shell: &WindowShell) -> Vec<ItemBindContext> {
             source_plugin_id: Some(src.plugin_id.to_owned()),
             source_id: Some(src.id.to_owned()),
             source_installation_id: inst_map.get(src.plugin_id).cloned(),
+            visit_id: None,
             entry_key: None,
             thumbnail_uri: None,
             is_folder: true,
@@ -69,7 +70,7 @@ pub(super) fn render_list(
         match spec.bind {
             ViewBinding::MediaSources => (collect_media_source_items(m), loc, scroll, None),
             ViewBinding::SourceEntries => {
-                let Some(visit) = m.app.catalog_visits().active_visit() else {
+                let Some(visit) = ctx.rctx.page_target().visit(m) else {
                     return div()
                         .id(ctx.rctx.element_id("list-empty", spec.id))
                         .flex_1()
@@ -93,6 +94,7 @@ pub(super) fn render_list(
                             source_plugin_id: Some(visit.plugin_id.clone()),
                             source_id: Some(visit.source_id.clone()),
                             source_installation_id: Some(visit.provider_installation_id.clone()),
+                            visit_id: Some(visit.visit_id),
                             entry_key: Some(ve.key.clone()),
                             thumbnail_uri: thumb,
                             is_folder: ve.entry.kind == SourceEntryKind::Folder,
@@ -129,7 +131,8 @@ pub(super) fn render_list(
         );
     }
 
-    let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
+    let footer_el =
+        visit_footer.map(|st| render_visit_footer(model, ctx.rctx.page_target(), st, loc, t));
 
     div()
         .id(ctx.rctx.element_id("list", spec.id))
@@ -277,7 +280,7 @@ pub(super) fn render_grid(
                 loc,
             )
         } else {
-            let Some(visit) = m.app.catalog_visits().active_visit() else {
+            let Some(visit) = ctx.rctx.page_target().visit(m) else {
                 return div()
                     .id(ctx.rctx.element_id("grid-empty", spec.id))
                     .flex_1()
@@ -317,6 +320,7 @@ pub(super) fn render_grid(
                         source_plugin_id: Some(visit.plugin_id.clone()),
                         source_id: Some(visit.source_id.clone()),
                         source_installation_id: Some(visit.provider_installation_id.clone()),
+                        visit_id: Some(visit.visit_id),
                         entry_key: Some(ve.key.clone()),
                         thumbnail_uri: thumb,
                         is_folder: ve.entry.kind == SourceEntryKind::Folder,
@@ -391,7 +395,8 @@ pub(super) fn render_grid(
         );
     }
 
-    let footer_el = visit_footer.map(|st| render_visit_footer(model, st, loc, t));
+    let footer_el =
+        visit_footer.map(|st| render_visit_footer(model, ctx.rctx.page_target(), st, loc, t));
 
     div()
         .id(ctx.rctx.element_id("grid", spec.id))
@@ -420,9 +425,6 @@ pub(super) fn render_grid(
 
 struct VisitFooterState {
     visit_id: u64,
-    plugin_id: String,
-    source_id: String,
-    folder_id: Option<String>,
     next_cursor: Option<String>,
     show_load_more: bool,
     error: Option<CatalogPaginationError>,
@@ -436,9 +438,6 @@ fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFoote
     }
     Some(VisitFooterState {
         visit_id: visit.visit_id,
-        plugin_id: visit.plugin_id.clone(),
-        source_id: visit.source_id.clone(),
-        folder_id: visit.folder_id.clone(),
         next_cursor: visit.next_cursor().map(str::to_owned),
         show_load_more,
         error: visit.error().cloned(),
@@ -447,10 +446,17 @@ fn build_visit_footer_state(visit: &iris_app::CatalogVisit) -> Option<VisitFoote
 
 fn render_visit_footer(
     model: &Entity<WindowShell>,
+    pages: super::super::PageTarget,
     st: VisitFooterState,
     loc: UiLocale,
     t: ThemeTokens,
 ) -> AnyElement {
+    let activate = move |shell: &mut WindowShell, vid: u64| {
+        pages
+            .visit(shell)
+            .is_some_and(|visit| visit.visit_id == vid)
+            && shell.app.catalog_visits_mut().activate_visit(vid)
+    };
     let mut wrap = div()
         .w_full()
         .flex_none()
@@ -480,9 +486,6 @@ fn render_visit_footer(
         .to_owned();
         let weak_retry = model.downgrade();
         let vid = st.visit_id;
-        let pid = st.plugin_id.clone();
-        let sid = st.source_id.clone();
-        let fid = st.folder_id.clone();
         wrap = wrap
             .child(div().text_size(t.text_xs).text_color(t.danger).child(msg))
             .child(
@@ -505,8 +508,11 @@ fn render_visit_footer(
                     .aria_label(loc.pick("重试", "Retry"))
                     .on_click(move |_, _, cx| {
                         let _ = weak_retry.update(cx, |shell, cx| {
+                            if !activate(shell, vid) {
+                                return;
+                            }
                             shell.app.catalog_visits_mut().retry_visit(vid);
-                            shell.browse_plugin_source(&pid, &sid, fid.clone(), None, None, cx);
+                            shell.browse_workbench_visit(vid, None, cx);
                         });
                     })
                     .child(loc.pick("重试", "Retry")),
@@ -517,12 +523,8 @@ fn render_visit_footer(
         let label = loc.pick("继续加载", "Load More");
         let weak_more = model.downgrade();
         let weak_a11y = model.downgrade();
-        let pid = st.plugin_id;
-        let sid = st.source_id;
-        let fid = st.folder_id;
-        let pid2 = pid.clone();
-        let sid2 = sid.clone();
-        let fid2 = fid.clone();
+        let activate_a11y = activate.clone();
+        let vid = st.visit_id;
         let cur2 = cursor.clone();
         wrap = wrap.child(
             div()
@@ -548,26 +550,18 @@ fn render_visit_footer(
                 .aria_label(label)
                 .on_click(move |_, _, cx| {
                     let _ = weak_more.update(cx, |shell, cx| {
-                        shell.browse_plugin_source(
-                            &pid,
-                            &sid,
-                            fid.clone(),
-                            Some(cursor.clone()),
-                            None,
-                            cx,
-                        );
+                        if !activate(shell, vid) {
+                            return;
+                        }
+                        shell.browse_workbench_visit(vid, Some(cursor.clone()), cx);
                     });
                 })
                 .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
                     let _ = weak_a11y.update(cx, |shell, cx| {
-                        shell.browse_plugin_source(
-                            &pid2,
-                            &sid2,
-                            fid2.clone(),
-                            Some(cur2.clone()),
-                            None,
-                            cx,
-                        );
+                        if !activate_a11y(shell, vid) {
+                            return;
+                        }
+                        shell.browse_workbench_visit(vid, Some(cur2.clone()), cx);
                     });
                 })
                 .child(label),

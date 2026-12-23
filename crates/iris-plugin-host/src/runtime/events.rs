@@ -87,6 +87,12 @@ pub(super) fn filter(
     let read = grants.contains(&Capability::ReadState);
     let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
+        HostEvent::ComponentUse { .. } | HostEvent::ComponentCommand { .. } => {
+            if !subscribe_events.iter().any(|e| e == "component_use") {
+                return Err(ErrorCode::Denied);
+            }
+            None
+        }
         HostEvent::Init { .. }
         | HostEvent::Window { .. }
         | HostEvent::WindowOpened { .. }

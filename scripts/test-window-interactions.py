@@ -974,7 +974,9 @@ def check_plugin_lifecycle(binary, package):
                 path = Path(folder) / (manifest["id"] + ".irisplugin")
                 with zipfile.ZipFile(path, "w") as archive:
                     archive.writestr("plugin.json", json.dumps(manifest))
-                    archive.writestr("plugin.wasm", source.read("plugin.wasm"))
+                    for member in source.namelist():
+                        if member != "plugin.json":
+                            archive.writestr(member, source.read(member))
                 session.install_dev_plugin(path, settle_s=0)
         with IrisHarnessSession(binary, profile=profile) as session:
             wait(lambda: plugin_counters(session), lambda c: c["discovered"] == report["empty"]["discovered"] + 50,
@@ -1777,6 +1779,197 @@ def check_workbench_subtitle(session, examples, movie):
     }
 
 
+def check_workbench_components(session, examples, movie):
+    """Exercise live, independently packaged tools via prepaint bounds and real input."""
+    provider = "example.watch-stats"
+    session.resize(1180, 720)
+    show_test_window(session)
+
+    def buttons():
+        return json.loads(reply(session, "workbench-subtitle"))["buttons"]
+
+    def button(name):
+        def read():
+            return next((b for b in buttons() if b["plugin_id"] == provider
+                         and b["id"] == name and b["in_slot"] and b["bounds"] and not b["disabled"]), None)
+        return wait(read, bool, f"visible {name} button")["bounds"]
+
+    def component():
+        return next((v for v in json.loads(reply(session, "workbench-components"))
+                     if v["plugin"] == provider), None)
+
+    def confirmed(previous):
+        return wait(component, lambda v: v and v["status"] == "Confirmed(Applied)"
+                    and int(v["revision"]) > int(previous["revision"]), "acknowledgement and projection")
+
+    result = {}
+    local = session.private_dir / "timer.mp4"
+    shutil.copyfile(movie, local)
+    for index, layout in enumerate(("example.deep-cinema", "example.skyline")):
+        session.install_dev_plugin(examples / (layout + ".irisplugin"), expected_plugin_id=layout)
+        reply(session, f"workbench open {layout}")
+        wait(lambda: reply(session, "workbench"), lambda v: v == "- true 1", "workbench consent")
+        key(session, "enter")
+        wait(lambda: reply(session, "workbench"), lambda v: v == f"{layout} false 1", "workbench ready")
+        if not index:
+            session.open_and_wait(local)
+            wait(lambda: video_rect(session), bool, "cinema video")
+            check(not any(b["plugin_id"] == provider for b in buttons()), "tool installed prematurely")
+            session.install_dev_plugin(examples / (provider + ".irisplugin"), expected_plugin_id=provider)
+        check(session.pause_playback(), "pause timer fixture")
+        wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "paused timer fixture")
+        enable = button("watch_tools")
+        if not index:
+            check(plugin_counters(session)["instances"] == 0, "discovery woke Wasm")
+        click(session, enable)
+        initial = wait(component, lambda v: v and v["status"] == "Ready" and v["values"].get("watched_ms") == "0",
+                       f"first confirmed zero timer in {layout}")
+        visible = button("reset_timer")
+        _, y, _, h = wait(lambda: video_rect(session), bool, "visible video")
+        check(visible["y"] < y if index else visible["y"] >= y + h - 2, f"unexpected slot position {visible}")
+        if index:
+            check(visible["x"] > 500, "header should align to the right")
+        check(reply(session, "mpv set pause no").endswith("ok"), "resume playback")
+        wait(lambda: session.get_prop("pause"), lambda v: v == "no", "resume timer fixture")
+        wait(component, lambda v: v and int(v["values"]["watched_ms"]) >= 1000, "timer accumulation")
+        check(session.pause_playback(), "pause before reset")
+        previous = component()
+        click(session, button("reset_timer"))
+        reset = confirmed(previous)
+        check(reset["values"]["watched_ms"] == "0", reset)
+        click(session, button("hud"))
+        on = confirmed(reset)
+        check(on["overlay"] and on["values"]["hud_enabled"], on)
+        click(session, button("hud"))
+        off = confirmed(on)
+        check(not off["overlay"] and not off["values"]["hud_enabled"], off)
+        for width in (564, 1180):
+            session.resize(width, 720)
+            button("reset_timer")
+            check(video_rect(session), "tool displaced the video")
+        result[layout] = dict(enable=enable, reset=visible, first=initial, applied=reset, hud_on=on, hud_off=off)
+        reply(session, "workbench exit")
+        wait(lambda: reply(session, "workbench"), lambda v: v == "- false 1", "native player")
+        # Active counts every allocated control store, including standby stores.
+        result[layout]["released"] = wait(lambda: plugin_counters(session),
+                                          lambda c: c["active"] == c["standby"], "temporary use released")
+        check(session.media_is_ready(local), "tool exit unloaded video")
+    result["capacity"] = check_tool_capacity(session, examples, buttons, local)
+    return result
+
+
+def check_tool_capacity(session, examples, buttons, movie):
+    """Six matching packages and one incompatible slot. Opening the chooser must stay passive."""
+    with zipfile.ZipFile(examples / "example.watch-stats.irisplugin") as source:
+        manifest = json.loads(source.read("plugin.json"))
+        manifest["component_slots"][0]["title"] = (
+            "Viewing information for this session and playback time elapsed in the current player window (test translation)")
+        for index in range(4):
+            pid = f"addon.timer{index}"
+            manifest["id"] = pid
+            path = session.private_dir / f"{pid}.irisplugin"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("plugin.json", json.dumps(manifest))
+                for item in source.namelist():
+                    if item != "plugin.json":
+                        archive.writestr(item, source.read(item))
+            session.install_dev_plugin(path, expected_plugin_id=pid)
+
+    # An independent declarative provider reuses the local identifiers. Its button
+    # must still be a host action. A non-matching purpose must never join the list.
+    for pid, kind in (("addon.quick", "media.tools"), ("addon.other", "study.tools")):
+        path = session.private_dir / f"{pid}.irisplugin"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("plugin.json", json.dumps(dict(
+                id=pid, name="Transport", version="1.0.0", protocol=2, abi=2,
+                api_version="0.1.2", entry=None, permissions=[],
+                component_slots=[dict(id="watch_tools", slot_kind=kind, view="assets/view.json",
+                                      title="Quick playback")])))
+            archive.writestr("assets/view.json", json.dumps(dict(
+                kind="button", id="reset_timer", action="toggle_playback",
+                label=dict(value="Play or pause"))))
+        session.install_dev_plugin(path, expected_plugin_id=pid)
+
+    def find(action, pid=None):
+        return wait(buttons, lambda rows: any(b["action"] == action and (pid is None or b["plugin_id"] == pid)
+                                             and b["bounds"] for b in rows), f"tool picker {action} {pid}")
+
+    def hit(action, pid=None):
+        rows = find(action, pid)
+        click(session, next(b["bounds"] for b in rows if b["action"] == action
+                            and (pid is None or b["plugin_id"] == pid)))
+
+    def visible():
+        return sorted({b["plugin_id"] for b in buttons() if b["in_slot"] and b["bounds"]
+                       and b["action"] in ("enable_component", "toggle_playback")})
+
+    def check_separate_targets():
+        targets = [b["bounds"] for b in buttons() if b["in_slot"] and b["bounds"] and
+                   b["action"] in ("enable_component", "toggle_playback", "more_components", "close_picker")]
+        for i, first in enumerate(targets):
+            for second in targets[:i]:
+                check(any(first[axis] + first[size] <= second[axis] or second[axis] + second[size] <= first[axis]
+                          for axis, size in (("x", "w"), ("y", "h"))), f"overlapping tool controls: {targets}")
+
+    before = plugin_counters(session)
+    session.resize(1180, 720)
+    reply(session, "workbench open example.skyline")
+    state = wait(lambda: reply(session, "workbench"), lambda v: v in ("- true 1", "example.skyline false 1"),
+                 "reopen skyline")
+    if state == "- true 1":
+        key(session, "enter")
+    wide = wait(visible, lambda v: len(v) == 3, "three inline tools")
+    check(wide == ["addon.quick", "addon.timer0", "addon.timer1"], wide)
+    check_separate_targets()
+    check(session.pause_playback(), "pause capacity fixture")
+    # The native install notification temporarily covers the middle of the header.
+    wait(lambda: reply(session, "ui"), lambda text: "toast=None" in text, "installation notification dismissed")
+    # Wait for the toast's hit-test layer to leave the last painted frame.
+    check(session.snap(session.private_dir / "capacity.png"), "capacity frame")
+    key(session, "tab")
+    key(session, "enter")
+    wait(lambda: session.get_prop("pause"), lambda v: v == "no", "independent transport control")
+    hit("toggle_playback", "addon.quick")
+    wait(lambda: session.get_prop("pause"), lambda v: v == "yes", "independent transport stops")
+    hit("more_components")
+    candidates = sorted(b["plugin_id"] for b in find("hide_component") if b["action"] == "hide_component")
+    check(len(candidates) == 6 and "addon.other" not in candidates, candidates)
+    hit("hide_component", "addon.quick")
+    find("restore_component", "addon.quick")
+    wait(visible, lambda v: "addon.quick" not in v and len(v) == 3, "hidden tool")
+    check_separate_targets()
+    hit("restore_component", "addon.quick")
+    wait(visible, lambda v: v == wide, "restored tool")
+    hit("first_component", "addon.timer3")
+    wait(visible, lambda v: "addon.timer3" in v, "promoted tool")
+    # Promotion must return focus to More. Escape from a picker row must also
+    # restore that same button without changing playback or accepting a tool.
+    check(reply(session, "key-press enter") == "ok", "activate More with Enter")
+    find("close_picker")
+    key(session, "tab")
+    key(session, "escape")
+    find("more_components")
+    check(reply(session, "key-press space") == "ok", "reopen More with Space")
+    find("close_picker")
+    hit("close_picker")
+    find("more_components")
+    check(session.get_prop("pause") == "yes", "picker restored focus to playback")
+    session.resize(564, 720)
+    narrow = wait(visible, lambda v: v == ["addon.timer3"], "one narrow tool")
+    hit("more_components")
+    find("close_picker")
+    check_separate_targets()
+    hit("close_picker")
+    find("more_components")
+    after = plugin_counters(session)
+    check(after["instances"] == before["instances"] and after["calls"] == before["calls"],
+          f"chooser woke a provider {before} {after}")
+    check(video_rect(session) and session.media_is_ready(movie), "capacity displaced video")
+    reply(session, "workbench exit")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "- false 1", "capacity exit")
+    return dict(wide=wide, candidates=candidates, narrow=narrow, before=before, after=after)
+
+
 def check_workbench_suite(binary, examples, movie):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
@@ -1786,7 +1979,7 @@ def check_workbench_suite(binary, examples, movie):
             shutil.copyfile(movie, clip)
         else:
             make_movie(clip, "color=c=red:")
-        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "windows"):
+        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "components", "windows"):
             print(f"Checking workbench {case}", flush=True)
             if case == "recovery":
                 results[case] = check_startup_recovery(binary)
@@ -1795,7 +1988,9 @@ def check_workbench_suite(binary, examples, movie):
             else:
                 with IrisHarnessSession(binary) as session:
                     focus_test_window(session)
-                    if case == "windows":
+                    if case == "components":
+                        results[case] = check_workbench_components(session, examples, clip)
+                    elif case == "windows":
                         results[case] = check_workbench_windows(session, examples, clip)
                     elif case == "subtitle":
                         results[case] = check_workbench_subtitle(session, examples, clip)
@@ -1820,6 +2015,7 @@ def parse_args(argv=None):
     mode.add_argument("--sweep", type=int, default=0, help="Only run N oversubscribed timeline passes")
     mode.add_argument("--covers", type=int, default=0, help="Only run N full directory passes")
     mode.add_argument("--workbench-suite", type=Path, metavar="EXAMPLES", help="Run all desktop workbench contracts")
+    mode.add_argument("--workbench-components", type=Path, metavar="EXAMPLES", help="Check independent workbench components and HUD")
     mode.add_argument("--workbench-subtitle", type=Path, metavar="EXAMPLES", help="Run Contract 3 multi-plugin cinema + component slot + subtitle translation E2E")
     parser.add_argument("--movie", type=Path, help="Use a prebuilt clip for --workbench-suite or --workbench-subtitle")
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
@@ -1841,6 +2037,15 @@ def main():
     log = args.output_report.with_suffix(".log") if args.output_report else None
     if args.workbench_suite:
         report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
+        return write_report(report, args.output_report)
+    if args.workbench_components:
+        with tempfile.TemporaryDirectory(prefix="iris-components-") as folder:
+            clip = Path(folder) / "clip.mp4"
+            make_movie(clip, "color=c=red:")
+            with IrisHarnessSession(args.bin.resolve()) as session:
+                focus_test_window(session)
+                report = check_workbench_components(session, args.workbench_components.resolve(), clip)
+                close_last_window(session, "workbench/components")
         return write_report(report, args.output_report)
     if args.workbench_subtitle:
         with tempfile.TemporaryDirectory(prefix="iris-workbench-subtitle-") as folder:

@@ -13,6 +13,18 @@
 
 `0.0.3` 是冻结的首份契约。它与 `0.1.0` 使用同一份严格解码器、协议 2、ABI 2 和权限模型。没有将 `0.0.1`、`0.0.2` 或未发布的 `0.0.4` 映射为当前协议。新插件若声明 `0.1.0`，Iris v0.0.43 会拒绝。仍支持 v0.0.43 的项目使用已发布的 `iris-plugin-sdk = "=0.0.3"` 和清单 `"api_version": "0.0.3"`。
 
+## Rust 包 `0.2.0` 与清单接口 `0.1.2`
+
+`iris-api` 和 `iris-plugin-sdk` 同步使用 Cargo 版本 `0.2.0`。新增字段会影响 Rust 枚举构造和穷举匹配，因此已发布 SDK 的 `^0.1` 依赖不会选中该版本。已安装插件继续按清单声明的最低协议版本加载，无需重编或更改清单。
+
+依赖多端点字幕选路 `SubtitleTranslateRequest.endpoint_index` 的插件将最低 `api_version` 设为 `0.1.2`。升级 SDK 时，为字幕翻译事件的 Rust 模式匹配补上 `endpoint_index` 或 `..`。详见[插件契约](PLUGINS.md)。
+
+### 动态工具组件
+
+[工作台组件](PLUGIN_COMPONENTS.md)需要清单最低接口 `0.1.2`、协议 2 和 ABI 2。已发布的静态槽无需改写。要加入动态控件，在本包清单明示 `component_use`、Wasm 入口及本包命令，需要 HUD 时另声明 `ui_overlay`。未订阅的旧包不会收到新事件。仅提升 Cargo 依赖不会启动动态使用。
+
+升级到 Rust 包 `0.2.0` 时检查 `HostEvent::ComponentUse`、`HostEvent::ComponentCommand`、`HostCommand::ComponentResult` 和 `HostCommand::ComponentState` 的穷举匹配。使用视图校验 API 的工具改用 `WorkbenchRole` 按主视图、辅助窗和清单的 `component_role()` 校验。使用期、状态修订和宿主确认的区别见[作者指南](PLUGIN_COMPONENTS.md)。需要兼容旧宿主的独立工作台仍可保留原静态槽。新工具包必须如实声明最低版本。
+
 ## 升级已有项目
 
 1. 保留插件 ID、仓库和数据键。更新 SDK 和锁文件，按[清单定义](../crates/iris-api/src/v2/manifest.rs)移除废弃字段，重新编译 Wasm。纯主题也要声明接口版本。

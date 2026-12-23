@@ -1002,7 +1002,7 @@ impl Worker {
                     event: send.event,
                     generation: send.generation,
                     request: send.request.as_ref(),
-                    user_initiated: send.user_initiated,
+                    origin: send.origin,
                     attachment: send.attachment,
                 },
             );
@@ -1720,13 +1720,15 @@ mod state_machine_tests {
         rig.worker.command(Command::Send {
             window: Id(1),
             plugin: "vendor.gate".into(),
-            event: HostEvent::Command {
+            event: Box::new(HostEvent::Command {
                 id: "run".into(),
                 snapshot: None,
-            },
+            }),
             generation: Generation::default(),
             request: None,
-            user_initiated: true,
+            origin: crate::hub::EventOrigin::Ordinary {
+                user_initiated: true,
+            },
             wake_if_dormant: true,
             attachment: None,
         });

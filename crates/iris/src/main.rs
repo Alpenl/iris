@@ -218,6 +218,7 @@ fn push_json_str_list<'a>(out: &mut String, items: impl IntoIterator<Item = &'a 
 
 const fn view_action_wire_name(action: ViewAction) -> &'static str {
     match action {
+        ViewAction::InvokeComponentCommand => "invoke_component_command",
         ViewAction::SeekAbsolute => "seek_absolute",
         ViewAction::TogglePlayback => "toggle_playback",
         ViewAction::ToggleFullscreen => "toggle_fullscreen",

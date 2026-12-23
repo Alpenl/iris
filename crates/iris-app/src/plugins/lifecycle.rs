@@ -6,10 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iris_api::v2::{
-    Capability, ErrorCode, Generation, HostEvent, Id, SourceErrorKind,
-    enhance::Chapter as ApiChapter,
-};
+use iris_api::v2::{Capability, ErrorCode, Generation, HostEvent, Id, SourceErrorKind};
 use iris_api::{PluginModal, SourceManageAction};
 use iris_core::settings::Settings;
 use iris_core::store::{AnnotationEdit as StoreAnnotationEdit, AnnotationSnapshot, Store};
@@ -46,6 +43,10 @@ pub enum PendingIntentKind {
     Command {
         command_id: String,
     },
+    CatalogVisit {
+        visit_id: u64,
+        generation: u64,
+    },
     BrowseSource {
         source_id: String,
         folder_id: Option<String>,
@@ -61,12 +62,6 @@ pub enum PendingIntentKind {
         entry_id: String,
         title: Option<String>,
         variant: Option<String>,
-    },
-    WorkbenchRegion {
-        region_id: String,
-        canvas_size: [f32; 2],
-        duration_secs: f64,
-        chapters: Vec<ApiChapter>,
     },
     SubtitleTranslate {
         params: BeginSubtitleTranslationParams,
@@ -119,15 +114,15 @@ fn intent_replaces_existing(
             PendingIntentKind::Command { command_id: a },
             PendingIntentKind::Command { command_id: b },
         ) => a == b,
+        (
+            PendingIntentKind::CatalogVisit { visit_id: a, .. },
+            PendingIntentKind::CatalogVisit { visit_id: b, .. },
+        ) => a == b,
         (PendingIntentKind::BrowseSource { .. }, PendingIntentKind::BrowseSource { .. }) => true,
         (
             PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. },
             PendingIntentKind::ResolveUrl { .. } | PendingIntentKind::ResolveEntry { .. },
         ) => true,
-        (
-            PendingIntentKind::WorkbenchRegion { region_id: a, .. },
-            PendingIntentKind::WorkbenchRegion { region_id: b, .. },
-        ) => a == b,
         (
             PendingIntentKind::SubtitleTranslate { params: a },
             PendingIntentKind::SubtitleTranslate { params: b },
@@ -267,6 +262,17 @@ impl PluginController {
     ) -> PluginBatchOutcome {
         if self.safe_mode {
             return PluginBatchOutcome::default();
+        }
+        if self.window.has_dynamic_components(plugin_id)
+            && !self.window.component_active(plugin_id)
+            && let Err(code) = self.window.set_component_native(plugin_id, true)
+        {
+            let mut out = PluginBatchOutcome::default();
+            out.push_toast(
+                crate::i18n::error_code_label(self.locale, code).to_owned(),
+                true,
+            );
+            return out;
         }
         if !self.window.is_ready(plugin_id) {
             // Ready is shared by all windows. This window may still need to attach.
@@ -595,7 +601,7 @@ impl PluginController {
     pub(super) fn drop_stale_pending_intents_on_media_change(&mut self) {
         let cur_media = self.window.generation().media;
         self.pending_intents.retain(|intent| match intent.kind {
-            PendingIntentKind::BrowseSource { .. } => true,
+            PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. } => true,
             _ => intent.generation.media == cur_media,
         });
     }
@@ -647,6 +653,16 @@ impl PluginController {
         if self.safe_mode {
             return PluginBatchOutcome::default();
         }
+        if !self.safe_mode && self.window.has_dynamic_components(plugin_id) {
+            let mut out = PluginBatchOutcome::default();
+            if let Err(code) = self.window.set_component_preset(plugin_id, true) {
+                out.push_toast(
+                    crate::i18n::error_code_label(self.locale, code).to_owned(),
+                    true,
+                );
+            }
+            return out;
+        }
         if self.window.is_ready(plugin_id) {
             self.deferred_preset_activation = None;
             let report = self.window.send_preset_activated(plugin_id);
@@ -664,6 +680,16 @@ impl PluginController {
         plugin_id: &str,
         now: Instant,
     ) -> PluginBatchOutcome {
+        if !self.safe_mode && self.window.has_dynamic_components(plugin_id) {
+            let mut out = PluginBatchOutcome::default();
+            if let Err(code) = self.window.set_component_preset(plugin_id, false) {
+                out.push_toast(
+                    crate::i18n::error_code_label(self.locale, code).to_owned(),
+                    true,
+                );
+            }
+            return out;
+        }
         if self.deferred_preset_activation.as_deref() == Some(plugin_id) {
             self.deferred_preset_activation = None;
             return PluginBatchOutcome::default();
@@ -716,6 +742,24 @@ impl PluginController {
                 }
                 false
             }
+            PendingIntentKind::CatalogVisit {
+                visit_id,
+                generation,
+            } => {
+                if self
+                    .catalog_visits
+                    .visit(visit_id)
+                    .is_some_and(|v| v.page_generation() == generation)
+                {
+                    self.catalog_visits.record_visit_error(
+                        visit_id,
+                        self.locale
+                            .pick("目录加载已中断", "Catalog request interrupted"),
+                    );
+                    out.domain.workbench_region_changed = true;
+                }
+                false
+            }
             PendingIntentKind::BrowseSource { source_id, .. } => {
                 if let ActiveSource::Plugin(ps) = active_source
                     && ps.plugin_id == intent.plugin_id
@@ -761,9 +805,9 @@ impl PluginController {
                 }
                 true
             }
-            PendingIntentKind::Command { .. }
-            | PendingIntentKind::WorkbenchRegion { .. }
-            | PendingIntentKind::SubtitleTranslate { .. } => false,
+            PendingIntentKind::Command { .. } | PendingIntentKind::SubtitleTranslate { .. } => {
+                false
+            }
         }
     }
 
@@ -854,7 +898,10 @@ impl PluginController {
         if intent.generation.context != cur_gen.context {
             return Err(PendingDropReason::StaleGeneration);
         }
-        let media_scoped = !matches!(intent.kind, PendingIntentKind::BrowseSource { .. });
+        let media_scoped = !matches!(
+            intent.kind,
+            PendingIntentKind::BrowseSource { .. } | PendingIntentKind::CatalogVisit { .. }
+        );
         if media_scoped && intent.generation.media != cur_gen.media {
             return Err(PendingDropReason::StaleGeneration);
         }
@@ -900,6 +947,15 @@ impl PluginController {
                 .manifest
                 .as_deref()
                 .is_none_or(|m| m.commands.iter().any(|c| c.id == *command_id)),
+            PendingIntentKind::CatalogVisit {
+                visit_id,
+                generation,
+            } => {
+                info.has_capability(Capability::MediaSource)
+                    && self.catalog_visits.visit(*visit_id).is_some_and(|v| {
+                        v.page_generation() == *generation && v.plugin_id == intent.plugin_id
+                    })
+            }
             PendingIntentKind::BrowseSource { source_id, .. } => {
                 info.has_capability(Capability::MediaSource)
                     && matches!(
@@ -910,17 +966,6 @@ impl PluginController {
             }
             PendingIntentKind::ResolveUrl { .. } => info.has_capability(Capability::UrlResolver),
             PendingIntentKind::ResolveEntry { .. } => info.has_capability(Capability::MediaSource),
-            PendingIntentKind::WorkbenchRegion {
-                region_id,
-                chapters,
-                ..
-            } => {
-                (chapters.is_empty() || info.has_capability(Capability::ReadChapters))
-                    && info
-                        .workbench
-                        .as_ref()
-                        .is_some_and(|bundle| bundle.has_region(region_id))
-            }
             PendingIntentKind::SubtitleTranslate { params } => {
                 info.has_capability(Capability::SubtitleTranslate)
                     && !info.has_capability(Capability::NetHttp)
@@ -950,6 +995,25 @@ impl PluginController {
                 out.merge(self.invoke_command_ref(ctx, &intent.plugin_id, &command_id, now));
                 false
             }
+            PendingIntentKind::CatalogVisit { visit_id, .. } => {
+                if self.catalog_visits.visit(visit_id).is_some_and(|v| {
+                    !self
+                        .window
+                        .media_sources()
+                        .iter()
+                        .any(|(pid, _, s)| *pid == v.plugin_id && s.id == v.source_id)
+                }) && (!self.window.is_synced(&intent.plugin_id)
+                    || self.catalog_visits.visit(visit_id).is_some_and(|v| {
+                        self.find_source_summary(&intent.plugin_id, &v.source_id)
+                            .is_some()
+                    }))
+                {
+                    self.pending_intents.push(intent);
+                } else {
+                    out.merge(self.browse_visit(visit_id, None, now));
+                }
+                false
+            }
             PendingIntentKind::BrowseSource { .. } => {
                 self.dispatch_ready_browse_intent(ctx.active_source, intent, cur_gen, now, out)
             }
@@ -975,21 +1039,6 @@ impl PluginController {
                     folder_id,
                     now,
                 ));
-                false
-            }
-            PendingIntentKind::WorkbenchRegion {
-                region_id,
-                canvas_size,
-                duration_secs,
-                chapters,
-            } => {
-                let _ = self.window.request_workbench_region(
-                    &intent.plugin_id,
-                    &region_id,
-                    canvas_size,
-                    duration_secs,
-                    &chapters,
-                );
                 false
             }
             PendingIntentKind::SubtitleTranslate { params } => {

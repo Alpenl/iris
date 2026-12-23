@@ -22,6 +22,7 @@ pub struct DirtySlots {
     pub modal: bool,
     pub sources: bool,
     pub workbench_region: bool,
+    pub component: bool,
 }
 impl DirtySlots {
     pub const fn all() -> Self {
@@ -35,6 +36,7 @@ impl DirtySlots {
             modal: true,
             sources: true,
             workbench_region: true,
+            component: true,
         }
     }
     pub fn merge(&mut self, o: Self) {
@@ -47,10 +49,11 @@ impl DirtySlots {
         self.modal |= o.modal;
         self.sources |= o.sources;
         self.workbench_region |= o.workbench_region;
+        self.component |= o.component;
     }
     pub const fn should_notify_ui(self, fullscreen: bool, chrome: bool, sidebar: bool) -> bool {
         if fullscreen && !chrome && !sidebar {
-            self.overlay || self.modal || self.theme || self.workbench_region
+            self.overlay || self.modal || self.theme || self.workbench_region || self.component
         } else {
             self.overlay
                 || self.modal
@@ -60,6 +63,7 @@ impl DirtySlots {
                 || self.status
                 || self.toolbar
                 || self.workbench_region
+                || self.component
                 || (self.sidebar && sidebar)
         }
     }
@@ -164,6 +168,9 @@ impl Slots {
             .get(region_id)
             .map_or(&[], Vec::as_slice)
     }
+    pub(crate) fn remove_workbench_region(&mut self, region_id: &str) {
+        self.workbench_regions.remove(region_id);
+    }
     pub(crate) fn clear_workbench_regions(&mut self) -> bool {
         let had = !self.workbench_regions.is_empty();
         self.workbench_regions.clear();
@@ -192,6 +199,11 @@ impl Slots {
             Some(HostCommand::SetOverlay { nodes }) => nodes,
             _ => &[],
         }
+    }
+    pub(crate) fn clear_component(&mut self) {
+        self.sidebar = None;
+        self.status = None;
+        self.overlay = None;
     }
     pub(crate) fn clear_overlay(&mut self) -> bool {
         self.overlay.take().is_some()
@@ -253,6 +265,9 @@ impl Slots {
             index,
         };
         match &update.commands[index] {
+            HostCommand::ComponentResult { .. } | HostCommand::ComponentState { .. } => {
+                return false;
+            }
             HostCommand::SetSidebar { panel } => {
                 if self.sidebar() != panel.as_deref() {
                     dirty.sidebar = true;

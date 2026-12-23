@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{ClipboardItem, Context, Window};
 use iris_api::v2::Id;
-use iris_app::{
-    ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect, StaleCursorRecoveryAction,
-};
+use iris_app::{ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -34,15 +32,6 @@ fn plugin_outcome_non_empty(out: &PluginBatchOutcome) -> bool {
         || out.dirty_slots != Default::default()
         || out.domain != Default::default()
         || !out.effects.is_empty()
-}
-
-#[inline]
-fn is_stale_cursor_error(pagination: bool, kind: iris_api::SourceErrorKind) -> bool {
-    pagination
-        && matches!(
-            kind,
-            iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
-        )
 }
 
 fn should_clear_slider_drag(
@@ -287,7 +276,8 @@ impl WindowShell {
                 d,
                 self.dock_is_visible(),
                 sidebar_plugins_visible,
-            ) || outcome.dirty_slots.workbench_region
+            ) || outcome.dirty_slots.component
+                || outcome.dirty_slots.workbench_region
                 || d.workbench_region_changed,
             workspace_dirty: d.theme_changed,
             ..Default::default()
@@ -358,9 +348,6 @@ impl WindowShell {
         // Revealing the playing row would undo the scroll that requested this page.
         if d.catalog_changed && !d.catalog_pagination && self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor();
-        }
-        if d.catalog_changed && self.app.active_custom_workbench().is_some() {
-            self.sync_custom_workbench_catalog_visit(d.catalog_pagination, cx);
         }
         flags
     }
@@ -483,8 +470,8 @@ impl WindowShell {
                 request_id,
                 timeout,
             } => {
-                self.plugin_ui.browse_timeout =
-                    Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
+                let task = self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx);
+                self.plugin_ui.browse_timeouts.insert(request_id, task);
             }
             PluginSideEffect::ScheduleResolveTimeout {
                 plugin_id,
@@ -744,9 +731,9 @@ impl WindowShell {
         mut flags: PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
-        if !self.plugins().has_pending_browse() {
-            self.plugin_ui.browse_timeout = None;
-        }
+        self.plugin_ui
+            .browse_timeouts
+            .retain(|id, _| self.app.plugins().is_browse_pending(*id));
         if !self.plugins().has_pending_resolve() {
             self.plugin_ui.resolve_timeout = None;
         }
@@ -757,6 +744,7 @@ impl WindowShell {
             self.sync_custom_workbench_assets();
         }
         if status_changed || d.uninstalled_changed {
+            self.reconcile_tool_choices();
             self.reconcile_plugin_workbench_pending(None);
             if let Some(pid) = self
                 .catalog_ui
@@ -1261,115 +1249,16 @@ impl WindowShell {
         );
     }
 
-    fn sync_custom_workbench_catalog_visit(&mut self, pagination: bool, cx: &mut Context<Self>) {
-        let ActiveSource::Plugin(ps) = self.catalog().active_source() else {
-            return;
-        };
-        let plugin_id = ps.plugin_id.clone();
-        let source_id = ps.source_id.clone();
-        let folder_id = ps.folder_id.clone();
-        let next_page = ps.next_page.clone();
-        let loading = ps.loading;
-        let has_loaded = ps.has_loaded;
-        let error = ps.error.clone();
-
-        let matching_visit_id = self
+    pub(in crate::ui) fn browse_workbench_visit(
+        &mut self,
+        visit: u64,
+        cursor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self
             .app
-            .catalog_visits()
-            .active_visit()
-            .filter(|v| {
-                v.plugin_id == plugin_id && v.source_id == source_id && v.folder_id == folder_id
-            })
-            .or_else(|| {
-                self.app
-                    .catalog_visits()
-                    .active_visit()
-                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
-            })
-            .map(|v| v.visit_id);
-        let Some(visit_id) = matching_visit_id else {
-            return;
-        };
-
-        if let Some(err) = error {
-            if is_stale_cursor_error(pagination, err.kind) {
-                let already_recovering = self
-                    .app
-                    .catalog_visits()
-                    .visit(visit_id)
-                    .is_some_and(|v| v.is_stale_requery_in_progress());
-                if !already_recovering
-                    && matches!(
-                        self.app
-                            .catalog_visits_mut()
-                            .on_stale_cursor_evicted(visit_id),
-                        StaleCursorRecoveryAction::FetchInitialPage
-                    )
-                {
-                    self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
-                    return;
-                }
-            }
-            self.app
-                .catalog_visits_mut()
-                .record_visit_error(visit_id, err.message);
-            return;
-        }
-        if loading || !has_loaded {
-            return;
-        }
-
-        let Some(page_gen) = self
-            .app
-            .catalog_visits()
-            .visit(visit_id)
-            .map(iris_app::CatalogVisit::page_generation)
-        else {
-            return;
-        };
-
-        if pagination {
-            let Some(last_entries) = self
-                .plugins()
-                .pages()
-                .last()
-                .filter(|p| p.page.source_id == source_id && p.append)
-                .map(|p| p.page.entries.clone())
-            else {
-                return;
-            };
-            let req_cursor = self
-                .app
-                .catalog_visits()
-                .visit(visit_id)
-                .and_then(|v| v.next_cursor().map(str::to_owned));
-            let _ = self.app.catalog_visits_mut().apply_page(
-                visit_id,
-                page_gen,
-                req_cursor.as_deref(),
-                last_entries,
-                next_page,
-            );
-        } else {
-            let entries: Vec<_> = self.plugins().source_entries(&source_id).cloned().collect();
-            let _ = self
-                .app
-                .catalog_visits_mut()
-                .apply_page(visit_id, page_gen, None, entries, next_page);
-        }
-
-        if self
-            .app
-            .catalog_visits()
-            .visit(visit_id)
-            .is_some_and(|v| v.is_stale_requery_in_progress())
-            && let StaleCursorRecoveryAction::FetchFollowUpPage { cursor } = self
-                .app
-                .catalog_visits()
-                .next_stale_requery_action(visit_id)
-        {
-            self.browse_plugin_source(&plugin_id, &source_id, folder_id, Some(cursor), None, cx);
-        }
+            .browse_workbench_visit(visit, cursor, Instant::now());
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     /// Reconciles active custom workbench UI resources with [`AppModel::reconcile_custom_workbench`]:
@@ -1660,22 +1549,8 @@ mod tests {
     use super::super::workbench_view::TrustedModalStack;
     use super::{
         TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live,
-        is_stale_cursor_error, should_clear_slider_drag,
+        should_clear_slider_drag,
     };
-
-    #[test]
-    fn stale_cursor_recovery_uses_structured_error_kind_only() {
-        use iris_api::SourceErrorKind;
-
-        assert!(is_stale_cursor_error(true, SourceErrorKind::NotFound));
-        assert!(is_stale_cursor_error(true, SourceErrorKind::Config));
-        // Non-pagination errors never trigger stale-cursor pagination recovery.
-        assert!(!is_stale_cursor_error(false, SourceErrorKind::NotFound));
-        assert!(!is_stale_cursor_error(false, SourceErrorKind::Config));
-        // Auth/Network errors never trigger stale-cursor requery regardless of text.
-        assert!(!is_stale_cursor_error(true, SourceErrorKind::Auth));
-        assert!(!is_stale_cursor_error(true, SourceErrorKind::Network));
-    }
 
     #[test]
     fn slider_drag_clearing_matches_modal_identity_and_sidebar_visibility() {

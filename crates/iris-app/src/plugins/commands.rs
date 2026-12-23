@@ -203,6 +203,9 @@ impl PluginController {
         error: SourceError,
     ) -> (bool, PluginBatchOutcome) {
         let mut out = PluginBatchOutcome::default();
+        if let Some(out) = self.visit_error(plugin_id, request_id, &error) {
+            return (true, out);
+        }
         let Some(target) = self.browse.take_error(active_source, plugin_id, request_id) else {
             return (false, out);
         };
@@ -477,8 +480,26 @@ impl PluginController {
 
     pub fn resolve_entry<P: SessionPort>(
         &mut self,
+        ctx: PluginContext<'_, P>,
+        params: ResolveEntryParams<'_>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let folder_id = match &*ctx.active_source {
+            ActiveSource::Plugin(ps)
+                if ps.plugin_id == params.plugin_id && ps.source_id == params.source_id =>
+            {
+                ps.folder_id.clone()
+            }
+            _ => None,
+        };
+        self.resolve_in_folder(ctx, params, folder_id, now)
+    }
+
+    pub(crate) fn resolve_in_folder<P: SessionPort>(
+        &mut self,
         mut ctx: PluginContext<'_, P>,
         params: ResolveEntryParams<'_>,
+        folder_id: Option<String>,
         now: Instant,
     ) -> PluginBatchOutcome {
         let ResolveEntryParams {
@@ -505,12 +526,6 @@ impl PluginController {
             out.effects.push(PluginSideEffect::MediaLoadCancelled);
             return out;
         }
-        let folder_id = match &*ctx.active_source {
-            ActiveSource::Plugin(ps) if ps.plugin_id == plugin_id && ps.source_id == source_id => {
-                ps.folder_id.clone()
-            }
-            _ => None,
-        };
         if !self.window.is_ready(plugin_id) && self.can_lazy_wake_media_source(plugin_id) {
             if !self.prepare_resolve_media(&mut ctx, &mut out) {
                 out.effects.push(PluginSideEffect::MediaLoadCancelled);

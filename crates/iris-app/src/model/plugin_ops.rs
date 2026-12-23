@@ -151,7 +151,10 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
-    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+    pub fn activate_plugin(&mut self, plugin_id: &str) -> Result<(), ErrorCode> {
+        if self.plugins.window().has_dynamic_components(plugin_id) {
+            return self.set_component_native(plugin_id, true);
+        }
         self.plugins.activate_plugin(plugin_id)
     }
 
@@ -173,6 +176,51 @@ impl<S: SessionPort> AppModel<S> {
     /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
     pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
         self.plugins.workbench_bundle(plugin_id)
+    }
+
+    pub fn mount_component(
+        &mut self,
+        instance: Id,
+        generation: u64,
+        key: &iris_plugin_host::ComponentKey,
+    ) -> Result<(), ErrorCode> {
+        if self
+            .active_custom_workbench()
+            .is_none_or(|wb| wb.workbench_instance_id != instance)
+            || !self.plugin_surface_visible(&key.plugin)
+            || !self.plugins.playback_controls_visible(&key.plugin)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        self.plugins
+            .component_window()?
+            .mount_component(instance, generation, key)
+    }
+    pub fn unmount_component(&mut self, generation: u64) {
+        if let Ok(window) = self.plugins.component_window() {
+            window.unmount_component(generation);
+        }
+    }
+    pub fn invoke_component(
+        &mut self,
+        generation: u64,
+        key: &iris_plugin_host::ComponentKey,
+        target: &str,
+        input: iris_api::v2::ComponentInput,
+    ) -> Result<(), ErrorCode> {
+        if !self.plugin_surface_visible(&key.plugin)
+            || !self.plugins.playback_controls_visible(&key.plugin)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        self.plugins
+            .component_window()?
+            .invoke_component(generation, key, target, input)
+    }
+    pub fn set_component_native(&mut self, plugin: &str, active: bool) -> Result<(), ErrorCode> {
+        self.plugins
+            .component_window()?
+            .set_component_native(plugin, active)
     }
 
     /// Lists validated component slots contributed by enabled plugins.
@@ -200,8 +248,7 @@ impl<S: SessionPort> AppModel<S> {
             .load_plugin_asset(installation_id, content_digest, normalized_path)
     }
 
-    /// Requests a declarative workbench region update (`DecorNode`s), waking `Dormant` Wasm plugins
-    /// via a [`crate::plugins::ScopedPendingIntent`] when necessary.
+    /// Only the selected workbench can submit a region refresh.
     pub fn request_workbench_region(
         &mut self,
         plugin_id: &str,
@@ -209,15 +256,19 @@ impl<S: SessionPort> AppModel<S> {
         canvas_size: [f32; 2],
         duration_secs: f64,
         chapters: &[ApiChapter],
-        now: Instant,
     ) -> Result<(), ErrorCode> {
+        let instance = self
+            .active_custom_workbench()
+            .filter(|wb| wb.plugin_id == plugin_id)
+            .ok_or(ErrorCode::StaleHandle)?
+            .workbench_instance_id;
         self.plugins.request_workbench_region(
+            instance,
             plugin_id,
             region_id,
             canvas_size,
             duration_secs,
             chapters,
-            now,
         )
     }
 
@@ -388,7 +439,7 @@ impl<S: SessionPort> AppModel<S> {
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -400,7 +451,7 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
@@ -414,11 +465,53 @@ impl<S: SessionPort> AppModel<S> {
                 if let Some(wb) = self.custom_workbench.as_mut() {
                     wb.cancel_interactions(DialCancelReason::MediaChanged);
                 }
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),
         }
+    }
+
+    pub fn browse_workbench_visit(
+        &mut self,
+        visit: u64,
+        cursor: Option<String>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = self.plugins.browse_visit(visit, cursor, now);
+        self.reconcile_plugin_outcome(&mut out);
+        out
+    }
+
+    pub fn resolve_visit_entry(
+        &mut self,
+        visit: u64,
+        key: &crate::plugins::CatalogEntryKey,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let Some(v) = self.plugins.catalog_visits.visit(visit) else {
+            return PluginBatchOutcome::default();
+        };
+        let Some(row) = v.find_entry(key) else {
+            return PluginBatchOutcome::default();
+        };
+        let pid = v.plugin_id.clone();
+        let title = Some(row.entry.name.clone());
+        let folder = v.folder_id.clone();
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.resolve_in_folder(
+                ctx,
+                crate::plugins::ResolveEntryParams {
+                    plugin_id: &pid,
+                    source_id: &key.source_id,
+                    entry_id: &key.entry_id,
+                    title,
+                    variant: None,
+                },
+                folder,
+                now,
+            )
+        })
     }
 
     pub fn resolve_plugin_entry(

@@ -23,8 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use super::sources::{SOURCE_TIMEOUT, build_browse_target};
+use super::{PendingIntentKind, PluginBatchOutcome, PluginController, PluginSideEffect};
 use iris_api::GridMetrics;
 use iris_api::v2::source::SourceEntry;
+use iris_api::v2::{ErrorCode, Id};
+use iris_plugin_host::{AcceptedPage, SourceError};
 
 use crate::state_util::{NavigationHistory, SingleFlightSlot};
 
@@ -202,6 +206,9 @@ pub struct CatalogVisit {
     pub scroll_anchor_entry_id: Option<CatalogEntryKey>,
     pub focus_entry_id: Option<CatalogEntryKey>,
     pub entries: Vec<CatalogVisitEntry>,
+    provider_digest: Option<[u8; 32]>,
+    view: Option<Id>,
+    pending: Option<VisitRequest>,
     pagination: VisitPaginationState,
     page_generation: u64,
     seen_cursors: BTreeSet<String>,
@@ -262,6 +269,7 @@ impl CatalogVisit {
     }
 
     fn bump_page_generation(&mut self) -> u64 {
+        self.pending = None;
         self.page_generation = self.page_generation.wrapping_add(1).max(1);
         self.page_generation
     }
@@ -348,6 +356,7 @@ impl CatalogVisit {
 /// Back/Forward navigation history.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogVisitManager {
+    retired_views: Vec<(String, Id)>,
     next_visit_id: u64,
     visits: BTreeMap<u64, CatalogVisit>,
     tab_order: Vec<u64>,
@@ -388,6 +397,9 @@ impl CatalogVisitManager {
             scroll_anchor_entry_id: None,
             focus_entry_id: None,
             entries: Vec::new(),
+            provider_digest: None,
+            view: None,
+            pending: None,
             pagination: VisitPaginationState::Idle,
             page_generation: 1,
             seen_cursors: BTreeSet::new(),
@@ -401,8 +413,11 @@ impl CatalogVisitManager {
     /// Closes a visit/tab, moving focus to an adjacent tab if it was active and
     /// pruning dangling history entries targeting the closed visit.
     pub fn close_visit(&mut self, visit_id: u64) -> bool {
-        if self.visits.remove(&visit_id).is_none() {
+        let Some(visit) = self.visits.remove(&visit_id) else {
             return false;
+        };
+        if let Some(view) = visit.view {
+            self.retired_views.push((visit.plugin_id, view));
         }
         if let Some(pos) = self.tab_order.iter().position(|&id| id == visit_id) {
             self.tab_order.remove(pos);
@@ -433,6 +448,12 @@ impl CatalogVisitManager {
 
     pub fn active_visit(&self) -> Option<&CatalogVisit> {
         self.active_visit_id.and_then(|id| self.visits.get(&id))
+    }
+
+    /// A bound page keeps its provider even if a sibling activates another
+    /// tab. An evicted visit must not fall through to the active provider.
+    pub fn page_visit(&self, bound: Option<u64>) -> Option<&CatalogVisit> {
+        self.visit(bound.or(self.active_visit_id)?)
     }
 
     pub fn visit(&self, visit_id: u64) -> Option<&CatalogVisit> {
@@ -495,10 +516,8 @@ impl CatalogVisitManager {
         if visit.page_generation != request_generation {
             return PageApplyOutcome::StaleGeneration;
         }
-        let normalized_next = next_cursor.and_then(|c| {
-            let trimmed = c.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        // The host validates cursor length and rejects empty values. Tokens
+        // are opaque and must round-trip exactly, including whitespace.
 
         let stale_requery_pages_after: Option<u8> = match request_cursor {
             None => {
@@ -517,20 +536,19 @@ impl CatalogVisitManager {
                 stale_pages
             }
             Some(req_cursor) => {
-                let req_trimmed = req_cursor.trim();
                 let expected = visit.next_cursor();
-                if expected != Some(req_trimmed) {
+                if expected != Some(req_cursor) {
                     return PageApplyOutcome::StaleGeneration;
                 }
-                if normalized_next.as_deref() == Some(req_trimmed) {
+                if next_cursor.as_deref() == Some(req_cursor) {
                     let err = CatalogPaginationError::NonAdvancingCursor {
-                        cursor: req_trimmed.to_owned(),
+                        cursor: req_cursor.to_owned(),
                     };
                     visit.pagination = VisitPaginationState::Failed(err.clone());
                     visit.bump_page_generation();
                     return PageApplyOutcome::StoppedWithError(err);
                 }
-                if let Some(next) = normalized_next.as_deref()
+                if let Some(next) = next_cursor.as_deref()
                     && visit.seen_cursors.contains(next)
                 {
                     let err = CatalogPaginationError::DuplicateCursor {
@@ -540,9 +558,7 @@ impl CatalogVisitManager {
                     visit.bump_page_generation();
                     return PageApplyOutcome::StoppedWithError(err);
                 }
-                if !req_trimmed.is_empty() {
-                    visit.seen_cursors.insert(req_trimmed.to_owned());
-                }
+                visit.seen_cursors.insert(req_cursor.to_owned());
                 match visit.pagination {
                     VisitPaginationState::StaleRequery { pages_used, .. } => {
                         Some(pages_used.saturating_add(1))
@@ -569,8 +585,8 @@ impl CatalogVisitManager {
         }
 
         let mut stale_requery_paused_for_user = false;
-        let has_more = normalized_next.is_some();
-        visit.pagination = match (normalized_next, stale_requery_pages_after) {
+        let has_more = next_cursor.is_some();
+        visit.pagination = match (next_cursor, stale_requery_pages_after) {
             (None, _) => VisitPaginationState::Exhausted,
             (Some(cursor), Some(pages_used)) if pages_used >= MAX_STALE_REQUERY_PAGES => {
                 stale_requery_paused_for_user = true;
@@ -627,6 +643,10 @@ impl CatalogVisitManager {
         let Some(visit) = self.visits.get_mut(&visit_id) else {
             return StaleCursorRecoveryAction::Complete;
         };
+        // An automatic continuation shares the original recovery budget.
+        if visit.is_stale_requery_in_progress() {
+            return StaleCursorRecoveryAction::Complete;
+        }
         visit.seen_cursors.clear();
         visit.pagination = VisitPaginationState::StaleRequery {
             pages_used: 0,
@@ -801,8 +821,321 @@ impl CatalogVisitManager {
     }
 }
 
+#[derive(Clone, Debug)]
+struct VisitRequest {
+    id: Id,
+    generation: u64,
+    cursor: Option<String>,
+    deadline: Instant,
+}
+
+impl CatalogVisitManager {
+    fn take_request(&mut self, plugin: &str, request: Id) -> Option<(u64, VisitRequest)> {
+        let v = self.visits.values_mut().find(|v| {
+            v.plugin_id == plugin && v.pending.as_ref().is_some_and(|p| p.id == request)
+        })?;
+        let pending = v.pending.take()?;
+        (pending.generation == v.page_generation && pending.cursor.as_deref() == v.next_cursor())
+            .then_some((v.visit_id, pending))
+    }
+
+    pub(super) fn has_request(&self, id: Id) -> bool {
+        self.visits
+            .values()
+            .any(|v| v.pending.as_ref().is_some_and(|p| p.id == id))
+    }
+
+    fn release_view(&mut self, id: u64) {
+        if let Some(v) = self.visits.get_mut(&id)
+            && let Some(view) = v.view.take()
+        {
+            self.retired_views.push((v.plugin_id.clone(), view));
+            v.pending = None;
+        }
+    }
+}
+
+impl PluginController {
+    fn close_retired_views(&mut self) {
+        for (plugin, view) in self.catalog_visits.retired_views.drain(..) {
+            let _ = self.window.close_view(&plugin, view);
+        }
+    }
+
+    pub(super) fn reconcile_visit_providers(&mut self) {
+        let stale: Vec<_> = self
+            .catalog_visits
+            .visits
+            .values()
+            .filter(|v| {
+                v.provider_digest.is_some_and(|digest| {
+                    self.plugin_identity(&v.plugin_id)
+                        != Some((v.provider_installation_id.as_str(), digest))
+                })
+            })
+            .map(|v| v.visit_id)
+            .collect();
+        for id in stale {
+            self.catalog_visits.close_visit(id);
+        }
+        self.close_retired_views();
+    }
+
+    pub(crate) fn close_catalog_visits(&mut self) {
+        for id in self.catalog_visits.tab_order.clone() {
+            self.catalog_visits.close_visit(id);
+        }
+        self.close_retired_views();
+        self.pending_intents
+            .retain(|intent| !matches!(intent.kind, PendingIntentKind::CatalogVisit { .. }));
+    }
+
+    pub(crate) fn browse_visit(
+        &mut self,
+        id: u64,
+        cursor: Option<String>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = PluginBatchOutcome::default();
+        out.domain.workbench_region_changed = true;
+        if let Err(error) = self.issue_visit(id, cursor, now, &mut out) {
+            self.catalog_visits
+                .record_visit_error(id, crate::i18n::error_code_label(self.locale, error));
+        }
+        out
+    }
+
+    fn issue_visit(
+        &mut self,
+        id: u64,
+        mut cursor: Option<String>,
+        now: Instant,
+        out: &mut PluginBatchOutcome,
+    ) -> Result<(), ErrorCode> {
+        self.close_retired_views();
+        let Some(v) = self.catalog_visits.visit(id) else {
+            return Ok(());
+        };
+        if v.pending.is_some() || cursor.as_deref() != v.next_cursor() {
+            return Ok(());
+        }
+        let pid = v.plugin_id.clone();
+        let (installation, digest) = self.plugin_identity(&pid).ok_or(ErrorCode::StaleHandle)?;
+        if self.safe_mode
+            || installation != v.provider_installation_id
+            || v.provider_digest.is_some_and(|d| d != digest)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let target = build_browse_target(
+            &v.source_id,
+            v.folder_id.clone(),
+            v.query.clone(),
+            v.filter.clone(),
+        );
+        let ready = self.window.is_ready(&pid);
+        if ready
+            && !self
+                .window
+                .media_sources()
+                .iter()
+                .any(|(plugin, _, s)| *plugin == pid && s.id == v.source_id)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        let v = self
+            .catalog_visits
+            .visit_mut(id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        v.provider_digest = Some(digest);
+        if !ready || (cursor.is_some() && v.view.is_none()) {
+            if cursor.take().is_some()
+                && self.catalog_visits.on_stale_cursor_evicted(id)
+                    != StaleCursorRecoveryAction::FetchInitialPage
+            {
+                return Err(ErrorCode::StaleHandle);
+            }
+            if !ready {
+                let generation = self
+                    .catalog_visits
+                    .visit(id)
+                    .ok_or(ErrorCode::StaleHandle)?
+                    .page_generation;
+                return self.enqueue_pending_intent_for_plugin(
+                    &pid,
+                    PendingIntentKind::CatalogVisit {
+                        visit_id: id,
+                        generation,
+                    },
+                    now,
+                );
+            }
+        }
+        let next = if let Some(token) = cursor.as_deref() {
+            let view = self
+                .catalog_visits
+                .visit(id)
+                .and_then(|v| v.view)
+                .ok_or(ErrorCode::StaleHandle)?;
+            match self.window.next_page(&pid, view, token) {
+                Ok(req) => Some((view, req)),
+                Err(ErrorCode::StaleHandle)
+                    if self.catalog_visits.on_stale_cursor_evicted(id)
+                        == StaleCursorRecoveryAction::FetchInitialPage =>
+                {
+                    cursor = None;
+                    None
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        let (view, req) = if let Some(pair) = next {
+            pair
+        } else {
+            self.catalog_visits.release_view(id);
+            // Keep room for the sidebar to open a replacement before closing
+            // its old view. Never evict an outstanding request.
+            if self
+                .catalog_visits
+                .visits
+                .values()
+                .filter(|v| v.view.is_some())
+                .count()
+                >= iris_plugin_host::MAX_SOURCE_VIEWS - 2
+            {
+                let oldest = self
+                    .catalog_visits
+                    .visits
+                    .values()
+                    .find(|v| v.view.is_some() && v.pending.is_none())
+                    .ok_or(ErrorCode::Backpressure)?
+                    .visit_id;
+                self.catalog_visits.release_view(oldest);
+            }
+            self.close_retired_views();
+            self.window.browse(&pid, target)?
+        };
+        let v = self
+            .catalog_visits
+            .visit_mut(id)
+            .ok_or(ErrorCode::StaleHandle)?;
+        v.view = Some(view);
+        v.pending = Some(VisitRequest {
+            id: req,
+            generation: v.page_generation,
+            cursor,
+            deadline: now + SOURCE_TIMEOUT,
+        });
+        out.effects.push(PluginSideEffect::ScheduleBrowseTimeout {
+            plugin_id: pid,
+            request_id: req,
+            timeout: SOURCE_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    pub(super) fn accept_visit_page(
+        &mut self,
+        installed: &iris_plugin_host::Installed,
+        request: Id,
+        page: &AcceptedPage,
+        now: Instant,
+    ) -> Option<PluginBatchOutcome> {
+        let (id, pending) = self
+            .catalog_visits
+            .take_request(&installed.plugin_id, request)?;
+        let v = self.catalog_visits.visit(id)?;
+        let mut out = PluginBatchOutcome::default();
+        out.domain.workbench_region_changed = true;
+        if v.view != Some(page.view)
+            || v.provider_installation_id != installed.installation_id
+            || v.provider_digest != Some(installed.digest)
+            || page.page.source_id != v.source_id
+            || page.append != pending.cursor.is_some()
+            || now >= pending.deadline
+        {
+            self.catalog_visits.record_visit_error(
+                id,
+                self.locale
+                    .pick("目录请求已失效", "Catalog request expired"),
+            );
+            return Some(out);
+        }
+        // The host validates the folder and lets providers canonicalize a root.
+        if !page.append {
+            self.catalog_visits
+                .visit_mut(id)?
+                .folder_id
+                .clone_from(&page.page.folder_id);
+        }
+        let result = self.catalog_visits.apply_page(
+            id,
+            pending.generation,
+            pending.cursor.as_deref(),
+            page.page.entries.clone(),
+            page.page.next_page.clone(),
+        );
+        if matches!(result, PageApplyOutcome::Applied { .. }) {
+            if let StaleCursorRecoveryAction::FetchFollowUpPage { cursor } =
+                self.catalog_visits.next_stale_requery_action(id)
+            {
+                out.merge(self.browse_visit(id, Some(cursor), now));
+            } else if page.page.next_page.is_none() {
+                self.catalog_visits.release_view(id);
+                self.close_retired_views();
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn visit_error(
+        &mut self,
+        pid: &str,
+        request: Id,
+        error: &SourceError,
+    ) -> Option<PluginBatchOutcome> {
+        let (id, pending) = self.catalog_visits.take_request(pid, request)?;
+        if is_stale_cursor_error(pending.cursor.is_some(), error.kind)
+            && self.catalog_visits.on_stale_cursor_evicted(id)
+                == StaleCursorRecoveryAction::FetchInitialPage
+        {
+            return Some(self.browse_visit(id, None, Instant::now()));
+        }
+        self.catalog_visits
+            .record_visit_error(id, error.message.clone());
+        let mut out = PluginBatchOutcome::default();
+        out.domain.workbench_region_changed = true;
+        Some(out)
+    }
+}
+
+#[inline]
+fn is_stale_cursor_error(pagination: bool, kind: iris_api::SourceErrorKind) -> bool {
+    pagination
+        && matches!(
+            kind,
+            iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
+        )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_cursor_recovery_uses_structured_error_kind_only() {
+        use iris_api::SourceErrorKind;
+
+        assert!(is_stale_cursor_error(true, SourceErrorKind::NotFound));
+        assert!(is_stale_cursor_error(true, SourceErrorKind::Config));
+        // Non-pagination errors never trigger stale-cursor pagination recovery.
+        assert!(!is_stale_cursor_error(false, SourceErrorKind::NotFound));
+        assert!(!is_stale_cursor_error(false, SourceErrorKind::Config));
+        // Auth/Network errors never trigger stale-cursor requery regardless of text.
+        assert!(!is_stale_cursor_error(true, SourceErrorKind::Auth));
+        assert!(!is_stale_cursor_error(true, SourceErrorKind::Network));
+    }
+
     use super::*;
     use iris_api::SourceEntryKind;
 
@@ -1016,6 +1349,47 @@ mod tests {
             "Source B Ep 1"
         );
         assert!(mgr.visit(tab_b).unwrap().find_entry(&key_a).is_none());
+        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
+        let page = mgr.page_visit(Some(tab_a)).unwrap();
+        assert_eq!(page.provider_installation_id, "inst-a");
+        assert_eq!(page.find_entry(&key_a).unwrap().entry.name, "Source A Ep 1");
+        assert!(mgr.close_visit(tab_a));
+        assert!(mgr.page_visit(Some(tab_a)).is_none());
+        assert_eq!(mgr.page_visit(None).unwrap().visit_id, tab_b);
+    }
+
+    #[test]
+    fn opaque_cursors_keep_whitespace_and_recovery_cannot_restart_itself() {
+        let mut mgr = CatalogVisitManager::new();
+        let id = mgr.open_visit(NewCatalogVisit::default());
+        let first = mgr.visit(id).unwrap().page_generation();
+        mgr.apply_page(id, first, None, vec![], Some(" p ".into()));
+        assert_eq!(mgr.visit(id).unwrap().next_cursor(), Some(" p "));
+        assert_eq!(
+            mgr.apply_page(id, first, Some("p"), vec![], None),
+            PageApplyOutcome::StaleGeneration
+        );
+        assert!(matches!(
+            mgr.apply_page(id, first, Some(" p "), vec![], Some("p".into())),
+            PageApplyOutcome::Applied { .. }
+        ));
+        assert_eq!(
+            mgr.on_stale_cursor_evicted(id),
+            StaleCursorRecoveryAction::FetchInitialPage
+        );
+        let generation = mgr.visit(id).unwrap().page_generation();
+        mgr.apply_page(id, generation, None, vec![], Some(" ".into()));
+        assert_eq!(
+            mgr.next_stale_requery_action(id),
+            StaleCursorRecoveryAction::FetchFollowUpPage { cursor: " ".into() }
+        );
+        assert_eq!(
+            mgr.on_stale_cursor_evicted(id),
+            StaleCursorRecoveryAction::Complete
+        );
+        let v = mgr.visit(id).unwrap();
+        assert_eq!(v.page_generation(), generation);
+        assert_eq!(v.stale_requery_pages_used(), 1);
     }
 
     #[test]
