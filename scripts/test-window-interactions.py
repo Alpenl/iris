@@ -1012,9 +1012,16 @@ Add-Type -AssemblyName UIAutomationTypes
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
 $property = 'System.Windows.Automation.PropertyCondition'
-$process = New-Object $property($element::ProcessIdProperty, [int]$env:IRIS_SLIDER_PID)
+# Target the visible window. Searching the desktop can block on unrelated
+# providers and can select a helper window owned by this same process.
+$iris = [System.Diagnostics.Process]::GetProcessById([int]$env:IRIS_SLIDER_PID)
+$handle = $iris.MainWindowHandle
+if ($handle -eq [IntPtr]::Zero) { throw 'Missing main player window' }
+Write-Output 'UIA connecting to the player window'
+$window = $element::FromHandle($handle)
+if ($window.Current.ProcessId -ne $iris.Id) { throw 'Wrong UIA window owner' }
 $slider = New-Object $property($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Slider)
-$window = $element::RootElement.FindFirst($scope::Children, $process)
+Write-Output 'UIA locating the slider'
 $target = [double]$env:IRIS_SLIDER_TARGET
 # AccessKit creates the tree on the first native query.
 for ($i = 0; $i -lt 40; $i++) {
@@ -1027,6 +1034,7 @@ $range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern
 if ($range.Current.IsReadOnly -or $range.Current.Minimum -ne 0 -or $range.Current.Maximum -lt $target) {
     throw 'Incorrect slider bounds or permission'
 }
+Write-Output 'UIA slider ready'
 [IO.File]::WriteAllText($env:IRIS_SLIDER_READY, 'ready')
 if ([Console]::ReadLine() -ne 'changed') { throw 'Media change failed' }
 try {
@@ -1054,7 +1062,11 @@ throw 'Slider focus or value was not updated'
                           creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
                           env=env) as provider:
         try:
-            wait(ready.exists, bool, "native slider", timeout=12)
+            # Distinguish a failed native assertion from a slow PowerShell startup.
+            wait(lambda: ready.exists() or provider.poll() is not None, bool,
+                 "UI Automation helper startup", timeout=30)
+            check(ready.exists() and provider.poll() is None,
+                  f"UI Automation helper exited before slider readiness (exit={provider.returncode})")
             session.open_and_wait(other)
             check(session.pause_playback(), "pause replacement media")
             wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "replacement pause")
@@ -1970,7 +1982,7 @@ def check_tool_capacity(session, examples, buttons, movie):
     return dict(wide=wide, candidates=candidates, narrow=narrow, before=before, after=after)
 
 
-def check_workbench_suite(binary, examples, movie):
+def check_workbench_suite(binary, examples, movie, output=None):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
     with tempfile.TemporaryDirectory(prefix="iris-workbench-") as folder:
@@ -1979,21 +1991,21 @@ def check_workbench_suite(binary, examples, movie):
             shutil.copyfile(movie, clip)
         else:
             make_movie(clip, "color=c=red:")
-        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "components", "windows"):
-            print(f"Checking workbench {case}", flush=True)
+
+        def exercise(case):
             if case == "recovery":
-                results[case] = check_startup_recovery(binary)
+                return check_startup_recovery(binary)
             elif case == "lifecycle":
-                results[case] = check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
+                return check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
             else:
                 with IrisHarnessSession(binary) as session:
                     focus_test_window(session)
                     if case == "components":
-                        results[case] = check_workbench_components(session, examples, clip)
+                        return check_workbench_components(session, examples, clip)
                     elif case == "windows":
-                        results[case] = check_workbench_windows(session, examples, clip)
+                        return check_workbench_windows(session, examples, clip)
                     elif case == "subtitle":
-                        results[case] = check_workbench_subtitle(session, examples, clip)
+                        return check_workbench_subtitle(session, examples, clip)
                     else:
                         fixture = examples / f"example.{case}.irisplugin"
                         local = session.private_dir / clip.name
@@ -2002,9 +2014,26 @@ def check_workbench_suite(binary, examples, movie):
                         check(session.pause_playback(), "pause failed")
                         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
                         if case == "deep-cinema":
-                            results[case] = check_workbench_video(session, fixture, local)
+                            return check_workbench_video(session, fixture, local)
                         else:
-                            results[case] = check_workbench_dial(session, fixture, local)
+                            return check_workbench_dial(session, fixture, local)
+
+        failures = []
+        cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
+                 "deep-cinema", "subtitle", "windows")
+        for case in cases:
+            print(f"Checking workbench {case}", flush=True)
+            try:
+                results[case] = exercise(case)
+            except Exception as error:
+                failures.append(error)
+                # Publish only case names. Diagnostic details belong in the job log.
+                print(f"Workbench {case} failed: {error}", file=sys.stderr, flush=True)
+        if failures:
+            failed = [name for name in cases if name not in results]
+            if output:
+                write_report({**results, "failed": failed}, output)
+            raise ExceptionGroup(f"Failed workbench cases: {failed}", failures)
     return results
 
 
@@ -2036,7 +2065,8 @@ def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
     if args.workbench_suite:
-        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
+        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie,
+                                       args.output_report)
         return write_report(report, args.output_report)
     if args.workbench_components:
         with tempfile.TemporaryDirectory(prefix="iris-components-") as folder:
