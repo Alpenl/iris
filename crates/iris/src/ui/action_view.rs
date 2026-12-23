@@ -67,7 +67,7 @@ impl WindowShell {
         self.fullscreen_on_display(1, window, cx);
     }
 
-    fn fullscreen_on_display(
+    pub(in crate::ui) fn fullscreen_on_display(
         &mut self,
         display_index: usize,
         window: &mut Window,
@@ -189,6 +189,8 @@ impl WindowShell {
                                 platform::sync_window_aspect_lock(window, None);
                                 platform::toggle_fullscreen(window, this.always_on_top_target());
                             } else {
+                                // The console that sent this may be closing; keep the keyboard here.
+                                window.activate_window();
                                 this.reconcile_pointer_inside_window(window, cx);
                                 this.sync_window_and_viewport(window, cx);
                             }
