@@ -2,6 +2,13 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.58] — 2026-12-23
+
+- Add an optional `simultaneous_playback` setting (Settings → Playback → Allow Simultaneous Multi-Window Playback, off by default) synced across windows so multiple windows can play video or audio at the same time while keeping exclusive active playback as the default (#277, #321).
+- Fix macOS 1-frame solid-red flashes during live window resize by setting an opaque black backdrop on `IrisVideoLayer` and keeping the layer drawable (with `force` armed upfront) across `set_frame` and reveal Core Animation transactions (#320).
+- Keep the Media Info card on the same default side in fullscreen as windowed mode, make it draggable via its header (double-click to reset) with a Pin toggle that resists `Esc`, keep `TopCenter` OSD pills (such as `+5s`) truly centered across the viewport unless overlapped, and let fullscreen `Esc` exit fullscreen directly while keeping Media Info open (#319).
+- Upgrade bundled `iris.webdav` to `0.1.3`: filter unsupported non-media files before filename/capacity checks, raise filename limit from `256` to `1,024` UTF-8 bytes (covering full CJK filenames and clamping subtitle attachment labels to `256` bytes), and raise directory `PROPFIND` limits to `32 MiB` / `524,288` XML nodes / `8 MiB` cache / `60s` timeout so large folders load reliably (#317).
+
 ## [v0.0.57] — 2026-12-23
 
 - Sync Windows viewport sizing, DPI, and restore bounds cleanly across multi-monitor fullscreen switches.
