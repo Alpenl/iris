@@ -93,7 +93,9 @@ def _zig_matches_verified_archive(zig: Path, archive: Path, extension: str, memb
         return False
 
 
-ZIG_DOWNLOAD_ATTEMPTS = 3
+ZIG_ORIGIN = f"https://ziglang.org/download/{ZIG_VERSION}"
+ZIG_SOURCES = (ZIG_ORIGIN, "https://pkg.hexops.org/zig", ZIG_ORIGIN)
+ZIG_DOWNLOAD_ATTEMPTS = len(ZIG_SOURCES)
 ZIG_DOWNLOAD_RETRY_SECONDS = 10
 
 
@@ -105,10 +107,12 @@ def _is_transient_download_error(error: BaseException) -> bool:
 
 
 def _download_zig(archive: Path, digest: str):
-    url = f"https://ziglang.org/download/{ZIG_VERSION}/{archive.name}"
-    for attempt in range(1, ZIG_DOWNLOAD_ATTEMPTS + 1):
+    # Only transient failures advance to the next source. The project-listed
+    # mirror serves the same pinned archive (ziglang.org/download/community-mirrors.txt).
+    for attempt, source in enumerate(ZIG_SOURCES, start=1):
         try:
-            _fetch_zig_archive(url, archive, digest)
+            print(f"Downloading {archive.name} from {source}", flush=True)
+            _fetch_zig_archive(f"{source}/{archive.name}", archive, digest)
             return
         except Exception as error:
             if attempt == ZIG_DOWNLOAD_ATTEMPTS or not _is_transient_download_error(error):
@@ -123,9 +127,13 @@ def _fetch_zig_archive(url: str, archive: Path, digest: str):
     partial = archive.with_suffix(archive.suffix + ".part")
     partial.unlink(missing_ok=True)
     try:
-        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as output:
+        # A socket timeout alone never fires when a server trickles bytes.
+        deadline = time.monotonic() + 90
+        with urllib.request.urlopen(url, timeout=30) as response, partial.open("wb") as output:
             size = 0
-            while block := response.read(1 << 20):
+            while block := response.read1(1 << 20):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Zig archive download exceeded 90 seconds after {size} bytes")
                 size += len(block)
                 if size > 100 << 20:
                     raise RuntimeError("Zig archive exceeds pinned distribution bounds")
