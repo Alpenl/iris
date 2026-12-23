@@ -51,7 +51,7 @@ On macOS, check the release notes for the signing method. When you first switch 
 
 ## Features
 
-- **[Playback](https://iris-plugins.github.io/iris-website/en/guide/playback/)**: hardware decoding with a software fallback, chapters, A-B loop, frame stepping, 0.25×–4× speed, resume where you left off, picture equalizer, screenshots, and media keys on both systems.
+- **[Playback](https://iris-plugins.github.io/iris-website/en/guide/playback/)**: hardware decoding with a software fallback, chapters, A-B loop, frame stepping, 0.25×–4× speed, resume where you left off, picture equalizer, screenshots that also go to the clipboard, playing in several windows, fullscreen on a chosen display (Windows), and media keys on both systems.
 - **[Subtitles and audio](https://iris-plugins.github.io/iris-website/en/guide/subtitles-audio/)**: two subtitles at once, custom subtitle styles, jumping line by line, delay adjustment, sound presets and output device switching.
 - **[Photos](https://iris-plugins.github.io/iris-website/en/guide/photos/)**: browse a contact sheet, compare and mark shots, copy a selection to a folder, or loop an animation. Remote photos load only what they need.
 - **[Library](https://iris-plugins.github.io/iris-website/en/guide/sidebar/)**: a queue across folders and remote sources, M3U import and export, favorites, bookmarks, and built-in WebDAV for a NAS.
@@ -152,7 +152,7 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.0)
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.1)
 ├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (API 0.1 series)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)
