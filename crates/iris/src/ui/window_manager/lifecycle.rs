@@ -1041,7 +1041,9 @@ impl WindowManager {
             .handle
             .update(cx, |iris, window, cx| {
                 window.activate_window();
-                iris.open_paths(paths, window, cx);
+                if !paths.is_empty() {
+                    iris.open_paths(paths, window, cx);
+                }
             })
             .is_ok();
         if opened {
