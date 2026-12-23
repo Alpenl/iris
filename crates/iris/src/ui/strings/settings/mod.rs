@@ -252,6 +252,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
+        title_zh: "允许多窗口同时播放",
+        title_en: "Allow Simultaneous Multi-Window Playback",
+        keywords: "多窗口 同时播放 单一窗口 独占 音视频 分轨 simultaneous multi window playback exclusive",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Playback,
+        sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
         title_zh: "硬件解码、去隔行、续播与截图",
         title_en: "Hardware Decoding, Deinterlace, Resume & Screenshots",
         keywords: "硬解 软解 去隔行 进度 倍速 截图 格式 png jpeg jpg webp hwdec deinterlace resume speed screenshot format",

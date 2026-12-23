@@ -2558,6 +2558,20 @@ fn hold_speed_boost_keymap_firewalls_scope_badge_and_settings_search_contracts()
             .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
         "expected en hold-speed hit in Playback › Video: {en_hits:?}"
     );
+    let zh_simul = matching_settings_entries(UiLocale::ZhHans, "多窗口 同时播放");
+    assert!(
+        zh_simul
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "播放 › 视频播放"),
+        "expected zh simultaneous playback hit in Playback › Video: {zh_simul:?}"
+    );
+    let en_simul = matching_settings_entries(UiLocale::En, "simultaneous playback");
+    assert!(
+        en_simul
+            .iter()
+            .any(|(tab, _, badge)| *tab == SettingsTab::Playback && badge == "Playback › Video"),
+        "expected en simultaneous playback hit in Playback › Video: {en_simul:?}"
+    );
 }
 
 #[test]

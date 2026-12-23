@@ -228,6 +228,7 @@ fn render_video_page(
     let (hw_t, hw_h) = s_media::hwdec_copy(loc);
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
     let (res_t, res_h) = s_media::resume_playback_copy(loc);
+    let (simul_t, simul_h) = s_media::simultaneous_playback_copy(loc);
     let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
     let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
     let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
@@ -284,6 +285,20 @@ fn render_video_page(
                 None,
                 wb_listener(model, |this| {
                     this.app.workbench_mut().toggle_resume_playback()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            simul_t,
+            simul_h,
+            toggle(
+                "set-simultaneous-playback",
+                s.simultaneous_playback,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_simultaneous_playback()
                 }),
             ),
             t,
