@@ -29,6 +29,23 @@ impl WindowShell {
         outcome: PlaybackActionOutcome,
         cx: &mut Context<Self>,
     ) {
+        self.apply_playback_action_inner(outcome, true, cx);
+    }
+
+    pub(in crate::ui) fn apply_playback_action_silent(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_playback_action_inner(outcome, false, cx);
+    }
+
+    fn apply_playback_action_inner(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        show_osd: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(error) = outcome.error {
             log::warn!("player command failed: {error:#}");
             let loc = self.ui_locale();
@@ -53,7 +70,7 @@ impl WindowShell {
             self.active_mut().image.flip_pan(axis);
             self.apply_image_view(cx);
         }
-        if let Some(osd) = outcome.osd {
+        if show_osd && let Some(osd) = outcome.osd {
             self.show_osd(osd, cx);
         }
     }

@@ -1,0 +1,1106 @@
+//! Dual-screen fullscreen Presenter Control Window (`投屏控制台`, #324).
+//!
+//! When the main player window is thrown fullscreen onto another display (e.g. from operator
+//! Screen 1 onto audience projector Screen 2 via `F12` or the titlebar display button), this
+//! lightweight companion GPUI window opens on the original operator screen so the operator can
+//! scrub the timeline, adjust volume/speed, switch files, or exit fullscreen without ever
+//! moving the cursor onto the audience screen.
+//!
+//! Guarantees:
+//! - Strictly observes the parent `IrisWindow` / `WindowShell` — ZERO new `Session`, ZERO new
+//!   `PluginHost` window, and ZERO background threads.
+//! - Suppresses transient playback OSD pills on the audience screen while operating from this
+//!   console, keeping the projected video clean.
+//! - Closes automatically when fullscreen exits, when fullscreen moves back onto this display,
+//!   or when the parent window closes.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    Bounds, Context, DisplayId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, WindowHandle, canvas, div, point, px, size,
+};
+use iris_core::catalog::CatalogItemKind;
+use iris_core::library::Kind;
+use iris_core::player::format_time;
+use iris_core::settings::DEFAULT_MAX_VOLUME;
+
+use super::IrisWindow;
+use super::kit::{Button, ButtonSize, ButtonVariant, ellipsis_text, hstack, tip, vstack};
+use crate::assets::Icon;
+use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+
+pub(in crate::ui) const PRESENTER_DEFAULT_W: f32 = 560.;
+pub(in crate::ui) const PRESENTER_DEFAULT_H: f32 = 380.;
+pub(in crate::ui) const PRESENTER_MIN_W: f32 = 420.;
+pub(in crate::ui) const PRESENTER_MIN_H: f32 = 200.;
+
+const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
+const VOLUME_BAR_COUNT: usize = 10;
+const VOLUME_BOOST_SPLIT_RATIO: f64 = 0.7;
+const PRESENTER_SPEED_STEPS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+fn volume_from_bar_ratio(ratio: f64, max_vol: f64) -> f64 {
+    let upper = max_vol.max(DEFAULT_MAX_VOLUME);
+    let r = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vol = if upper <= DEFAULT_MAX_VOLUME {
+        r * DEFAULT_MAX_VOLUME
+    } else if r <= VOLUME_BOOST_SPLIT_RATIO {
+        (r / VOLUME_BOOST_SPLIT_RATIO) * DEFAULT_MAX_VOLUME
+    } else {
+        let boost_t = (r - VOLUME_BOOST_SPLIT_RATIO) / (1.0 - VOLUME_BOOST_SPLIT_RATIO);
+        DEFAULT_MAX_VOLUME + boost_t * (upper - DEFAULT_MAX_VOLUME)
+    };
+    vol.round().clamp(0.0, upper)
+}
+
+fn volume_filled_bars(volume: f64, muted: bool, max_vol: f64) -> usize {
+    if muted || !volume.is_finite() || volume <= 0.5 {
+        return 0;
+    }
+    let upper = max_vol.max(DEFAULT_MAX_VOLUME);
+    let v = volume.clamp(0.0, upper);
+    let ratio = if upper <= DEFAULT_MAX_VOLUME {
+        v / DEFAULT_MAX_VOLUME
+    } else if v <= DEFAULT_MAX_VOLUME {
+        (v / DEFAULT_MAX_VOLUME) * VOLUME_BOOST_SPLIT_RATIO
+    } else {
+        let boost_t = (v - DEFAULT_MAX_VOLUME) / (upper - DEFAULT_MAX_VOLUME);
+        VOLUME_BOOST_SPLIT_RATIO + boost_t * (1.0 - VOLUME_BOOST_SPLIT_RATIO)
+    };
+    ((ratio * VOLUME_BAR_COUNT as f64) - 1e-9)
+        .ceil()
+        .clamp(0.0, VOLUME_BAR_COUNT as f64) as usize
+}
+
+/// Result of planning cross-display fullscreen presentation for a display throw request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum PresenterThrowPlan {
+    /// Open or focus the Presenter Control Window on `control_display`, remembering
+    /// `return_display` so exiting fullscreen brings the player window back off the audience screen.
+    OpenControl {
+        control_display: DisplayId,
+        return_display: Option<DisplayId>,
+    },
+    /// Same-screen fullscreen (or returning fullscreen onto the operator screen): close any
+    /// open Presenter Control Window and clear return-display tracking.
+    CloseControl,
+}
+
+/// Decides whether throwing fullscreen onto `target_display` should open/refocus a companion
+/// Presenter Control Window on the operator display or close it.
+pub(in crate::ui) fn plan_presenter_throw(
+    origin_display: Option<DisplayId>,
+    target_display: DisplayId,
+    previous_origin: Option<DisplayId>,
+) -> PresenterThrowPlan {
+    if previous_origin == Some(target_display) {
+        return PresenterThrowPlan::CloseControl;
+    }
+    if let Some(prev) = previous_origin {
+        return PresenterThrowPlan::OpenControl {
+            control_display: prev,
+            return_display: Some(prev),
+        };
+    }
+    if let Some(orig) = origin_display
+        && orig != target_display
+    {
+        return PresenterThrowPlan::OpenControl {
+            control_display: orig,
+            return_display: Some(orig),
+        };
+    }
+    PresenterThrowPlan::CloseControl
+}
+
+/// Centers the Presenter Control Window cleanly inside `work_area` while clamping to fit
+/// smaller displays with comfortable margins.
+pub(in crate::ui) fn clamp_presenter_window_bounds(
+    desired: Size<Pixels>,
+    work_area: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let Some(area) = work_area else {
+        return Bounds {
+            origin: point(px(80.), px(80.)),
+            size: desired,
+        };
+    };
+    let margin = 24.;
+    let avail_w = (f32::from(area.size.width) - margin * 2.).max(PRESENTER_MIN_W);
+    let avail_h = (f32::from(area.size.height) - margin * 2.).max(PRESENTER_MIN_H);
+    let w = f32::from(desired.width)
+        .min(avail_w)
+        .min(f32::from(area.size.width).max(160.));
+    let h = f32::from(desired.height)
+        .min(avail_h)
+        .min(f32::from(area.size.height).max(160.));
+    let x = f32::from(area.origin.x) + ((f32::from(area.size.width) - w) * 0.5).max(0.);
+    let y = f32::from(area.origin.y) + ((f32::from(area.size.height) - h) * 0.5).max(0.);
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(w), px(h)),
+    }
+}
+
+fn pointer_bar_ratio(pointer_x: Pixels, bounds: Option<Bounds<Pixels>>) -> Option<f32> {
+    let b = bounds?;
+    if b.size.width <= px(0.) {
+        return None;
+    }
+    let ratio = ((pointer_x - b.origin.x) / b.size.width).clamp(0., 1.);
+    ratio.is_finite().then_some(ratio)
+}
+
+fn next_presenter_speed(current: f64) -> f64 {
+    for &step in PRESENTER_SPEED_STEPS {
+        if step > current + 0.01 {
+            return step;
+        }
+    }
+    PRESENTER_SPEED_STEPS[0]
+}
+
+/// Standalone compact GPUI window for controlling a fullscreen parent `IrisWindow`
+/// from another display.
+pub(in crate::ui) struct PresenterControlWindow {
+    parent: WeakEntity<IrisWindow>,
+    parent_handle: WindowHandle<IrisWindow>,
+    target_display_num: usize,
+    focus: FocusHandle,
+    focused_once: bool,
+    parent_obs: Option<Subscription>,
+    shell_obs: Option<Subscription>,
+    progress_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    seeking: bool,
+    seek_preview_ratio: Option<f32>,
+    last_seek_drag: Instant,
+    dragging_volume: bool,
+    list_scroll: ScrollHandle,
+}
+
+impl PresenterControlWindow {
+    pub(in crate::ui) fn new(
+        parent: WeakEntity<IrisWindow>,
+        parent_handle: WindowHandle<IrisWindow>,
+        target_display_num: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            parent,
+            parent_handle,
+            target_display_num,
+            focus: cx.focus_handle(),
+            focused_once: false,
+            parent_obs: None,
+            shell_obs: None,
+            progress_bounds: Rc::new(Cell::new(None)),
+            vol_bounds: Rc::new(Cell::new(None)),
+            seeking: false,
+            seek_preview_ratio: None,
+            last_seek_drag: Instant::now() - SEEK_DRAG_INTERVAL,
+            dragging_volume: false,
+            list_scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn parent_shell(&self, cx: &gpui::App) -> Option<gpui::Entity<super::WindowShell>> {
+        self.parent
+            .upgrade()
+            .map(|view| view.read(cx).shell_entity())
+    }
+
+    fn with_parent_shell(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut super::WindowShell, &mut Context<super::WindowShell>),
+    ) {
+        if let Some(shell) = self.parent_shell(cx) {
+            shell.update(cx, |this, cx| {
+                f(this, cx);
+                this.notify_ui(cx);
+            });
+        }
+    }
+
+    fn exit_parent_fullscreen(&mut self, cx: &mut Context<Self>) {
+        let handle = self.parent_handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |iris, window, cx| {
+                iris.shell_entity().update(cx, |shell, cx| {
+                    shell.exit_presenter_fullscreen(window, cx);
+                });
+            });
+        });
+    }
+
+    fn seek_to_ratio(&self, ratio: f32, exact: bool, cx: &mut Context<Self>) {
+        self.with_parent_shell(cx, |shell, _cx| {
+            shell.seek_to_ratio(ratio, exact);
+        });
+    }
+
+    fn set_volume_from_x(&self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(ratio) = pointer_bar_ratio(x, self.vol_bounds.get()) else {
+            return;
+        };
+        self.with_parent_shell(cx, |shell, cx| {
+            let vol = volume_from_bar_ratio(f64::from(ratio), shell.settings().max_volume());
+            let out = shell.app.playback_mut().set_volume(vol, Instant::now());
+            shell.apply_playback_action_silent(out, cx);
+        });
+    }
+
+    fn open_file_into_parent(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.parent_shell(cx) else {
+            return;
+        };
+        let (loc, epoch) = {
+            let s = shell.read(cx);
+            (s.ui_locale(), s.app.privacy_epoch())
+        };
+        let mixed = cx.can_select_mixed_files_and_dirs();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: mixed,
+            multiple: true,
+            prompt: Some(loc.pick("打开投屏文件", "Open Media to Present").into()),
+        });
+        let parent_shell = shell.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = cx.update(|_, cx| {
+                    if let Some(shell) = parent_shell.upgrade() {
+                        shell.update(cx, |this, cx| {
+                            if this.app.privacy_epoch() != epoch {
+                                return;
+                            }
+                            this.open_paths(paths, cx);
+                            this.notify_ui(cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.seeking {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                if let Some(ratio) = pointer_bar_ratio(ev.position.x, self.progress_bounds.get()) {
+                    self.seek_preview_ratio = Some(ratio);
+                    if self.last_seek_drag.elapsed() >= SEEK_DRAG_INTERVAL {
+                        self.last_seek_drag = Instant::now();
+                        self.seek_to_ratio(ratio, false, cx);
+                    }
+                    cx.notify();
+                }
+            } else {
+                self.finish_seek(ev.position.x, cx);
+            }
+            return;
+        }
+        if self.dragging_volume {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.set_volume_from_x(ev.position.x, cx);
+            } else {
+                self.dragging_volume = false;
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.seeking {
+            self.finish_seek(ev.position.x, cx);
+        }
+        if self.dragging_volume {
+            self.dragging_volume = false;
+            cx.notify();
+        }
+    }
+
+    fn finish_seek(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        self.seeking = false;
+        let ratio = pointer_bar_ratio(x, self.progress_bounds.get()).or(self.seek_preview_ratio);
+        self.seek_preview_ratio = None;
+        if let Some(ratio) = ratio {
+            self.seek_to_ratio(ratio, true, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = ev.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "space" => {
+                self.with_parent_shell(cx, |shell, cx| {
+                    let out = shell.app.playback_mut().toggle_pause();
+                    shell.apply_playback_action_silent(out, cx);
+                });
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.with_parent_shell(cx, |shell, cx| {
+                    let out = shell.app.seek_relative_step(false);
+                    shell.apply_playback_action_silent(out, cx);
+                });
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.with_parent_shell(cx, |shell, cx| {
+                    let out = shell.app.seek_relative_step(true);
+                    shell.apply_playback_action_silent(out, cx);
+                });
+                cx.stop_propagation();
+            }
+            "up" => {
+                self.with_parent_shell(cx, |shell, _cx| {
+                    if let Err(err) = shell
+                        .app
+                        .playback_mut()
+                        .adjust_volume_by(5., Instant::now())
+                    {
+                        log::warn!("presenter volume up failed: {err:#}");
+                    }
+                });
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.with_parent_shell(cx, |shell, _cx| {
+                    if let Err(err) = shell
+                        .app
+                        .playback_mut()
+                        .adjust_volume_by(-5., Instant::now())
+                    {
+                        log::warn!("presenter volume down failed: {err:#}");
+                    }
+                });
+                cx.stop_propagation();
+            }
+            "m" | "M" => {
+                self.with_parent_shell(cx, |shell, cx| {
+                    let out = shell.app.playback_mut().toggle_mute();
+                    shell.apply_playback_action_silent(out, cx);
+                });
+                cx.stop_propagation();
+            }
+            "escape" | "f11" | "f12" => {
+                self.exit_parent_fullscreen(cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for PresenterControlWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(parent_view) = self.parent.upgrade() else {
+            window.remove_window();
+            return div().size_full().into_any_element();
+        };
+        let shell_entity = parent_view.read(cx).shell_entity();
+        if self.parent_obs.is_none() {
+            self.parent_obs = Some(cx.observe(&parent_view, |_, _, cx| cx.notify()));
+        }
+        if self.shell_obs.is_none() {
+            self.shell_obs = Some(cx.observe(&shell_entity, |_, _, cx| cx.notify()));
+        }
+        if !self.focused_once {
+            self.focused_once = true;
+            window.focus(&self.focus, cx);
+        }
+
+        let t = ThemeTokens::of(cx);
+        let fonts = ThemeFonts::of(cx);
+        let ui_font = fonts.ui;
+        let mono_font = fonts.mono;
+
+        let (
+            still_presenting,
+            loc,
+            title,
+            media_meta,
+            paused,
+            duration,
+            time_pos,
+            volume,
+            muted,
+            max_vol,
+            speed,
+            seek_step,
+            is_timed,
+            current_uri,
+            playable_items,
+            target_display_num,
+        ) = {
+            let shell = shell_entity.read(cx);
+            let loc = shell.ui_locale();
+            let presenting = shell.chrome.presenter_origin_display.is_some();
+            let view = shell.playback_view();
+            let st = view.state();
+            let title = view
+                .current()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| view.current_title().map(str::to_string))
+                .unwrap_or_else(|| loc.pick("未打开媒体", "No Media").to_string());
+            let media_meta = shell.playback().media_info();
+            let is_timed = matches!(view.kind(), Some(Kind::Video | Kind::Audio));
+            let current_uri = view.current_media_uri();
+            let playable_items: Vec<_> = shell
+                .catalog()
+                .items()
+                .iter()
+                .filter(|item| matches!(item.kind, CatalogItemKind::Media(_)))
+                .cloned()
+                .collect();
+            let display_num = shell
+                .chrome
+                .presenter_target_display_num
+                .unwrap_or(self.target_display_num);
+            (
+                presenting,
+                loc,
+                title,
+                media_meta,
+                st.paused,
+                st.duration,
+                st.time_pos,
+                st.volume,
+                st.muted,
+                shell.settings().max_volume(),
+                st.speed,
+                shell.settings().seek_step,
+                is_timed,
+                current_uri,
+                playable_items,
+                display_num,
+            )
+        };
+
+        if !still_presenting {
+            window.remove_window();
+            return div().size_full().into_any_element();
+        }
+
+        let has_duration = is_timed && duration.is_finite() && duration > 0.;
+        let progress_ratio = if let Some(preview) = self.seek_preview_ratio {
+            preview
+        } else if has_duration {
+            (time_pos / duration).clamp(0., 1.) as f32
+        } else {
+            0.
+        };
+        let shown_pos = if let Some(preview) = self.seek_preview_ratio
+            && has_duration
+        {
+            f64::from(preview) * duration
+        } else {
+            time_pos.max(0.)
+        };
+        let remaining = if has_duration {
+            (duration - shown_pos).max(0.)
+        } else {
+            0.
+        };
+        let step_label_num = if seek_step.fract() == 0. {
+            format!("{seek_step:.0}")
+        } else {
+            format!("{seek_step:.1}")
+        };
+
+        let display_badge = match loc {
+            iris_core::locale::UiLocale::ZhHans => format!("投屏 · 显示器 {target_display_num}"),
+            iris_core::locale::UiLocale::En => format!("Presenting · Display {target_display_num}"),
+        };
+        let exit_btn = Button::text(
+            "presenter-exit-fs",
+            loc.pick("退出全屏", "Exit Fullscreen"),
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            t,
+        )
+        .tooltip(tip(
+            loc.pick(
+                "退出投屏全屏并回到本屏",
+                "Exit fullscreen and return player here",
+            ),
+            Some("Esc".into()),
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.exit_parent_fullscreen(cx);
+        }));
+
+        // Header strip
+        let header = div()
+            .w_full()
+            .flex_none()
+            .px(px(SPACE_MD))
+            .py(px(10.))
+            .bg(t.panel)
+            .border_b_1()
+            .border_color(t.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        hstack(SPACE_SM)
+                            .min_w_0()
+                            .child(div().size(px(6.)).flex_none().bg(t.accent))
+                            .child(
+                                ellipsis_text(title)
+                                    .flex_1()
+                                    .text_size(t.text_md)
+                                    .text_color(t.text),
+                            ),
+                    )
+                    .child(
+                        hstack(8.)
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(t.text_xs)
+                                    .text_color(t.accent)
+                                    .child(display_badge),
+                            )
+                            .when_some(media_meta, |d, meta| {
+                                d.child(
+                                    ellipsis_text(meta)
+                                        .flex_1()
+                                        .font_family(mono_font.clone())
+                                        .text_size(t.text_xs)
+                                        .text_color(t.text_dim),
+                                )
+                            }),
+                    ),
+            )
+            .child(exit_btn);
+
+        // Timeline bar + timecode
+        let progress_slot = self.progress_bounds.clone();
+        let timeline_section = vstack(4.)
+            .w_full()
+            .flex_none()
+            .px(px(SPACE_MD))
+            .pt(px(12.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .id("presenter-timeline")
+                    .relative()
+                    .w_full()
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .when(has_duration, |d| d.cursor_pointer())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if !has_duration {
+                                return;
+                            }
+                            if let Some(ratio) =
+                                pointer_bar_ratio(ev.position.x, this.progress_bounds.get())
+                            {
+                                this.seeking = true;
+                                this.seek_preview_ratio = Some(ratio);
+                                this.last_seek_drag = Instant::now();
+                                this.seek_to_ratio(ratio, false, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(if self.seeking { 6. } else { 4. }))
+                            .rounded(px(2.))
+                            .bg(t.line_strong)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(progress_ratio))
+                                    .bg(t.accent),
+                            ),
+                    )
+                    .child(
+                        canvas(move |b, _, _| progress_slot.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .font_family(mono_font.clone())
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim)
+                    .child(if has_duration {
+                        format!("{} / {}", format_time(shown_pos), format_time(duration))
+                    } else {
+                        loc.pick("无进度条", "No timeline").to_string()
+                    })
+                    .child(if has_duration {
+                        let state_text = if paused {
+                            loc.pick("已暂停", "Paused")
+                        } else {
+                            loc.pick("播放中", "Playing")
+                        };
+                        format!("{state_text} · -{}", format_time(remaining))
+                    } else {
+                        String::new()
+                    }),
+            );
+
+        // Transport + Volume + Speed + Open
+        let prev_btn = Button::icon("presenter-prev", Icon::Prev, t)
+            .tooltip(tip(loc.pick("上一个", "Previous"), None))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.with_parent_shell(cx, |shell, cx| shell.step(-1, true, cx));
+            }));
+        let seek_back_btn = Button::text(
+            "presenter-seek-back",
+            format!("-{step_label_num}s"),
+            ButtonVariant::Chip,
+            ButtonSize::Xs,
+            t,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.seek_relative_step(false);
+                shell.apply_playback_action_silent(out, cx);
+            });
+        }));
+        let play_btn = Button::icon(
+            "presenter-play-pause",
+            if paused { Icon::Play } else { Icon::Pause },
+            t,
+        )
+        .selected(!paused)
+        .accent_when_selected(true)
+        .tooltip(tip(
+            if paused {
+                loc.pick("播放", "Play")
+            } else {
+                loc.pick("暂停", "Pause")
+            },
+            Some("Space".into()),
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.playback_mut().toggle_pause();
+                shell.apply_playback_action_silent(out, cx);
+            });
+        }));
+        let seek_fwd_btn = Button::text(
+            "presenter-seek-fwd",
+            format!("+{step_label_num}s"),
+            ButtonVariant::Chip,
+            ButtonSize::Xs,
+            t,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.seek_relative_step(true);
+                shell.apply_playback_action_silent(out, cx);
+            });
+        }));
+        let next_btn = Button::icon("presenter-next", Icon::Next, t)
+            .tooltip(tip(loc.pick("下一个", "Next"), None))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.with_parent_shell(cx, |shell, cx| shell.step(1, true, cx));
+            }));
+
+        let mute_btn = Button::icon(
+            "presenter-mute",
+            if muted || volume <= 0.5 {
+                Icon::VolumeMute
+            } else {
+                Icon::Volume
+            },
+            t,
+        )
+        .tooltip(tip(
+            if muted {
+                loc.pick("取消静音", "Unmute")
+            } else {
+                loc.pick("静音", "Mute")
+            },
+            Some("M".into()),
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.playback_mut().toggle_mute();
+                shell.apply_playback_action_silent(out, cx);
+            });
+        }));
+
+        let filled_bars = volume_filled_bars(volume, muted, max_vol);
+        let vol_slot = self.vol_bounds.clone();
+        let vol_bars = div()
+            .id("presenter-vol-bar")
+            .relative()
+            .w(px(74.))
+            .h(px(22.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(2.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.dragging_volume = true;
+                    this.set_volume_from_x(ev.position.x, cx);
+                    cx.notify();
+                }),
+            )
+            .children((0..VOLUME_BAR_COUNT).map(|i| {
+                let lit = i < filled_bars;
+                div().flex_1().h(px(12.)).rounded(px(1.)).bg(if lit {
+                    t.accent
+                } else {
+                    t.line_strong
+                })
+            }))
+            .child(
+                canvas(move |b, _, _| vol_slot.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            );
+        let vol_text = div()
+            .w(px(34.))
+            .text_right()
+            .font_family(mono_font.clone())
+            .text_size(t.text_xs)
+            .text_color(if muted { t.text_faint } else { t.text_dim })
+            .child(if muted {
+                "0%".to_string()
+            } else {
+                format!("{}%", volume.round() as i64)
+            });
+
+        let speed_label = format!("{speed:.2}×");
+        let speed_btn = Button::text(
+            "presenter-speed",
+            speed_label,
+            ButtonVariant::Chip,
+            ButtonSize::Xs,
+            t,
+        )
+        .tooltip(tip(
+            loc.pick("点击切换倍速", "Click to cycle playback speed"),
+            None,
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let next = next_presenter_speed(speed);
+            this.with_parent_shell(cx, |shell, cx| {
+                let out = shell.app.playback_mut().set_speed(next);
+                shell.apply_playback_action_silent(out, cx);
+            });
+        }));
+
+        let open_btn = Button::icon("presenter-open", Icon::FolderOpen, t)
+            .tooltip(tip(
+                loc.pick(
+                    "打开文件并直接投屏播放",
+                    "Open file directly on presenter screen",
+                ),
+                None,
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_file_into_parent(window, cx);
+            }));
+
+        let controls_row = div()
+            .w_full()
+            .flex_none()
+            .px(px(SPACE_MD))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(t.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_SM))
+            .child(
+                hstack(4.)
+                    .child(prev_btn)
+                    .child(seek_back_btn)
+                    .child(play_btn)
+                    .child(seek_fwd_btn)
+                    .child(next_btn),
+            )
+            .child(
+                hstack(6.)
+                    .child(mute_btn)
+                    .child(vol_bars)
+                    .child(vol_text)
+                    .child(speed_btn)
+                    .child(open_btn),
+            );
+
+        // Compact playable directory/playlist list for seamless silent switching from Screen 1
+        let list_section = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(SPACE_MD))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(loc.pick("当前列表（点击直接切屏播放）", "Current List (Click to Switch)"))
+                    .child(format!("{}", playable_items.len())),
+            )
+            .child(
+                div()
+                    .id("presenter-playlist-scroll")
+                    .track_scroll(&self.list_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(SPACE_SM))
+                    .pb(px(SPACE_SM))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .when(playable_items.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(SPACE_SM))
+                                .py(px(12.))
+                                .text_size(t.text_sm)
+                                .text_color(t.text_faint)
+                                .child(loc.pick(
+                                    "可点击右上文件夹按钮切换投屏文件，或使用空格 / 方向键控场",
+                                    "Use the folder button above to load files, or Space / Arrows to control playback",
+                                )),
+                        )
+                    })
+                    .children(playable_items.into_iter().enumerate().map(|(ix, item)| {
+                        let active = current_uri.as_ref().is_some_and(|u| u == &item.uri);
+                        let duration_str = item
+                            .duration
+                            .filter(|d| d.is_finite() && *d > 0.)
+                            .map(format_time);
+                        let item_for_click = item.clone();
+                        div()
+                            .id(("presenter-item", ix))
+                            .w_full()
+                            .px(px(SPACE_SM))
+                            .py(px(SPACE_XS))
+                            .rounded(t.radius_sm)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_SM))
+                            .when(active, |d| d.bg(t.selected))
+                            .hover(|s| s.bg(t.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let chosen = item_for_click.clone();
+                                this.with_parent_shell(cx, |shell, cx| {
+                                    shell.open_catalog_item(chosen, cx);
+                                });
+                            }))
+                            .child(
+                                hstack(8.)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .w(px(24.))
+                                            .flex_none()
+                                            .font_family(mono_font.clone())
+                                            .text_size(t.text_xs)
+                                            .text_color(if active { t.accent } else { t.text_faint })
+                                            .child(format!("{:02}", ix + 1)),
+                                    )
+                                    .child(
+                                        ellipsis_text(item.name)
+                                            .flex_1()
+                                            .text_size(t.text_sm)
+                                            .text_color(if active { t.accent } else { t.text }),
+                                    ),
+                            )
+                            .when_some(duration_str, |d, dur| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(mono_font.clone())
+                                        .text_size(t.text_xs)
+                                        .text_color(t.text_dim)
+                                        .child(dur),
+                                )
+                            })
+                    })),
+            );
+
+        div()
+            .id("presenter-control-root")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.window_bg)
+            .font_family(ui_font)
+            .text_color(t.text)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.on_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.on_mouse_up(ev, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.on_key_down(ev, cx);
+            }))
+            .child(header)
+            .child(timeline_section)
+            .child(controls_row)
+            .child(list_section)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, DisplayId, point, px, size};
+
+    use super::{
+        PRESENTER_DEFAULT_H, PRESENTER_DEFAULT_W, PresenterThrowPlan,
+        clamp_presenter_window_bounds, next_presenter_speed, plan_presenter_throw,
+        pointer_bar_ratio,
+    };
+
+    fn disp(raw: u64) -> DisplayId {
+        DisplayId::new(raw)
+    }
+
+    #[test]
+    fn presenter_throw_opens_control_on_origin_display_and_closes_on_same_display() {
+        let screen1 = disp(1);
+        let screen2 = disp(2);
+
+        // Screen 1 -> Screen 2: open console on Screen 1 and remember Screen 1 for return.
+        assert_eq!(
+            plan_presenter_throw(Some(screen1), screen2, None),
+            PresenterThrowPlan::OpenControl {
+                control_display: screen1,
+                return_display: Some(screen1),
+            }
+        );
+
+        // Already fullscreen on Screen 2 (thrown from Screen 1) -> F12 again refocuses console on Screen 1.
+        assert_eq!(
+            plan_presenter_throw(Some(screen2), screen2, Some(screen1)),
+            PresenterThrowPlan::OpenControl {
+                control_display: screen1,
+                return_display: Some(screen1),
+            }
+        );
+
+        // Screen 1 -> Screen 1 (same display fullscreen): no presenter console needed.
+        assert_eq!(
+            plan_presenter_throw(Some(screen1), screen1, None),
+            PresenterThrowPlan::CloseControl
+        );
+
+        // Presenting on Screen 2 (console on Screen 1), user throws fullscreen back to Screen 1:
+        // Screen 1 is now the fullscreen screen itself, so console closes cleanly.
+        assert_eq!(
+            plan_presenter_throw(Some(screen2), screen1, Some(screen1)),
+            PresenterThrowPlan::CloseControl
+        );
+
+        // 3-monitor case: presenting on Screen 2 (operator on Screen 1), throw to Screen 3 keeps
+        // the presenter console anchored on operator Screen 1.
+        let screen3 = disp(3);
+        assert_eq!(
+            plan_presenter_throw(Some(screen2), screen3, Some(screen1)),
+            PresenterThrowPlan::OpenControl {
+                control_display: screen1,
+                return_display: Some(screen1),
+            }
+        );
+    }
+
+    #[test]
+    fn presenter_window_bounds_center_on_origin_work_area_and_clamp_small_monitors() {
+        let desired = size(px(PRESENTER_DEFAULT_W), px(PRESENTER_DEFAULT_H));
+        let work = Bounds {
+            origin: point(px(100.), px(50.)),
+            size: size(px(1920.), px(1040.)),
+        };
+        let centered = clamp_presenter_window_bounds(desired, Some(work));
+        assert_eq!(centered.size, desired);
+        assert_eq!(centered.origin, point(px(780.), px(380.)));
+
+        let tiny = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(480.), px(320.)),
+        };
+        let clamped = clamp_presenter_window_bounds(desired, Some(tiny));
+        assert!(clamped.size.width <= tiny.size.width);
+        assert!(clamped.size.height <= tiny.size.height);
+    }
+
+    #[test]
+    fn presenter_pointer_ratio_and_speed_cycle_behave_deterministically() {
+        let bar = Bounds {
+            origin: point(px(20.), px(0.)),
+            size: size(px(200.), px(20.)),
+        };
+        assert_eq!(pointer_bar_ratio(px(20.), Some(bar)), Some(0.0));
+        assert_eq!(pointer_bar_ratio(px(120.), Some(bar)), Some(0.5));
+        assert_eq!(pointer_bar_ratio(px(260.), Some(bar)), Some(1.0));
+        assert_eq!(pointer_bar_ratio(px(0.), Some(bar)), Some(0.0));
+        assert_eq!(pointer_bar_ratio(px(50.), None), None);
+
+        assert_eq!(next_presenter_speed(1.0), 1.25);
+        assert_eq!(next_presenter_speed(1.5), 2.0);
+        assert_eq!(next_presenter_speed(2.0), 0.5);
+    }
+}

@@ -765,6 +765,10 @@ pub(super) struct WindowChromeState {
     pub(super) edge_hover_dwell: EdgeHoverDwell,
     pub(super) edge_hover_dwell_task: Option<gpui::Task<()>>,
     pub(in crate::ui) display_move_task: Option<gpui::Task<()>>,
+    /// Operator display that initiated cross-screen fullscreen presentation (#324).
+    pub(in crate::ui) presenter_origin_display: Option<gpui::DisplayId>,
+    /// 1-based audience display number shown in the Presenter Control Window badge.
+    pub(in crate::ui) presenter_target_display_num: Option<usize>,
     pub(super) mouse_pos: Option<Point<Pixels>>,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -812,6 +816,8 @@ impl WindowChromeState {
             edge_hover_dwell: EdgeHoverDwell::default(),
             edge_hover_dwell_task: None,
             display_move_task: None,
+            presenter_origin_display: None,
+            presenter_target_display_num: None,
             mouse_pos: None,
             last_pointer_pos: None,
             #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -1471,7 +1477,7 @@ impl WindowShell {
         let fit_enabled = self.fit_window_to_video_active();
         let active_video = self.active_video_with_key();
         let chrome_insets = self.fit_chrome_insets(window, cx);
-        match self.chrome.geometry.finish_fullscreen_sync(
+        let fs_action = self.chrome.geometry.finish_fullscreen_sync(
             || FullscreenExitContext {
                 raw_display: active_display_work_bounds(window, cx),
                 fit_enabled,
@@ -1479,16 +1485,22 @@ impl WindowShell {
                 chrome_insets,
             },
             now,
-        ) {
+        );
+        let presenter_moving_back = self.on_presenter_fullscreen_changed(fs, window, cx);
+        match fs_action {
             FullscreenTransitionAction::EnteredFullscreen => {
                 self.arm_chrome_hide(cx);
                 self.sync_window_fit(window, cx);
             }
             FullscreenTransitionAction::ExitedScheduleBounds(target) => {
-                self.schedule_set_window_bounds(window, target, cx);
+                if !presenter_moving_back {
+                    self.schedule_set_window_bounds(window, target, cx);
+                }
             }
             FullscreenTransitionAction::ExitedSyncWindowFit => {
-                self.sync_window_fit(window, cx);
+                if !presenter_moving_back {
+                    self.sync_window_fit(window, cx);
+                }
             }
         }
         self.sync_viewport_effects(cx);

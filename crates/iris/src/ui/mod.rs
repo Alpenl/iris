@@ -43,6 +43,7 @@ mod plugin_ctrl;
 mod plugin_runtime;
 mod plugin_ui;
 mod popover;
+pub(in crate::ui) mod presenter_control;
 mod settings;
 mod sidebar;
 mod state;
@@ -646,6 +647,7 @@ impl WindowShell {
             });
             cx.defer(move |cx| {
                 WindowManager::close_auxiliary_windows_for_parent(wid_for_close, cx);
+                WindowManager::close_presenter_control(wid_for_close, cx);
             });
             true
         });
@@ -1392,6 +1394,7 @@ impl WindowShell {
         let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);
+            WindowManager::close_presenter_control(wid, cx);
         });
         window.remove_window();
     }

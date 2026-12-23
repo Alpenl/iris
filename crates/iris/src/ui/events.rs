@@ -92,7 +92,10 @@ impl WindowShell {
                 stats_refreshed = true;
                 tick_dirty = true;
             }
-            if self.dock_is_visible() || changes.media_kind == Some(Kind::Audio) {
+            if self.dock_is_visible()
+                || changes.media_kind == Some(Kind::Audio)
+                || WindowManager::has_open_presenter_control(self.window_id, cx)
+            {
                 let sec = t.max(0.).floor() as i64;
                 let bar_px = if report.duration > 0. {
                     let logical_w = self

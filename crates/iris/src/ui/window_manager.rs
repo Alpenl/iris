@@ -30,8 +30,8 @@ use iris_core::player::Session;
 use iris_core::safe_mode::{LaunchMode, StartupHealthStore};
 use iris_plugin_host::{PluginHost, PluginRegistry, PluginUpdaterConfig, PluginUpdaterHandle};
 
-use lifecycle::AuxiliaryWindowRegistry;
 pub(in crate::ui) use lifecycle::LocalOpen;
+use lifecycle::{AuxiliaryWindowRegistry, PresenterWindowRegistry};
 pub(crate) use lifecycle::{LaunchPaths, WindowLaunchAction};
 #[allow(unused_imports)]
 pub(crate) use placement::{
@@ -92,6 +92,8 @@ pub(crate) struct WindowManager {
     // Pending and open auxiliary windows share one generation-fenced registry so
     // close+reopen races can never steal slots or orphan a live OS window on late failure.
     auxiliary_windows: AuxiliaryWindowRegistry,
+    // Dual-screen fullscreen Presenter Control Windows keyed by parent window ID (#324).
+    presenter_windows: PresenterWindowRegistry,
     pending_playback_claims: Vec<u64>,
     shutting_down_app: bool,
     syncing_workbench: bool,
@@ -175,6 +177,7 @@ impl WindowManager {
             media_keys,
             now_playing_owner: None,
             auxiliary_windows: AuxiliaryWindowRegistry::default(),
+            presenter_windows: PresenterWindowRegistry::default(),
             pending_playback_claims: Vec::new(),
             shutting_down_app: false,
             syncing_workbench: false,
