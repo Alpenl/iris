@@ -179,7 +179,20 @@ pub fn route_open_request(
     let valid_current = current_index.filter(|&ix| ix < occupancies_mru.len());
 
     match target {
-        OpenBatchTarget::Empty => OpenRouteDecision::ActivateOnly,
+        OpenBatchTarget::Empty => match origin {
+            // Double-clicking the app icon while the focused window is busy
+            // (video/audio playing, photo displayed, or a load in flight) opens a
+            // fresh empty window to browse from instead of just re-activating the
+            // busy one (#321).
+            OpenOrigin::ExternalOs
+                if occupancies_mru
+                    .first()
+                    .is_some_and(|occ| occ.is_protected()) =>
+            {
+                OpenRouteDecision::OpenNewWindow
+            }
+            _ => OpenRouteDecision::ActivateOnly,
+        },
 
         OpenBatchTarget::PluginPackageOnly => {
             if let Some(ix) = valid_current {
@@ -481,6 +494,60 @@ mod tests {
     }
 
     #[test]
+    fn empty_batch_activates_unless_focused_window_is_protected() {
+        // Double-clicking the app icon with a reusable focused window (idle, failed,
+        // or paused audio) just activates it.
+        for reusable in [
+            WindowOccupancy::Idle,
+            WindowOccupancy::Failed,
+            WindowOccupancy::AudioPaused,
+        ] {
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::ExternalOs,
+                    OpenBatchTarget::Empty,
+                    None,
+                    &[reusable],
+                ),
+                OpenRouteDecision::ActivateOnly
+            );
+        }
+        // While the focused window is busy, double-clicking the app icon opens a
+        // fresh empty window to browse from (#321).
+        for protected in [
+            WindowOccupancy::Video,
+            WindowOccupancy::AudioPlaying,
+            WindowOccupancy::Photo,
+        ] {
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::ExternalOs,
+                    OpenBatchTarget::Empty,
+                    None,
+                    &[protected],
+                ),
+                OpenRouteDecision::OpenNewWindow
+            );
+        }
+        // Zero open windows cannot happen through forwarding (the launcher becomes
+        // the primary instance), but the policy still activates.
+        assert_eq!(
+            route_open_request(OpenOrigin::ExternalOs, OpenBatchTarget::Empty, None, &[]),
+            OpenRouteDecision::ActivateOnly
+        );
+        // Non-external origins keep plain activation.
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::InAppExplicit,
+                OpenBatchTarget::Empty,
+                Some(0),
+                &[WindowOccupancy::Video],
+            ),
+            OpenRouteDecision::ActivateOnly
+        );
+    }
+
+    #[test]
     fn in_app_explicit_and_drop_respect_current_window_protection() {
         for origin in [OpenOrigin::InAppExplicit, OpenOrigin::DropOnWindow] {
             // Current window protected -> open new window (never hijacks another idle window).
@@ -601,7 +668,16 @@ mod tests {
             ),
             OpenRouteDecision::ReviewPluginPackage(0)
         );
-        // Empty batch activates only.
+        // Empty batch activates only — unless the focused window is busy (#321).
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Empty,
+                None,
+                &[WindowOccupancy::Idle],
+            ),
+            OpenRouteDecision::ActivateOnly
+        );
         assert_eq!(
             route_open_request(
                 OpenOrigin::ExternalOs,
@@ -609,7 +685,7 @@ mod tests {
                 None,
                 &[WindowOccupancy::Video],
             ),
-            OpenRouteDecision::ActivateOnly
+            OpenRouteDecision::OpenNewWindow
         );
     }
 }
