@@ -2,6 +2,12 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.59] — 2026-12-23
+
+- Add a dual-screen fullscreen Presenter Control Window (`投屏控制台`): throwing fullscreen onto another display (e.g. `F12` or titlebar display `2`) opens a lightweight companion console on the original operator screen for play/pause, timeline scrubbing with live remaining time, mute/volume/speed control, silent file/list switching without flashing OSD on the audience screen, and clean fullscreen exit that returns the windowed player to the operator screen (#324).
+- Protect photo windows (`WindowOccupancy::Photo`) in multi-window routing so double-clicking or externally opening another photo cascades into a new window instead of replacing the current photo, and let external empty launches (e.g. Windows desktop/Start Menu shortcut) reuse an idle background window or open a new cascaded empty window when the focused window is busy (#326, #327).
+- Keep the pinned Media Info card border neutral (`line_strong`) instead of highlighting the entire card outline in accent orange, relying on the accented Pin button to indicate pinned state (#328).
+
 ## [v0.0.58] — 2026-12-23
 
 - Add an optional `simultaneous_playback` setting (Settings → Playback → Allow Simultaneous Multi-Window Playback, off by default) synced across windows so multiple windows can play video or audio at the same time while keeping exclusive active playback as the default (#277, #321).
