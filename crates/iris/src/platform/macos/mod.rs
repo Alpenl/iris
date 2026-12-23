@@ -6,7 +6,9 @@ pub(super) mod photo_transfer;
 mod snapshot;
 
 use std::ffi::{c_char, c_void};
+use std::os::unix::ffi::OsStrExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1383,4 +1385,50 @@ mod tests {
         assert!(!should_strip_menu_key_equivalent(",", CMD));
         assert!(!should_strip_menu_key_equivalent("o", CMD));
     }
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSWorkspaceDesktopImageScalingKey: id;
+    static NSWorkspaceDesktopImageAllowClippingKey: id;
+}
+
+/// Sets the desktop picture on every connected display (current Space), filling the screen.
+/// AppKit requires the main thread.
+pub(crate) fn set_desktop_background(path: &Path) -> bool {
+    const NS_IMAGE_SCALE_PROPORTIONALLY_UP_OR_DOWN: usize = 3;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: runs on the AppKit main thread. The CFURL is toll-free bridged and released after
+    // the synchronous calls, and every other object belongs to this autorelease pool.
+    objc::rc::autoreleasepool(|| unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            false,
+        );
+        if url.is_null() {
+            return false;
+        }
+        let scaling: id = msg_send![class!(NSNumber),
+            numberWithUnsignedInteger: NS_IMAGE_SCALE_PROPORTIONALLY_UP_OR_DOWN];
+        let clipping: id = msg_send![class!(NSNumber), numberWithBool: YES];
+        let options: id = msg_send![class!(NSMutableDictionary), dictionary];
+        let _: () =
+            msg_send![options, setObject: scaling forKey: NSWorkspaceDesktopImageScalingKey];
+        let _: () =
+            msg_send![options, setObject: clipping forKey: NSWorkspaceDesktopImageAllowClippingKey];
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let screens: id = msg_send![class!(NSScreen), screens];
+        let count: usize = msg_send![screens, count];
+        let mut ok = count > 0;
+        for index in 0..count {
+            let screen: id = msg_send![screens, objectAtIndex: index];
+            let set: BOOL = msg_send![workspace, setDesktopImageURL: url as id
+                forScreen: screen options: options error: ptr::null_mut::<id>()];
+            ok &= set == YES;
+        }
+        CFRelease(url);
+        ok
+    })
 }

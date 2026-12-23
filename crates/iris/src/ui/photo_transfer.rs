@@ -365,6 +365,53 @@ impl WindowShell {
         .detach();
     }
 
+    pub(super) fn can_set_desktop_background(&self) -> bool {
+        self.can_copy_photo()
+            && self
+                .playback_view()
+                .current()
+                .is_some_and(platform::supports_desktop_background)
+    }
+
+    /// Hands the original file to the system. Iris neither converts nor modifies it.
+    pub(super) fn set_desktop_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Tests run against a disposable profile and must not touch the real desktop.
+        if !self.can_set_desktop_background() || !matches!(Target::resolve(), Some(Target::Desktop))
+        {
+            return;
+        }
+        let Some((path, version)) = self.local_photo_identity() else {
+            return;
+        };
+        let loc = self.ui_locale();
+        let task = cx.background_executor().spawn(async move {
+            let source = LocalPhoto::capture(path, Some(&version)).ok()?;
+            // Windows copies the picture inside the call. AppKit needs the main thread below.
+            (platform::IS_MACOS || platform::set_desktop_background(source.path()))
+                .then_some(source)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let source = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let done = source.is_some_and(|source| {
+                    !platform::IS_MACOS || platform::set_desktop_background(source.path())
+                });
+                if done {
+                    this.show_toast(loc.pick("已设为桌面背景", "Desktop background updated"), cx);
+                } else {
+                    this.show_error_toast(
+                        loc.pick(
+                            "无法设为桌面背景，请检查原图",
+                            "Could not set the desktop background. Check the original photo.",
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn register_video_screenshot(&mut self, receipt: u64, board: Option<Clipboard>) {
         self.photo_transfer
             .register_video_screenshot(receipt, self.app.privacy_epoch(), board);

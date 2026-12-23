@@ -48,6 +48,7 @@ enum ContextAction {
     CycleAspect,
     Photo(&'static str),
     CopyPhoto(CopyPhoto, u64),
+    SetDesktopBackground(u64),
     ExportPhotos,
     CancelPhotoExport,
     RotateCw,
@@ -657,6 +658,16 @@ fn viewport_context_entries(
             ));
         }
     }
+    if m.can_set_desktop_background() {
+        out.push(ContextEntry::item(
+            "cm-vp-desktop-background",
+            Some(Icon::Fullscreen),
+            loc.pick("设为桌面背景", "Set as Desktop Background"),
+            None,
+            false,
+            ContextAction::SetDesktopBackground(m.playback().load_generation()),
+        ));
+    }
     if m.photo_transfer.exporting() {
         let cancelling = m.photo_transfer.export_cancelling();
         out.push(ContextEntry::item(
@@ -1203,6 +1214,7 @@ impl WindowShell {
         match action {
             ContextAction::CopyPhoto(CopyPhoto::Image, _) => "image",
             ContextAction::CopyPhoto(CopyPhoto::File, _) => "file",
+            ContextAction::SetDesktopBackground(_) => "background",
             ContextAction::ExportPhotos => "export",
             ContextAction::CancelPhotoExport => "cancel",
             ContextAction::TakeScreenshot => "screenshot",
@@ -1316,6 +1328,7 @@ impl WindowShell {
             | ContextAction::CycleAspect
             | ContextAction::Photo(_)
             | ContextAction::CopyPhoto(..)
+            | ContextAction::SetDesktopBackground(_)
             | ContextAction::ExportPhotos
             | ContextAction::CancelPhotoExport
             | ContextAction::RotateCw
@@ -1390,6 +1403,12 @@ impl WindowShell {
                 self.notify_ui(cx);
                 if generation == self.playback().load_generation() {
                     self.copy_photo(kind, w, cx);
+                }
+            }
+            ContextAction::SetDesktopBackground(generation) => {
+                self.notify_ui(cx);
+                if generation == self.playback().load_generation() {
+                    self.set_desktop_background(w, cx);
                 }
             }
             ContextAction::ExportPhotos => {

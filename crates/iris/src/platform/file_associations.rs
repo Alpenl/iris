@@ -189,6 +189,9 @@ pub(crate) fn open_default_apps_settings() -> Result<(), FileAssociationError> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) use spec::strip_verbatim_prefix;
+
 /// Pure Windows registry schema, path normalization, and status classification
 /// compiled on Windows and in cross-platform unit tests.
 #[cfg(any(target_os = "windows", test))]
@@ -222,7 +225,7 @@ mod spec {
         pub(super) data: String,
     }
 
-    pub(super) fn strip_verbatim_prefix(raw: &str) -> Cow<'_, str> {
+    pub(in crate::platform) fn strip_verbatim_prefix(raw: &str) -> Cow<'_, str> {
         if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
             return Cow::Owned(format!(r"\\{}", &raw[8..]));
         }
