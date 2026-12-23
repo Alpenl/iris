@@ -40,7 +40,7 @@
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.1`、WebDAV `0.1.2`，目标接口 `api_version: "0.1.1"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.1`、WebDAV `0.1.3`，目标接口 `api_version: "0.1.1"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
@@ -157,7 +157,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 **本窗口的自动唤醒**　插件详情页可以选择关闭、视频、音频或照片。仅已启用、具备 `read_state` 和 `control_playback` 权限、声明至少一条 `default_enabled` 规则的 Wasm 插件提供此入口。初始为关闭，作者声明不能代替用户选择。选择绑定当前窗口、安装身份和内容摘要。同一媒体代次只公告一次，只有类型匹配才会因此唤醒插件。自动公告不表示用户点击，不增加文件、网络或字幕权限。关窗、停用、故障挂起、换包后需要重新选择。关闭唤醒不卸载已运行的实例，普通订阅事件和已有权限仍按各自规则处理。这里只配置唤醒时机，具体规则由插件处理。
 
-**官方 WebDAV 容量**　`0.1.1` 将 XML 节点上限和目录溢出归类为容量错误，保留选择更深起始目录的操作提示。响应上限 16 MiB，XML 节点上限 131,072，目录上限 10,000，解析后缓存另受 2 MiB 估算预算约束。名称较长、属性较多的目录可能更早触限。客户端从一次完整的 `PROPFIND` 结果分页，超限不会返回截断的成功页。
+**官方 WebDAV 容量**　将 XML 节点上限和目录溢出归类为容量错误，保留选择更深起始目录的操作提示。响应上限 32 MiB，XML 节点上限 524,288，目录上限 10,000，解析后缓存另受 8 MiB 估算预算约束，单文件名支持至 1,024 字节 UTF-8（完整覆盖 CJK 255 字符文件名且忽略无关非媒体文件），目录 `PROPFIND` 超时上限 60 秒。客户端从一次完整的 `PROPFIND` 结果分页，超限不会返回截断的成功页。
 
 **可归因故障隔离与 `PendingFirstUse` 更新提交边界**：可归因的 Wasm 初始化失败（trap、超时、非法 ABI/命令或 Guest 初始化报错）按 `(version, content_digest)` 持久化于 `plugins-v2/faults/<installation_id>.json`（`FaultStore`），非可归因的外部/宿主错误（取消、网络、配额、撤销、I/O）不计次，多窗共享初始化失败只计 1 次；正常安装连续 2 次可归因失败进入 `FaultSuspended`（用户可在插件详情页触发显式单次手动重试）。原地更新写入 `UpdateCommitState::PendingFirstUse` 并保留 `PreviousGoodRecord`：候选版本在首次激活即发生 1 次可归因失败时，宿主立即丢弃该候选的暂存状态写入，仅在旧包仍满足当前接口校验且未封禁时回滚至旧包——绝不覆写更新后已确认的新数据，也绝不复活更新后被用户撤销的权限；首次激活成功后原子晋升为 `UpdateCommitState::Confirmed`。
 
