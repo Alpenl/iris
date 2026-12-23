@@ -1266,7 +1266,9 @@ fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     activate(&client, "test.inbox");
     wait(|| ready(&client, "test.inbox"));
-    let _ = client.poll();
+    // Ready is published before the fixture's Window callback can enqueue its
+    // toast. Drain that callback, otherwise it may take one of the 24 slots.
+    wait(|| toast(&client));
     let binding = client.catalog().plugins[0].binding.clone().unwrap();
     let inbox = client_inbox(&client);
     let generation = inbox.generation();
@@ -1310,7 +1312,7 @@ fn inbox_reserves_lifecycle_slots_and_tracks_overflow() {
 
     // Draining notices clears the sticky overflow flag after logging.
     let drained = client.poll();
-    assert!(!drained.is_empty());
+    assert_eq!(drained.len(), INBOX_TOTAL_LIMIT);
     assert!(!inbox.lock().lifecycle_overflow);
 
     drop((drained, client, binding, hub));
