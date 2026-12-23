@@ -7,6 +7,7 @@
 | Iris v0.0.43 | `0.0.3` |
 | Iris v0.0.44–v0.0.53（宿主 API `0.1.0`） | `0.0.3` 和 `0.1.0` |
 | Iris v0.0.54–v0.0.59（宿主 API `0.1.1`） | `0.0.3`、`0.1.0` 和 `0.1.1` |
+| 候选宿主（API `0.1.2`） | `0.0.3`、`0.1.0`、`0.1.1` 和 `0.1.2` |
 | 宿主 API `0.1.p` | `0.0.3` 和 `0.1.0` 至 `0.1.p` |
 | 后续 `0.y.p`（y ≥ 2） | 同一 y 下不高于 p 的补丁版本 |
 | 正式版 `x.y.p`（x ≥ 1） | 同一主版本下不高于宿主的版本 |
@@ -55,7 +56,7 @@
 | 单插件单预设 | `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }` / `HostEvent::{PresetActivated, PresetDeactivated}` | 延续奇异化契约，规范 ID 固定为 `plugin:<plugin_id>` |
 | 表单与数据源扩展（`0.0.2` 新增） | 无条件显隐/副操作/纯文本源错误 | 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`） |
 
-#### 预设布局写法示例（现行 `0.1.1` 正交壳层；兼容 v0.0.43 时将 `api_version` 设为 `"0.0.3"`）
+#### 预设布局写法示例（以 `0.1.1` 正交壳层为例；兼容 v0.0.43 时将 `api_version` 设为 `"0.0.3"`）
 
 ```json
 {
