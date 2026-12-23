@@ -61,6 +61,7 @@ impl Translator {
                 target_lang,
                 format,
                 source_blob,
+                endpoint_index,
                 ..
             } => {
                 // In HostMediated mode, `source_blob` is an opaque transfer reference ID
@@ -90,11 +91,12 @@ impl Translator {
                     "output_format": "webvtt",
                     "text": SUBTITLE_TEMPLATE_PLACEHOLDER,
                 });
-                let command = match ScopedSubtitleTransferBuilder::host_mediated(
+                let command = match ScopedSubtitleTransferBuilder::for_route(
                     request_id,
                     transfer_id,
-                    ENDPOINT,
-                )
+                    endpoint_index,
+                    &[ENDPOINT],
+                )?
                 .header("Accept", "text/vtt")
                 .into_json_command(host, &body)
                 {

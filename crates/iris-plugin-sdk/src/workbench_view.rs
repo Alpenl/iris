@@ -177,6 +177,20 @@ impl ScopedSubtitleTransferBuilder {
         Self::new(request_id, source_blob, endpoint)
     }
 
+    /// Select the route by the index supplied with this particular request.
+    /// The table must be in manifest order. Never guess a route on missing or stale input.
+    pub fn for_route(
+        request_id: Id,
+        source_blob: Id,
+        endpoint_index: Option<u8>,
+        endpoints: &[&str],
+    ) -> Result<Self, ErrorCode> {
+        let endpoint = endpoint_index
+            .and_then(|i| endpoints.get(usize::from(i)))
+            .ok_or(ErrorCode::InvalidArgument)?;
+        Ok(Self::host_mediated(request_id, source_blob, *endpoint))
+    }
+
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = Some(content_type.into());
         self
@@ -402,6 +416,17 @@ mod tests {
                 .contains("你好")
         );
         assert!(host.blobs.is_empty(), "all blobs must be consumed/detached");
+    }
+
+    #[test]
+    fn route_selection_requires_an_in_range_manifest_index() {
+        let endpoints = ["https://a.example/v1", "https://b.example/v2"];
+        let select =
+            |index| ScopedSubtitleTransferBuilder::for_route(Id(1), Id(2), index, &endpoints);
+        assert_eq!(select(Some(1)).unwrap().endpoint, endpoints[1]);
+        assert_eq!(select(Some(0)).unwrap().endpoint, endpoints[0]);
+        assert!(select(None).is_err());
+        assert!(select(Some(2)).is_err());
     }
 
     #[test]

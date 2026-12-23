@@ -144,3 +144,38 @@ mod tests {
         assert!(super::is_unknown_event(&wrapped_unknown));
     }
 }
+
+/// Return component acknowledgements in the same callback as the requested operation.
+pub mod component {
+    use crate::api::v2::{
+        ComponentFailure, ComponentOutcome, ComponentRejection, ComponentValue, HostCommand, Id,
+        WireU64,
+    };
+
+    pub fn applied() -> HostCommand {
+        HostCommand::ComponentResult {
+            outcome: ComponentOutcome::Applied,
+        }
+    }
+    pub fn rejected(reason: ComponentRejection) -> HostCommand {
+        HostCommand::ComponentResult {
+            outcome: ComponentOutcome::Rejected { reason },
+        }
+    }
+    pub fn failed(code: ComponentFailure) -> HostCommand {
+        HostCommand::ComponentResult {
+            outcome: ComponentOutcome::Failed { code },
+        }
+    }
+    pub fn state(
+        use_id: Id,
+        revision: u64,
+        values: impl IntoIterator<Item = (String, ComponentValue)>,
+    ) -> HostCommand {
+        HostCommand::ComponentState {
+            use_id,
+            revision: WireU64(revision),
+            values: values.into_iter().collect(),
+        }
+    }
+}

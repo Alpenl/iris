@@ -33,7 +33,8 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.1"
+PLUGIN_API_VERSION = "0.1.2"
+SDK_CRATE_VERSION = "0.2.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -376,8 +377,8 @@ def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
         if not manifest.is_file() or not (src / "src/lib.rs").is_file():
             raise ValueError(f"missing {name} source; pass --sdk-path /path/to/iris/crates/iris-plugin-sdk")
         package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
-        if (package.get("name"), package.get("version")) != (name, PLUGIN_API_VERSION):
-            raise ValueError(f"expected {name} {PLUGIN_API_VERSION} at {src}")
+        if (package.get("name"), package.get("version")) != (name, SDK_CRATE_VERSION):
+            raise ValueError(f"expected {name} {SDK_CRATE_VERSION} at {src}")
         # Only include the two crates' source and notices. Never copy build artifacts or local config.
         for path in (manifest, src / "README.md", *(src / "src").rglob("*.rs")):
             files[Path(name) / path.relative_to(src)] = path

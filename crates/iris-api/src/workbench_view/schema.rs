@@ -82,6 +82,7 @@ impl ViewBinding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewAction {
+    InvokeComponentCommand,
     SeekAbsolute,
     TogglePlayback,
     ToggleFullscreen,
@@ -460,6 +461,18 @@ pub enum ViewNode {
         #[serde(default)]
         label: Option<TextSpec>,
     },
+    ComponentValue {
+        id: String,
+        field: String,
+        format: ComponentFormat,
+    },
+    ComponentSwitch {
+        id: String,
+        field: String,
+        target: String,
+        presentation: ComponentPresentation,
+        label: TextSpec,
+    },
     Button {
         id: String,
         action: ViewAction,
@@ -542,6 +555,8 @@ impl ViewNode {
             Self::List { id, .. }
             | Self::Grid { id, .. }
             | Self::Range { id, .. }
+            | Self::ComponentValue { id, .. }
+            | Self::ComponentSwitch { id, .. }
             | Self::Button { id, .. }
             | Self::Viewport { id }
             | Self::Slot { id, .. }
@@ -549,4 +564,16 @@ impl ViewNode {
             Self::Line { .. } => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentFormat {
+    DurationMs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentPresentation {
+    Overlay,
 }

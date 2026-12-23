@@ -18,11 +18,71 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentChange {
+    Begin,
+    Refresh,
+    End,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentInput {
+    Trigger,
+    SetBool {
+        field: String,
+        expected: bool,
+        desired: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentValue {
+    DurationMs(WireU64),
+    Bool(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentOutcome {
+    Applied,
+    Rejected { reason: ComponentRejection },
+    Failed { code: ComponentFailure },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentRejection {
+    Conflict,
+    Preset,
+    Unavailable,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentFailure {
+    Unavailable,
+    InvalidState,
+}
+
 /// T is the versioned completed-task result. Hosts serialize only results defined
 /// by the submitted operation; guests deserialize typed structs from `task_result`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    ComponentUse {
+        use_id: Id,
+        change: ComponentChange,
+    },
+    ComponentCommand {
+        use_id: Id,
+        component_id: String,
+        command_id: String,
+        input: ComponentInput,
+    },
     /// ControlStore multiplexes windows; replies and asynchronous tasks inherit
     /// this host scope. StreamStore events remain unwrapped.
     Window {
@@ -245,6 +305,9 @@ pub enum HostEvent<T> {
         /// in `HostMediated` mode (must be echoed as `ExecuteScopedSubtitleTransfer.transfer_id`;
         /// never call `take_blob` on it in `HostMediated` mode).
         source_blob: Id,
+        /// Zero-based index in this installation's declared endpoints. Absent for local translation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_index: Option<u8>,
     },
     /// Delivers the host-mediated result of [`HostCommand::ExecuteScopedSubtitleTransfer`].
     SubtitleTransferCompleted {
@@ -277,6 +340,15 @@ pub enum LogLevel {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
+    /// Only legal in the initiating component callback. Never queued as an action.
+    ComponentResult {
+        outcome: ComponentOutcome,
+    },
+    ComponentState {
+        use_id: Id,
+        revision: WireU64,
+        values: BTreeMap<String, ComponentValue>,
+    },
     TogglePlayback,
     SetPaused {
         paused: bool,
@@ -712,6 +784,8 @@ impl HostCommand {
             | Self::Log { .. }
             | Self::SetPreset { .. }
             | Self::ActivatePreset { .. }
+            | Self::ComponentResult { .. }
+            | Self::ComponentState { .. }
             | Self::SetWorkbenchRegion { .. } => true,
         }
     }
@@ -826,6 +900,8 @@ impl HostCommand {
             | Self::EditAnnotation { .. }
             | Self::ReadAnnotation { .. }
             | Self::RequestOrigin { .. }
+            | Self::ComponentResult { .. }
+            | Self::ComponentState { .. }
             | Self::SetWorkbenchRegion { .. }
             | Self::PublishSourceSummaries { .. }
             | Self::CopyToClipboard { .. }

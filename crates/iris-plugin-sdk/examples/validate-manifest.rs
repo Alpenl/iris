@@ -48,6 +48,7 @@ struct Validator<'a> {
     report: Report,
     assets: BTreeSet<String>,
     default_locale_keys: BTreeSet<String>,
+    components: iris_plugin_sdk::api::ComponentContract,
     scope: ScopeUnion,
 }
 
@@ -197,7 +198,13 @@ impl Validator<'_> {
             }
         }
         match validate_workbench_view(file, &doc.root, ctx) {
-            Ok(scope) => self.scope.add(file, &scope, &mut self.report),
+            Ok(scope) => {
+                if let Err(e) = self.components.merge(&scope.component, file) {
+                    self.report
+                        .push(file, None, &e.path, e.code, e.message, view_hint(e.code));
+                }
+                self.scope.add(file, &scope, &mut self.report);
+            }
             Err(diagnostics) => {
                 for WorkbenchDiagnostic {
                     file,
@@ -232,14 +239,14 @@ impl Validator<'_> {
             );
         }
         let base = WorkbenchValidationContext {
-            is_auxiliary: false,
+            role: iris_plugin_sdk::api::WorkbenchRole::Main,
             auxiliary_ids: workbench.auxiliary_id_set(),
             available_assets: Some(self.assets.clone()),
             default_locale_keys: Some(self.default_locale_keys.clone()),
         };
         self.validate_view(&workbench.view, &base);
         let aux_ctx = WorkbenchValidationContext {
-            is_auxiliary: true,
+            role: iris_plugin_sdk::api::WorkbenchRole::Auxiliary,
             ..base
         };
         for aux in &workbench.auxiliary {
@@ -252,7 +259,7 @@ impl Validator<'_> {
             return;
         }
         let slot_ctx = WorkbenchValidationContext {
-            is_auxiliary: true,
+            role: manifest.component_role(),
             auxiliary_ids: BTreeSet::new(),
             available_assets: Some(self.assets.clone()),
             default_locale_keys: Some(self.default_locale_keys.clone()),
@@ -440,6 +447,7 @@ fn validate_dir(root: &Path, allow_official: bool) -> Value {
         report,
         assets,
         default_locale_keys: BTreeSet::new(),
+        components: Default::default(),
         scope: ScopeUnion::default(),
     };
     validator.validate_locales(&manifest);

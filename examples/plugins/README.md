@@ -8,9 +8,13 @@
 >
 > The plugins below stay in this repository as host regression fixtures: CI builds them, `crates/iris-plugin-host/tests/plugin_v2_examples.rs`
 > drives the Wasm examples end to end, and the theme tests parse the theme manifests. They are not listed in the community directory.
-> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.1`).
+> `examples/registry.json` is the repository reference sample for the community directory (`schema_version: 1`); every entry must declare an `api_version` compatible with `PLUGIN_API_VERSION` (`0.1.2`).
 
-All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.1"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+All examples target Iris Plugin Protocol v2 / ABI v2 (`api_version: "0.1.2"`) and build into `.irisplugin` archives (including every `assets/**` file) via `scripts/build-example-plugins.py`.
+
+## Composing workbench tools
+
+Build the examples once, then install `example.deep-cinema.irisplugin` or `example.skyline.irisplugin` on its own. Both render a `media.tools` slot with no guest code. Deep Cinema places it in the bottom bar and Skyline places it above the video. Install `example.watch-stats.irisplugin` separately and start the tool in the current window. Reset, then turn the HUD on and off before leaving the workbench. Inspect the [component view](watch-stats/assets/watch-tools.json), [guest](watch-stats/src/lib.rs) and [author guide](../../docs/PLUGIN_COMPONENTS.md).
 
 ## Declarative Workbenches (Plugin API 0.1.x)
 
@@ -38,7 +42,7 @@ These plugins declare `entry: null` and execute zero guest code:
 
 ## Rust / `iris-plugin-sdk` Wasm Examples
 
-- `watch-stats` (`example.watch-stats`, Cargo package `iris-example-watch-stats`): Per-window playback timer, telemetry sidebar, and optional vector HUD using `WindowMap`, `Init::has_capability` permission checks, opt-in `subscribe_events` (`workspace_changed`, `media_closed`, `media_ended`, `seeked`), `settings_command_id` (opening a sized `ModalBuilder`), `StatusBadgeBuilder` (`SetStatuses`), `SidebarBuilder`/`SectionBuilder` with `Widget::{Row, Badge}` and collapsible sections, `OverlayBuilder` with `OverlayNode::{Circle, Polyline}`, rich `PlaybackSnapshot` fields, `SidebarTab::Browse`, safe `HostCommand` actions (`SetPaused`, `ShowOsd`, user-initiated `CopyToClipboard`), and deterministic `MockHost` unit tests. No persistence or network access.
+- `watch-stats` (`example.watch-stats`, Cargo package `iris-example-watch-stats`): Per-window playback timer, telemetry sidebar, and optional vector HUD using `WindowMap`, `Init::has_capability` permission checks, opt-in `subscribe_events` (`workspace_changed`, `media_closed`, `media_ended`, `seeked`, `component_use`), `settings_command_id` (opening a sized `ModalBuilder`), `StatusBadgeBuilder` (`SetStatuses`), `SidebarBuilder`/`SectionBuilder` with `Widget::{Row, Badge}` and collapsible sections, `OverlayBuilder` with `OverlayNode::{Circle, Polyline}`, rich `PlaybackSnapshot` fields, `SidebarTab::Browse`, safe `HostCommand` actions (`SetPaused`, `ShowOsd`, user-initiated `CopyToClipboard`), and deterministic `MockHost` unit tests. No persistence or network access.
 - `virtual-audio` (`example.virtual-audio`, Cargo package `iris-example-virtual-audio`): Supplies deterministic 3-second WAV PCM audio via an isolated `RandomAccess` `StreamStore` (`ScopedBlob` context transfer, `PageBuilder`, `SourceEntryBuilder`, `StreamBuilder`, structured `source_error`) paired with a declarative sidebar demonstrating continuous `Widget::Slider` controls, `Widget::ListItem` optional `RemoteResource` thumbnails (offline placeholder without requesting `net_http`), `SourceEntry.badge`/`actions` (`SourceEntryAction`), `OpenSourceEntry`, `QueueAdd`, inline UTF-8 `EnhancementResource::Blob` WebVTT subtitle attachment (`AttachSubtitle`), and deterministic `MockHost` unit tests.
 
 ## Build & Install

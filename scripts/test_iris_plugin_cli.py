@@ -143,6 +143,10 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertTrue((proj / "rust-toolchain.toml").is_file())
                 cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
                 self.assertEqual(cargo["dependencies"]["iris-plugin-sdk"]["path"], "vendor/iris-plugin-sdk")
+                for crate in ("iris-api", "iris-plugin-sdk"):
+                    vendored = tomllib.loads((proj / "vendor" / crate / "Cargo.toml").read_text(encoding="utf-8"))
+                    self.assertEqual(vendored["package"]["version"], iris_plugin.SDK_CRATE_VERSION)
+                self.assertTrue(iris_plugin.compatible_api(manifest["api_version"]))
                 self.assertEqual(cargo["lib"]["crate-type"], ["cdylib", "rlib"])
                 lib_rs = (proj / "src/lib.rs").read_text(encoding="utf-8")
                 self.assertIn("MockHost", lib_rs)

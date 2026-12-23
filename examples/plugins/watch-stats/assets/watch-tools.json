@@ -1,0 +1,10 @@
+{
+  "kind": "flow",
+  "direction": "row",
+  "gap": 6,
+  "children": [
+    { "kind": "component_value", "id": "elapsed", "field": "watched_ms", "format": "duration_ms" },
+    { "kind": "button", "id": "reset_timer", "action": "invoke_component_command", "target": "reset", "label": { "message_key": "watch.reset" } },
+    { "kind": "component_switch", "id": "hud", "field": "hud_enabled", "target": "toggle_hud", "presentation": "overlay", "label": { "message_key": "watch.hud" } }
+  ]
+}
