@@ -1502,11 +1502,17 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         ws.retry_suspended_plugin("vendor.trap").unwrap();
         wait(|| {
             ws.poll();
+            // The catalog can still contain the pre-retry suspension. The
+            // attempt clears it on disk before instantiating the guest.
             host.telemetry().wasm_instantiations == 1
                 && ws
                     .list()
                     .iter()
                     .any(|p| p.id == "vendor.trap" && p.status == PluginStatus::FaultSuspended)
+                && fault_store
+                    .version_state(&trap_rec.installation_id, Some("1.0.0"), trap_rec.digest)
+                    .unwrap()
+                    .is_some_and(|f| f.suspended && f.consecutive_init_failures == 2)
         });
 
         ws.shutdown();
