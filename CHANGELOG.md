@@ -2,6 +2,11 @@
 
 All notable changes to Iris are documented in this file.
 
+## [Unreleased]
+
+- Photo windows are no longer reused by external, in-app explicit, or drag-and-drop media opens: opening another photo (or any media) while a window displays a photo cascades into a new window instead of replacing it (#321).
+- Add a `simultaneous_playback` setting (off by default, Settings → Playback → Allow Simultaneous Multi-Window Playback): when enabled, starting or resuming video/audio in one window no longer pauses sibling windows, allowing true multi-window simultaneous playback (#277, #321).
+
 ## [v0.0.57] — 2026-12-23
 
 - Sync Windows viewport sizing, DPI, and restore bounds cleanly across multi-monitor fullscreen switches.

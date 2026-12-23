@@ -61,10 +61,14 @@ impl WindowOccupancy {
     /// window instead of overwriting this window's active media session.
     ///
     /// Protected states: active video (playing or paused), actively playing audio,
-    /// or an in-flight media load. Idle, failed error cards, still photos, and paused
-    /// audio windows remain reusable on external/explicit opens.
+    /// a displayed still photo (photo opens cascade into a new window), or an
+    /// in-flight media load. Idle, failed error cards, and paused audio windows
+    /// remain reusable on external/explicit opens.
     pub const fn is_protected(self) -> bool {
-        matches!(self, Self::Video | Self::AudioPlaying | Self::Loading)
+        matches!(
+            self,
+            Self::Video | Self::AudioPlaying | Self::Photo | Self::Loading
+        )
     }
 
     /// Returns `true` when a non-focused background window can be reused by an external
@@ -236,11 +240,11 @@ pub fn route_open_request(
                 let Some(&mru) = occupancies_mru.first() else {
                     return OpenRouteDecision::OpenNewWindow;
                 };
-                // Focused/MRU window is reusable (Idle, Failed, Photo, AudioPaused) -> reuse it.
+                // Focused/MRU window is reusable (Idle, Failed, AudioPaused) -> reuse it.
                 if !mru.is_protected() {
                     return OpenRouteDecision::ReuseWindow(0);
                 }
-                // Focused window is protected (Video / AudioPlaying / Loading).
+                // Focused window is protected (Video / AudioPlaying / Photo / Loading).
                 // Reuse an already-empty/failed background window if present, without
                 // overwriting a background Photo or paused-audio window.
                 if let Some(idle_ix) = occupancies_mru
@@ -283,12 +287,13 @@ mod tests {
         );
         assert!(!WindowOccupancy::Failed.is_protected());
 
-        // Still photos and paused/ended audio are reusable.
+        // Still photos and paused/ended audio differ: photo windows are protected
+        // (photo opens cascade into a new window), paused audio stays reusable.
         assert_eq!(
             WindowOccupancy::from_state(Some(Kind::Photo), true, true, false, false, false),
             WindowOccupancy::Photo
         );
-        assert!(!WindowOccupancy::Photo.is_protected());
+        assert!(WindowOccupancy::Photo.is_protected());
         assert_eq!(
             WindowOccupancy::from_state(Some(Kind::Audio), true, true, false, false, false),
             WindowOccupancy::AudioPaused
@@ -441,11 +446,20 @@ mod tests {
             OpenRouteDecision::ReuseWindow(1)
         );
 
-        // Focused Photo / AudioPaused / Idle / Failed -> reuses focused window.
+        // Focused Photo -> protected: photo opens cascade into a new window (#321).
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[WindowOccupancy::Photo],
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        // Focused AudioPaused / Idle / Failed -> reuses focused window.
         for reusable in [
             WindowOccupancy::Idle,
             WindowOccupancy::Failed,
-            WindowOccupancy::Photo,
             WindowOccupancy::AudioPaused,
         ] {
             assert_eq!(
@@ -489,11 +503,21 @@ mod tests {
                 OpenRouteDecision::OpenNewWindow
             );
 
+            // Current window showing a photo -> protected: open a new window (#321).
+            assert_eq!(
+                route_open_request(
+                    origin,
+                    OpenBatchTarget::Media,
+                    Some(0),
+                    &[WindowOccupancy::Photo],
+                ),
+                OpenRouteDecision::OpenNewWindow
+            );
+
             // Current window reusable -> use current window in-place.
             for occ in [
                 WindowOccupancy::Idle,
                 WindowOccupancy::Failed,
-                WindowOccupancy::Photo,
                 WindowOccupancy::AudioPaused,
             ] {
                 assert_eq!(

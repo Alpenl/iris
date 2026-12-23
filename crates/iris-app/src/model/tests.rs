@@ -2737,7 +2737,7 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Photo);
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Photo);
-    assert!(!win_a.window_occupancy().is_protected());
+    assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Audio);
     win_a.playback.session_mut().state.paused = false;
     win_a.playback.session_mut().state.ended = false;

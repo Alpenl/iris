@@ -67,6 +67,9 @@ pub struct Settings {
     pub hwdec: Hwdec,
     /// Resume videos from their last recorded position.
     pub resume_playback: bool,
+    /// Allow several windows to play video/audio at the same time. Off by default:
+    /// starting or resuming timed playback in one window still pauses siblings.
+    pub simultaneous_playback: bool,
     pub sub_lang: SubLang,
     /// Subtitle font scale multiplier (mpv `sub-scale`).
     pub sub_scale: f64,
@@ -199,6 +202,7 @@ impl Default for Settings {
             seek_step: 5.,
             hwdec: Hwdec::AutoSafe,
             resume_playback: true,
+            simultaneous_playback: false,
             sub_lang: SubLang::ZhHans,
             sub_scale: DEFAULT_SUB_SCALE,
             sub_pos: DEFAULT_SUB_POS,
@@ -622,6 +626,7 @@ const FIELDS: &[Field] = &[
     }),
     field!(hwdec: enum),
     field!(resume_playback: bool),
+    field!(simultaneous_playback: bool),
     field!(sub_lang: enum),
     field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
     field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
@@ -823,6 +828,7 @@ mod tests {
             seek_step: 10.,
             hwdec: Hwdec::Off,
             resume_playback: false,
+            simultaneous_playback: true,
             sub_lang: SubLang::En,
             sub_scale: 1.25,
             sub_pos: 85,
@@ -1019,7 +1025,7 @@ mod tests {
              remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\n\
              window_maximized = false\nwindow_fullscreen = false\nvolume = 55\n\
              speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
-             hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
+             hwdec = auto-safe\nresume_playback = true\nsimultaneous_playback = false\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = auto-safe\naudio_eq_preset = flat\n\
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\

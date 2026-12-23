@@ -639,29 +639,42 @@ impl WindowManager {
     /// when `active_window_id` still holds an active playback claim, silently pauses every
     /// sibling window (and marks in-flight non-photo sibling loads to open paused) without
     /// showing a background pause OSD, then refreshes macOS Now Playing focus.
+    ///
+    /// Windows whose settings enable `simultaneous_playback` skip the sibling-yield pass,
+    /// letting several windows play at the same time (#321); the macOS Now Playing owner
+    /// arbitration below still follows the latest claimant.
     pub(in crate::ui) fn claim_active_playback(active_window_id: u64, cx: &mut App) {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
         let windows = Self::live_windows(cx);
-        let still_claiming = windows
+        let (still_claiming, simultaneous_playback) = windows
             .iter()
             .find(|w| w.id == active_window_id)
             .and_then(|w| w.shell.upgrade())
-            .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim());
+            .map(|shell| {
+                let app = &shell.read(cx).app;
+                (
+                    app.holds_active_playback_claim(),
+                    app.settings().simultaneous_playback,
+                )
+            })
+            .unwrap_or((false, false));
         if !still_claiming {
             return;
         }
-        for win in &windows {
-            if win.id == active_window_id {
-                continue;
-            }
-            if let Some(shell) = win.shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    if shell.app.yield_playback_to_sibling() {
-                        shell.notify_ui(cx);
-                    }
-                });
+        if !simultaneous_playback {
+            for win in &windows {
+                if win.id == active_window_id {
+                    continue;
+                }
+                if let Some(shell) = win.shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        if shell.app.yield_playback_to_sibling() {
+                            shell.notify_ui(cx);
+                        }
+                    });
+                }
             }
         }
         if platform::IS_MACOS && cx.has_global::<Self>() {

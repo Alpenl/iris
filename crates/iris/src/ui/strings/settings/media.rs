@@ -367,6 +367,18 @@ pub(in crate::ui) const fn resume_playback_copy(loc: UiLocale) -> (&'static str,
     )
 }
 
+pub(in crate::ui) const fn simultaneous_playback_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("允许多窗口同时播放", "Allow Simultaneous Multi-Window Playback"),
+        loc.pick(
+            "开启后多个窗口可以同时播放视频或音频（默认一个窗口开始播放时其他窗口自动暂停）",
+            "When enabled, several windows can play video or audio at once (by default, starting playback pauses other windows)",
+        ),
+    )
+}
+
 pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
         loc.pick("启动时恢复倍速", "Remember Playback Speed"),

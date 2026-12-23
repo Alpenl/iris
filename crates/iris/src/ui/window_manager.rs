@@ -450,6 +450,14 @@ impl WindowManager {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     fn handle_debug_control_line(line: &str, cx: &mut App) -> DebugControlOutcome {
         let trimmed = line.trim();
+        // `open-ext <path>` mirrors OS forwarded opens (Windows single-instance IPC /
+        // macOS `on_open_urls`) so multi-window routing can be tested headlessly (#321).
+        if let Some(path) = trimmed.strip_prefix("open-ext ") {
+            let path = path.trim().trim_matches('"');
+            Self::route_external_open(vec![PathBuf::from(path)], cx).detach();
+            eprintln!("[iris/control] open-ext {path}");
+            return DebugControlOutcome::None;
+        }
         if let Some(outcome) = Self::handle_debug_window_command(trimmed, cx) {
             return outcome;
         }

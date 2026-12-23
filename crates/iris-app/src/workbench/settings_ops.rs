@@ -643,6 +643,12 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
+    pub fn toggle_simultaneous_playback(&mut self) -> WorkbenchDomainChanges {
+        self.settings.simultaneous_playback = !self.settings.simultaneous_playback;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
     pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
         self.settings.remember_speed = !self.settings.remember_speed;
         self.save_settings();
