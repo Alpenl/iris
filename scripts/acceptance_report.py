@@ -228,8 +228,10 @@ def _verify(target: Path, meta: dict, raw) -> dict:
                 "observations_seconds": observed}
     if kind == "jit-smoke":
         CI["verify_smoke_output"](raw)
-        api = tomllib.loads((ROOT / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))
-        if raw["api_version"] != api["package"]["version"] or meta["build_mode"] != "debug":
+        # The wire version is independent of the Rust crate's SemVer.
+        source = (ROOT / "crates/iris-api/src/lib.rs").read_text(encoding="utf-8")
+        versions = re.findall(r'^pub const PLUGIN_API_VERSION: &str = "([^"]+)";$', source, re.MULTILINE)
+        if versions != [raw["api_version"]] or meta["build_mode"] != "debug":
             raise ValueError("host identity mismatch")
         return {"summary": "Two embedded Pulley64 plugins compiled, cached and called in one debug process",
                 "timings_ms": {row["plugin"]: {k: v for k, v in row.items() if k.endswith("_ms")}
