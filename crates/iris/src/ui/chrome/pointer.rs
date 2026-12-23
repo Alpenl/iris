@@ -31,6 +31,7 @@ const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 pub(in crate::ui) fn render_top_pill(
     model: &Entity<WindowShell>,
     fullscreen: bool,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> Vec<AnyElement> {
@@ -72,15 +73,11 @@ pub(in crate::ui) fn render_top_pill(
     } else {
         12.
     };
-    let inspecting = m.overlays.info_open && m.playback_view().current_media_uri().is_some();
-    let insets = inspecting
-        .then(|| crate::ui::info::feedback_insets(m, fullscreen))
-        .flatten();
-    let anchor = if inspecting && insets.is_none() {
-        OsdAnchor::BottomCenter
-    } else {
-        m.app.effective_osd_anchor()
-    };
+    let placement = crate::ui::info::feedback_placement(m, fullscreen, window, top_margin, t);
+    let insets = placement.insets;
+    let anchor = placement.anchor;
+    let moved_to_bottom = anchor == OsdAnchor::BottomCenter
+        && m.app.effective_osd_anchor() != OsdAnchor::BottomCenter;
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
@@ -199,7 +196,7 @@ pub(in crate::ui) fn render_top_pill(
     }
 
     if let Some(msg) = status_msg {
-        let status_top = if inspecting && insets.is_none() {
+        let status_top = if moved_to_bottom {
             top_margin + f32::from(t.titlebar_h) + 12.
         } else if out.is_empty() || anchor != OsdAnchor::TopCenter {
             top_margin
@@ -259,6 +256,8 @@ impl WindowShell {
     pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
         if self.chrome.resizing_dir.is_some() {
             Some(ActivePointerDrag::SidebarResize)
+        } else if self.overlays.info_drag.is_some() {
+            Some(ActivePointerDrag::InfoCard)
         } else if self.text_inputs.is_dragging() {
             Some(ActivePointerDrag::TextField)
         } else if let Some(drag) = self.chrome.scrub.scrollbar_drag {
@@ -282,6 +281,7 @@ impl WindowShell {
     pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
         self.cancel_edge_hover_dwell();
         let mut cancelled = self.chrome.resizing_dir.take().is_some();
+        cancelled |= self.overlays.info_drag.take().is_some();
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
         cancelled |= self.text_inputs.clear_drag();
@@ -650,6 +650,25 @@ impl WindowShell {
                 }
                 return;
             }
+            Some(ActivePointerDrag::InfoCard) => {
+                if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let raw = (
+                            start_left + (f32::from(ev.position.x) - start_mx),
+                            start_top + (f32::from(ev.position.y) - start_my),
+                        );
+                        self.overlays.info_pos = Some(crate::ui::info::clamp_dragged_info_pos(
+                            self, raw, window, t,
+                        ));
+                        self.notify_ui(cx);
+                    } else {
+                        self.overlays.info_drag = None;
+                        self.wake_cursor(cx);
+                        self.notify_ui(cx);
+                    }
+                }
+                return;
+            }
             Some(ActivePointerDrag::TextField) => {
                 if self.handle_text_field_drag_move(ev, window, cx) {
                     cx.stop_propagation();
@@ -820,6 +839,10 @@ impl WindowShell {
                 });
             })
             .detach();
+        }
+        if self.overlays.info_drag.take().is_some() {
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
         }
         if self.chrome.resizing_dir.take().is_some() {
             let wb = self.app.workbench_mut().commit_directory_width();

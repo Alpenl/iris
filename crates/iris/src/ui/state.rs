@@ -683,6 +683,9 @@ pub(super) struct OverlayState {
     pub(super) plugin_detail: Option<String>,
     pub(super) shortcut_filter: ShortcutFilter,
     pub(super) info_open: bool,
+    pub(super) info_pinned: bool,
+    pub(super) info_pos: Option<(f32, f32)>,
+    pub(super) info_drag: Option<(f32, f32, f32, f32)>,
     pub(super) stats_hud_open: bool,
     pub(super) info_scroll: ScrollHandle,
     pub(super) popover: Option<PopoverKind>,
@@ -722,6 +725,9 @@ impl Default for OverlayState {
             plugin_detail: None,
             shortcut_filter: ShortcutFilter::All,
             info_open: false,
+            info_pinned: false,
+            info_pos: None,
+            info_drag: None,
             stats_hud_open: false,
             info_scroll: ScrollHandle::new(),
             popover: None,
@@ -764,6 +770,7 @@ impl OverlayState {
     /// Closes both the Media Info card and the Stats HUD overlay.
     pub(super) fn close_stats_overlays(&mut self) {
         self.info_open = false;
+        self.info_drag = None;
         self.stats_hud_open = false;
     }
 
@@ -773,6 +780,8 @@ impl OverlayState {
         self.info_open = !self.info_open;
         if self.info_open {
             self.stats_hud_open = false;
+        } else {
+            self.info_drag = None;
         }
         self.info_open
     }
@@ -783,6 +792,7 @@ impl OverlayState {
         self.stats_hud_open = !self.stats_hud_open;
         if self.stats_hud_open {
             self.info_open = false;
+            self.info_drag = None;
         }
         self.stats_hud_open
     }
@@ -1239,10 +1249,7 @@ impl OverlayState {
                 | ActiveOverlayLayer::WorkbenchEntryMenu,
             ) => unreachable!("trusted security layers are dispatched before dismiss_next_escape"),
             None => {
-                if self.info_open || self.stats_hud_open {
-                    self.close_stats_overlays();
-                    EscapeStep::CloseInfo
-                } else if plugin_modal == PluginModalLayer::Inline {
+                if plugin_modal == PluginModalLayer::Inline {
                     buffers.clear_modal_fields();
                     EscapeStep::CancelPluginModal
                 } else if buffers.active_form_key.as_deref().is_some_and(|k| {
@@ -1262,7 +1269,16 @@ impl OverlayState {
                     self.dir_popup = DirectoryPopup::Hidden;
                     EscapeStep::CloseDirPopup
                 } else if is_fullscreen {
+                    // Fullscreen `Esc` exits fullscreen directly and keeps Media Info /
+                    // Stats HUD open across the transition (#319).
                     EscapeStep::ExitFullscreen
+                } else if (self.info_open && !self.info_pinned) || self.stats_hud_open {
+                    if !self.info_pinned {
+                        self.info_open = false;
+                        self.info_drag = None;
+                    }
+                    self.stats_hud_open = false;
+                    EscapeStep::CloseInfo
                 } else {
                     EscapeStep::Noop
                 }
@@ -1276,6 +1292,7 @@ impl OverlayState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum ActivePointerDrag {
     SidebarResize,
+    InfoCard,
     TextField,
     Scrollbar(ScrollbarDrag),
     Volume,

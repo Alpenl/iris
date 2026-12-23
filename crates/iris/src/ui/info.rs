@@ -2,17 +2,17 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px, rgba,
+    App, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px, rgba,
 };
 use iris_core::library::{Kind, format_size};
 use iris_core::locale::UiLocale;
 use iris_core::photo::ExifSummary;
 use iris_core::player::{MediaStats, PhotoFormat, format_photo_label};
-use iris_core::settings::Side;
+use iris_core::settings::{OsdAnchor, Side};
 
 use super::WindowShell;
-use super::kit::{Button, ellipsis_text, panel_header, tip, vstack};
+use super::kit::{Button, ellipsis_text, hstack, panel_header, tip, vstack};
 use super::views::model_listener;
 use crate::assets::Icon;
 use crate::theme::{FLOAT_GAP, ThemeFonts, ThemeTokens};
@@ -138,29 +138,159 @@ fn stack_photo_details(panel_w: f32, font_size: f32) -> bool {
     panel_w - 22. < 18. * font_size
 }
 
-fn panel_on_left(side: Side, fullscreen: bool) -> bool {
-    (side == Side::Left) != fullscreen
+fn panel_on_left(side: Side) -> bool {
+    side == Side::Left
 }
 
-/// Space occupied by the inspector and any docked sidebar, in window coordinates.
-/// In a very narrow window leave feedback below the header instead of clipping it.
-pub(super) fn feedback_insets(m: &WindowShell, fullscreen: bool) -> Option<(f32, f32)> {
-    let width = m.chrome.last_viewport_w;
-    let sidebar = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(width, false)
-    } else {
-        0.
+/// Resolved anchor and optional horizontal insets `(left, right)` for top OSD/Toast pills
+/// so centered feedback (`+5s`, volume, etc.) stays truly centered across the viewport
+/// unless the Media Info card physically overlaps the pill zone (#319).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FeedbackPlacement {
+    pub(super) anchor: OsdAnchor,
+    pub(super) insets: Option<(f32, f32)>,
+}
+
+fn resolve_feedback_placement(
+    preferred: OsdAnchor,
+    window_w: f32,
+    pill_top: f32,
+    pill_h: f32,
+    info_rect: Option<(f32, f32, f32, f32)>,
+) -> FeedbackPlacement {
+    let Some((ix, iy, iw, ih)) = info_rect else {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
     };
-    let margin = if fullscreen { FLOAT_GAP } else { 12. };
-    let inset = sidebar + MAX_PANEL_WIDTH + 2. * margin;
-    if width - inset < 192. {
-        return None;
+    let top_band_overlaps = iy < pill_top + pill_h + 6. && iy + ih > pill_top - 6.;
+    if !top_band_overlaps {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
     }
-    Some(if panel_on_left(m.settings().directory_side, fullscreen) {
-        (inset, 12.)
+    const CENTER_HALF_RESERVE: f32 = 152.;
+    const CORNER_RESERVE: f32 = 280.;
+    const GAP: f32 = 12.;
+    const MIN_CLEAR_W: f32 = 192.;
+    match preferred {
+        OsdAnchor::TopCenter => {
+            let center_l = window_w * 0.5 - CENTER_HALF_RESERVE;
+            let center_r = window_w * 0.5 + CENTER_HALF_RESERVE;
+            if ix + iw > center_l && ix < center_r {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::BottomCenter,
+                    insets: None,
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopCenter,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::TopLeft => {
+            if ix < 16. + CORNER_RESERVE && ix + iw > 16. {
+                let left = (ix + iw + GAP).max(16.);
+                if window_w - left - 16. >= MIN_CLEAR_W {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::TopLeft,
+                        insets: Some((left, 16.)),
+                    }
+                } else {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::BottomCenter,
+                        insets: None,
+                    }
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopLeft,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::TopRight => {
+            let corner_l = (window_w - 16. - CORNER_RESERVE).max(16.);
+            if ix + iw > corner_l && ix < window_w - 16. {
+                let right = (window_w - ix + GAP).max(16.);
+                if window_w - 16. - right >= MIN_CLEAR_W {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::TopRight,
+                        insets: Some((16., right)),
+                    }
+                } else {
+                    FeedbackPlacement {
+                        anchor: OsdAnchor::BottomCenter,
+                        insets: None,
+                    }
+                }
+            } else {
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopRight,
+                    insets: None,
+                }
+            }
+        }
+        OsdAnchor::BottomCenter => FeedbackPlacement {
+            anchor: OsdAnchor::BottomCenter,
+            insets: None,
+        },
+    }
+}
+
+pub(super) fn feedback_placement(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    pill_top: f32,
+    t: ThemeTokens,
+) -> FeedbackPlacement {
+    let preferred = m.app.effective_osd_anchor();
+    let inspecting = m.overlays.info_open
+        && m.playback_view().current_media_uri().is_some()
+        && !m.gallery_open()
+        && !(m.photo_open_failed() && !m.media_load_pending());
+    let window_w = f32::from(window.viewport_size().width);
+    if !inspecting {
+        return FeedbackPlacement {
+            anchor: preferred,
+            insets: None,
+        };
+    }
+    let info_rect = if let Some(b) = m.chrome.probes.info_bounds.get() {
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        (w > 0. && h > 0.).then_some((f32::from(b.origin.x), f32::from(b.origin.y), w, h))
     } else {
-        (12., inset)
-    })
+        let geom = compute_info_panel_geometry(m, fullscreen, window, t);
+        let pres = m.shell_presentation();
+        let left_sidebar = if m.docked_sidebar_open() && m.settings().directory_side == Side::Left {
+            m.docked_sidebar_width(window_w)
+        } else {
+            0.
+        };
+        let top_titlebar = if pres.titlebar == super::chrome::TitlebarState::Docked {
+            f32::from(t.titlebar_h)
+        } else {
+            0.
+        };
+        Some((
+            left_sidebar + geom.left,
+            top_titlebar + geom.top,
+            geom.panel_w,
+            geom.panel_h,
+        ))
+    };
+    resolve_feedback_placement(
+        preferred,
+        window_w,
+        pill_top,
+        f32::from(t.control_h_md),
+        info_rect,
+    )
 }
 
 const INFO_PANEL_PAD: f32 = 10.;
@@ -381,18 +511,51 @@ fn append_audio_info_rows(
 
 struct InfoPanelGeometry {
     side_margin: f32,
+    default_top: f32,
+    left: f32,
     top: f32,
     panel_w: f32,
+    panel_h: f32,
     hud_max_w: f32,
     max_h: f32,
 }
 
-fn compute_info_panel_geometry(
+fn clamp_info_panel_position(
+    raw: (f32, f32),
+    video_w: f32,
+    video_h: f32,
+    panel_w: f32,
+    panel_h: f32,
+    min_top: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let max_x = (video_w - panel_w - margin).max(0.);
+    let min_x = margin.min(max_x);
+    let x = raw.0.clamp(min_x, max_x);
+    let clamped_h = panel_h.clamp(48., (video_h - min_top - margin).max(48.));
+    let max_y = (video_h - clamped_h - margin).max(min_top);
+    let y = raw.1.clamp(min_top, max_y);
+    (x, y)
+}
+
+struct InfoPanelViewportMetrics {
+    side_margin: f32,
+    video_w: f32,
+    video_h: f32,
+    panel_w: f32,
+    hud_max_w: f32,
+    measured_h: f32,
+    drag_min_top: f32,
+    default_top: f32,
+    bottom_reserve: f32,
+}
+
+fn info_panel_viewport_metrics(
     m: &WindowShell,
     fullscreen: bool,
     window: &Window,
     t: ThemeTokens,
-) -> InfoPanelGeometry {
+) -> InfoPanelViewportMetrics {
     let vp = window.viewport_size();
     let pres = m.shell_presentation();
     let side_margin = if fullscreen {
@@ -422,19 +585,96 @@ fn compute_info_panel_geometry(
     if m.photo_filmstrip_visible() {
         bottom_reserve += 52.;
     }
-    let top = pres.inspector_top(fullscreen, &t);
+    let default_top = pres.inspector_top(fullscreen, &t);
     let avail_w = (video_w - side_margin * 2.).max(0.);
     let panel_w = avail_w.clamp(140., MAX_PANEL_WIDTH).min(video_w);
     let hud_max_w = avail_w.clamp(160., MAX_STATS_HUD_WIDTH).min(video_w);
-    let upper_h = (video_h - top - 4.).max(80.);
-    let max_h = (video_h - top - bottom_reserve - 12.).clamp(80., upper_h);
-    InfoPanelGeometry {
+    let measured_h = m
+        .chrome
+        .probes
+        .info_bounds
+        .get()
+        .map(|b| f32::from(b.size.height))
+        .filter(|h| h.is_finite() && *h > 0.)
+        .unwrap_or(260.);
+    let drag_min_top = if pres.titlebar == super::chrome::TitlebarState::OverlayHover {
+        f32::from(t.titlebar_h) + 4.
+    } else {
+        side_margin
+    };
+    InfoPanelViewportMetrics {
         side_margin,
-        top,
+        video_w,
+        video_h,
         panel_w,
         hud_max_w,
+        measured_h,
+        drag_min_top,
+        default_top,
+        bottom_reserve,
+    }
+}
+
+fn compute_info_panel_geometry(
+    m: &WindowShell,
+    fullscreen: bool,
+    window: &Window,
+    t: ThemeTokens,
+) -> InfoPanelGeometry {
+    let vp = info_panel_viewport_metrics(m, fullscreen, window, t);
+    let default_left = if panel_on_left(m.settings().directory_side) {
+        vp.side_margin.min((vp.video_w - vp.panel_w).max(0.))
+    } else {
+        (vp.video_w - vp.side_margin - vp.panel_w).max(0.)
+    };
+    let (left, top) = match m.overlays.info_pos {
+        Some(pos) => clamp_info_panel_position(
+            pos,
+            vp.video_w,
+            vp.video_h,
+            vp.panel_w,
+            vp.measured_h,
+            vp.drag_min_top,
+            vp.side_margin,
+        ),
+        None => (default_left, vp.default_top),
+    };
+    let upper_h = (vp.video_h - top - 4.).max(80.);
+    let reserve = if m.overlays.info_pos.is_some() {
+        vp.side_margin
+    } else {
+        vp.bottom_reserve + 12.
+    };
+    let max_h = (vp.video_h - top - reserve).clamp(80., upper_h);
+    let panel_h = vp.measured_h.min(max_h);
+    InfoPanelGeometry {
+        side_margin: vp.side_margin,
+        default_top: vp.default_top,
+        left,
+        top,
+        panel_w: vp.panel_w,
+        panel_h,
+        hud_max_w: vp.hud_max_w,
         max_h,
     }
+}
+
+pub(super) fn clamp_dragged_info_pos(
+    m: &WindowShell,
+    raw: (f32, f32),
+    window: &Window,
+    t: ThemeTokens,
+) -> (f32, f32) {
+    let vp = info_panel_viewport_metrics(m, m.is_fullscreen(), window, t);
+    clamp_info_panel_position(
+        raw,
+        vp.video_w,
+        vp.video_h,
+        vp.panel_w,
+        vp.measured_h,
+        vp.drag_min_top,
+        vp.side_margin,
+    )
 }
 
 fn render_info_detail_row(
@@ -495,6 +735,33 @@ pub(super) fn render_info_overlay(
     let stacked = data.is_photo && stack_photo_details(geom.panel_w, f32::from(t.text_sm));
     let row_gap = if data.is_photo { 4. } else { 6. };
     let info_slot = m.chrome.probes.info_bounds.clone();
+    let pinned = m.overlays.info_pinned;
+    let dragging = m.overlays.info_drag.is_some();
+    let cur_left = geom.left;
+    let cur_top = geom.top;
+    let pin_btn = Button::icon(
+        "info-pin",
+        if pinned { Icon::PinFill } else { Icon::Pin },
+        t,
+    )
+    .selected(pinned)
+    .accent_when_selected(true)
+    .tooltip(tip(
+        if pinned {
+            loc.pick(
+                "取消固定（按 Esc 可关闭）",
+                "Unpin Panel (Allow Esc to Close)",
+            )
+        } else {
+            loc.pick("固定面板（按 Esc 不关闭）", "Pin Panel (Keep Open on Esc)")
+        },
+        None,
+    ))
+    .on_click(model_listener(model, |this, _, _, cx| {
+        this.overlays.info_pinned = !this.overlays.info_pinned;
+        this.wake_cursor(cx);
+        this.notify_ui(cx);
+    }));
     let close_btn = Button::icon("info-close", Icon::Close, t)
         .tooltip(tip(
             loc.pick("关闭详情", "Close Info"),
@@ -502,17 +769,60 @@ pub(super) fn render_info_overlay(
         ))
         .on_click(model_listener(model, |this, _, _, cx| {
             this.overlays.info_open = false;
+            this.overlays.info_drag = None;
             this.wake_cursor(cx);
             this.notify_ui(cx);
         }));
-    let place_left = panel_on_left(m.settings().directory_side, fullscreen);
+    let header_actions = hstack(2.)
+        .child(pin_btn)
+        .child(close_btn)
+        .into_any_element();
     let is_photo = data.is_photo;
     let exif_rows = data.exif_rows;
     let has_cached = data.has_cached;
 
-    let panel_box = div()
+    let header = panel_header(
+        m.info_label(),
+        if is_photo && !stacked && m.image_geometry_ready() {
+            Some(m.photo_zoom_label(window.scale_factor() as f64).into())
+        } else {
+            data.video_hdr.then(|| SharedString::from("HDR"))
+        },
+        Some(header_actions),
+        t,
+        cx,
+    )
+    .id("media-info-header")
+    .cursor(if dragging {
+        CursorStyle::ClosedHand
+    } else {
+        CursorStyle::OpenHand
+    })
+    .on_mouse_down(
+        MouseButton::Left,
+        model_listener(model, move |this, ev: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if ev.click_count >= 2 {
+                this.overlays.info_pos = None;
+                this.overlays.info_drag = None;
+                this.wake_cursor(cx);
+                this.notify_ui(cx);
+                return;
+            }
+            this.overlays.info_drag = Some((
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+                cur_left,
+                cur_top,
+            ));
+            this.notify_ui(cx);
+        }),
+    );
+
+    div()
         .id("media-info")
         .absolute()
+        .left(px(geom.left))
         .top(px(geom.top))
         .w(px(geom.panel_w))
         .max_w(px(geom.panel_w))
@@ -523,21 +833,11 @@ pub(super) fn render_info_overlay(
         .overflow_hidden()
         .bg(t.overlay)
         .border_1()
-        .border_color(t.line_strong)
+        .border_color(if pinned { t.accent } else { t.line_strong })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(panel_header(
-            m.info_label(),
-            if is_photo && !stacked && m.image_geometry_ready() {
-                Some(m.photo_zoom_label(window.scale_factor() as f64).into())
-            } else {
-                data.video_hdr.then(|| SharedString::from("HDR"))
-            },
-            Some(close_btn),
-            t,
-            cx,
-        ))
+        .child(header)
         .child(
             div()
                 .id("media-info-scroll")
@@ -596,13 +896,7 @@ pub(super) fn render_info_overlay(
                 .absolute()
                 .inset_0()
                 .size_full(),
-        );
-
-    if place_left {
-        panel_box.left(px(geom.side_margin))
-    } else {
-        panel_box.right(px(geom.side_margin))
-    }
+        )
 }
 
 /// Renders a lightweight, non-interactive, click-through top-left text-only stats HUD
@@ -630,7 +924,7 @@ pub(super) fn render_stats_hud_overlay(
     Some(
         vstack(3.)
             .absolute()
-            .top(px(geom.top))
+            .top(px(geom.default_top))
             .left(px(geom.side_margin))
             .max_w(px(geom.hud_max_w))
             .max_h(px(geom.max_h))
@@ -884,6 +1178,113 @@ mod tests {
         assert_eq!(
             format_dropped_frames(UiLocale::En, Some(-1), Some(4)).as_deref(),
             Some("VO 0 / Decoder 4")
+        );
+    }
+
+    #[test]
+    fn info_panel_stays_on_same_side_in_fullscreen_and_clamps_dragged_position() {
+        use super::{clamp_info_panel_position, panel_on_left};
+        use iris_core::settings::Side;
+
+        // Default side matches windowed & fullscreen consistently (#319).
+        assert!(panel_on_left(Side::Left));
+        assert!(!panel_on_left(Side::Right));
+
+        // Dragging outside the viewport clamps cleanly inside margins.
+        assert_eq!(
+            clamp_info_panel_position((-100., -50.), 1920., 1080., 330., 300., 48., 12.),
+            (12., 48.)
+        );
+        assert_eq!(
+            clamp_info_panel_position((3000., 2000.), 1920., 1080., 330., 300., 48., 12.),
+            (1578., 768.)
+        );
+        assert_eq!(
+            clamp_info_panel_position((600., 320.), 1920., 1080., 330., 300., 48., 12.),
+            (600., 320.)
+        );
+    }
+
+    #[test]
+    fn top_center_osd_stays_centered_when_info_card_does_not_overlap_center() {
+        use super::{FeedbackPlacement, resolve_feedback_placement};
+        use iris_core::settings::OsdAnchor;
+
+        // 2560px fullscreen & 1654px windowed with top-left 330px card: TopCenter stays
+        // truly centered with symmetric margins (no crooked inset).
+        for (window_w, info_x) in [(2560., 20.), (1654., 12.), (1280., 12.)] {
+            assert_eq!(
+                resolve_feedback_placement(
+                    OsdAnchor::TopCenter,
+                    window_w,
+                    50.,
+                    28.,
+                    Some((info_x, 56., 330., 340.)),
+                ),
+                FeedbackPlacement {
+                    anchor: OsdAnchor::TopCenter,
+                    insets: None,
+                },
+                "window_w={window_w} must keep TopCenter OSD truly centered"
+            );
+        }
+
+        // Narrow window or card dragged onto top-center drops cleanly to BottomCenter (still centered).
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                800.,
+                50.,
+                28.,
+                Some((12., 56., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::BottomCenter,
+                insets: None,
+            }
+        );
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                1920.,
+                50.,
+                28.,
+                Some((800., 48., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::BottomCenter,
+                insets: None,
+            }
+        );
+
+        // Card dragged lower than the top pill band never displaces TopCenter.
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopCenter,
+                800.,
+                50.,
+                28.,
+                Some((200., 200., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::TopCenter,
+                insets: None,
+            }
+        );
+
+        // TopLeft anchor clears a top-left card cleanly when room permits.
+        assert_eq!(
+            resolve_feedback_placement(
+                OsdAnchor::TopLeft,
+                1280.,
+                50.,
+                28.,
+                Some((12., 56., 330., 340.)),
+            ),
+            FeedbackPlacement {
+                anchor: OsdAnchor::TopLeft,
+                insets: Some((354., 16.)),
+            }
         );
     }
 }

@@ -476,7 +476,6 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
-        EscapeStep::CloseInfo,
         EscapeStep::ClearSearchText,
         EscapeStep::CloseSearch,
         EscapeStep::CloseDirPopup,
@@ -488,10 +487,27 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
             step
         );
     }
+    // Fullscreen Esc exits fullscreen while keeping Media Info open (#319);
+    // once windowed, Esc closes an unpinned Media Info panel.
+    assert!(ov.info_open);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        EscapeStep::CloseInfo
+    );
+    assert!(!ov.info_open);
+    // Pinned Media Info stays open on Esc in both fullscreen and windowed modes (#319).
+    ov.info_open = true;
+    ov.info_pinned = true;
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
+        EscapeStep::ExitFullscreen
+    );
+    assert!(ov.info_open);
     assert_eq!(
         ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
         EscapeStep::Noop
     );
+    assert!(ov.info_open);
     assert!(buf.palette_input.is_empty() && buf.search_input.is_empty());
 }
 
@@ -2238,7 +2254,6 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         EscapeStep::CloseSettings,
         EscapeStep::CloseContextMenu,
         EscapeStep::ClosePopover,
-        EscapeStep::CloseInfo,
     ] {
         assert_eq!(
             ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
@@ -2252,7 +2267,8 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         );
     }
 
-    // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup.
+    // Once foreground overlays are gone, Esc cancels the inline form before closing dir_popup,
+    // leaving the passive Media Info inspector open across fullscreen exit (#319).
     assert_eq!(
         ov.dismiss_next_escape(&mut buf, PluginModalLayer::Inline, false, true),
         EscapeStep::CancelPluginModal
@@ -2261,7 +2277,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         !buf.form_fields
             .contains_key("modal:iris.webdav:webdav.add:url")
     );
-    // Next Esc closes the floating sidebar drawer, then exits fullscreen.
+    // Next Esc closes the floating sidebar drawer, then exits fullscreen while keeping Media Info open.
     assert_eq!(
         ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::CloseDirPopup
@@ -2270,6 +2286,12 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
         ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, true),
         EscapeStep::ExitFullscreen
     );
+    assert!(ov.info_open);
+    assert_eq!(
+        ov.dismiss_next_escape(&mut buf, PluginModalLayer::None, false, false),
+        EscapeStep::CloseInfo
+    );
+    assert!(!ov.info_open);
 }
 
 #[test]

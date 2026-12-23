@@ -2065,7 +2065,13 @@ impl Render for IrisWindow {
                 _ => Vec::new(),
             })
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
-            .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
+            .children(chrome::render_top_pill(
+                &self.model,
+                fullscreen,
+                window,
+                t,
+                cx,
+            ))
             // Drop-target affordance & handler mounted above Layer 1.5 `.occlude()` overlay
             // titlebar, suppressed whenever a modal/consent blocks drops.
             .when(show_drop_overlay, |d| {
