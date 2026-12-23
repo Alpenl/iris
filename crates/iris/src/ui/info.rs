@@ -833,7 +833,7 @@ pub(super) fn render_info_overlay(
         .overflow_hidden()
         .bg(t.overlay)
         .border_1()
-        .border_color(if pinned { t.accent } else { t.line_strong })
+        .border_color(t.line_strong)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, cx| cx.stop_propagation())
