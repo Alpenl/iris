@@ -4,6 +4,8 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Expand a notebook panel over the whole window. The video moves into a left column with its subtitle as text below, audio shows only its name and subtitle, and the sidebar button folds the column. Opening a notebook with nothing playing starts expanded.
+
 ## [v0.0.61] — 2026-12-25
 
 - Keep the window size and position restored by the system when leaving fullscreen with a double-click or Escape (#361).

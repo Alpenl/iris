@@ -377,7 +377,8 @@ impl WindowShell {
             fullscreen: self.is_fullscreen(),
             windowed_edge_hover_sidebar: self.settings().windowed_edge_hover_sidebar,
             docked_sidebar_open: self.docked_sidebar_open(),
-            custom_workbench_active: self.app.active_custom_workbench().is_some(),
+            custom_workbench_active: self.app.active_custom_workbench().is_some()
+                || self.page_open(),
             has_blocking_overlay: self.has_blocking_overlay(),
             any_input_focused: self.text_inputs.is_any_focused(window),
             bottom_drawer: self.sidebar_is_bottom_drawer(),

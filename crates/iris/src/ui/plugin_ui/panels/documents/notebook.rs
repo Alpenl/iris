@@ -672,7 +672,8 @@ pub(super) fn tools(
                     s.note_timestamp(id, false, cx)
                 })),
         );
-        if options.video_frame {
+        let audio = model.read(cx).playback_view().kind() == Some(iris_core::library::Kind::Audio);
+        if options.video_frame && !audio {
             row = row.child(
                 action("frame", Icon::Camera, "插入帧")
                     .on_click(model_listener(model, move |s, _, _, cx| {

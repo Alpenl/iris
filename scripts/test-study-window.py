@@ -183,7 +183,7 @@ def exercise(s, movie, received, output):
     wait(doc, lambda d: d["bytes"] == cue["bytes"] + 4, "bold via toolbar")
     keys(mod + "-z", "escape")
     wait(doc, lambda d: d["bytes"] == cue["bytes"] and not d["toolbar"][2], "undo and dismiss")
-    click(987, 54)
+    click(959, 54)
     wait(doc, lambda d: d["bounds"][1] > cue["bounds"][1], "view options")
     click(848, 87)
     raw = wait(doc, lambda d: d["source"], "show raw Markdown")
@@ -191,9 +191,9 @@ def exercise(s, movie, received, output):
     snap("source")
     click(848, 87)
     wait(doc, lambda d: not d["source"], "compact notebook references")
-    click(987, 54)
+    click(959, 54)
     wait(doc, lambda d: d["bounds"][1] == cue["bounds"][1], "collapse options")
-    click(1017, 54)
+    click(989, 54)
     wait(doc, lambda d: d["preview"], "Markdown")
     snap("preview")
     s.send("mpv seek 6 absolute+exact")
@@ -203,7 +203,7 @@ def exercise(s, movie, received, output):
         assert reply(s, f"drag-{phase} 866 92") == "ok"
         time.sleep(0.2)
     wait(lambda: float(s.get_prop("time-pos")), lambda x: abs(x - before) < .05, "time link")
-    click(1017, 54)
+    click(989, 54)
     click(930, 722)
     consent = wait(doc, lambda d: d["consent"], "audio consent")
     snap("consent")
@@ -252,10 +252,10 @@ def exercise(s, movie, received, output):
     assert all(p.read_bytes() == contents for p, contents in original.items())
     keys("escape")
     snap("restored")
-    click(1017, 54)
+    click(989, 54)
     wait(doc, lambda d: d["preview"], "reopen preview")
     snap("saved")
-    click(1017, 54)
+    click(989, 54)
     click(955, 722)
     consent = wait(doc, lambda d: d["consent"], "follow consent")
     click(1008, 722)
@@ -271,10 +271,110 @@ def exercise(s, movie, received, output):
           "manual insertion, save/reopen, follow and seek cancellation")
 
 
+def exercise_page(s, movie, output):
+    """Expand the notebook over the whole window with no media, audio and video."""
+    def state():
+        return json.loads(reply(s, "panel-state"))
+
+    def page(want, label):
+        return wait(lambda: state()["page"],
+                    lambda p: all(p[k] == v for k, v in want.items()), label)
+
+    def note_width(low, high, label):
+        return wait(lambda: next((d for d in state()["docs"] if d["mount"]), {}),
+                    lambda d: d.get("revision", 0) and low < d["bounds"][2] < high, label)
+
+    def act(action):
+        s.send("panel-page " + action)
+
+    def click(x, y):
+        assert "failed" not in reply(s, f"click {x} {y}")
+        time.sleep(0.25)
+
+    def snap(name):
+        if output:
+            time.sleep(0.25)
+            assert s.snap(output / (name + ".png"))
+
+    def key(stroke):
+        driver["key"](s, stroke)
+
+    def drawn(want):
+        wait(lambda: s.get_prop("sub-visibility"), lambda v: v == want, "subtitle in picture " + want)
+
+    driver["focus_test_window"](s)
+    s.install_dev_plugin(Path("target/plugin-v2/examples/example.study.irisplugin").resolve(),
+                         expected_plugin_id="example.study")
+    s.resize(1280, 800)
+    s.send("panel-open example.study study")
+    s.wait_for("[iris/control] panel-state ")
+    note_width(600, 700, "page without media")
+    opened = page({"column": False, "picture": False}, "no column without media")
+    assert opened["open"]
+    click(121, 18)
+    page({"column": False}, "sidebar button is inert without media")
+    snap("page-empty")
+
+    s.open_and_wait(movie)
+    assert s.pause_playback()
+    page({"column": True, "picture": True, "caption": True}, "picture in the column")
+    drawn("no")
+    snap("page-video")
+    click(121, 18)
+    page({"column": False, "picture": False}, "fold the column")
+    drawn("yes")
+    click(121, 18)
+    page({"column": True, "picture": True}, "unfold the column")
+    click(38, 248)
+    page({"column": True, "picture": False, "caption": True}, "hide the picture")
+    before = float(s.get_prop("time-pos"))
+    key("right")
+    wait(lambda: float(s.get_prop("time-pos")), lambda x: x > before + 3, "shortcuts without a picture")
+    act("picture")
+    page({"picture": True}, "show the picture")
+    key("v")
+    page({"caption": False}, "the user hides subtitles")
+    drawn("no")
+    key("v")
+    page({"caption": True}, "the user shows subtitles")
+    drawn("no")
+    key("i")
+    info = wait(lambda: s.query_ui_json()["bounds"]["info"], lambda b: b and b["h"] > 200, "details card")
+    assert info["x"] > 900 and info["x"] + info["w"] <= 1280 and info["y"] + info["h"] < 760
+    snap("page-info")
+    key("i")
+    key("f")
+    page({"open": 0}, "fullscreen shows the picture alone")
+    drawn("yes")
+    time.sleep(1)
+    key("f")
+    page({"picture": True, "caption": True}, "return from fullscreen")
+    drawn("no")
+    time.sleep(1)
+    s.resize(640, 740)
+    page({"column": True, "picture": True}, "narrow window")
+    snap("page-narrow")
+    s.resize(1280, 800)
+
+    sound = movie.with_suffix(".m4a")
+    s.send(f"open {sound}")
+    wait(lambda: s.get_prop("path") or "", lambda p: p.endswith(sound.name), "audio")
+    page({"column": True, "picture": False}, "audio has no picture area")
+    snap("page-audio")
+    s.send("sidebar playlist")
+    page({"open": 0}, "asking for the playlist returns the note to the side")
+    note_width(200, 400, "note beside the player")
+    drawn("yes")
+    print("PASS notebook page: no media, picture column, subtitle text, shortcuts, details, fullscreen, "
+          "narrow window, audio, back to the side")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=Path("target/debug/iris"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--page-only", action="store_true",
+                        help="Check the expanded notebook and skip the editor")
     parser.add_argument("--recognize", action="store_true",
                         help="Use macOS say and a local PocketSphinx decoder on synthetic speech")
     args = parser.parse_args()
@@ -303,10 +403,17 @@ def main():
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                         "testsrc2=size=480x270:rate=24", *audio, "-t", "32", "-c:v", "libx264",
                         "-preset", "ultrafast", "-c:a", "aac", str(movie)], check=True)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=32", "-c:a", "aac",
+                        str(movie.with_suffix(".m4a"))], check=True)
         movie.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:32,000\nDemo cue 字幕\n\n", encoding="utf-8")
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
+            with driver["IrisHarnessSession"](args.bin.resolve()) as session:
+                exercise_page(session, movie, args.output)
+            if args.page_only:
+                return
             with driver["IrisHarnessSession"](args.bin.resolve()) as session:
                 exercise(session, movie, received, args.output)
         finally:

@@ -24,6 +24,7 @@ use iris_api::{
 use iris_base::fs_util;
 use iris_core::{catalog::SidebarMode, settings::Side};
 mod native;
+pub(in crate::ui) mod page;
 use PanelKey::{Native, Plugin};
 use iris_plugin_host::PanelMount;
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
@@ -65,6 +66,7 @@ pub(in crate::ui) struct PanelWorkspace {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     native_bounds: [native::NativeBounds; 2],
     menu: Option<PanelKey>,
+    page: page::Page,
     confirm: Option<Id>,
     closing: Option<Id>,
 }
@@ -143,6 +145,10 @@ impl WindowShell {
             let _ = h.update(cx, |_, window, _| window.activate_window());
             return;
         }
+        // Another panel was asked for, so make room for it beside the player.
+        if self.page_open() && self.panels.page.shows(id) == Some(false) {
+            self.collapse_page(cx);
+        }
         self.place_panel(id, p, false, cx);
     }
     fn place_panel(
@@ -183,15 +189,18 @@ impl WindowShell {
         if !ok {
             self.show_error_toast("无法保存面板布局，已保留原文件", cx);
         }
+        self.drop_hidden_field();
+        self.reconcile_note_jobs(cx);
+        self.resume_changes(cx);
+        self.notify_ui(cx);
+    }
+    fn drop_hidden_field(&mut self) {
         if let Some(key) = self.text_inputs.active_form_key.as_deref()
             && (key.starts_with("doc:") || key.starts_with("dock:"))
             && !self.panel_key_visible(key)
         {
             self.text_inputs.active_form_key = None;
         }
-        self.reconcile_note_jobs(cx);
-        self.resume_changes(cx);
-        self.notify_ui(cx);
     }
     /// Keep saved siblings in step after their shared frame changed size.
     fn save_frame(&mut self, id: PanelKey, cx: &mut Context<Self>) {
@@ -220,17 +229,24 @@ impl WindowShell {
                 || (!self.is_fullscreen() && self.app.active_custom_workbench().is_none()))
     }
     pub(in crate::ui) fn panels_reserve_space(&self) -> bool {
-        self.panel_insets(self.chrome.last_viewport_w, self.chrome.last_viewport_h)
-            != PanelInsets::default()
+        self.page_open()
+            || self.panel_insets(self.chrome.last_viewport_w, self.chrome.last_viewport_h)
+                != PanelInsets::default()
     }
     pub(in crate::ui) fn panel_insets_resolver(&self) -> impl Fn(f32, f32) -> PanelInsets + use<> {
         let mut deck = self.available_panels();
-        if self.floating_sidebar_open() {
+        if self.page_open() {
+            // The page is the whole player area, not a frame around the picture.
+            deck.entries.clear();
+        } else if self.floating_sidebar_open() {
             deck.entries.retain(|(k, _)| matches!(k, Plugin(_)));
         }
         move |w, h| PanelInsets::from_rects(&deck.clone().for_viewport(w, h).rectangles(w, h))
     }
     pub(in crate::ui) fn panel_insets(&self, w: f32, h: f32) -> PanelInsets {
+        if self.page_open() {
+            return PanelInsets::default();
+        }
         PanelInsets::from_rects(&self.panel_rectangles(&self.visible_deck(), w, h))
     }
     pub(in crate::ui) fn panel_tab_targets(&self, key: &str) -> Vec<(String, Option<usize>)> {
@@ -706,6 +722,11 @@ fn panel_body(
                 })),
         );
     } else {
+        if let Plugin(mount) = id
+            && documents::fills_panel(&shell.panels.mounts[&mount])
+        {
+            header = header.child(page::expand_button(model, mount, t));
+        }
         header = header
             .child(
                 Button::compact_icon(id.element("place"), Icon::More, t)

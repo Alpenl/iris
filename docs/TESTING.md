@@ -2,9 +2,11 @@
 
 ## 学习笔记与语音端点
 
-按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录，加 `--page-only` 只检查大界面。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
 
 macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。未验证线上模型、中文识别准确率、Windows 与分数 DPI。
+
+大界面部分检查无媒体打开、画面收进左栏、字幕只画一处、收起左栏和画面后的快捷键、详情卡位置、全屏往返、640 宽窄窗、音频，以及打开播放列表后回到侧边。
 
 ## 可组合面板与多行文本
 

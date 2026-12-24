@@ -301,6 +301,7 @@ impl WindowShell {
     pub(in crate::ui) fn floating_sidebar_open(&self) -> bool {
         self.app.active_custom_workbench().is_none()
             && !self.docked_sidebar_open()
+            && !self.page_open()
             && self.overlays.dir_popup.is_open()
     }
 
@@ -315,7 +316,13 @@ impl WindowShell {
 
     #[inline]
     pub(in crate::ui) fn effective_shell_config(&self) -> EffectiveShellConfig {
-        self.chrome.cached_shell_config
+        let mut config = self.chrome.cached_shell_config;
+        if self.page_open() {
+            // The control bar serves the whole page and never fits inside the small picture.
+            config.dock_style = DockStyle::Standard;
+            config.timeline_visibility = TimelineVisibility::Always;
+        }
+        config
     }
 
     pub(in crate::ui) fn refresh_cached_shell_config(&mut self) {
@@ -366,6 +373,7 @@ impl WindowShell {
     pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
         self.app.active_custom_workbench().is_none()
             && !self.is_fullscreen()
+            && !self.page_open()
             && self.settings().directory_open
     }
 

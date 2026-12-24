@@ -226,6 +226,7 @@ impl WindowShell {
             self.dock_is_visible(),
             self.overlays.settings_open,
             self.overlays.popover.is_some(),
+            self.page_shows_caption(),
         ) {
             self.notify_ui(cx);
         }
