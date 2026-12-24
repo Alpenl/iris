@@ -204,6 +204,11 @@ def check_playlist_drop(session, movie):
         check(saved == expected, f"unexpected queue order {saved}")
     # Move the first row after the last row and back, without playing it.
     for start, end, offset in ((224, 304, -1), (296, 224, 1)):
+        # File resolution updates the queue before GPUI paints its new row keys.
+        # Enter the source row and wait for its hit targets before pressing.
+        before = session.query_ui_json()["renders"]
+        session.move_mouse(x, start)
+        wait(session.query_ui_json, lambda row: row["renders"] > before, "painted queue row")
         for command, y in (("drag-start", start), ("drag-move", start + 6),
                            ("drag-move", end), ("drag-end", end)):
             check(reply(session, f"{command} {x} {y}") != "failed", command)
