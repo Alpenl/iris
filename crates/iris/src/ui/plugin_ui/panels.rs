@@ -43,6 +43,14 @@ impl PanelKey {
             Plugin(id) => id.0.to_string(),
         }
     }
+    /// Tabs keep this order. Activating one only changes the selection.
+    fn tab_order(self) -> (u8, u64) {
+        match self {
+            Native(SidebarMode::Browse) => (0, 0),
+            Native(SidebarMode::Playlist) => (1, 0),
+            Plugin(id) => (2, id.0),
+        }
+    }
     fn element(self, action: &str) -> gpui::SharedString {
         format!("panel-{action}-{}", self.token()).into()
     }
@@ -154,8 +162,10 @@ impl WindowShell {
         if save {
             p.follows_default = false;
         }
-        let ok = !save || persist(self.layout_file(id), p);
         self.panels.deck.put(id, p);
+        // Joining an edge adopts the size of the frame already there.
+        let p = self.panels.deck.get(id).unwrap_or(p);
+        let ok = !save || persist(self.layout_file(id), p);
         self.panels.menu = None;
         self.cancel_all_pointer_drags(cx);
         if matches!(id, Native(_))
@@ -182,6 +192,18 @@ impl WindowShell {
         self.reconcile_note_jobs(cx);
         self.resume_changes(cx);
         self.notify_ui(cx);
+    }
+    /// Keep saved siblings in step after their shared frame changed size.
+    fn save_frame(&mut self, id: PanelKey, cx: &mut Context<Self>) {
+        let mut ok = true;
+        for key in self.panels.deck.siblings(id) {
+            if let Some(p) = self.panels.deck.get(key).filter(|p| !p.follows_default) {
+                ok &= persist(self.layout_file(key), p);
+            }
+        }
+        if !ok {
+            self.show_error_toast("无法保存面板布局，已保留原文件", cx);
+        }
     }
     fn panel_visible(&self, id: Id) -> bool {
         self.visible_deck().active(Plugin(id))
@@ -268,7 +290,7 @@ impl WindowShell {
         let y = f32::from(pos.y);
         if drag.resize {
             p.resize(dx, dy);
-        } else if dx.abs() + dy.abs() > 4. {
+        } else if dx.abs() + dy.abs() > 8. {
             drag.preview = snap_edge(x, y, w, h);
             p.collapsed = false;
             p.mode = match p.mode {
@@ -287,7 +309,20 @@ impl WindowShell {
             }
         }
         if end {
-            self.place_panel(drag.id, p, p != drag.initial, cx);
+            let changed = p != drag.initial;
+            if changed && drag.resize {
+                for key in self.panels.deck.siblings(drag.id) {
+                    if let Some((_, p)) =
+                        self.panels.deck.entries.iter_mut().find(|(k, _)| *k == key)
+                    {
+                        p.follows_default = false;
+                    }
+                }
+            }
+            self.place_panel(drag.id, p, changed, cx);
+            if changed && drag.resize {
+                self.save_frame(drag.id, cx);
+            }
         } else {
             self.panels.deck.put(drag.id, p);
             self.panels.drag = Some(drag);
@@ -488,6 +523,7 @@ pub(in crate::ui) fn frames(model: &Entity<WindowShell>, window: &Window, cx: &A
             .is_some_and(|p| p.mode == Placement::Detached)
         {
             bounds.header.set([0.; 4]);
+            bounds.tab.set([0.; 4]);
         }
         bounds.detach.set([0.; 4]);
     }
@@ -575,45 +611,88 @@ fn panel_body(
         );
     }));
     if p.collapsed {
-        return dock_panel(div().child(collapse).into_any_element(), None, None, t);
+        let frame = dock_panel(div().child(collapse).into_any_element(), None, None, t);
+        return drop_target(frame, model, id).into_any_element();
     }
     let visible = shell.visible_deck();
     let displayed = visible.get(id).unwrap_or(p);
-    let same = visible
+    let mut same = visible
         .entries
         .iter()
         .filter(|(_, l)| l.mode == Placement::Docked && l.edge == displayed.edge)
+        .map(|(k, _)| *k)
         .collect::<Vec<_>>();
+    same.sort_by_key(|k| k.tab_order());
+    let tabbed = same.len() > 1 && displayed.mode == Placement::Docked;
+    // Tabs name every panel in the frame, so they replace the title and are its drag handles.
+    let heading = if tabbed {
+        let mut tabs = hstack(4.).flex_wrap().py(px(5.)).pl(px(2.));
+        for k in same {
+            let Some(name) = shell.panel_title(k) else {
+                continue;
+            };
+            let tab = div()
+                .flex_none()
+                // The button keeps the press for its click, so start the drag before it.
+                .capture_any_mouse_down(model_listener(
+                    model,
+                    move |s, e: &MouseDownEvent, _, cx| {
+                        if e.button == MouseButton::Left {
+                            s.begin_panel_drag(k, false, e.position, cx);
+                        }
+                    },
+                ))
+                .child(chip_button(k.element("select"), name, k == id, t).on_click(
+                    model_listener(model, move |s, _, _, cx| s.activate_panel(k, cx)),
+                ));
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            let tab = match k {
+                Native(mode) => native::measure(tab, &shell.panels.bounds(mode).tab),
+                Plugin(_) => tab,
+            };
+            let tab = tab.id(k.element("tab"));
+            tabs = tabs.child(if k == Native(SidebarMode::Playlist) {
+                sidebar::queue_drop_zone(tab, model, None, t)
+            } else {
+                drop_target(tab, model, k)
+            });
+        }
+        tabs
+    } else {
+        div()
+            .pl(px(9.))
+            .text_color(t.text_dim)
+            .child(ellipsis_text(title))
+    };
     let mut header = hstack(3.)
-        .h(px(34.))
+        .min_h(px(34.))
         .flex_none()
         .px(px(4.))
         .text_color(t.text)
         .text_size(t.text_sm)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pl(px(9.))
-                .text_color(t.text_dim)
-                .cursor_pointer()
-                .child(ellipsis_text(title))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
-                        s.begin_panel_drag(id, false, e.position, cx);
-                        cx.stop_propagation();
-                    }),
-                ),
-        );
+        .child(heading.flex_1().min_w_0().cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
+                s.begin_panel_drag(id, false, e.position, cx);
+                cx.stop_propagation();
+            }),
+        ));
     #[cfg(any(debug_assertions, feature = "devtools"))]
     if let Native(mode) = id {
         header = native::measure(header, &shell.panels.bounds(mode).header);
     }
+    // Beside several tabs, document actions get their own row.
+    let mut actions = None;
     if let Plugin(mount) = id
         && let Some(doc) = documents::primary(shell, mount)
     {
-        header = documents::document_actions(header, model, doc, (width - 24.).max(1.), cx);
+        let width = (width - 24.).max(1.);
+        if tabbed {
+            let row = hstack(3.).h(px(30.)).flex_none().px(px(4.)).justify_end();
+            actions = Some(documents::document_actions(row, model, doc, width, cx));
+        } else {
+            header = documents::document_actions(header, model, doc, width, cx);
+        }
     }
     if detached {
         header = header.child(
@@ -651,32 +730,7 @@ fn panel_body(
                 })),
         ),
     );
-    if same.len() > 1 && displayed.mode == Placement::Docked {
-        let mut tabs = hstack(4.)
-            .id(id.element("tabs"))
-            .overflow_x_scroll()
-            .px(px(6.));
-        for &(k, _) in same {
-            let Some(name) = shell.panel_title(k) else {
-                continue;
-            };
-            let tab = chip_button(k.element("select"), name, k == id, t)
-                .on_click(model_listener(model, move |s, _, _, cx| {
-                    s.activate_panel(k, cx)
-                }));
-            tabs = if k == Native(SidebarMode::Playlist) {
-                tabs.child(sidebar::queue_drop_zone(
-                    div().id(k.element("drop")).flex_none().child(tab),
-                    model,
-                    None,
-                    t,
-                ))
-            } else {
-                tabs.child(tab)
-            };
-        }
-        controls = controls.child(tabs);
-    }
+    controls = controls.children(actions);
     if shell.panels.menu == Some(id) && !detached {
         let mut bar = hstack(4.).flex_wrap().p(px(6.));
         for (edge, label) in [(Left, "左"), (Right, "右"), (Top, "上"), (Bottom, "下")] {
@@ -768,5 +822,23 @@ fn panel_body(
         }
         .into_any_element()
     });
-    dock_panel(controls.into_any_element(), Some(content), handle, t)
+    let frame = dock_panel(controls.into_any_element(), Some(content), handle, t);
+    drop_target(frame, model, id).into_any_element()
+}
+
+/// Panels occlude the player's own drop target. Files dropped on the playlist join the
+/// queue; on any other panel they open like a drop on the picture.
+fn drop_target<E: InteractiveElement>(target: E, model: &Entity<WindowShell>, id: PanelKey) -> E {
+    let playlist = id == Native(SidebarMode::Playlist);
+    target.on_drop(model_listener(
+        model,
+        move |s, paths: &gpui::ExternalPaths, w, cx| {
+            cx.stop_propagation();
+            if playlist {
+                s.queue_dropped_paths(paths, None, cx);
+            } else {
+                s.open_dropped_paths(paths, w, cx);
+            }
+        },
+    ))
 }

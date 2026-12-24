@@ -9,6 +9,10 @@ use gpui::{
 use iris_api::DockEdge::{self, *};
 
 pub(in crate::ui) const EDGES: [DockEdge; 4] = [Left, Right, Top, Bottom];
+/// Smallest usable panel frame, and the picture kept free beside docked panels.
+const MIN_PANEL: (f32, f32) = (232., 156.);
+const MIN_PICTURE: (f32, f32) = (300., 172.);
+const COLLAPSED: f32 = 36.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum Placement {
@@ -35,6 +39,15 @@ impl PanelLayout {
             height: 248.,
             collapsed: false,
             follows_default: true,
+        }
+    }
+    fn docked_on(&self, edge: DockEdge) -> bool {
+        self.mode == Placement::Docked && self.edge == edge
+    }
+    fn share_extent(&mut self, frame: &Self) {
+        match self.edge {
+            Left | Right => self.width = frame.width,
+            Top | Bottom => self.height = frame.height,
         }
     }
     pub fn resize(&mut self, dx: f32, dy: f32) {
@@ -104,32 +117,91 @@ impl<K: Copy + Eq> PanelDeck<K> {
     pub fn get(&self, key: K) -> Option<PanelLayout> {
         self.entries.iter().find(|(k, _)| *k == key).map(|p| p.1)
     }
-    pub fn put(&mut self, key: K, layout: PanelLayout) {
+    /// Tabs docked on one edge share a frame and therefore its size. A panel that joins an
+    /// edge takes the size of the frame there; changing a docked panel changes its frame.
+    pub fn put(&mut self, key: K, mut layout: PanelLayout) {
+        if layout.mode == Placement::Docked {
+            let stays = self.get(key).is_some_and(|p| p.docked_on(layout.edge));
+            let mut frame = self
+                .entries
+                .iter_mut()
+                .rev()
+                .filter(|(k, p)| *k != key && p.docked_on(layout.edge));
+            if stays {
+                frame.for_each(|(_, p)| p.share_extent(&layout));
+            } else if let Some((_, p)) = frame.next() {
+                layout.share_extent(p);
+            }
+        }
         self.entries.retain(|(k, _)| *k != key);
         self.entries.push((key, layout));
     }
-    /// A side panel and the video no longer fit side by side. Present multiple
-    /// in-player panels as one tab strip instead of stacking their hit targets.
-    /// Only the projection changes. Detached windows keep their own viewport.
+    /// Other tabs in the same docked frame.
+    pub fn siblings(&self, key: K) -> Vec<K> {
+        let Some(p) = self.get(key).filter(|p| p.mode == Placement::Docked) else {
+            return vec![];
+        };
+        self.entries
+            .iter()
+            .filter(|(k, l)| *k != key && l.docked_on(p.edge))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+    /// Panels that no longer fit around the picture share one tab strip instead of covering
+    /// it. Only the projection changes. Detached windows keep their own viewport.
     pub fn for_viewport(mut self, width: f32, height: f32) -> Self {
-        if width > 0.
-            && width < 300. + 232.
-            && self
+        if width <= 0. {
+            return self;
+        }
+        let open = |p: &PanelLayout| !p.collapsed && p.mode != Placement::Detached;
+        let docked = |deck: &Self, edge| {
+            deck.entries
+                .iter()
+                .any(|(_, p)| open(p) && p.docked_on(edge))
+        };
+        let (left, right) = (docked(&self, Left), docked(&self, Right));
+        if width < MIN_PICTURE.0 + MIN_PANEL.0 {
+            let inside = |p: &PanelLayout| p.mode != Placement::Detached;
+            let floating_only = self
                 .entries
                 .iter()
-                .filter(|(_, p)| p.mode != Placement::Detached)
-                .nth(1)
-                .is_some()
-        {
-            for (_, p) in &mut self.entries {
-                if p.mode != Placement::Detached {
-                    p.mode = Placement::Docked;
-                    p.edge = Bottom;
-                    p.height = p.height.min((height * 0.6).max(156.));
+                .filter(|(_, p)| inside(p))
+                .all(|(_, p)| p.mode != Placement::Docked);
+            if !floating_only || self.entries.iter().filter(|(_, p)| inside(p)).count() > 1 {
+                self.merge(Bottom, inside);
+                for (_, p) in self.entries.iter_mut().filter(|(_, p)| inside(p)) {
+                    p.height = p.height.min((height * 0.6).max(MIN_PANEL.1));
                 }
             }
+            return self;
+        }
+        if width < MIN_PICTURE.0 + MIN_PANEL.0 * 2. && (left || right) {
+            self.merge(if left { Left } else { Right }, |p| {
+                open(p) && (p.mode != Placement::Docked || matches!(p.edge, Left | Right))
+            });
+        }
+        if height < MIN_PICTURE.1 + MIN_PANEL.1 * 2. && docked(&self, Top) && docked(&self, Bottom)
+        {
+            self.merge(Bottom, |p| open(p) && p.docked_on(Top));
         }
         self
+    }
+    fn merge(&mut self, edge: DockEdge, moves: impl Fn(&PanelLayout) -> bool) {
+        for (_, p) in &mut self.entries {
+            if moves(p) {
+                p.mode = Placement::Docked;
+                p.edge = edge;
+            }
+        }
+        let tabs = || self.entries.iter().filter(|(_, p)| p.docked_on(edge));
+        let width = tabs().map(|(_, p)| p.width).fold(0., f32::max);
+        let height = tabs().map(|(_, p)| p.height).fold(0., f32::max);
+        for (_, p) in self.entries.iter_mut().filter(|(_, p)| p.docked_on(edge)) {
+            match edge {
+                Left | Right => p.width = width,
+                Top | Bottom => p.height = height,
+            }
+        }
     }
 
     pub fn active(&self, key: K) -> bool {
@@ -140,7 +212,7 @@ impl<K: Copy + Eq> PanelDeck<K> {
                         .entries
                         .iter()
                         .rev()
-                        .find(|(_, l)| l.mode == Placement::Docked && l.edge == p.edge)
+                        .find(|(_, l)| l.docked_on(p.edge))
                         .is_some_and(|(k, _)| *k == key))
         })
     }
@@ -150,8 +222,8 @@ impl<K: Copy + Eq> PanelDeck<K> {
         let mut center_h = h;
         let mut out = vec![];
         let mut used = Vec::new();
-        // Most recently activated edge gets first claim. Below the minimum central
-        // viewport size we overlay that edge and keep older edges accessible as tabs.
+        // The most recently activated edge gets first claim, up to the smallest usable
+        // picture and opposite panel. Docked frames always reserve their space.
         for &(key, p) in self.entries.iter().rev() {
             let edge = p.edge;
             if p.mode == Placement::Detached {
@@ -163,7 +235,7 @@ impl<K: Copy + Eq> PanelDeck<K> {
             let overlay = match p.mode {
                 Placement::Floating { x, y } => {
                     if p.collapsed {
-                        height = 36.;
+                        height = COLLAPSED;
                     }
                     Some((
                         x.clamp(0., (w - width).max(0.)),
@@ -175,45 +247,36 @@ impl<K: Copy + Eq> PanelDeck<K> {
                         continue;
                     }
                     used.push(edge);
-                    let budget = if side {
-                        center_w - 300.
-                    } else {
-                        center_h - 172.
+                    let opposite = match edge {
+                        Left => Right,
+                        Right => Left,
+                        Top => Bottom,
+                        Bottom => Top,
                     };
-                    let min = if side { 232. } else { 156. };
+                    let (center, preferred, picture, min) = if side {
+                        (&mut center_w, width, MIN_PICTURE.0, MIN_PANEL.0)
+                    } else {
+                        (&mut center_h, height, MIN_PICTURE.1, MIN_PANEL.1)
+                    };
+                    let pending = self
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|(_, l)| !used.contains(&opposite) && l.docked_on(opposite))
+                        .map_or(0., |(_, l)| if l.collapsed { COLLAPSED } else { min });
                     let extent = if p.collapsed {
-                        36.
-                    } else if budget >= min {
-                        if side {
-                            width.min(budget)
-                        } else {
-                            height.min(budget)
-                        }
-                    } else if side {
-                        width
+                        COLLAPSED
                     } else {
-                        height
-                    };
+                        preferred.min((*center - picture - pending).max(min))
+                    }
+                    .min(*center);
+                    *center -= extent;
                     if side {
-                        width = extent.min(w);
-                        height = h
+                        (width, height) = (extent, h);
                     } else {
-                        height = extent.min(h);
-                        width = w
+                        (width, height) = (w, extent);
                     }
-                    if budget < extent {
-                        Some((
-                            if edge == Right { w - width } else { 0. },
-                            if edge == Bottom { h - height } else { 0. },
-                        ))
-                    } else {
-                        if side {
-                            center_w -= width;
-                        } else {
-                            center_h -= height;
-                        }
-                        None
-                    }
+                    None
                 }
                 Placement::Detached => unreachable!(),
             };
@@ -260,12 +323,13 @@ pub(in crate::ui) fn snap_edge(x: f32, y: f32, w: f32, h: f32) -> Option<DockEdg
 }
 
 /// Generic frame with slots for host controls, content and the resize handle.
+/// It occludes the player, so the caller attaches its own external file drop.
 pub(in crate::ui) fn dock_panel(
     header: AnyElement,
     content: Option<AnyElement>,
     handle: Option<AnyElement>,
     t: ThemeTokens,
-) -> AnyElement {
+) -> gpui::Div {
     div()
         .relative()
         .flex()
@@ -281,7 +345,6 @@ pub(in crate::ui) fn dock_panel(
         .child(header)
         .children(content)
         .children(handle)
-        .into_any_element()
 }
 /// A second native surface for the same owner. The callback returns None when
 /// the slot is gone or has returned to the main deck. Never retain the owner.
@@ -387,8 +450,13 @@ mod tests {
             }
         );
         assert_eq!(
-            PanelInsets::from_rects(&deck.rectangles(480., 300.)),
-            PanelInsets::default()
+            PanelInsets::from_rects(&deck.rectangles(764., 484.)),
+            PanelInsets {
+                left: 232.,
+                right: 232.,
+                top: 156.,
+                bottom: 156.
+            }
         );
         deck.put(
             0,
@@ -429,7 +497,7 @@ mod tests {
         let rects = narrow.rectangles(480., 284.);
         assert_eq!(rects.len(), 1);
         assert_eq!(rects[0].edge, Bottom);
-        assert!(rects[0].overlay.unwrap().1 >= 80.);
+        assert!(rects[0].overlay.is_none() && rects[0].height <= 192.);
         assert!(!narrow.active(0) && narrow.active(1) && narrow.active(2));
         assert_eq!(narrow.get(2).unwrap().mode, Placement::Detached);
         let wide = deck.for_viewport(1200., 760.);
@@ -446,11 +514,6 @@ mod tests {
         let wide = deck.rectangles(1400., 900.);
         assert!(wide.iter().all(|r| r.overlay.is_none()));
         assert_eq!(wide.iter().find(|r| r.edge == Top).unwrap().width, 716.);
-        assert!(
-            deck.rectangles(440., 280.)
-                .iter()
-                .all(|r| r.overlay.is_some())
-        );
         assert_eq!(deck.rectangles(1400., 900.)[0].width, 342.);
         let mut left = PanelLayout::new(Left);
         deck.put(5, left);
@@ -467,5 +530,63 @@ mod tests {
         );
         assert_eq!(snap_edge(20., 8., 320., 240.), Some(Top));
         assert_eq!(snap_edge(144., 180., 320., 240.), None);
+    }
+
+    #[test]
+    fn docked_tabs_share_one_size_in_either_direction() {
+        let mut deck = PanelDeck::default();
+        let mut files = PanelLayout::new(Left);
+        files.width = 300.;
+        deck.put(0, files);
+        deck.put(1, PanelLayout::new(Left));
+        assert_eq!(deck.get(1).unwrap().width, 300.);
+        files.resize(120., 0.);
+        deck.put(0, files);
+        assert_eq!(deck.get(1).unwrap().width, 420.);
+        assert_eq!(deck.siblings(0), vec![1]);
+        let mut float = deck.get(1).unwrap();
+        float.mode = Placement::Floating { x: 0., y: 0. };
+        float.width = 500.;
+        deck.put(1, float);
+        assert_eq!(deck.get(0).unwrap().width, 420.);
+        assert!(deck.siblings(0).is_empty());
+    }
+
+    #[test]
+    fn docked_panels_never_cover_the_picture() {
+        let mut deck = PanelDeck::default();
+        let mut wide = PanelLayout::new(Right);
+        wide.width = 500.;
+        deck.put(0, PanelLayout::new(Left));
+        deck.put(1, wide);
+        let mut float = PanelLayout::new(Top);
+        float.mode = Placement::Floating { x: 40., y: 40. };
+        deck.put(2, float);
+        for width in 480..1400 {
+            let width = width as f32;
+            for active in [0, 1] {
+                let mut deck = deck.clone();
+                deck.put(active, deck.get(active).unwrap());
+                let rects = deck.for_viewport(width, 640.).rectangles(width, 604.);
+                let insets = PanelInsets::from_rects(&rects);
+                assert!(width - insets.left - insets.right >= 300., "{width}");
+                assert!(604. - insets.top - insets.bottom >= 172., "{width}");
+                let floats = rects.iter().filter(|r| r.overlay.is_some()).count();
+                assert_eq!(floats, usize::from(width >= 764.), "{width}");
+            }
+        }
+        // The merged frame does not jump sides or change size when its tab changes.
+        for active in [0, 1, 2] {
+            let mut deck = deck.clone();
+            deck.put(active, deck.get(active).unwrap());
+            let rects = deck.for_viewport(700., 640.).rectangles(700., 604.);
+            assert_eq!((rects.len(), rects[0].key), (1, active));
+            assert_eq!((rects[0].edge, rects[0].width), (Left, 400.));
+        }
+        // A single right-hand frame stays on its side.
+        let mut right = PanelDeck::default();
+        right.put(0, wide);
+        right.put(1, wide);
+        assert_eq!(right.for_viewport(700., 640.).get(0).unwrap().edge, Right);
     }
 }

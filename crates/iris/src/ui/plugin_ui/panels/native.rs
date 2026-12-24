@@ -11,6 +11,7 @@ type RectProbe = Rc<std::cell::Cell<[f32; 4]>>;
 #[derive(Default)]
 pub(super) struct NativeBounds {
     pub(super) header: RectProbe,
+    pub(super) tab: RectProbe,
     pub(super) detach: RectProbe,
 }
 
@@ -71,9 +72,9 @@ impl WindowShell {
             };
             let bounds = self.panels.bounds(*mode);
             panels.push(format!(
-                r#"{{"panel":"{}","mode":"{placement}","edge":"{}","width":{},"height":{},"collapsed":{},"active":{},"header":{:?},"detach":{:?}}}"#,
+                r#"{{"panel":"{}","mode":"{placement}","edge":"{}","width":{},"height":{},"collapsed":{},"active":{},"header":{:?},"tab":{:?},"detach":{:?}}}"#,
                 key.token(), edge_key(layout.edge), layout.width, layout.height,
-                layout.collapsed, deck.active(*key), bounds.header.get(), bounds.detach.get()
+                layout.collapsed, deck.active(*key), bounds.header.get(), bounds.tab.get(), bounds.detach.get()
             ));
         }
         panels.join(",")
@@ -128,20 +129,29 @@ impl WindowShell {
         let Some(default) = self.default_layout(key) else {
             return;
         };
-        let Some((path, _)) = self
-            .layout_file(key)
-            .and_then(|path| preferences(path, default))
-        else {
-            self.show_error_toast("无法恢复默认布局，已保留原文件", cx);
-            return;
-        };
-        if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            self.show_error_toast("无法恢复默认布局", cx);
-            return;
+        // Native tabs return to the default together, otherwise one would keep the shared
+        // frame at its own saved size.
+        let mut keys = self.panels.deck.siblings(key);
+        keys.retain(|k| matches!((key, k), (Native(_), Native(_))));
+        keys.push(key);
+        for &key in &keys {
+            let Some((path, _)) = self
+                .layout_file(key)
+                .and_then(|path| preferences(path, default))
+            else {
+                self.show_error_toast("无法恢复默认布局，已保留原文件", cx);
+                return;
+            };
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.show_error_toast("无法恢复默认布局", cx);
+                return;
+            }
+            self.panels.deck.put(key, default);
         }
         self.place_panel(key, default, false, cx);
+        self.save_frame(key, cx);
     }
     pub(super) fn initial_layout(&self, key: PanelKey) -> Option<PanelLayout> {
         let default = self.default_layout(key)?;
@@ -163,14 +173,30 @@ impl WindowShell {
         if !self.settings().directory_open && !self.overlays.dir_popup.is_open() {
             return;
         }
-        let default = self.native_default();
-        for (key, layout) in &mut self.panels.deck.entries {
-            if matches!(key, Native(_))
-                && layout.follows_default
-                && self.panels.drag.as_ref().is_none_or(|d| d.id != *key)
+        if self.panels.drag.is_none() {
+            let default = self.native_default();
+            let deck = &mut self.panels.deck;
+            let docked = |p: &PanelLayout| p.mode == Placement::Docked && p.edge == default.edge;
+            // An explicitly sized native tab decides the size of the frame it shares.
+            let width = deck
+                .entries
+                .iter()
+                .find(|(k, p)| matches!(k, Native(_)) && docked(p) && !p.follows_default)
+                .map_or(default.width, |(_, p)| p.width);
+            let mut follows = false;
+            for (_, p) in deck
+                .entries
+                .iter_mut()
+                .filter(|(k, p)| matches!(k, Native(_)) && p.follows_default)
             {
-                layout.width = default.width;
-                layout.edge = default.edge;
+                p.edge = default.edge;
+                p.width = default.width;
+                follows |= docked(p);
+            }
+            if follows {
+                for (_, p) in deck.entries.iter_mut().filter(|(_, p)| docked(p)) {
+                    p.width = width;
+                }
             }
         }
         if !self.panels.any_native() {
@@ -227,6 +253,12 @@ impl WindowShell {
     pub(in crate::ui) fn native_panel_visible(&self, mode: SidebarMode) -> bool {
         let deck = self.visible_deck();
         deck.active(Native(mode))
+    }
+    /// Whether a dropped file can reach the playlist without leaving the player.
+    pub(in crate::ui) fn playlist_drop_visible(&self) -> bool {
+        self.visible_deck()
+            .get(Native(Playlist))
+            .is_some_and(|p| p.mode != Placement::Detached && !p.collapsed)
     }
     pub(in crate::ui) fn browse_panel_width(&self, w: f32) -> Option<f32> {
         let deck = self.visible_deck();
@@ -328,14 +360,8 @@ impl WindowShell {
         let Some(drag) = self.panels.drag.take() else {
             return false;
         };
-        if let Some((_, p)) = self
-            .panels
-            .deck
-            .entries
-            .iter_mut()
-            .find(|(key, _)| *key == drag.id)
-        {
-            *p = drag.initial;
+        if self.panels.deck.get(drag.id).is_some() {
+            self.panels.deck.put(drag.id, drag.initial);
         }
         true
     }

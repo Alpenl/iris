@@ -1856,19 +1856,23 @@ impl Render for IrisWindow {
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
         let show_drop_overlay = has_active_drag && !m.has_active_modal();
-        let drop_label = if m.docked_sidebar_open() || m.floating_sidebar_open() {
-            m.ui_locale().pick(
-                "拖到播放列表加入队列，拖到画面打开文件",
-                "Drop on Playlist to queue or on the picture to open",
-            )
-        } else if m.app.window_occupancy().is_protected() {
-            m.ui_locale().pick(
+        let new_window = m.app.window_occupancy().is_protected();
+        let drop_label = match (m.playlist_drop_visible(), new_window) {
+            (true, true) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置在新窗口打开",
+                "Drop on Playlist to queue, elsewhere to open in a new window",
+            ),
+            (true, false) => m.ui_locale().pick(
+                "拖到播放列表加入队列，其他位置直接打开",
+                "Drop on Playlist to queue, elsewhere to open",
+            ),
+            (false, true) => m.ui_locale().pick(
                 "松开以在新窗口打开媒体，或加载字幕",
                 "Drop to Open Media in New Window or Load Subtitles",
-            )
-        } else {
-            m.ui_locale()
-                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles")
+            ),
+            (false, false) => m
+                .ui_locale()
+                .pick("松开以打开媒体或字幕", "Drop to Open Media or Subtitles"),
         };
 
         let root = div()

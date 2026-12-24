@@ -24,8 +24,13 @@ def native_panels(s, movie):
                  and ps[name]["header"][2] > 0, name + " " + mode)[name]
         return p["header"]
 
+    def grip(name, mode="dock"):
+        # A panel sharing its frame is dragged by its own tab, otherwise by the header.
+        header, tab = frame(name, mode), panels()[name]["tab"]
+        return tab if tab[2] > 0 else header
+
     def drag(name, target, mode="dock"):
-        x, y, _, h = frame(name, mode)
+        x, y, _, h = grip(name, mode)
         tx, ty = target
         for step, a, b in (("start", x + 25, y + h / 2), ("move", tx, ty), ("end", tx, ty)):
             assert reply(s, f"drag-{step} {a} {b}") == "ok"
@@ -83,10 +88,13 @@ def native_panels(s, movie):
         assert sum(p["active"] for p in panels().values()) == 1, panels()
         # Select the other tab and return, without changing wide placements.
         other = "playlist" if name == "files" else "files"
-        click(x + 22, y + h + 12)
-        frame(other, edge="bottom")
-        click(x + 22, y + h + 12)
-        frame(name, edge="bottom")
+        tabs = {k: p["tab"] for k, p in panels().items()}
+        assert tabs["files"][0] < tabs["playlist"][0], tabs
+        for selected in (other, name):
+            tx, ty, tw, th = tabs[selected]
+            click(tx + tw / 2, ty + th / 2)
+            frame(selected, edge="bottom")
+            assert {k: p["tab"] for k, p in panels().items()} == tabs, panels()
         s.resize(1200, 760)
         time.sleep(0.25)
         drag(name, (10, 320) if name == "files" else (1192, 320), "float")
@@ -240,13 +248,14 @@ def exercise(s, examples, movie):
     wait(state, lambda a: all(p["edge"] == "bottom" for p in a["panels"]), "tab group")
     tabbed = wait(note, lambda d: d["bounds"][1] > height / 2, "tab contents")
     tx, ty, _, _ = tabbed["bounds"]
-    click(tx + 18, ty - 58)
+    # Tabs replace the title and keep mount order: the notes tab, then the output tab.
+    click(tx + 85, ty - 63)
     wait(state, lambda a: a["panels"][-1]["id"] == other["mount"], "switch tab")
     assert output()["revision"] == 3
-    click(tx + 18, ty - 58)
+    click(tx + 18, ty - 63)
     wait(state, lambda a: a["panels"][-1]["id"] == mount, "return to editor")
     time.sleep(0.18)
-    drag(tx + 25, ty - 90, width - 8, 300)
+    drag(tx + 18, ty - 63, width - 8, 300)
     wait(note, lambda d: d["bounds"][0] > 650, "leave group")
     assert note()["session"] == session and note()["bytes"] == 23
     x, y, w, h = note()["bounds"]

@@ -62,9 +62,7 @@ pub(in crate::ui) fn drop_zone(
             model,
             move |this, ev: &gpui::ExternalPaths, _, cx| {
                 cx.stop_propagation();
-                if !this.has_active_modal() {
-                    this.queue_paths(ev.paths().to_vec(), anchor.clone(), cx);
-                }
+                this.queue_dropped_paths(ev, anchor.clone(), cx);
             },
         ))
         .on_drop(model_listener(
@@ -174,6 +172,17 @@ impl WindowShell {
         .detach();
     }
 
+    pub(in crate::ui) fn queue_dropped_paths(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        before: Option<MediaUri>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_active_modal() {
+            self.queue_paths(paths.paths().to_vec(), before, cx);
+        }
+    }
+
     fn queue_paths(
         &mut self,
         paths: Vec<std::path::PathBuf>,
@@ -202,6 +211,8 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) {
         let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        let queue = self.catalog().queue();
+        let queued = !items.is_empty() && items.iter().all(|i| queue.position_of(&i.uri).is_some());
         let (added, auto_open) = self.app.insert_queue_items(items, before, idle);
         if added > 0 {
             self.broadcast_queue_changed_now(None, cx);
@@ -210,9 +221,13 @@ impl WindowShell {
             self.open_media_uri(&q.uri, Some(q.title), cx);
         }
         self.notify_ui(cx);
-        let msg = match self.ui_locale() {
-            UiLocale::ZhHans => format!("已加入 {added} 个项目到播放队列"),
-            UiLocale::En => format!("Added {added} item(s) to queue"),
+        let msg = match (self.ui_locale(), added) {
+            (loc, 0) if queued => loc.pick("已在播放队列中", "Already in queue").to_owned(),
+            (loc, 0) => loc
+                .pick("没有可加入队列的媒体", "No playable media to queue")
+                .to_owned(),
+            (UiLocale::ZhHans, _) => format!("已加入 {added} 个项目到播放队列"),
+            (UiLocale::En, _) => format!("Added {added} item(s) to queue"),
         };
         self.show_queue_update(msg, cx);
     }
