@@ -13,6 +13,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::geometry::OrientationTransform;
 pub use exif::{CaptureTime, ExifSummary};
 pub use icc::Colour;
@@ -72,8 +74,10 @@ fn windows_fit_side(w: u32, h: u32, desktop: (i32, i32)) -> u32 {
     (edge.min(u64::from(MAX_SIDE)) as u32) & !1
 }
 
-/// Window-local display choice. Never baked into a photo or a decoded frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Photo canvas background choice. Persisted globally across windows and launches;
+/// never baked into a photo or a decoded frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PhotoBackground {
     #[default]
     Dark,
@@ -82,6 +86,8 @@ pub enum PhotoBackground {
 }
 
 impl PhotoBackground {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::Checker];
+
     /// Neutral sRGB shades shared by native composition and libmpv.
     pub const fn shades(self) -> [u8; 2] {
         match self {

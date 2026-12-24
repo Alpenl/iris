@@ -110,15 +110,15 @@ impl WindowShell {
     ) {
         match action {
             PopoverAction::ToggleSubtitles => {
-                let out = self.app.playback_mut().toggle_subtitles();
+                let (out, wb) = self.app.toggle_subtitles();
                 self.dismiss_popover(cx);
-                self.apply_playback_action(out, cx);
+                self.apply_remembered_playback_action(out, wb, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::SelectSubtitle(id) => {
-                let out = self.app.playback_mut().select_subtitle(id);
+                let (out, wb) = self.app.select_subtitle(id);
                 self.dismiss_popover(cx);
-                self.apply_playback_action(out, cx);
+                self.apply_remembered_playback_action(out, wb, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::LoadExternalSubtitle => {
@@ -151,9 +151,9 @@ impl WindowShell {
                 self.notify_ui(cx);
             }
             PopoverAction::SetSpeed(speed) => {
-                let out = self.app.playback_mut().set_speed(speed);
+                let (out, wb) = self.app.set_speed(speed);
                 self.dismiss_popover(cx);
-                self.apply_playback_action(out, cx);
+                self.apply_remembered_playback_action(out, wb, cx);
                 self.notify_ui(cx);
             }
             PopoverAction::KeepPhotoView => {

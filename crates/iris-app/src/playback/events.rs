@@ -297,9 +297,14 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             let prefix = locale.pick("音轨", "Audio");
             osd_messages.push(format!("{prefix} · {label}"));
         }
+        let mut cycled_subtitle_track = None;
         if changes.subtitle_track_changed && self.deferred_osd.sub {
             self.deferred_osd.sub = false;
-            let label = self.session.selected_track(TrackKind::Sub).map_or_else(
+            let selected = self.session.selected_track(TrackKind::Sub);
+            if let Some(tr) = selected {
+                cycled_subtitle_track = Some((tr.lang.clone(), tr.title.clone()));
+            }
+            let label = selected.map_or_else(
                 || locale.pick("无字幕", "No Subtitle").into(),
                 |tr| crate::i18n::track_label(locale, tr),
             );
@@ -377,6 +382,8 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
             osd_messages,
             completed_screenshots,
             error_code,
+            cycled_subtitle_track,
+            workbench_synced: false,
         }
     }
 

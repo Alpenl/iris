@@ -1339,6 +1339,14 @@ impl WindowManager {
             .collect()
     }
 
+    fn single_window_enabled(windows: &[ManagedWindow], anchor_id: Option<u64>, cx: &App) -> bool {
+        anchor_id
+            .and_then(|id| windows.iter().find(|w| w.id == id))
+            .or_else(|| windows.first())
+            .and_then(|w| w.shell.upgrade())
+            .is_some_and(|e| e.read(cx).settings().single_window)
+    }
+
     /// Routes an external OS open request (macOS Finder/Dock `on_open_urls`, Windows
     /// single-instance IPC) according to the approved multi-window occupancy policy.
     /// Resolves once routing is complete, including registration for newly opened windows.
@@ -1349,7 +1357,14 @@ impl WindowManager {
         let target = classify_open_paths(&paths);
         let windows = Self::live_windows(cx);
         let occupancies = Self::collect_occupancies(&windows, cx);
-        let decision = route_open_request(OpenOrigin::ExternalOs, target, None, &occupancies);
+        let single_window = Self::single_window_enabled(&windows, None, cx);
+        let decision = route_open_request(
+            OpenOrigin::ExternalOs,
+            target,
+            None,
+            &occupancies,
+            single_window,
+        );
         Self::execute_paths_route(decision, None, paths, &windows, cx)
     }
 
@@ -1368,7 +1383,8 @@ impl WindowManager {
         let windows = Self::live_windows(cx);
         let current_ix = windows.iter().position(|w| w.id == source_id);
         let occupancies = Self::collect_occupancies(&windows, cx);
-        let decision = route_open_request(origin, target, current_ix, &occupancies);
+        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
+        let decision = route_open_request(origin, target, current_ix, &occupancies, single_window);
         Self::execute_paths_route(decision, Some(source_id), paths, &windows, cx).detach();
     }
 
@@ -1429,7 +1445,14 @@ impl WindowManager {
         let windows = Self::live_windows(cx);
         let current_ix = windows.iter().position(|w| w.id == source_id);
         let occupancies = Self::collect_occupancies(&windows, cx);
-        let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
+        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
+        let decision = route_open_request(
+            origin,
+            OpenBatchTarget::Media,
+            current_ix,
+            &occupancies,
+            single_window,
+        );
         match decision {
             OpenRouteDecision::UseCurrentWindow => {
                 if let Some(shell) = current_ix
@@ -1479,7 +1502,14 @@ impl WindowManager {
         let windows = Self::live_windows(cx);
         let current_ix = windows.iter().position(|w| w.id == source_id);
         let occupancies = Self::collect_occupancies(&windows, cx);
-        let decision = route_open_request(origin, OpenBatchTarget::Media, current_ix, &occupancies);
+        let single_window = Self::single_window_enabled(&windows, Some(source_id), cx);
+        let decision = route_open_request(
+            origin,
+            OpenBatchTarget::Media,
+            current_ix,
+            &occupancies,
+            single_window,
+        );
         match decision {
             OpenRouteDecision::UseCurrentWindow => {
                 if let Some(shell) = current_ix

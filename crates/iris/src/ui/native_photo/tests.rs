@@ -421,11 +421,12 @@ fn fallback_photo_preserves_album_state_and_non_photo_clear_resets_even_without_
     assert!(photos.keep_view);
     assert_eq!(photos.direction, 1);
 
-    // Leaving photo playback for Video/Audio clears `keep_view` and `direction`
-    // even when `active` is already `None` (mpv-fallback photo -> Video/Audio).
+    // Leaving photo playback for Video/Audio clears `direction` and cache even when
+    // `active` is already `None` (mpv-fallback photo -> Video/Audio), while preserving
+    // the remembered `keep_view` preference.
     assert!(!photos.has_active());
     photos.clear_viewer();
-    assert!(!photos.keep_view);
+    assert!(photos.keep_view);
     assert_eq!(photos.direction, 0);
     assert!(photos.cache.frames.is_empty());
 }

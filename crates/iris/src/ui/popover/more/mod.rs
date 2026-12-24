@@ -457,6 +457,10 @@ impl WindowShell {
             return;
         }
         self.catalog_ui.slideshow.toggle_shuffle();
+        let wb = self
+            .app
+            .set_slideshow_shuffle(self.catalog_ui.slideshow.shuffled());
+        self.apply_workbench_changes(wb, None, cx);
         let loc = self.ui_locale();
         self.show_toast(
             if self.catalog_ui.slideshow.shuffled() {
@@ -526,6 +530,8 @@ impl WindowShell {
         if !self.catalog_ui.slideshow.set_interval(interval) {
             return;
         }
+        let wb = self.app.set_slideshow_interval(interval);
+        self.apply_workbench_changes(wb, None, cx);
         if self.catalog_ui.slideshow.is_active() {
             self.reschedule_slideshow_timer(cx);
         }

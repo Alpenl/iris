@@ -194,6 +194,7 @@ pub(in crate::ui) struct WindowShell {
     cursor_hidden: bool,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
+    memory_flush_task: Option<Task<()>>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
     root_view: Option<WeakEntity<IrisWindow>>,
@@ -468,6 +469,7 @@ impl WindowShell {
         self.end_photo_peek(Some(&event.keystroke.key), cx);
         self.handle_speed_boost_key_up(&event.keystroke.key, cx);
         self.app.playback_mut().reset_speed_shortcut_ramp();
+        self.flush_deferred_memory_save(cx);
     }
 
     fn handle_root_modifiers_changed(
@@ -687,6 +689,7 @@ impl WindowShell {
                         cx,
                     );
                     this.app.playback_mut().reset_speed_shortcut_ramp();
+                    this.flush_deferred_memory_save(cx);
                     this.flush_progress_async(cx);
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -814,6 +817,20 @@ impl WindowShell {
         });
 
         let initial_scale = window.scale_factor() as f64;
+        let initial_photo_bg =
+            crate::video::photo_background_pixels(app.settings().photo_background)
+                .ok()
+                .flatten();
+        let mut photos = native_photo::NativePhotos::default();
+        photos.background = initial_photo_bg;
+        photos.keep_view = app.settings().photo_keep_view;
+        let catalog_ui = CatalogUiState {
+            slideshow: iris_app::SlideshowState::with_preferences(
+                app.settings().slideshow_interval,
+                app.settings().slideshow_shuffle,
+            ),
+            ..CatalogUiState::default()
+        };
 
         Self {
             window_id,
@@ -829,9 +846,9 @@ impl WindowShell {
             window_handle,
             focus,
             viewport: Viewport::new(video),
-            photos: native_photo::NativePhotos::default(),
+            photos,
             photo_transfer: photo_transfer::PhotoTransfer::default(),
-            catalog_ui: CatalogUiState::default(),
+            catalog_ui,
             overlays: OverlayState::default(),
             text_inputs,
             chrome: WindowChromeState::new(
@@ -853,6 +870,7 @@ impl WindowShell {
             cursor_hidden: false,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
+            memory_flush_task: None,
             pending_launch_action: None,
             _pending_launch_timeout: None,
             root_view: None,

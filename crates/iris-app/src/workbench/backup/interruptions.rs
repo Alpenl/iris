@@ -232,7 +232,7 @@ fn assert_blocked(wb: &mut WorkbenchController, loc: &mut LocationStore) {
     assert!(loc.has_restore_conflict());
     assert!(wb.settings().privacy_mode);
     wb.set_theme_id("daylight");
-    wb.persist_shutdown_baseline(31., 1., false, None);
+    wb.persist_shutdown_baseline(None);
     wb.set_keymap_scheme(KeymapScheme::MpvClassic);
     assert!(wb.presets().save().is_err());
     loc.reload();
@@ -355,7 +355,7 @@ fn failed_rollback_blocks_saves_before_sibling_broadcast_and_retries_on_restart(
 
     // This stale peer has not received the source's guard snapshot yet.
     peer.set_theme_id("daylight");
-    peer.persist_shutdown_baseline(33., 1., false, None);
+    peer.persist_shutdown_baseline(None);
     assert!(peer.keymap().save_to(&dir.join("keymap.json")).is_err());
     assert!(peer.presets().save().is_err());
     assert!(other_locations.replace_bookmarks(Vec::new()).is_err());

@@ -93,7 +93,7 @@ pub use workbench::{
     BOTTOM_DRAWER_HEIGHT_RATIO, BOTTOM_DRAWER_MIN_H, BOTTOM_DRAWER_TOP_CLEARANCE,
     COMPACT_SIDEBAR_WINDOW_H, FIT_ASPECT_DEADBAND, FitWindowRect, InitialWindowMode,
     InitialWindowState, MIN_DOCKED_SIDEBAR_WINDOW_W, MIN_SIDE_DRAWER_WINDOW_W, MIN_WINDOW_SIZE,
-    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PresetDeleteStep, PresetSaveStep,
+    NARROW_SIDEBAR_LAYOUT_W, PORTRAIT_ASPECT_RATIO, PersistMode, PresetDeleteStep, PresetSaveStep,
     PresetSwitchStep, ResizeEdge, SIDE_DRAWER_MAX_W, ShortcutRecordMode, ShortcutRecordOutcome,
     SidebarLayoutMode, SidebarWidthParams, StartupWorkbench, WindowFitAnchor, WindowStateSnapshot,
     WorkRect, WorkbenchController, WorkbenchDomainChanges, WorkbenchSyncSnapshot,

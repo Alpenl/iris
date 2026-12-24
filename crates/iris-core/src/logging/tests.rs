@@ -32,6 +32,42 @@ fn format_log_line_redacts_secrets_and_flushes_on_typed_levels() {
 }
 
 #[test]
+fn portable_log_path_redirects_under_portable_data_unless_env_overrides() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    let portable = PathBuf::from("/usb/iris/portable_data");
+    let platform = PathBuf::from("/sys/logs/Iris");
+
+    assert_eq!(
+        super::resolve_log_path_with(None, None, Some(portable.clone()), Some(platform.clone())),
+        Some(portable.join("logs").join("iris.log"))
+    );
+    assert_eq!(
+        super::resolve_log_path_with(None, None, None, Some(platform.clone())),
+        Some(platform.join("iris.log"))
+    );
+    assert_eq!(
+        super::resolve_log_path_with(
+            None,
+            Some(OsString::from("/custom/logs")),
+            Some(portable.clone()),
+            Some(platform.clone()),
+        ),
+        Some(PathBuf::from("/custom/logs").join("iris.log"))
+    );
+    assert_eq!(
+        super::resolve_log_path_with(
+            Some(OsString::from("/explicit/iris.log")),
+            Some(OsString::from("/custom/logs")),
+            Some(portable),
+            Some(platform),
+        ),
+        Some(PathBuf::from("/explicit/iris.log"))
+    );
+}
+
+#[test]
 fn rotating_file_rotates_on_size_limit_and_bounds_backups() {
     let dir = TestDir::new("log-rotate");
     let path = dir.join("iris.log");

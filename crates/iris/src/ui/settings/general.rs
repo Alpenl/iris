@@ -15,8 +15,8 @@ use iris_core::settings::path as settings_path;
 use super::super::WindowShell;
 use super::super::kit::form::{segmented, setting_row};
 use super::super::kit::{
-    Button, ButtonSize, ButtonVariant, bordered_button, ellipsis_text, hbetween, hstack,
-    section_label, vstack,
+    Button, ButtonSize, ButtonVariant, badge_pill, bordered_button, ellipsis_text, hbetween,
+    hstack, section_label, vstack,
 };
 use super::super::state::GeneralView;
 use super::super::strings::settings as s_str;
@@ -321,6 +321,30 @@ fn data_section(
         }
     }));
 
+    let is_portable = iris_base::fs_util::is_portable_mode();
+    let cfg_row = reveal_path_row(
+        "reveal-cfg",
+        s_str::config_dir_title(loc),
+        settings_path(),
+        false,
+        loc,
+        t,
+        cx,
+    )
+    .child(
+        hstack(6.)
+            .flex_wrap()
+            .when(is_portable, |d| {
+                d.child(badge_pill(s_str::portable_mode_badge(loc), true, t, cx))
+            })
+            .child(
+                div()
+                    .text_size(t.text_xs)
+                    .text_color(if is_portable { t.accent } else { t.text_faint })
+                    .child(s_str::portable_mode_hint(loc, is_portable, IS_MACOS)),
+            ),
+    );
+
     vstack(14.)
         .w_full()
         .child(
@@ -330,15 +354,7 @@ fn data_section(
                 .border_b_1()
                 .border_color(t.line)
                 .child(section_label(s_str::config_paths_section_label(loc), t))
-                .child(reveal_path_row(
-                    "reveal-cfg",
-                    s_str::config_dir_title(loc),
-                    settings_path(),
-                    false,
-                    loc,
-                    t,
-                    cx,
-                ))
+                .child(cfg_row)
                 .children(log_rows),
         )
         .child(

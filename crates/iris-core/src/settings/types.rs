@@ -1,9 +1,12 @@
 //! Value enums, bounds constants, and `settings.conf` enum serialization mappings.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::library::{SortBy, SortOrder};
-use crate::locale::AppLocale;
+use crate::locale::{AppLocale, UiLocale};
+use crate::photo::PhotoBackground;
 
 pub const MIN_SPEED: f64 = 0.25;
 pub const MAX_SPEED: f64 = 4.0;
@@ -280,6 +283,133 @@ impl SubLang {
             SubLang::Auto => "",
         }
     }
+
+    /// Infers a [`SubLang`] preference from a manually selected subtitle track's
+    /// language tag and title. Returns `None` for other languages (such as Japanese
+    /// or Korean) or tracks without recognizable language clues so the existing
+    /// preference stays untouched. When a track is tagged as generic Chinese without
+    /// a script hint, `current` is preserved if it is already [`SubLang::ZhHant`].
+    pub fn from_track(lang: &str, title: &str, current: Self) -> Option<Self> {
+        let normalized_lang = lang.trim().to_ascii_lowercase().replace('_', "-");
+        let fallback_zh = || {
+            if current == Self::ZhHant {
+                Self::ZhHant
+            } else {
+                Self::ZhHans
+            }
+        };
+
+        if matches!(
+            normalized_lang.as_str(),
+            "zh-hant"
+                | "zh-tw"
+                | "zh-hk"
+                | "zh-mo"
+                | "cht"
+                | "tc"
+                | "zht"
+                | "big5"
+                | "cmn-hant"
+                | "yue"
+                | "yue-hant"
+        ) || normalized_lang.starts_with("zh-hant-")
+            || normalized_lang.starts_with("zh-tw-")
+            || normalized_lang.starts_with("zh-hk-")
+            || normalized_lang.starts_with("zh-mo-")
+            || normalized_lang.starts_with("cmn-hant-")
+        {
+            return Some(Self::ZhHant);
+        }
+
+        if matches!(
+            normalized_lang.as_str(),
+            "zh-hans" | "zh-cn" | "zh-sg" | "chs" | "sc" | "zhs" | "gb" | "gbk" | "cmn-hans"
+        ) || normalized_lang.starts_with("zh-hans-")
+            || normalized_lang.starts_with("zh-cn-")
+            || normalized_lang.starts_with("zh-sg-")
+            || normalized_lang.starts_with("cmn-hans-")
+        {
+            return Some(Self::ZhHans);
+        }
+
+        if normalized_lang == "en" || normalized_lang == "eng" || normalized_lang.starts_with("en-")
+        {
+            return Some(Self::En);
+        }
+
+        let is_generic_zh = matches!(normalized_lang.as_str(), "zh" | "chi" | "zho" | "cmn");
+        let is_undetermined = matches!(
+            normalized_lang.as_str(),
+            "" | "und" | "undetermined" | "mul" | "zxx" | "mis"
+        );
+        if !is_generic_zh && !is_undetermined {
+            return None;
+        }
+
+        let title_lower = title.trim().to_ascii_lowercase();
+        let has_token = |candidates: &[&str]| {
+            title_lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|tok| !tok.is_empty() && candidates.contains(&tok))
+        };
+        let has_any = |needles: &[&str]| needles.iter().any(|n| title_lower.contains(n));
+
+        let title_hant =
+            has_any(&[
+                "繁体",
+                "繁體",
+                "繁中",
+                "繁英",
+                "正体",
+                "正體",
+                "台湾",
+                "台灣",
+                "香港",
+                "粵語",
+                "粤语",
+                "traditional",
+                "hant",
+                "big5",
+            ]) || has_token(&["cht", "tc", "zht", "zh-tw", "zh-hk", "zh-mo", "zh-hant"]);
+
+        let title_hans = has_any(&[
+            "简体",
+            "簡體",
+            "简中",
+            "簡中",
+            "简英",
+            "国语",
+            "國語",
+            "大陆",
+            "大陸",
+            "simplified",
+            "hans",
+        ]) || has_token(&["chs", "sc", "zhs", "zh-cn", "zh-sg", "zh-hans"]);
+
+        if title_hant && !title_hans {
+            return Some(Self::ZhHant);
+        }
+        if title_hans && !title_hant {
+            return Some(Self::ZhHans);
+        }
+        if title_hant && title_hans {
+            return Some(fallback_zh());
+        }
+        if is_generic_zh {
+            return Some(fallback_zh());
+        }
+
+        if has_any(&["中文", "chinese", "汉语", "漢語", "中字", "中英"]) {
+            return Some(fallback_zh());
+        }
+        if has_any(&["english", "英文", "英语", "英語"])
+            || has_token(&["eng", "en-us", "en-gb", "en-au", "en-ca"])
+        {
+            return Some(Self::En);
+        }
+
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -335,6 +465,52 @@ pub enum PhotoDefault {
     #[default]
     Fit,
     Actual,
+}
+
+/// Supported auto-advance intervals for the photo slideshow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlideshowInterval {
+    Sec3,
+    #[default]
+    Sec5,
+    Sec10,
+}
+
+impl SlideshowInterval {
+    pub const ALL: &'static [Self] = &[Self::Sec3, Self::Sec5, Self::Sec10];
+
+    pub const fn duration(self) -> Duration {
+        match self {
+            Self::Sec3 => Duration::from_secs(3),
+            Self::Sec5 => Duration::from_secs(5),
+            Self::Sec10 => Duration::from_secs(10),
+        }
+    }
+
+    pub const fn secs(self) -> u64 {
+        match self {
+            Self::Sec3 => 3,
+            Self::Sec5 => 5,
+            Self::Sec10 => 10,
+        }
+    }
+
+    pub const fn label(self, locale: UiLocale) -> &'static str {
+        match self {
+            Self::Sec3 => locale.pick("3 秒", "3s"),
+            Self::Sec5 => locale.pick("5 秒", "5s"),
+            Self::Sec10 => locale.pick("10 秒", "10s"),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Sec3 => Self::Sec5,
+            Self::Sec5 => Self::Sec10,
+            Self::Sec10 => Self::Sec3,
+        }
+    }
 }
 
 /// Output image format for screenshots (`mpv screenshot-to-file`).
@@ -549,6 +725,39 @@ impl AlwaysOnTopMode {
     }
 }
 
+/// Single-tap increment used by `speed_up` / `speed_down` shortcuts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedStep {
+    #[default]
+    Cents1,
+    Cents5,
+    Cents10,
+    Cents25,
+}
+
+impl SpeedStep {
+    pub const ALL: [Self; 4] = [Self::Cents1, Self::Cents5, Self::Cents10, Self::Cents25];
+
+    pub const fn cents(self) -> i32 {
+        match self {
+            Self::Cents1 => 1,
+            Self::Cents5 => 5,
+            Self::Cents10 => 10,
+            Self::Cents25 => 25,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cents1 => "0.01×",
+            Self::Cents5 => "0.05×",
+            Self::Cents10 => "0.10×",
+            Self::Cents25 => "0.25×",
+        }
+    }
+}
+
 /// Temporary playback speed multiplier used by hold-Right and `hold_speed_boost`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -675,6 +884,22 @@ impl ConfEnum for PhotoDefault {
         &[("fit", PhotoDefault::Fit), ("actual", PhotoDefault::Actual)];
 }
 
+impl ConfEnum for PhotoBackground {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("dark", PhotoBackground::Dark),
+        ("light", PhotoBackground::Light),
+        ("checker", PhotoBackground::Checker),
+    ];
+}
+
+impl ConfEnum for SlideshowInterval {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("3s", SlideshowInterval::Sec3),
+        ("5s", SlideshowInterval::Sec5),
+        ("10s", SlideshowInterval::Sec10),
+    ];
+}
+
 impl ConfEnum for ScreenshotFormat {
     const NAMES: &'static [(&'static str, Self)] = &[
         ("png", ScreenshotFormat::Png),
@@ -791,6 +1016,15 @@ impl ConfEnum for AppLocale {
         ("system", AppLocale::System),
         ("zh-hans", AppLocale::ZhHans),
         ("en", AppLocale::En),
+    ];
+}
+
+impl ConfEnum for SpeedStep {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("0.01", SpeedStep::Cents1),
+        ("0.05", SpeedStep::Cents5),
+        ("0.1", SpeedStep::Cents10),
+        ("0.25", SpeedStep::Cents25),
     ];
 }
 

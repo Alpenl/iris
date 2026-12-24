@@ -288,8 +288,8 @@ impl PresenterControlWindow {
         };
         self.with_parent_shell(cx, |shell, cx| {
             let vol = volume_from_bar_ratio(f64::from(ratio), shell.settings().max_volume());
-            let out = shell.app.playback_mut().set_volume(vol, Instant::now());
-            shell.apply_playback_action_silent(out, cx);
+            let (out, wb) = shell.app.set_volume(vol, Instant::now());
+            shell.apply_remembered_playback_action_silent(out, wb, cx);
         });
     }
 
@@ -348,6 +348,7 @@ impl PresenterControlWindow {
                 self.set_volume_from_x(ev.position.x, cx);
             } else {
                 self.dragging_volume = false;
+                self.with_parent_shell(cx, |shell, cx| shell.flush_deferred_memory_save(cx));
                 cx.notify();
             }
         }
@@ -359,6 +360,7 @@ impl PresenterControlWindow {
         }
         if self.dragging_volume {
             self.dragging_volume = false;
+            self.with_parent_shell(cx, |shell, cx| shell.flush_deferred_memory_save(cx));
             cx.notify();
         }
     }
@@ -409,33 +411,27 @@ impl PresenterControlWindow {
                 cx.stop_propagation();
             }
             "up" => {
-                self.with_parent_shell(cx, |shell, _cx| {
-                    if let Err(err) = shell
-                        .app
-                        .playback_mut()
-                        .adjust_volume_by(5., Instant::now())
-                    {
-                        log::warn!("presenter volume up failed: {err:#}");
+                self.with_parent_shell(cx, |shell, cx| {
+                    match shell.app.adjust_volume_by(5., Instant::now()) {
+                        Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
+                        Err(err) => log::warn!("presenter volume up failed: {err:#}"),
                     }
                 });
                 cx.stop_propagation();
             }
             "down" => {
-                self.with_parent_shell(cx, |shell, _cx| {
-                    if let Err(err) = shell
-                        .app
-                        .playback_mut()
-                        .adjust_volume_by(-5., Instant::now())
-                    {
-                        log::warn!("presenter volume down failed: {err:#}");
+                self.with_parent_shell(cx, |shell, cx| {
+                    match shell.app.adjust_volume_by(-5., Instant::now()) {
+                        Ok(wb) => shell.apply_workbench_changes(wb, None, cx),
+                        Err(err) => log::warn!("presenter volume down failed: {err:#}"),
                     }
                 });
                 cx.stop_propagation();
             }
             "m" | "M" => {
                 self.with_parent_shell(cx, |shell, cx| {
-                    let out = shell.app.playback_mut().toggle_mute();
-                    shell.apply_playback_action_silent(out, cx);
+                    let (out, wb) = shell.app.toggle_mute();
+                    shell.apply_remembered_playback_action_silent(out, wb, cx);
                 });
                 cx.stop_propagation();
             }
@@ -800,8 +796,8 @@ impl Render for PresenterControlWindow {
         ))
         .on_click(cx.listener(|this, _, _, cx| {
             this.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.playback_mut().toggle_mute();
-                shell.apply_playback_action_silent(out, cx);
+                let (out, wb) = shell.app.toggle_mute();
+                shell.apply_remembered_playback_action_silent(out, wb, cx);
             });
         }));
 
@@ -866,8 +862,8 @@ impl Render for PresenterControlWindow {
         .on_click(cx.listener(move |this, _, _, cx| {
             let next = next_presenter_speed(speed);
             this.with_parent_shell(cx, |shell, cx| {
-                let out = shell.app.playback_mut().set_speed(next);
-                shell.apply_playback_action_silent(out, cx);
+                let (out, wb) = shell.app.set_speed(next);
+                shell.apply_remembered_playback_action_silent(out, wb, cx);
             });
         }));
 

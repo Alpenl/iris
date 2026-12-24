@@ -300,6 +300,12 @@ impl Session {
         self.photo_background
     }
 
+    /// Seeds the initial photo canvas background from persisted settings before any
+    /// media has been opened in this session.
+    pub fn set_initial_photo_background(&mut self, background: PhotoBackground) {
+        self.photo_background = background;
+    }
+
     fn photo_load_options(&self, photo: Option<&Photo>) -> Vec<(&'static str, String)> {
         // A remote photo can be recognized before metadata is available.
         match photo {

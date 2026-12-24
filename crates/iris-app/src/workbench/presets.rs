@@ -62,6 +62,7 @@ impl WorkbenchController {
             always_on_top_changed: (self.settings.always_on_top_mode != prev_pinned)
                 .then_some(self.settings.always_on_top_mode.should_pin(false)),
             window_resize: transition.window_size,
+            deferred_save: false,
         };
         PresetSwitchStep {
             prev_preset_id,

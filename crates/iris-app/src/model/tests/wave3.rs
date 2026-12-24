@@ -744,10 +744,8 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     let now = Instant::now();
 
     let mut seed = app.settings().clone();
-    seed.remember_speed = true;
     seed.speed = Some(1.0);
     seed.save_to(&settings_file).unwrap();
-    app.workbench.settings.remember_speed = true;
     app.workbench.settings.speed = Some(1.0);
     app.workbench.preset_rt = iris_core::preset::PresetRuntime::new(
         app.workbench.settings.clone(),
@@ -777,12 +775,15 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
     assert_eq!(app.playback.session().state().speed, 1.5);
 
     // 4. User manually selects 1.5x (EXACT same numeric value as automation!) -> manual takeover!
-    let _ = app.playback_mut().set_speed(1.5);
+    let (out_manual, wb_manual) = app.set_speed(1.5);
+    assert!(out_manual.error.is_none());
+    assert!(wb_manual.changed);
     assert!(
         app.playback_ownership()
             .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
     );
     assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
 
     // Subsequent automation is suppressed cleanly.
     let (out_suppressed, pb_suppressed, _) =

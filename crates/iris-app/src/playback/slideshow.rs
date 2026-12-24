@@ -7,52 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iris_core::library::Kind;
-use iris_core::locale::UiLocale;
-
-/// Supported auto-advance intervals for the photo slideshow.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SlideshowInterval {
-    Sec3,
-    #[default]
-    Sec5,
-    Sec10,
-}
-
-impl SlideshowInterval {
-    pub const ALL: &'static [Self] = &[Self::Sec3, Self::Sec5, Self::Sec10];
-
-    pub const fn duration(self) -> Duration {
-        match self {
-            Self::Sec3 => Duration::from_secs(3),
-            Self::Sec5 => Duration::from_secs(5),
-            Self::Sec10 => Duration::from_secs(10),
-        }
-    }
-
-    pub const fn secs(self) -> u64 {
-        match self {
-            Self::Sec3 => 3,
-            Self::Sec5 => 5,
-            Self::Sec10 => 10,
-        }
-    }
-
-    pub const fn label(self, locale: UiLocale) -> &'static str {
-        match self {
-            Self::Sec3 => locale.pick("3 秒", "3s"),
-            Self::Sec5 => locale.pick("5 秒", "5s"),
-            Self::Sec10 => locale.pick("10 秒", "10s"),
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Sec3 => Self::Sec5,
-            Self::Sec5 => Self::Sec10,
-            Self::Sec10 => Self::Sec3,
-        }
-    }
-}
+pub use iris_core::settings::SlideshowInterval;
 
 /// Viewport and media conditions sampled on each async slideshow tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,12 +46,16 @@ pub struct SlideshowState {
 
 impl SlideshowState {
     pub const fn new() -> Self {
+        Self::with_preferences(SlideshowInterval::Sec5, false)
+    }
+
+    pub const fn with_preferences(interval: SlideshowInterval, shuffled: bool) -> Self {
         Self {
             active: false,
-            interval: SlideshowInterval::Sec5,
+            interval,
             generation: 0,
             ready_at: None,
-            shuffled: false,
+            shuffled,
             album: Vec::new(),
             remaining: Vec::new(),
             unreadable: BTreeSet::new(),

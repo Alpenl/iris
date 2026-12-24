@@ -166,10 +166,10 @@ impl WindowShell {
             return true;
         }
         let result = crate::video::photo_background_pixels(mode).and_then(|texture| {
-            self.app.playback_mut().set_photo_background(mode)?;
-            Ok(texture)
+            let wb = self.app.set_photo_background(mode)?;
+            Ok((texture, wb))
         });
-        let Ok(texture) = result else {
+        let Ok((texture, wb)) = result else {
             self.show_toast(
                 self.ui_locale().pick(
                     "无法更改透明背景",
@@ -181,6 +181,7 @@ impl WindowShell {
         };
         self.photos.background = texture;
         self.sync_native_photo(cx);
+        self.apply_workbench_changes(wb, None, cx);
         self.notify_ui(cx);
         true
     }
@@ -189,7 +190,10 @@ impl WindowShell {
         if self.playback_view().kind() != Some(Kind::Photo) {
             return;
         }
-        self.photos.keep_view = !self.photos.keep_view;
+        let next = !self.photos.keep_view;
+        self.photos.keep_view = next;
+        let wb = self.app.set_photo_keep_view(next);
+        self.apply_workbench_changes(wb, None, cx);
         let loc = self.ui_locale();
         self.show_osd(
             if self.photos.keep_view {

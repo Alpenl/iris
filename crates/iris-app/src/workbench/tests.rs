@@ -342,17 +342,12 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     );
 
     // Persist normal position/size + maximized mode.
-    wb.persist_shutdown_baseline(
-        80.0,
-        1.0,
-        false,
-        Some(WindowStateSnapshot {
-            normal_origin: Some((-1400.0, 80.0)),
-            normal_size: Some((1500.0, 880.0)),
-            maximized: true,
-            fullscreen: false,
-        }),
-    );
+    wb.persist_shutdown_baseline(Some(WindowStateSnapshot {
+        normal_origin: Some((-1400.0, 80.0)),
+        normal_size: Some((1500.0, 880.0)),
+        maximized: true,
+        fullscreen: false,
+    }));
     let reloaded = StartupWorkbench::from_paths(settings_file.clone(), keymap_file.clone());
     assert_eq!(
         reloaded.initial_window_state(),
@@ -364,17 +359,12 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     );
 
     // Persist fullscreen with both flags set -> `window_maximized` is cleared, invalid tiny size is ignored.
-    wb.persist_shutdown_baseline(
-        80.0,
-        1.0,
-        false,
-        Some(WindowStateSnapshot {
-            normal_origin: Some((120.0, 60.0)),
-            normal_size: Some((200.0, 150.0)),
-            maximized: true,
-            fullscreen: true,
-        }),
-    );
+    wb.persist_shutdown_baseline(Some(WindowStateSnapshot {
+        normal_origin: Some((120.0, 60.0)),
+        normal_size: Some((200.0, 150.0)),
+        maximized: true,
+        fullscreen: true,
+    }));
     let disk_fs = Settings::load_from(&settings_file);
     assert_eq!(disk_fs.window_width, Some(1500.0));
     assert_eq!(disk_fs.window_height, Some(880.0));
@@ -387,17 +377,12 @@ fn initial_window_state_and_shutdown_persistence_cover_modes_origin_and_default_
     // causes next launch to start centered in windowed mode.
     let disabled_changes = wb.set_remember_window_size(false);
     assert!(disabled_changes.changed);
-    wb.persist_shutdown_baseline(
-        75.0,
-        1.0,
-        false,
-        Some(WindowStateSnapshot {
-            normal_origin: Some((500.0, 500.0)),
-            normal_size: Some((1920.0, 1080.0)),
-            maximized: true,
-            fullscreen: false,
-        }),
-    );
+    wb.persist_shutdown_baseline(Some(WindowStateSnapshot {
+        normal_origin: Some((500.0, 500.0)),
+        normal_size: Some((1920.0, 1080.0)),
+        maximized: true,
+        fullscreen: false,
+    }));
     let disk_disabled = Settings::load_from(&settings_file);
     assert!(!disk_disabled.remember_window_size);
     assert_eq!(disk_disabled.window_width, Some(1500.0));
@@ -1134,17 +1119,20 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
         InitialWindowMode::Windowed
     );
 
-    // Give Window B its own window-local layout, pin, geometry, volume, and speed.
+    // Give Window B its own window-local layout, pin, and geometry.
     win_b.settings.directory_open = false;
     win_b.settings.always_on_top_mode = iris_core::settings::AlwaysOnTopMode::Never;
     win_b.settings.window_width = Some(900.0);
     win_b.settings.window_height = Some(600.0);
-    win_b.settings.volume = Some(55.0);
-    win_b.settings.speed = Some(1.5);
 
-    // 2. Window A edits global theme + locale, exports a snapshot, and Window B applies it.
+    // 2. Window A edits global theme, locale, and remembered speed/volume, exports a snapshot,
+    //    and Window B applies it.
     let _ = win_a.set_theme_id("daylight");
     let _ = win_a.set_locale(iris_core::locale::AppLocale::En);
+    let _ = win_a.commit_settings_edit(super::PersistMode::Immediate, |s| {
+        s.volume = Some(65.0);
+        s.speed = Some(1.25);
+    });
     let snap = win_a.export_sync_snapshot();
 
     let delta = win_b.apply_sync_snapshot(&snap);
@@ -1153,30 +1141,26 @@ fn multi_window_workbench_sync_isolates_window_local_state_and_prevents_shutdown
     assert!(delta.locale_changed);
     assert_eq!(win_b.settings().theme_id, "daylight");
     assert_eq!(win_b.settings().locale, iris_core::locale::AppLocale::En);
-    // Window B's local state stays isolated.
+    assert_eq!(win_b.settings().volume, Some(65.0));
+    assert_eq!(win_b.settings().speed, Some(1.25));
+    // Window B's window-local state stays isolated.
     assert!(!win_b.settings().directory_open);
     assert!(!win_b.settings().always_on_top_mode.should_pin(false));
     assert_eq!(win_b.settings().window_width, Some(900.0));
-    assert_eq!(win_b.settings().volume, Some(55.0));
-    assert_eq!(win_b.settings().speed, Some(1.5));
 
-    // 3. Window B persists shutdown fields (volume/speed/geometry) -> must NOT clobber
-    //    Window A's saved theme or locale on disk.
-    win_b.persist_shutdown_baseline(
-        65.0,
-        1.25,
-        false,
-        Some(WindowStateSnapshot {
-            normal_origin: Some((120.0, 90.0)),
-            normal_size: Some((1024.0, 680.0)),
-            maximized: false,
-            fullscreen: false,
-        }),
-    );
+    // 3. Window B persists shutdown geometry -> must NOT clobber Window A's saved theme,
+    //    locale, volume, or speed on disk.
+    win_b.persist_shutdown_baseline(Some(WindowStateSnapshot {
+        normal_origin: Some((120.0, 90.0)),
+        normal_size: Some((1024.0, 680.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
     let on_disk = Settings::load_from(&settings_file);
     assert_eq!(on_disk.theme_id, "daylight");
     assert_eq!(on_disk.locale, iris_core::locale::AppLocale::En);
     assert_eq!(on_disk.volume, Some(65.0));
+    assert_eq!(on_disk.speed, Some(1.25));
     assert_eq!(on_disk.window_width, Some(1024.0));
     assert_eq!(on_disk.window_height, Some(680.0));
 
@@ -1494,7 +1478,7 @@ fn shutdown_retries_unsaved_changes_but_never_overwrites_incompatible_data() {
     assert!(!wb.retry_settings_save());
     peer.apply_sync_snapshot(&wb.export_sync_snapshot());
     assert!(peer.is_settings_write_blocked());
-    peer.persist_shutdown_baseline(48., 1.0, false, None);
+    peer.persist_shutdown_baseline(None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
 
@@ -1515,7 +1499,7 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         let mut first = open();
         let mut second = first.clone_for_secondary_window().workbench;
         second.settings.window_width = Some(990.);
-        second.settings.volume = Some(31.);
+        second.settings.directory_open = true;
         let preset = first.presets().get("ui-scale-probe").unwrap().clone();
         assert!(preset.is_custom());
         first.switch_to_resolved_preset("ui-scale-probe", Some(&preset), PresetLayout::default());
@@ -1543,7 +1527,7 @@ fn ui_size_edits_preserve_window_local_state_and_the_replayed_preset() {
         assert_eq!(received.layout_changed, change.layout_changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before_sync);
         assert_eq!(second.settings().window_width, Some(990.));
-        assert_eq!(second.settings().volume, Some(31.));
+        assert!(second.settings().directory_open);
         assert_eq!(second.settings().ui_size, requested);
         assert_eq!(second.settings().theme_id, "studio");
         assert_eq!(second.baseline_settings().ui_size, expected_base);

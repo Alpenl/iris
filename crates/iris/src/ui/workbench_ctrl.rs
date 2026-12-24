@@ -249,8 +249,43 @@ impl WindowShell {
         {
             self.broadcast_workspace_changed_now(window, cx);
         }
+        if changes.deferred_save {
+            self.schedule_deferred_memory_flush(cx);
+        } else if !self.app.has_deferred_memory_save() {
+            self.memory_flush_task = None;
+        }
         if changes.changed {
             WindowManager::defer_workbench_sync(self, cx);
+            self.notify_ui(cx);
+        }
+    }
+
+    pub(in crate::ui) fn schedule_deferred_memory_flush(&mut self, cx: &mut Context<Self>) {
+        const DEFERRED_MEMORY_FLUSH_DELAY: std::time::Duration =
+            std::time::Duration::from_millis(350);
+        self.memory_flush_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(DEFERRED_MEMORY_FLUSH_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.memory_flush_task = None;
+                this.flush_deferred_memory_save(cx);
+            });
+        }));
+    }
+
+    pub(in crate::ui) fn flush_deferred_memory_save(&mut self, cx: &mut Context<Self>) {
+        self.memory_flush_task = None;
+        if !self.app.has_deferred_memory_save() {
+            return;
+        }
+        let prev_pending = self.app.workbench().settings_save_pending();
+        let prev_blocked = self.app.workbench().is_settings_write_blocked();
+        let _ = self.app.flush_deferred_memory_save();
+        WindowManager::defer_workbench_sync(self, cx);
+        if prev_pending != self.app.workbench().settings_save_pending()
+            || prev_blocked != self.app.workbench().is_settings_write_blocked()
+        {
             self.notify_ui(cx);
         }
     }

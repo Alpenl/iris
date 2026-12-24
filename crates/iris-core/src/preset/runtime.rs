@@ -62,6 +62,7 @@ pub struct PresetRuntime {
     settings_path: Option<PathBuf>,
     write_guard: WriteGuard,
     save_pending: bool,
+    deferred_save_dirty: bool,
     observed_plugins: Vec<String>,
 }
 
@@ -259,6 +260,7 @@ impl PresetRuntime {
             settings_path,
             write_guard: WriteGuard::new(write_block),
             save_pending: false,
+            deferred_save_dirty: false,
             observed_plugins: observed,
         }
     }
@@ -269,7 +271,7 @@ impl PresetRuntime {
 
     /// Synchronizes the clean personal baseline and active-preset revert state from a sibling
     /// window without writing to disk, aligning window-local fields (`directory_open`,
-    /// `always_on_top`, `window_width`/`window_height`, `speed`) to `local_active_settings` so
+    /// `always_on_top`, `window_width`/`window_height`) to `local_active_settings` so
     /// subsequent edits in this window never bake temporary preset overrides into `settings.conf`
     /// and switching back to `"default"` reverts cleanly.
     pub fn sync_external_runtime(&mut self, source: &Self, local_active_settings: &Settings) {
@@ -277,8 +279,10 @@ impl PresetRuntime {
             self.write_guard.merge_from(&source.write_guard);
             if self.write_guard.is_blocked() {
                 self.save_pending = false;
+                self.deferred_save_dirty = false;
             } else {
                 self.save_pending = source.save_pending;
+                self.deferred_save_dirty = source.deferred_save_dirty;
             }
         }
         self.baseline = source.baseline.clone();
@@ -296,19 +300,16 @@ impl PresetRuntime {
                 active.applied.window_width = local_active_settings.window_width;
                 active.applied.window_height = local_active_settings.window_height;
             }
-            if active.active_mask & mask::SPEED != 0 {
-                active.applied.speed = local_active_settings.speed;
-            }
         }
     }
 
-    /// Applies shutdown-only session metrics (`volume`, `speed`, and optional window
-    /// geometry/mode) directly onto the clean baseline and persists without letting
-    /// window-local toggles (`always_on_top`, `directory_open`) clobber peer edits.
+    /// Applies shutdown-only fields (optional window geometry/mode) directly onto
+    /// the clean baseline and flushes any pending deferred or failed save without
+    /// letting window-local toggles (`always_on_top`, `directory_open`) clobber peer edits.
     pub fn commit_shutdown_fields(&mut self, apply: impl FnOnce(&mut Settings)) {
         let mut next = self.baseline.clone();
         apply(&mut next);
-        if self.baseline != next || self.settings_save_pending() {
+        if self.baseline != next || self.has_deferred_save() || self.settings_save_pending() {
             self.baseline = next;
             self.persist_baseline();
         }
@@ -330,9 +331,27 @@ impl PresetRuntime {
         !self.write_guard.is_blocked() && self.save_pending
     }
 
+    /// Returns `true` when deferred high-frequency user edits (such as volume dragging
+    /// or speed key-repeat) have updated `baseline` in memory and await a debounced disk flush.
+    /// Distinct from [`Self::settings_save_pending`], which signals an actual disk write failure.
+    pub fn has_deferred_save(&self) -> bool {
+        !self.write_guard.is_blocked() && self.deferred_save_dirty
+    }
+
+    /// Flushes any pending deferred baseline edits (or failed retry) to `settings.conf`.
+    /// Returns `true` when a flush ran and completed cleanly without write errors.
+    pub fn flush_deferred_save(&mut self) -> bool {
+        if !self.has_deferred_save() && !self.settings_save_pending() {
+            return false;
+        }
+        self.persist_baseline();
+        !self.write_guard.is_blocked() && !self.save_pending && !self.deferred_save_dirty
+    }
+
     pub fn block_settings_writes(&mut self) {
         self.write_guard.mark_restore_conflict();
         self.save_pending = false;
+        self.deferred_save_dirty = false;
     }
 
     /// Persist only the clean personal baseline, never an active preset's overrides.
@@ -383,6 +402,7 @@ impl PresetRuntime {
             self.write_guard.clear();
         }
         self.save_pending = false;
+        self.deferred_save_dirty = false;
         self.baseline = imported.clone();
         self.plugin_capture_baseline = imported.disabled_plugins.clone();
         self.observed_plugins = imported.disabled_plugins.clone();
@@ -618,12 +638,35 @@ impl PresetRuntime {
         self.record_user_edit_with_forced(active_settings, None);
     }
 
+    /// Records a high-frequency user edit (such as volume scrubbing or speed key-repeat)
+    /// into `baseline` immediately in memory while deferring disk I/O until
+    /// [`Self::flush_deferred_save`] or the next immediate save. Returns `true` when a
+    /// deferred flush is now armed.
+    pub fn record_user_edit_deferred(&mut self, active_settings: &Settings) -> bool {
+        let changed = self.reconcile_user_edit(active_settings, None);
+        if changed && !self.is_settings_write_blocked() {
+            self.deferred_save_dirty = true;
+        }
+        self.has_deferred_save()
+    }
+
     /// Variant that explicitly marks `forced_plugin` as user-toggled (e.g. from Settings → Plugins).
     pub fn record_user_edit_with_forced(
         &mut self,
         active_settings: &Settings,
         forced_plugin: Option<&str>,
     ) {
+        let changed = self.reconcile_user_edit(active_settings, forced_plugin);
+        if changed || self.has_deferred_save() || self.settings_save_pending() {
+            self.persist_baseline();
+        }
+    }
+
+    fn reconcile_user_edit(
+        &mut self,
+        active_settings: &Settings,
+        forced_plugin: Option<&str>,
+    ) -> bool {
         let mut next = active_settings.clone();
         next.active_preset.clone_from(&self.baseline.active_preset);
         let mut keep_mask = 0u64;
@@ -680,9 +723,7 @@ impl PresetRuntime {
             .clone_from(&active_settings.disabled_plugins);
         let changed = self.baseline != next;
         self.baseline = next;
-        if changed || self.settings_save_pending() {
-            self.persist_baseline();
-        }
+        changed
     }
 
     /// Reverts untouched active-preset overrides onto `active_settings` BEFORE `ResetAppearance`
@@ -791,9 +832,11 @@ impl PresetRuntime {
 
     fn persist_baseline(&mut self) {
         if self.is_settings_write_blocked() {
+            self.deferred_save_dirty = false;
             return;
         }
         let Some(ref path) = self.settings_path else {
+            self.deferred_save_dirty = false;
             return;
         };
         let mut to_save = self.baseline.clone();
@@ -801,9 +844,13 @@ impl PresetRuntime {
             to_save.directory_width = default_directory_width();
         }
         match to_save.save_to(path) {
-            Ok(()) => self.save_pending = false,
+            Ok(()) => {
+                self.save_pending = false;
+                self.deferred_save_dirty = false;
+            }
             Err(e) => {
                 log::error!("could not save settings.conf: {e}");
+                self.deferred_save_dirty = false;
                 match e.kind() {
                     std::io::ErrorKind::InvalidData => {
                         self.write_guard.mark_load_error();
