@@ -1038,6 +1038,11 @@ impl WindowManager {
             // the video surface resets Win11's accent tint during attachment.
             window_background: WindowBackgroundAppearance::Transparent,
             app_owns_titlebar_drag: true,
+            // GPUI defaults to 30 Hz when unfocused or in low power mode.
+            // A visible player can be on another display. Let its scrolling
+            // overlays follow native frame callbacks even without input.
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
             app_id: Some("app.iris.player".into()),
             ..Default::default()
         }

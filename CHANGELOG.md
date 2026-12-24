@@ -4,6 +4,7 @@ All notable changes to Iris are documented in this file.
 
 ## [Unreleased]
 
+- Keep scrolling comments on the display refresh cadence when the player stays visible behind another active window or in low power mode.
 - Return keyboard shortcuts to the player when leaving sidebar search or opening a result. Keep the filter text and show the caret only while editing.
 
 ## [v0.0.60] — 2026-12-24
