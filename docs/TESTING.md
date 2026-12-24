@@ -1,5 +1,19 @@
 # 测试与实测记录
 
+## 学习笔记与语音端点
+
+按[学习笔记指南](PLUGIN_STUDY.md)构建本地 devtools 宿主和 Wasm 示例，运行 `python3 -B scripts/test-study-window.py`。在 macOS 上可用 `uv run --no-project --with pocketsphinx python -B scripts/test-study-window.py --recognize` 验证真实英文识别。可加 `--output` 指定截图目录。两种模式均使用合成素材和临时配置，需空闲的回环端口 8178。
+
+macOS 实窗覆盖前后逐帧、JPEG 附件、SRT 摘录、Markdown 预览与时间回跳、拒绝授权零请求、确认发送、手动插入、提交与重开、跟播及跳转取消。本地 PocketSphinx 模式用英语语音验证识别链路，固定响应模式另测摘要展示和插入。未验证线上模型、中文识别准确率、Windows 与分数 DPI。
+
+## 可组合面板与多行文本
+
+按[开发指南](PLUGIN_PANELS.md)构建示例和 devtools 宿主后，运行 `python3 -B scripts/test-panel-windows.py`。脚本用临时配置、真实 GPUI 窗口、libmpv 和两个 Wasm 包，向开发控制通道发送按键、点击和拖动。`panel-state` 提供布局、修订、字节数和焦点等断言所需信息，不输出正文。
+
+脚本先在 macOS 实窗打开本地合成视频，分别拖动文件目录和播放列表到四边，检查浮动和停靠的面板在 480 × 320 的窗口内合并成底部标签，来回切换后拉宽窗口，确认浮动状态恢复。两个面板能分别拆出，隐藏主窗内的面板时保留独立窗口。测试从播放列表子窗打开第二段视频，再用文件目录子窗切回第一段。每次都检查原播放器实际载入的文件，最后将两个面板停靠到左右两侧并检查单独关闭和重开。另用 `scripts/test-window-interactions.py` 覆盖无边框加载时收放面板与画面比例，用 `--inline-focus` 检查内嵌表单焦点。
+
+本次 macOS 实窗回归覆盖播放中打开便笺、空格与换行、撤销重做、提交、插入、独立窗编辑和回停靠、四边吸附、分隔线、浮动与窄窗、双插件显示、追加和修订、侧栏会话、折叠、同边切换、关闭重开及未提交提示。重开时检查新会话、正文长度和面板宽度。中文输入法组合、回执乱序和字素边界另有单元测试。实窗脚本没有操作系统输入法候选窗，也没有覆盖 Windows、分数 DPI、性能基准及全部换包和异常退出路径。
+
 ## 构建
 
 ```bash
@@ -105,6 +119,10 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 - 选择 `mode=local`、`publish_release=false` 时，工作流回放最近两个签名发行版。候选包只执行本机打包检查，不签署新的更新清单。正式发布会把旧客户端校验放在签署候选清单之后、发布之前。旧版本或基础包不可用时停止。
 - macOS 的 `local` 试跑不接收固定签名凭据。发布时若配置[钥匙串连续性签名](MACOS-SIGNING.md)，`verify_payload.py` 只接收公开的证书指纹，在只读 DMG 中复核应用签名、叶证书和指定要求。发布前还要核对两种架构的 DMG 和 ZIP 构建清单，签名方式或指纹不一致即停止。
 - 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
+
+## 系统视频缩略图
+
+[系统视频缩略图验收](SYSTEM-THUMBNAILS.md#复测)包括隔离的 Explorer 和 Quick Look 调用、处理器共存、默认关闭、覆盖升级和卸载恢复。只在干净的 Windows 发行验证机上运行安装包检查。
 
 ## 测试素材
 
@@ -545,6 +563,10 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - 发布前用 `python3 -B scripts/release/community_plugins.py /path/to/iris APP_VERSION` 核对[线上目录](https://github.com/iris-plugins/.github/blob/main/registry.json)与真实 GitHub 最新发布包。正式发版在签名材料清理后、产物上传前，用每个平台打包的 Iris 检查。网络异常、目录缺项、最低宿主不满足、摘要不符、身份或版本不符、宿主拒绝均会中断。签名作业不执行社区 Wasm。
 - 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
 - Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
+
+### 工作台工具组件验收（#338）
+
+使用[作者指南](PLUGIN_COMPONENTS.md)中的构建和实窗命令。`--workbench-components` 单独运行两种布局和容量测试，`--workbench-suite` 包含同一用例和其余工作台场景。两种模式均使用独立测试配置，实窗记录通过 `--output-report` 指定路径。运行前保持测试桌面可交互。实窗、受控故障注入、升级路径与未验收项分列在[实施记录](plugin-design-review/composition-acceptance.md)。自动检查不能代替人工读屏与真机触控。
 
 ### 插件生态与工作台契约验证（Issue #269 / API 0.0.3 → 0.1.1）
 

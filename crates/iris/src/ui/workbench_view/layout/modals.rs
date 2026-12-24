@@ -41,6 +41,7 @@ pub(in crate::ui) enum TrustedModalKind {
 #[derive(Clone, Debug)]
 pub(in crate::ui) enum TrustedModal {
     AutomationConflict {
+        request: u64,
         key: ControlledStateKey,
         active_owner: AutomationOwner,
         challenger: AutomationOwner,
@@ -92,7 +93,7 @@ impl TrustedModal {
 
 /// Prioritized, deduplicated stack of host-trusted workbench modals.
 ///
-/// Entries are kept unique per [`TrustedModalKind`] and sorted ascending by priority so
+/// Entries are unique per kind (per control key for conflicts) and sorted by priority so
 /// [`TrustedModalStack::top`] is ALWAYS the single visually topmost modal and the sole
 /// target of `Esc` and `Enter` handling.
 #[derive(Clone, Debug, Default)]
@@ -126,13 +127,22 @@ impl TrustedModalStack {
     /// Inserts or replaces the entry for `modal.kind()`, preserving strict priority order.
     pub(in crate::ui) fn push(&mut self, modal: TrustedModal) {
         let kind = modal.kind();
-        self.entries.retain(|entry| entry.kind() != kind);
+        self.entries.retain(|entry| match (entry, &modal) {
+            (
+                TrustedModal::AutomationConflict { key: a, .. },
+                TrustedModal::AutomationConflict { key: b, .. },
+            ) => a != b,
+            _ => entry.kind() != kind,
+        });
         self.entries.push(modal);
         self.entries.sort_by_key(TrustedModal::kind);
     }
 
     pub(in crate::ui) fn remove_kind(&mut self, kind: TrustedModalKind) -> Option<TrustedModal> {
-        let pos = self.entries.iter().position(|entry| entry.kind() == kind)?;
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.kind() == kind)?;
         Some(self.entries.remove(pos))
     }
 
@@ -180,15 +190,30 @@ impl TrustedModalStack {
 
     pub(in crate::ui) fn take_automation_conflict(
         &mut self,
-    ) -> Option<(ControlledStateKey, AutomationOwner, AutomationOwner)> {
+    ) -> Option<(ControlledStateKey, u64, AutomationOwner)> {
         match self.remove_kind(TrustedModalKind::AutomationConflict)? {
             TrustedModal::AutomationConflict {
                 key,
-                active_owner,
+                request,
                 challenger,
-            } => Some((key, active_owner, challenger)),
+                ..
+            } => Some((key, request, challenger)),
             _ => unreachable!("matched by TrustedModalKind::AutomationConflict"),
         }
+    }
+
+    pub(in crate::ui) fn retain_pending_conflicts(
+        &mut self,
+        pending: impl Fn(ControlledStateKey) -> Option<u64>,
+    ) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|modal| match modal {
+            TrustedModal::AutomationConflict { key, request, .. } => {
+                pending(*key) == Some(*request)
+            }
+            _ => true,
+        });
+        self.entries.len() != before
     }
 
     pub(in crate::ui) fn clear_all(&mut self) {
@@ -214,7 +239,7 @@ impl TrustedModalStack {
             .retain(|entry| entry.should_keep_for_plugin(&mut keep_plugin));
     }
 
-    /// Drops consent or subtitle transfer modals whose plugin digest/installation changed.
+    /// Drops prompts whose plugin digest or installation changed.
     pub(in crate::ui) fn retain_matching_identities(
         &mut self,
         mut has_workbench_digest: impl FnMut(&str, [u8; 32]) -> bool,
@@ -227,9 +252,17 @@ impl TrustedModalStack {
             TrustedModal::SubtitleTransfer(prompt) => {
                 prompt.all_routes_match(|pid, inst, dig| has_plugin_identity(pid, inst, dig))
             }
-            TrustedModal::AutomationConflict { .. } | TrustedModal::PresetStreamGuard { .. } => {
-                true
-            }
+            TrustedModal::AutomationConflict {
+                active_owner,
+                challenger,
+                ..
+            } => [active_owner, challenger].into_iter().all(|owner| {
+                owner
+                    .installation
+                    .as_deref()
+                    .is_some_and(|(id, digest)| has_plugin_identity(&owner.plugin_id, id, *digest))
+            }),
+            TrustedModal::PresetStreamGuard { .. } => true,
         });
     }
 }
@@ -265,11 +298,13 @@ pub(in crate::ui) fn render_trusted_workbench_modals(
         let modal = match top {
             TrustedModal::AutomationConflict {
                 key,
+                request,
                 active_owner,
                 challenger,
             } => render_automation_conflict_modal(
                 model,
                 *key,
+                *request,
                 active_owner.clone(),
                 challenger.clone(),
                 &chrome,
@@ -796,6 +831,7 @@ fn render_subtitle_transfer_modal(
 fn render_automation_conflict_modal(
     model: &Entity<WindowShell>,
     conflict_key: ControlledStateKey,
+    request: u64,
     active_owner: AutomationOwner,
     challenger: AutomationOwner,
     chrome: &ModalChrome,
@@ -806,8 +842,12 @@ fn render_automation_conflict_modal(
     let mono_font = &chrome.mono_font;
     let notice =
         iris_app::i18n::automation_conflict_notice(loc, conflict_key, &active_owner, &challenger);
-    let active_label = format!("{} / {}", active_owner.plugin_id, active_owner.rule_id);
-    let challenger_label = format!("{} / {}", challenger.plugin_id, challenger.rule_id);
+    let label = |owner: &AutomationOwner| match owner.rule_id.as_deref() {
+        Some(id) => format!("{} / {id}", owner.plugin_id),
+        None => owner.plugin_id.clone(),
+    };
+    let active_label = label(&active_owner);
+    let challenger_label = label(&challenger);
     let body = vstack(8.)
         .w_full()
         .min_w(px(0.))
@@ -833,10 +873,22 @@ fn render_automation_conflict_modal(
     let keep_owner = active_owner;
     let switch_owner = challenger;
     let cancel: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-        this.resolve_pending_automation_conflict(conflict_key, keep_owner.clone(), window, cx);
+        this.resolve_pending_automation_conflict(
+            conflict_key,
+            request,
+            keep_owner.clone(),
+            window,
+            cx,
+        );
     });
     let confirm: ModalCallback<WindowShell> = Rc::new(move |this, window, cx| {
-        this.resolve_pending_automation_conflict(conflict_key, switch_owner.clone(), window, cx);
+        this.resolve_pending_automation_conflict(
+            conflict_key,
+            request,
+            switch_owner.clone(),
+            window,
+            cx,
+        );
     });
     modal_shell(
         model,
@@ -881,9 +933,58 @@ mod tests {
 
     fn sample_conflict(active: &str, challenger: &str) -> TrustedModal {
         TrustedModal::AutomationConflict {
+            request: 1,
             key: ControlledStateKey::PlaybackSpeed,
             active_owner: AutomationOwner::new(active, "rule.1"),
             challenger: AutomationOwner::new(challenger, "rule.2"),
+        }
+    }
+
+    #[test]
+    fn conflicts_stack_by_control_and_only_replace_a_matching_key() {
+        let mut stack = TrustedModalStack::default();
+        let speed = ControlledStateKey::PlaybackSpeed;
+        let aspect = ControlledStateKey::AspectRatio;
+        for (key, request) in [(speed, 1), (aspect, 2), (speed, 3)] {
+            stack.push(TrustedModal::AutomationConflict {
+                key,
+                request,
+                active_owner: AutomationOwner::plugin("a"),
+                challenger: AutomationOwner::plugin("b"),
+            });
+        }
+        let mut changed = stack.clone();
+        assert!(changed.retain_pending_conflicts(|key| (key == aspect).then_some(2)));
+        assert_eq!(changed.take_automation_conflict().unwrap().0, aspect);
+        assert!(changed.is_empty());
+        let (key, id, _) = stack.take_automation_conflict().unwrap();
+        assert_eq!((key, id), (speed, 3));
+        let (key, id, _) = stack.take_automation_conflict().unwrap();
+        assert_eq!((key, id), (aspect, 2));
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn replacing_either_package_dismisses_the_old_conflict() {
+        for replaced in ["plugin.a", "plugin.b"] {
+            let mut stack = TrustedModalStack::default();
+            stack.push(TrustedModal::AutomationConflict {
+                request: 1,
+                key: ControlledStateKey::PlaybackSpeed,
+                active_owner: AutomationOwner::plugin("plugin.a").for_installation("a", [1; 32]),
+                challenger: AutomationOwner::new("plugin.b", "study")
+                    .for_installation("b", [2; 32]),
+            });
+            stack.retain_matching_identities(
+                |_, _| false,
+                |pid, inst, digest| {
+                    (pid, inst, digest) == ("plugin.a", "a", [1; 32])
+                        || (pid, inst, digest) == ("plugin.b", "b", [2; 32])
+                },
+            );
+            assert!(stack.has(TrustedModalKind::AutomationConflict));
+            stack.retain_matching_identities(|_, _| false, |pid, _, _| pid != replaced);
+            assert!(stack.is_empty());
         }
     }
 

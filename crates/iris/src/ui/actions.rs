@@ -105,6 +105,8 @@ actions!(
         CloseWindow,
         MinimizeWindow,
         ZoomWindow,
+        SaveMarkdown,
+        FindMarkdown,
         OsCut,
         OsCopy,
         OsPaste,
@@ -364,6 +366,25 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         ]);
     }
 
+    bindings.push(KeyBinding::new(
+        if platform::IS_MACOS {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        },
+        SaveMarkdown,
+        Some("MarkdownEditor"),
+    ));
+
+    bindings.push(KeyBinding::new(
+        if platform::IS_MACOS {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        },
+        FindMarkdown,
+        Some("MarkdownEditor"),
+    ));
     for entry in keymap::actions() {
         for key in keymap.effective_keys(entry.id) {
             if keymap::reserved_shortcut(&key).is_some() {
@@ -646,7 +667,7 @@ impl WindowShell {
             ),
             "relaunch_normal_mode" => self.relaunch_normal_action(cx),
             "toggle_favorite" => self.toggle_favorite(&ToggleFavorite, window, cx),
-            "quit" => cx.quit(),
+            "quit" => cx.defer(crate::ui::WindowManager::request_quit),
             _ => {
                 if let Some(rating) = RatePhoto::from_id(action_id) {
                     self.rate_photo(&rating, window, cx);

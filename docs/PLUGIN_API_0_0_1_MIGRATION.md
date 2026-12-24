@@ -11,6 +11,28 @@
 
 `0.0.3` 是冻结的首份契约。它与 `0.1.0` 使用同一份严格解码器、协议 2、ABI 2 和权限模型。没有将 `0.0.1`、`0.0.2` 或未发布的 `0.0.4` 映射为当前协议。新插件若声明 `0.1.0`，Iris v0.0.43 会拒绝。仍支持 v0.0.43 的项目使用已发布的 `iris-plugin-sdk = "=0.0.3"` 和清单 `"api_version": "0.0.3"`。
 
+## Rust 包 `0.4.0` 与清单接口 `0.1.4`
+
+[Markdown 和学习工具](PLUGIN_STUDY.md)需要接口 `0.1.4`。协议和 ABI 保持 2。Rust 源码同时升级两个包，直接构造 `DockPanelSpec` 和 `Widget::TextArea` 时分别提供 `speech` 和 `markdown`，不用时填 `None`。检查新增权限的穷举匹配。清单只声明实际需要的最低接口版本。
+
+## Rust 包 `0.3.0` 与清单接口 `0.1.3`
+
+当前源码的协议和 ABI 均为 2。增加可选声明、事件和命令，已经安装的 `0.1.2` 及更早受支持的插件沿用各自契约。组件、规则和字幕选路的最低版本仍为 `0.1.2`。使用 [TextArea 和 DockPanel](PLUGIN_PANELS.md) 时把清单最低版本设为 `0.1.3`，按需申请权限并显式订阅事件。仅声明弹窗表单也要提升最低版本。
+
+源码升级时将两个 Rust 包一起升到 `0.3.0`，直接构造 `Manifest` 的调用方填写 `dock_panels`，没有面板时传空向量。检查 `Capability`、`Widget`、`HostEvent`、`HostCommand` 的穷举匹配。JSON 可省略空面板列表。开发版使用工作树的路径依赖，发布状态以实际发布记录为准。
+
+## Rust 包 `0.2.0` 与清单接口 `0.1.2`
+
+`iris-api` 和 `iris-plugin-sdk` 同步使用 Cargo 版本 `0.2.0`。新增字段会影响 Rust 枚举构造和穷举匹配，因此已发布 SDK 的 `^0.1` 依赖不会选中该版本。已安装插件继续按清单声明的最低协议版本加载，无需重编或更改清单。
+
+依赖显式规则命令 `ApplyAutoRule` 或多端点字幕选路 `SubtitleTranslateRequest.endpoint_index` 的插件将最低 `api_version` 设为 `0.1.2`。升级 SDK 时，为字幕翻译事件的 Rust 模式匹配补上 `endpoint_index` 或 `..`。普通播放命令按插件仲裁。需要单独仲裁某条规则时使用 `ApplyAutoRule` 指明规则 ID。详见[插件契约](PLUGINS.md)。
+
+### 动态工具组件
+
+[工作台组件](PLUGIN_COMPONENTS.md)需要清单最低接口 `0.1.2`、协议 2 和 ABI 2。已发布的静态槽无需改写。要加入动态控件，在本包清单明示 `component_use`、Wasm 入口及本包命令，需要 HUD 时另声明 `ui_overlay`。未订阅的旧包不会收到新事件。仅提升 Cargo 依赖不会启动动态使用。
+
+升级到 Rust 包 `0.2.0` 时检查 `HostEvent::ComponentUse`、`HostEvent::ComponentCommand`、`HostCommand::ComponentResult` 和 `HostCommand::ComponentState` 的穷举匹配。使用视图校验 API 的工具改用 `WorkbenchRole` 按主视图、辅助窗和清单的 `component_role()` 校验。使用期、状态修订和宿主确认的区别见[作者指南](PLUGIN_COMPONENTS.md)。需要兼容旧宿主的独立工作台仍可保留原静态槽。新工具包必须如实声明最低版本。
+
 ## 升级已有项目
 
 1. 保留插件 ID、仓库和数据键。更新 SDK 和锁文件，按[清单定义](../crates/iris-api/src/v2/manifest.rs)移除废弃字段，重新编译 Wasm。纯主题也要声明接口版本。
@@ -20,7 +42,7 @@
 
 ## 变更接口前
 
-- 界面、性能、播放器版本变化不改变插件 API。兼容的 SDK/API 变更递增补丁版本。清单声明所需最低 API，不能把新必需能力伪装成可选能力。
+- 界面、性能、播放器版本变化不改变插件 API。Rust 源码兼容性和线协议兼容性独立判断，各自兼容的变更递增补丁版本。清单声明所需最低 API，不能把新必需能力伪装成可选能力。
 - 可选操作通过 SDK `Init::supports(since, capability)` 同时检查宿主 API、协议、ABI 和实际授权。没有授权或版本不够时禁用该操作。新增推送事件须由 `subscribe_events` 显式订阅。新增权限仍须用户审核，禁止将可选功能当作静默增权的依据。
 - 在旧宿主会拒绝的新清单键、权限枚举或命令上建立依赖时，必须提高该插件的最低版本。不要向未声明支持的客户端发送新枚举或改变已有字段语义。
 - 删除、重命名或改变既有行为必须开启新的不兼容系列，并先准备 SDK、官方包、真实社区包、模板、目录和升级说明。验证上一版宿主仍能使用已安装包且拒绝不兼容更新，再允许发布。
@@ -41,11 +63,11 @@
 | 单插件单预设 | `Manifest.preset` / `HostCommand::SetPreset` / `HostCommand::ActivatePreset { active }` / `HostEvent::{PresetActivated, PresetDeactivated}` | 延续奇异化契约，规范 ID 固定为 `plugin:<plugin_id>` |
 | 表单与数据源扩展（`0.0.2` 新增） | 无条件显隐/副操作/纯文本源错误 | 新增 7 类 `Widget` 的 `visible_when: Option<FieldCondition>`、`PluginModal.{secondary_actions, status}` 与 `HostEvent::ModalSubmit.action`、结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 以及 `Manifest.source_provider`（`SourceProviderSpec.short_name`） |
 
-#### 预设布局写法示例（现行 `0.1.1` 正交壳层；兼容 v0.0.43 时将 `api_version` 设为 `"0.0.3"`）
+#### 预设布局写法示例（最低 `0.1.2` 正交壳层；兼容 v0.0.43 时将 `api_version` 设为 `"0.0.3"`）
 
 ```json
 {
-  "api_version": "0.1.1",
+  "api_version": "0.1.2",
   "preset": {
     "name": "沉浸观影模式",
     "description": "无边框窗口搭配悬浮控制栏与右侧专属插件面板",

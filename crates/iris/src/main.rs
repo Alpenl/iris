@@ -218,6 +218,7 @@ fn push_json_str_list<'a>(out: &mut String, items: impl IntoIterator<Item = &'a 
 
 const fn view_action_wire_name(action: ViewAction) -> &'static str {
     match action {
+        ViewAction::InvokeComponentCommand => "invoke_component_command",
         ViewAction::SeekAbsolute => "seek_absolute",
         ViewAction::TogglePlayback => "toggle_playback",
         ViewAction::ToggleFullscreen => "toggle_fullscreen",
@@ -554,7 +555,7 @@ fn configure_app_globals(startup: &StartupWorkbench, launch_mode: LaunchMode, cx
     cx.set_menus(ui::app_menus(ui_locale));
     platform::mark_app_menus_dirty();
     platform::sync_app_menus();
-    cx.on_action(|_: &ui::Quit, cx| cx.quit());
+    cx.on_action(|_: &ui::Quit, cx| ui::WindowManager::request_quit(cx));
     cx.on_action(|_: &ui::HideApp, cx| cx.hide());
     cx.on_action(|_: &ui::NewWindow, cx| {
         ui::WindowManager::spawn_new_empty_window(None, cx);
@@ -695,6 +696,12 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 return;
             }
             cx.update(|cx| {
+                #[cfg(target_os = "windows")]
+                if !launch_mode.is_safe_mode() {
+                    cx.background_executor()
+                        .spawn(async { platform::thumbnails::sync_after_update() })
+                        .detach();
+                }
                 spawn_external_open_listeners(
                     open_rx,
                     #[cfg(target_os = "windows")]

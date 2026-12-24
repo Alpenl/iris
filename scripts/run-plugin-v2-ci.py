@@ -559,6 +559,9 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
 
     with tempfile.TemporaryDirectory() as folder:
         for label, plugin, changes in (
+            ("component-opt-in", "watch-stats", {"subscribe_events": []}),
+            ("component-version", "watch-stats", {"api_version": "0.1.1"}),
+            ("component-overlay", "watch-stats", {"permissions": ["ui_status", "ui_sidebar"]}),
             ("dangling", "amber-dial", {"settings_command_id": "missing"}),
             ("permissions", "subtitle-translator", {"permissions": ["subtitle_translate", "net_http"]}),
             ("budget", "watch-stats", {"settings_command_id": "cmd0",
@@ -572,6 +575,23 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
                         data = json.dumps({**json.loads(data), **changes}).encode()
                     out.writestr(entry, data)
             check(bad, valid=False)
+
+        # Run the same malformed component through all three author/install paths.
+        view = "assets/watch-tools.json"
+        with zipfile.ZipFile(examples / "example.watch-stats.irisplugin") as source:
+            raw = source.read(view).decode()
+            for label, replacement in (
+                ("undeclared", raw.replace('"reset"', '"not_registered"')),
+                ("cross-package", raw.replace('"reset"', '"other.reset"')),
+                ("conflicting-type", raw.replace("watched_ms", "hud_enabled")),
+                ("private-action", raw.replace("invoke_component_command", "invoke_action")),
+                ("fallback", json.dumps(dict(kind="region", id="r", fallback=[json.loads(raw)]))),
+            ):
+                bad = Path(folder) / f"component-{label}.irisplugin"
+                with zipfile.ZipFile(bad, "w") as out:
+                    for entry in source.namelist():
+                        out.writestr(entry, replacement.encode() if entry == view else source.read(entry))
+                check(bad, valid=False)
 
 
 def run_checks(directory: Path, evidence: RunEvidence):

@@ -86,6 +86,7 @@ pub(crate) struct State {
     pub started: Instant,
     pub deadline: Deadline,
     pub ready: bool,
+    pub component_call: bool,
     pub limits: StoreLimits,
     pub _memory: Reservation,
 }

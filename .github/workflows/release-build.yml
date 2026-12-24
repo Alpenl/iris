@@ -119,6 +119,7 @@ jobs:
             echo "IRIS_UPDATE_SIGNING_KEY is required for publishing" >&2
             exit 1
           fi
+          python3 -B scripts/release/plugin_rollback.py --version "$VERSION"
           if ! TAG_SHA=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}") || [[ "$TAG_SHA" != "$SHA" ]]; then
             echo "Tag v$VERSION must exist and point to $SHA (for a manual run, start this workflow from the tag)" >&2
             exit 1

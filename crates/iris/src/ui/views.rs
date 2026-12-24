@@ -27,7 +27,8 @@ pub(in crate::ui) const fn should_repaint_plugin_outcome(
     dock_visible: bool,
     sidebar_plugins_visible: bool,
 ) -> bool {
-    dirty.theme
+    dirty.panels
+        || dirty.theme
         || dirty.overlay
         || dirty.modal
         || dirty.sources

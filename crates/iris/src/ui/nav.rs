@@ -595,6 +595,7 @@ impl WindowShell {
             self.catalog_ui.browse_page_gen = self.catalog().dir_generation();
         }
         self.app.set_sidebar_mode(target_mode);
+        self.focus_native_panel(target_mode, cx);
         if self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor();
         }
@@ -649,7 +650,7 @@ impl WindowShell {
         self.notify_ui(cx);
     }
 
-    fn handle_sidebar_workspace_key(
+    pub(in crate::ui) fn handle_sidebar_workspace_key(
         &mut self,
         key: &str,
         window: &mut Window,

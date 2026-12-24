@@ -217,7 +217,7 @@ impl WindowShell {
                 self.open_settings(&OpenSettings, window, cx);
             }
             AppMenuAction::Quit => {
-                cx.quit();
+                cx.defer(crate::ui::WindowManager::request_quit);
             }
         }
         self.reconcile_input_focus(window, cx);

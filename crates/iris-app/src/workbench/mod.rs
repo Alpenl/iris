@@ -678,22 +678,18 @@ impl WorkbenchController {
         Ok(())
     }
 
-    /// Persists user-edited `volume`, `speed`, and optional window geometry/mode into
-    /// `settings.conf` during graceful window shutdown without letting window-local
-    /// toggles (`always_on_top`, `directory_open`) or automation-owned playback speed
-    /// clobber peer windows' saved settings.
+    /// The caller supplies the user baseline, already stripped of temporary
+    /// boosts and automation. Preset-owned fields remain scoped to the preset.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
         volume: f64,
-        speed: f64,
-        speed_owned_by_automation: bool,
+        speed: Option<f64>,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
         let clamped_vol = volume.clamp(0., self.settings.max_volume());
-        let save_speed = (self.settings.remember_speed
-            && !self.preset_rt.owns_speed()
-            && !speed_owned_by_automation)
-            .then(|| speed.clamp(MIN_SPEED, MAX_SPEED));
+        let save_speed = speed
+            .filter(|_| self.settings.remember_speed && !self.preset_rt.owns_speed())
+            .map(|speed| speed.clamp(MIN_SPEED, MAX_SPEED));
         let remember_win = self.settings.remember_window_size;
         let owns_win_size = self.preset_rt.owns_window_size();
 

@@ -74,9 +74,18 @@ impl EventScope {
 /// Single authoritative scope classification for all [`HostEvent`] variants.
 pub(crate) fn event_scope<T>(event: &HostEvent<T>) -> EventScope {
     match event {
-        HostEvent::SourceBrowse { .. }
+        HostEvent::ComponentUse { .. }
+        | HostEvent::ComponentCommand { .. }
+        | HostEvent::SourceBrowse { .. }
         | HostEvent::SourceEntryAction { .. }
         | HostEvent::Command { .. }
+        | HostEvent::DockPanelOpened { .. }
+        | HostEvent::DockPanelClosed { .. }
+        | HostEvent::TextAreaReady { .. }
+        | HostEvent::TextAreaSubmit { .. }
+        | HostEvent::TextAreaWriteResult { .. }
+        | HostEvent::TextAreaClosed { .. }
+        | HostEvent::DockPanelAction { .. }
         | HostEvent::Action { .. }
         | HostEvent::ModalSubmit { .. }
         | HostEvent::ModalCancel { .. }

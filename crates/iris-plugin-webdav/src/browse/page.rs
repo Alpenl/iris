@@ -49,7 +49,7 @@ impl Cache {
                 .iter()
                 .map(|e| e.path.len() + e.name.len() + 128)
                 .sum::<usize>();
-        if bytes > 2 * 1024 * 1024 {
+        if bytes > 8 * 1024 * 1024 {
             return Err(ErrorCode::QuotaExceeded);
         }
         Ok(Self {
@@ -229,7 +229,7 @@ impl Cache {
             {
                 let attachment = Attachment {
                     id: format!("subtitle-{i}"),
-                    label: sub.name.clone(),
+                    label: modal::clean_descriptor_text(&sub.name, 256),
                     lang: None,
                     resource: resource(&sub.path)?,
                     default: i == 0,

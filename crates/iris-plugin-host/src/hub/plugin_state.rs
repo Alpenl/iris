@@ -22,7 +22,7 @@ pub(super) struct PendingSend {
     pub event: HostEvent<serde_json::Value>,
     pub generation: Generation,
     pub request: Option<Arc<RequestTicket>>,
-    pub user_initiated: bool,
+    pub origin: crate::hub::EventOrigin,
     pub attachment: Option<(Id, Arc<Blob>)>,
 }
 

@@ -257,6 +257,11 @@ fn audit_groups_for_capability(cap: Capability) -> Option<AuditCapabilityGroup> 
         | Capability::MediaEnhance
         | Capability::Secrets
         | Capability::Notifications
+        | Capability::UiDockPanel
+        | Capability::InsertVideoFrame
+        | Capability::ReadSubtitleCue
+        | Capability::TranscribeAudio
+        | Capability::UiTextChanges
         | Capability::UiSidebar
         | Capability::UiStatus
         | Capability::UiOverlay

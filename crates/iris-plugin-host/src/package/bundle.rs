@@ -21,6 +21,7 @@ pub struct ValidatedWorkbenchBundle {
     pub default_locale: Option<String>,
     pub icon_svgs: BTreeMap<String, Arc<str>>,
     pub decor_svgs: BTreeMap<String, Arc<str>>,
+    pub component_scopes: BTreeMap<String, DerivedWorkbenchScope>,
     pub component_slot_views: BTreeMap<String, WorkbenchViewDoc>,
 }
 
@@ -136,12 +137,13 @@ pub(super) fn validate_and_build_bundle(
     let mut derived_scope = DerivedWorkbenchScope::default();
     let mut icon_svgs = BTreeMap::new();
     let mut referenced_decor_assets = BTreeSet::new();
+    let mut component_scopes = BTreeMap::new();
     let mut component_slot_views = BTreeMap::new();
 
     if let Some(wb) = &manifest.workbench {
         let auxiliary_ids = wb.auxiliary_id_set();
         let main_ctx = WorkbenchValidationContext {
-            is_auxiliary: false,
+            role: iris_api::WorkbenchRole::Main,
             auxiliary_ids: auxiliary_ids.clone(),
             available_assets: Some(available_assets.clone()),
             default_locale_keys: default_locale_keys.clone(),
@@ -155,7 +157,7 @@ pub(super) fn validate_and_build_bundle(
         }
 
         let aux_ctx = WorkbenchValidationContext {
-            is_auxiliary: true,
+            role: iris_api::WorkbenchRole::Auxiliary,
             auxiliary_ids,
             available_assets: Some(available_assets.clone()),
             default_locale_keys: default_locale_keys.clone(),
@@ -183,7 +185,7 @@ pub(super) fn validate_and_build_bundle(
     }
 
     let slot_ctx = WorkbenchValidationContext {
-        is_auxiliary: true,
+        role: manifest.component_role(),
         auxiliary_ids: BTreeSet::new(),
         available_assets: Some(available_assets),
         default_locale_keys,
@@ -193,6 +195,7 @@ pub(super) fn validate_and_build_bundle(
             decode_and_validate_view(&slot.view, files, &slot_ctx, &mut diagnostics)
         {
             collect_svg_decor_assets(&doc.root, &mut referenced_decor_assets);
+            component_scopes.insert(slot.id.clone(), scope.clone());
             merge_scope(&mut derived_scope, scope, &slot.view, &mut diagnostics);
             component_slot_views.insert(slot.id.clone(), doc);
         }
@@ -219,6 +222,7 @@ pub(super) fn validate_and_build_bundle(
         default_locale,
         icon_svgs,
         decor_svgs,
+        component_scopes,
         component_slot_views,
     })))
 }
@@ -315,7 +319,9 @@ fn collect_svg_decor_assets(node: &ViewNode, out: &mut BTreeSet<String>) {
         ViewNode::SvgDecor { asset, .. } => {
             out.insert(asset.clone());
         }
-        ViewNode::Range { .. }
+        ViewNode::ComponentSwitch { .. }
+        | ViewNode::ComponentValue { .. }
+        | ViewNode::Range { .. }
         | ViewNode::Button { .. }
         | ViewNode::Text { .. }
         | ViewNode::Viewport { .. }
@@ -330,6 +336,9 @@ fn merge_scope(
     file: &str,
     diagnostics: &mut Vec<WorkbenchDiagnostic>,
 ) {
+    if let Err(error) = target.component.merge(&other.component, file) {
+        diagnostics.push(error);
+    }
     target.bindings.extend(other.bindings);
     target.actions.extend(other.actions);
     target.auxiliary_targets.extend(other.auxiliary_targets);

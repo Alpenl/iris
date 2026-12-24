@@ -18,11 +18,71 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentChange {
+    Begin,
+    Refresh,
+    End,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentInput {
+    Trigger,
+    SetBool {
+        field: String,
+        expected: bool,
+        desired: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentValue {
+    DurationMs(WireU64),
+    Bool(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentOutcome {
+    Applied,
+    Rejected { reason: ComponentRejection },
+    Failed { code: ComponentFailure },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentRejection {
+    Conflict,
+    Preset,
+    Unavailable,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComponentFailure {
+    Unavailable,
+    InvalidState,
+}
+
 /// T is the versioned completed-task result. Hosts serialize only results defined
 /// by the submitted operation; guests deserialize typed structs from `task_result`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent<T> {
+    ComponentUse {
+        use_id: Id,
+        change: ComponentChange,
+    },
+    ComponentCommand {
+        use_id: Id,
+        component_id: String,
+        command_id: String,
+        input: ComponentInput,
+    },
     /// ControlStore multiplexes windows; replies and asynchronous tasks inherit
     /// this host scope. StreamStore events remain unwrapped.
     Window {
@@ -68,6 +128,43 @@ pub enum HostEvent<T> {
         id: String,
         value: Option<String>,
         snapshot: Option<PlaybackSnapshot>,
+    },
+    DockPanelOpened {
+        panel_id: String,
+        mount_id: Id,
+    },
+    DockPanelClosed {
+        mount_id: Id,
+    },
+    DockPanelAction {
+        mount_id: Id,
+        revision: WireU64,
+        id: String,
+        value: Option<String>,
+        snapshot: Option<PlaybackSnapshot>,
+        editor: Option<crate::EditorTarget>,
+    },
+    TextAreaReady {
+        session_id: Id,
+        surface: crate::TextSurface,
+        field_id: String,
+        document_id: String,
+    },
+    TextAreaSubmit {
+        session_id: Id,
+        delivery_id: Id,
+        revision: WireU64,
+        cause: crate::TextSubmitCause,
+        text_blob: Id,
+    },
+    TextAreaWriteResult {
+        session_id: Id,
+        request_id: Id,
+        revision: WireU64,
+        result: crate::TextWriteResult,
+    },
+    TextAreaClosed {
+        session_id: Id,
     },
     ModalSubmit {
         id: String,
@@ -245,6 +342,9 @@ pub enum HostEvent<T> {
         /// in `HostMediated` mode (must be echoed as `ExecuteScopedSubtitleTransfer.transfer_id`;
         /// never call `take_blob` on it in `HostMediated` mode).
         source_blob: Id,
+        /// Zero-based index in this installation's declared endpoints. Absent for local translation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_index: Option<u8>,
     },
     /// Delivers the host-mediated result of [`HostCommand::ExecuteScopedSubtitleTransfer`].
     SubtitleTransferCompleted {
@@ -276,7 +376,54 @@ pub enum LogLevel {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutoRuleValue {
+    SetSpeed { speed: f64 },
+    SetAspect { mode: AspectMode },
+    CycleAspect,
+    SelectSubtitleTrack { id: Option<i64> },
+    SelectSecondarySubtitleTrack { id: Option<i64> },
+    ToggleSubtitles,
+    ToggleSecondarySubtitles,
+    SetDeinterlace { mode: DeinterlaceMode },
+    SetAudioEqPreset { preset: AudioEqPreset },
+}
+
+impl AutoRuleValue {
+    /// Reuse the ordinary playback command's argument validation and dispatch.
+    pub fn command(&self) -> HostCommand {
+        match *self {
+            Self::SetSpeed { speed } => HostCommand::SetSpeed { speed },
+            Self::SetAspect { mode } => HostCommand::SetAspect { mode },
+            Self::CycleAspect => HostCommand::CycleAspect,
+            Self::SelectSubtitleTrack { id } => HostCommand::SelectSubtitleTrack { id },
+            Self::SelectSecondarySubtitleTrack { id } => {
+                HostCommand::SelectSecondarySubtitleTrack { id }
+            }
+            Self::ToggleSubtitles => HostCommand::ToggleSubtitles,
+            Self::ToggleSecondarySubtitles => HostCommand::ToggleSecondarySubtitles,
+            Self::SetDeinterlace { mode } => HostCommand::SetDeinterlace { mode },
+            Self::SetAudioEqPreset { preset } => HostCommand::SetAudioEqPreset { preset },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCommand {
+    /// Only legal in the initiating component callback. Never queued as an action.
+    ComponentResult {
+        outcome: ComponentOutcome,
+    },
+    ComponentState {
+        use_id: Id,
+        revision: WireU64,
+        values: BTreeMap<String, ComponentValue>,
+    },
+    /// Apply one controlled change with explicit authorship. Requires API 0.1.2.
+    ApplyAutoRule {
+        rule_id: String,
+        value: AutoRuleValue,
+    },
     TogglePlayback,
     SetPaused {
         paused: bool,
@@ -408,6 +555,29 @@ pub enum HostCommand {
     },
     ShowOsd {
         message: String,
+    },
+    OpenDockPanel {
+        panel_id: String,
+    },
+    SetDockPanel {
+        mount_id: Id,
+        revision: WireU64,
+        widgets: Vec<crate::Widget>,
+    },
+    CloseDockPanel {
+        mount_id: Id,
+    },
+    WriteTextArea {
+        session_id: Id,
+        request_id: Id,
+        base_revision: WireU64,
+        edit: crate::TextEdit,
+    },
+    ResolveTextAreaSubmit {
+        session_id: Id,
+        delivery_id: Id,
+        revision: WireU64,
+        outcome: crate::TextSubmitOutcome,
     },
     SetSidebar {
         panel: Option<Box<SidebarPanel>>,
@@ -642,6 +812,7 @@ impl HostCommand {
             | Self::SelectChapter { .. }
             | Self::SubSeekPrev
             | Self::SubSeekNext
+            | Self::ApplyAutoRule { .. }
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -679,6 +850,12 @@ impl HostCommand {
             Self::ShowToast { .. } | Self::ShowOsd { .. } => {
                 grants.contains(&Capability::Notifications)
             }
+            Self::OpenDockPanel { .. }
+            | Self::SetDockPanel { .. }
+            | Self::CloseDockPanel { .. } => grants.contains(&Capability::UiDockPanel),
+            Self::WriteTextArea { .. } | Self::ResolveTextAreaSubmit { .. } => {
+                grants.contains(&Capability::UiDockPanel) || grants.contains(&Capability::UiSidebar)
+            }
             Self::SetSidebar { .. } | Self::FocusSidebar { .. } => {
                 grants.contains(&Capability::UiSidebar)
             }
@@ -712,6 +889,8 @@ impl HostCommand {
             | Self::Log { .. }
             | Self::SetPreset { .. }
             | Self::ActivatePreset { .. }
+            | Self::ComponentResult { .. }
+            | Self::ComponentState { .. }
             | Self::SetWorkbenchRegion { .. } => true,
         }
     }
@@ -741,6 +920,7 @@ impl HostCommand {
                     }
                 }
             },
+            Self::WriteTextArea { edit, .. } => out.push(edit.blob()),
             Self::UpdateStreamContext { context, .. } => out.push(context.blob),
             Self::UpdateManifest { document, .. } => out.push(*document),
             Self::SetTimedOverlay { cues, .. } | Self::AppendTimedCues { cues, .. } => {
@@ -766,6 +946,7 @@ impl HostCommand {
             | Self::SelectChapter { .. }
             | Self::SubSeekPrev
             | Self::SubSeekNext
+            | Self::ApplyAutoRule { .. }
             | Self::SetSpeed { .. }
             | Self::SetVolume { .. }
             | Self::ToggleMute
@@ -806,6 +987,10 @@ impl HostCommand {
             | Self::SwitchVariant { .. }
             | Self::ShowToast { .. }
             | Self::ShowOsd { .. }
+            | Self::OpenDockPanel { .. }
+            | Self::SetDockPanel { .. }
+            | Self::CloseDockPanel { .. }
+            | Self::ResolveTextAreaSubmit { .. }
             | Self::SetSidebar { .. }
             | Self::FocusSidebar { .. }
             | Self::SetStatuses { .. }
@@ -826,6 +1011,8 @@ impl HostCommand {
             | Self::EditAnnotation { .. }
             | Self::ReadAnnotation { .. }
             | Self::RequestOrigin { .. }
+            | Self::ComponentResult { .. }
+            | Self::ComponentState { .. }
             | Self::SetWorkbenchRegion { .. }
             | Self::PublishSourceSummaries { .. }
             | Self::CopyToClipboard { .. }
@@ -840,6 +1027,20 @@ mod tests {
     use super::HostCommand;
     use crate::v2::{Capability, Id, stream::ManifestFormat};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn automation_commands_are_typed_and_require_playback_control() {
+        let wire = r#"{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}"#;
+        let command: HostCommand = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&command).unwrap(), wire);
+        assert!(!command.authorized(&BTreeSet::new()));
+        assert!(command.authorized(&BTreeSet::from([Capability::ControlPlayback])));
+        for invalid in ["apply_auto_rule", "take_screenshot", "set_volume"] {
+            assert!(
+                serde_json::from_str::<HostCommand>(&wire.replace("set_speed", invalid)).is_err()
+            );
+        }
+    }
 
     #[test]
     fn host_command_authorization_handles_ws_origin_and_url_resolver() {

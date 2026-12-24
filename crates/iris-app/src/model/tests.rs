@@ -82,6 +82,7 @@ struct MockAppSession {
     private_identity: bool,
     has_scoped: bool,
     async_pause: bool,
+    fail_speed_submit: bool,
     commands: Vec<String>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     shutdown_count: Cell<usize>,
@@ -106,6 +107,7 @@ impl MockAppSession {
             private_identity: false,
             has_scoped: false,
             async_pause: false,
+            fail_speed_submit: false,
             commands: Vec::new(),
             trace,
             shutdown_count: Cell::new(0),
@@ -208,6 +210,9 @@ impl SessionPort for MockAppSession {
         let tag = match &command {
             Command::SetSpeed(sp) => {
                 self.state.speed = *sp;
+                if self.fail_speed_submit {
+                    anyhow::bail!("speed submission failed after cache update");
+                }
                 format!("SetSpeed({sp:.2})")
             }
             Command::SetAspect(asp) => {
@@ -2402,8 +2407,7 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
         StartupWorkbench::from_paths(settings_path.clone(), dir.join("km2.json")).workbench;
     wb.persist_shutdown_baseline(
         100.0,
-        1.0,
-        false,
+        Some(1.0),
         Some(WindowStateSnapshot {
             normal_origin: Some((100.0, 100.0)),
             normal_size: Some((648.0, 370.0)),

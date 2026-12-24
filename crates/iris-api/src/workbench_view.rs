@@ -19,11 +19,13 @@ use crate::{Color, PresetWindowFrame, is_valid_hex_color, is_valid_id};
 
 pub use geometry::{ArcDragSample, ArcEdge, ArcSpec, GridMetrics};
 pub use schema::{
-    ButtonShape, DecorClock, DecorNode, FlowDirection, ImageBindSpec, RangeShape, TextFormat,
-    TextSpec, ViewAction, ViewBinding, ViewNode, WorkbenchViewDoc, validate_decor_nodes,
+    ButtonShape, ComponentFormat, ComponentPresentation, DecorClock, DecorNode, FlowDirection,
+    ImageBindSpec, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode,
+    WorkbenchViewDoc, validate_decor_nodes,
 };
 pub use validate::{
-    DerivedWorkbenchScope, WorkbenchDiagnostic, WorkbenchValidationContext, validate_workbench_view,
+    ComponentContract, ComponentField, ComponentOperation, DerivedWorkbenchScope,
+    WorkbenchDiagnostic, WorkbenchRole, WorkbenchValidationContext, validate_workbench_view,
 };
 
 pub const WORKBENCH_MIN_WIDTH: u32 = 240;

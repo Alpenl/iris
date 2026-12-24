@@ -13,12 +13,10 @@ use iris_api::v2::{
 };
 use iris_api::{DecorNode, PluginModal, SourceManageAction, WorkbenchSpec};
 use iris_core::library::Kind;
-use iris_core::ownership::ControlledStateKey;
 use iris_core::store::AnnotationEdit;
 use iris_plugin_host::{
     BeginSubtitleTranslationParams, Event as PluginEvent, PluginDiagnosticsSnapshot,
-    PluginLifecycleSnapshot, PluginStatus, RegistryKind, SubtitleTransferGrant,
-    ValidatedWorkbenchBundle,
+    PluginLifecycleSnapshot, RegistryKind, SubtitleTransferGrant, ValidatedWorkbenchBundle,
 };
 
 use super::AppModel;
@@ -35,35 +33,10 @@ impl<S: SessionPort> AppModel<S> {
     /// or eligible (e.g. disabled via backup import/reset/sibling window, `Failed`, or
     /// `FaultSuspended`).
     pub(super) fn reconcile_automation_owners(&mut self) {
-        let stale_owners: Vec<String> = {
-            let ownership = self.playback.ownership();
-            let list = self.plugins.list();
-            let disabled_prefs = &self.workbench.settings.disabled_plugins;
-            let mut owners = Vec::new();
-            for key in ControlledStateKey::ALL {
-                if let Some(owner) = ownership.active_owner(key) {
-                    let disabled_in_prefs = disabled_prefs.iter().any(|d| d == &owner.plugin_id);
-                    let still_eligible = !disabled_in_prefs
-                        && list.iter().any(|info| {
-                            info.id == owner.plugin_id
-                                && info.enabled
-                                && !matches!(
-                                    info.status,
-                                    PluginStatus::Disabled
-                                        | PluginStatus::Failed(_)
-                                        | PluginStatus::FaultSuspended
-                                )
-                        });
-                    if !still_eligible && !owners.iter().any(|p| p == &owner.plugin_id) {
-                        owners.push(owner.plugin_id.clone());
-                    }
-                }
-            }
-            owners
-        };
-        for pid in stale_owners {
-            self.playback.release_automation_owner(&pid);
-        }
+        let disabled = &self.workbench.settings.disabled_plugins;
+        self.playback.retain_automation_owners(|key, owner| {
+            !disabled.contains(&owner.plugin_id) && self.plugins.holds_automation_grant(key, owner)
+        });
     }
 
     /// Single-owner post-mutation reconciliation for every plugin batch outcome emitted by
@@ -100,9 +73,6 @@ impl<S: SessionPort> AppModel<S> {
                 out.claimed_playback = false;
             }
             None => {}
-        }
-        if out.speed_mutated {
-            self.playback.supersede_temporary_speed_boost();
         }
         if out.domain.locations_reloaded {
             self.catalog.reload_locations();
@@ -151,7 +121,10 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Requests on-demand activation of a `Dormant` enabled plugin for this window.
-    pub fn activate_plugin(&self, plugin_id: &str) -> Result<(), ErrorCode> {
+    pub fn activate_plugin(&mut self, plugin_id: &str) -> Result<(), ErrorCode> {
+        if self.plugins.window().has_dynamic_components(plugin_id) {
+            return self.set_component_native(plugin_id, true);
+        }
         self.plugins.activate_plugin(plugin_id)
     }
 
@@ -173,6 +146,51 @@ impl<S: SessionPort> AppModel<S> {
     /// Returns the validated immutable workbench bundle for `plugin_id`, if available.
     pub fn workbench_bundle(&self, plugin_id: &str) -> Option<Arc<ValidatedWorkbenchBundle>> {
         self.plugins.workbench_bundle(plugin_id)
+    }
+
+    pub fn mount_component(
+        &mut self,
+        instance: Id,
+        generation: u64,
+        key: &iris_plugin_host::ComponentKey,
+    ) -> Result<(), ErrorCode> {
+        if self
+            .active_custom_workbench()
+            .is_none_or(|wb| wb.workbench_instance_id != instance)
+            || !self.plugin_surface_visible(&key.plugin)
+            || !self.plugins.playback_controls_visible(&key.plugin)
+        {
+            return Err(ErrorCode::StaleHandle);
+        }
+        self.plugins
+            .component_window()?
+            .mount_component(instance, generation, key)
+    }
+    pub fn unmount_component(&mut self, generation: u64) {
+        if let Ok(window) = self.plugins.component_window() {
+            window.unmount_component(generation);
+        }
+    }
+    pub fn invoke_component(
+        &mut self,
+        generation: u64,
+        key: &iris_plugin_host::ComponentKey,
+        target: &str,
+        input: iris_api::v2::ComponentInput,
+    ) -> Result<(), ErrorCode> {
+        if !self.plugin_surface_visible(&key.plugin)
+            || !self.plugins.playback_controls_visible(&key.plugin)
+        {
+            return Err(ErrorCode::Denied);
+        }
+        self.plugins
+            .component_window()?
+            .invoke_component(generation, key, target, input)
+    }
+    pub fn set_component_native(&mut self, plugin: &str, active: bool) -> Result<(), ErrorCode> {
+        self.plugins
+            .component_window()?
+            .set_component_native(plugin, active)
     }
 
     /// Lists validated component slots contributed by enabled plugins.
@@ -200,8 +218,7 @@ impl<S: SessionPort> AppModel<S> {
             .load_plugin_asset(installation_id, content_digest, normalized_path)
     }
 
-    /// Requests a declarative workbench region update (`DecorNode`s), waking `Dormant` Wasm plugins
-    /// via a [`crate::plugins::ScopedPendingIntent`] when necessary.
+    /// Only the selected workbench can submit a region refresh.
     pub fn request_workbench_region(
         &mut self,
         plugin_id: &str,
@@ -209,15 +226,19 @@ impl<S: SessionPort> AppModel<S> {
         canvas_size: [f32; 2],
         duration_secs: f64,
         chapters: &[ApiChapter],
-        now: Instant,
     ) -> Result<(), ErrorCode> {
+        let instance = self
+            .active_custom_workbench()
+            .filter(|wb| wb.plugin_id == plugin_id)
+            .ok_or(ErrorCode::StaleHandle)?
+            .workbench_instance_id;
         self.plugins.request_workbench_region(
+            instance,
             plugin_id,
             region_id,
             canvas_size,
             duration_secs,
             chapters,
-            now,
         )
     }
 
@@ -388,7 +409,7 @@ impl<S: SessionPort> AppModel<S> {
                 (Some(generation), np)
             }
             PluginSideEffect::MediaLoadCancelled => {
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 let _ = self.playback.cancel_in_flight_load(true);
                 (None, None)
             }
@@ -400,7 +421,7 @@ impl<S: SessionPort> AppModel<S> {
             }
             PluginSideEffect::MediaOpenFailed { .. } => {
                 self.catalog.cancel_remote_load();
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 self.playback.commit_media_open_generation();
                 let np = self.playback.on_media_open_failed(now);
                 (None, np)
@@ -414,11 +435,53 @@ impl<S: SessionPort> AppModel<S> {
                 if let Some(wb) = self.custom_workbench.as_mut() {
                     wb.cancel_interactions(DialCancelReason::MediaChanged);
                 }
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 (None, None)
             }
             _ => (None, None),
         }
+    }
+
+    pub fn browse_workbench_visit(
+        &mut self,
+        visit: u64,
+        cursor: Option<String>,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let mut out = self.plugins.browse_visit(visit, cursor, now);
+        self.reconcile_plugin_outcome(&mut out);
+        out
+    }
+
+    pub fn resolve_visit_entry(
+        &mut self,
+        visit: u64,
+        key: &crate::plugins::CatalogEntryKey,
+        now: Instant,
+    ) -> PluginBatchOutcome {
+        let Some(v) = self.plugins.catalog_visits.visit(visit) else {
+            return PluginBatchOutcome::default();
+        };
+        let Some(row) = v.find_entry(key) else {
+            return PluginBatchOutcome::default();
+        };
+        let pid = v.plugin_id.clone();
+        let title = Some(row.entry.name.clone());
+        let folder = v.folder_id.clone();
+        self.run_plugin_outcome(|ctrl, ctx| {
+            ctrl.resolve_in_folder(
+                ctx,
+                crate::plugins::ResolveEntryParams {
+                    plugin_id: &pid,
+                    source_id: &key.source_id,
+                    entry_id: &key.entry_id,
+                    title,
+                    variant: None,
+                },
+                folder,
+                now,
+            )
+        })
     }
 
     pub fn resolve_plugin_entry(
@@ -490,6 +553,23 @@ impl<S: SessionPort> AppModel<S> {
         self.run_plugin_outcome(|ctrl, ctx| ctrl.invoke_command(ctx, plugin_id, command_id, now))
     }
 
+    pub fn panel_action(
+        &mut self,
+        mount: iris_api::v2::Id,
+        revision: iris_api::v2::WireU64,
+        action: String,
+        value: Option<String>,
+        editor: Option<iris_api::EditorTarget>,
+    ) -> Result<(), ErrorCode> {
+        self.with_plugin_ctx(|ctrl, ctx| {
+            if ctrl.is_safe_mode() {
+                return Err(ErrorCode::Denied);
+            }
+            let snapshot = ctrl.playback_snapshot(ctx.player, ctx.store);
+            ctrl.window()
+                .panel_action(mount, revision, action, value, editor, Some(snapshot))
+        })
+    }
     pub fn invoke_plugin_widget_action(
         &mut self,
         plugin_id: &str,

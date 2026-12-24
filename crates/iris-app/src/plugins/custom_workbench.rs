@@ -14,8 +14,8 @@ use iris_api::i18n::{format_message_with_fallback, resolve_locale_tag};
 use iris_api::v2::{Capability, Id, Manifest};
 use iris_api::workbench_view::WORKBENCH_MAX_AUXILIARY_WINDOWS;
 use iris_api::{
-    ArcEdge, ArcSpec, DecorNode, DerivedWorkbenchScope, PresetWindowFrame, TextFormat, TextSpec,
-    ViewAction, ViewBinding, ViewNode, WorkbenchSpec, WorkbenchViewDoc,
+    ArcEdge, ArcSpec, DerivedWorkbenchScope, PresetWindowFrame, TextFormat, TextSpec, ViewAction,
+    ViewBinding, ViewNode, WorkbenchSpec, WorkbenchViewDoc,
 };
 use iris_core::locale::UiLocale;
 use iris_core::player::format_time;
@@ -201,8 +201,8 @@ pub fn build_workbench_consent_prompt(
         boundary_guarantees.push(
             locale
                 .pick(
-                    "纯声明式工作台：不执行任何插件代码（零 Wasm）",
-                    "Pure declarative workbench: zero guest code execution (no Wasm)",
+                    "工作台自身不执行插件代码（零 Wasm）。独立工具经你选用后使用其各自已获授权的能力。",
+                    "The workbench itself runs no Wasm. Tools you choose run with their own permissions.",
                 )
                 .to_owned(),
         );
@@ -294,19 +294,16 @@ pub struct WorkbenchPageState {
 }
 
 impl WorkbenchPageState {
-    /// Initializes page navigation from the first `ViewNode::Pages` container in `bundle.main_view`.
-    pub fn from_bundle(bundle: &ValidatedWorkbenchBundle) -> Self {
-        let Some(main_view) = &bundle.main_view else {
-            return Self::default();
-        };
-        let Some((start, pages)) = find_pages_spec(&main_view.root) else {
-            return Self::default();
-        };
+    /// Each mounted Pages container owns exactly its direct children.
+    pub fn from_pages(start: &str, children: &[ViewNode]) -> Self {
         Self {
-            available_pages: pages,
+            available_pages: children
+                .iter()
+                .filter_map(|child| child.id().map(str::to_owned))
+                .collect(),
             history: NavigationHistory::with_initial(
                 WorkbenchPageEntry {
-                    page_id: start,
+                    page_id: start.to_owned(),
                     visit_id: None,
                     selected_entry: None,
                 },
@@ -368,21 +365,145 @@ impl WorkbenchPageState {
     }
 }
 
-fn find_pages_spec(node: &ViewNode) -> Option<(String, Vec<String>)> {
-    match node {
-        ViewNode::Pages {
-            start, children, ..
-        } => {
-            let pages: Vec<String> = children
-                .iter()
-                .filter_map(|child| child.id().map(str::to_owned))
-                .collect();
-            Some((start.clone(), pages))
+/// One history per structural container, local to a workbench or slot mount.
+/// Page ids are local names. The path includes the parent page, so switching
+/// a sibling never rekeys a history and hidden branches cannot receive input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchPages {
+    histories: BTreeMap<String, WorkbenchPageState>,
+    viewports: Vec<String>,
+}
+
+impl WorkbenchPages {
+    pub fn from_view(root: &ViewNode) -> Self {
+        let mut pages = Self::default();
+        pages.collect(root, String::new());
+        pages
+    }
+
+    pub fn child_path(parent: &str, index: usize) -> String {
+        format!("{parent}/{index}")
+    }
+    pub fn page_path(parent: &str, id: &str) -> String {
+        format!("{parent}/page:{id}")
+    }
+
+    fn collect(&mut self, node: &ViewNode, path: String) {
+        match node {
+            ViewNode::Viewport { .. } => self.viewports.push(path),
+            ViewNode::Pages {
+                start, children, ..
+            } => {
+                self.histories.insert(
+                    path.clone(),
+                    WorkbenchPageState::from_pages(start, children),
+                );
+                for child in children {
+                    if let Some(id) = child.id() {
+                        self.collect(child, Self::page_path(&path, id));
+                    }
+                }
+            }
+            ViewNode::Canvas { children, .. } | ViewNode::Flow { children, .. } => {
+                for (index, child) in children.iter().enumerate() {
+                    self.collect(child, Self::child_path(&path, index));
+                }
+            }
+            _ => {}
         }
-        ViewNode::Canvas { children, .. } | ViewNode::Flow { children, .. } => {
-            children.iter().find_map(find_pages_spec)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.histories.is_empty()
+    }
+
+    pub fn hidden_viewport(&self) -> Option<&str> {
+        let [path] = self.viewports.as_slice() else {
+            return None;
+        };
+        (!self.is_visible(path)).then_some(path)
+    }
+
+    pub fn reveal_viewport(&mut self) {
+        let Some(path) = self.hidden_viewport().map(str::to_owned) else {
+            return;
+        };
+        // Activate ancestors before their children, without replaying actions.
+        let mut parent = path.as_str();
+        let mut route = Vec::new();
+        while let Some((p, id)) = parent.rsplit_once("/page:") {
+            route.push((p, id.split('/').next().unwrap()));
+            parent = p;
         }
-        _ => None,
+        for (p, id) in route.into_iter().rev() {
+            if let Some(state) = self.get_mut(p)
+                && state.current_page_id() != Some(id)
+            {
+                state.navigate_to(id, None, None);
+            }
+        }
+    }
+
+    pub fn get(&self, path: &str) -> Option<&WorkbenchPageState> {
+        self.histories.get(path)
+    }
+
+    pub fn is_visible(&self, mut path: &str) -> bool {
+        while let Some((parent, branch)) = path.rsplit_once("/page:") {
+            if self
+                .get(parent)
+                .and_then(WorkbenchPageState::current_page_id)
+                != branch.split('/').next()
+            {
+                return false;
+            }
+            path = parent;
+        }
+        true
+    }
+
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut WorkbenchPageState> {
+        self.is_visible(path)
+            .then(|| self.histories.get_mut(path))
+            .flatten()
+    }
+
+    pub fn navigate_to(
+        &mut self,
+        mut path: &str,
+        dest: &str,
+        visit: Option<u64>,
+        selection: Option<CatalogEntryKey>,
+    ) -> bool {
+        if !self.is_visible(path) {
+            return false;
+        }
+        loop {
+            let Some(state) = self.histories.get_mut(path) else {
+                return false;
+            };
+            if state.available_pages.iter().any(|p| p == dest) {
+                return state.navigate_to(dest, visit, selection);
+            }
+            let Some((parent, _)) = path.rsplit_once("/page:") else {
+                return false;
+            };
+            path = parent;
+        }
+    }
+
+    /// Single-page diagnostics cannot choose between concurrently visible containers.
+    pub fn single_visible_page(&self) -> Option<&str> {
+        let mut visible = self
+            .histories
+            .iter()
+            .filter(|(path, _)| self.is_visible(path));
+        let first = visible.next()?.1;
+        visible
+            .next()
+            .is_none()
+            .then(|| first.current_page_id())
+            .flatten()
     }
 }
 
@@ -985,11 +1106,10 @@ pub struct ActiveCustomWorkbench {
     pub initial_size_applied: bool,
     pub frame_override: Option<WindowFrame>,
     pub active_locale: String,
-    pub pages: WorkbenchPageState,
+    pub pages: WorkbenchPages,
     pub auxiliary_open: BTreeSet<String>,
     pub range: WorkbenchRangeState,
     pub button: WorkbenchButtonState,
-    pub region_nodes: BTreeMap<String, Vec<DecorNode>>,
 }
 
 impl ActiveCustomWorkbench {
@@ -1189,6 +1309,7 @@ mod tests {
             default_locale: Some("en".into()),
             icon_svgs: BTreeMap::new(),
             decor_svgs: BTreeMap::new(),
+            component_scopes: Default::default(),
             component_slot_views: BTreeMap::new(),
         }
     }
@@ -1227,6 +1348,7 @@ mod tests {
             }),
             locales: None,
             subtitle_transfer: None,
+            dock_panels: vec![],
             component_slots: Vec::new(),
             auto_rules: Vec::new(),
         };
@@ -1635,11 +1757,10 @@ mod tests {
             initial_size_applied: false,
             frame_override: None,
             active_locale: "en".into(),
-            pages: WorkbenchPageState::default(),
+            pages: WorkbenchPages::default(),
             auxiliary_open: BTreeSet::new(),
             range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
-            region_nodes: BTreeMap::new(),
         };
 
         assert_eq!(
@@ -1813,11 +1934,10 @@ mod tests {
             initial_size_applied: false,
             frame_override: None,
             active_locale: "en".into(),
-            pages: WorkbenchPageState::default(),
+            pages: WorkbenchPages::default(),
             auxiliary_open: BTreeSet::new(),
             range: WorkbenchRangeState::default(),
             button: WorkbenchButtonState::default(),
-            region_nodes: BTreeMap::new(),
         };
 
         // Live playback fallback when no range interaction is active.

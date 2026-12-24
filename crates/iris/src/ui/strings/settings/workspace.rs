@@ -459,6 +459,8 @@ l10n! {
         plugin_updates_title => ("来源与更新", "Source & Updates");
         plugin_remove_title => ("删除插件", "Remove Plugin");
         plugin_remove_hint => ("从 Iris 中移除此插件；确认时可选择保留登录凭据与偏好设置。", "Removes the plugin from Iris; you can keep its credentials and preferences when confirming.");
+        component_start => ("在本窗口持续使用", "Keep running in this window");
+        component_stop => ("结束本窗口持续使用", "Stop continuous use");
         plugin_start_btn => ("在此窗口启动", "Start in this window");
         plugin_settings_btn => ("插件设置", "Settings");
         plugin_remove_btn => ("删除", "Remove");

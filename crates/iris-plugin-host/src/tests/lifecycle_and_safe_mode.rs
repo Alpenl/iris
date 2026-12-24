@@ -800,7 +800,8 @@ fn restored_wasm_init_and_manual_retry_cannot_overwrite_archived_state_on_failur
         assert_eq!(host.telemetry().wasm_instantiations, 1);
         assert_eq!(std::fs::read(&state).unwrap(), baseline);
         assert_eq!(installer.record(id).unwrap().as_ref(), Some(&restored));
-        assert!(installer.load(&restored).is_ok());
+        assert!(installer.verified_package(&restored).is_ok());
+        assert!(matches!(installer.load(&restored), Err(ErrorCode::Denied)));
         ws.shutdown();
         drop(ws);
         host.shutdown();
@@ -1752,6 +1753,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
             })
         });
 
+        let instance = ws.open_workbench_instance().unwrap();
         // `request_workbench_region` enforces `ReadChapters` when chapters non-empty.
         let chapter = ApiChapter {
             start_ms: 1000.into(),
@@ -1759,6 +1761,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
         };
         assert_eq!(
             ws.request_workbench_region(
+                instance,
                 "vendor.wb_nocap",
                 "marks",
                 [200.0, 20.0],
@@ -1768,10 +1771,43 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
             Err(ErrorCode::Denied)
         );
         ws.request_workbench_region(
+            instance,
             "vendor.wb_reg",
             "marks",
             [200.0, 20.0],
             120.0,
+            std::slice::from_ref(&chapter),
+        )
+        .unwrap();
+        wait(|| {
+            ws.poll();
+            ws.workbench_region_nodes("vendor.wb_reg", "marks").len() == 1
+        });
+        // Closing and reopening the same region without a media advance cannot
+        // resurrect the old nodes or deliver an already queued old callback.
+        ws.request_workbench_region(instance, "vendor.wb_reg", "marks", [300., 30.], 120., &[])
+            .unwrap();
+        ws.close_workbench_instance(instance);
+        assert!(
+            ws.workbench_region_nodes("vendor.wb_reg", "marks")
+                .is_empty()
+        );
+        assert_eq!(
+            ws.request_workbench_region(instance, "vendor.wb_reg", "marks", [300., 30.], 120., &[]),
+            Err(ErrorCode::StaleHandle)
+        );
+        let next = ws.open_workbench_instance().unwrap();
+        ws.poll();
+        assert!(
+            ws.workbench_region_nodes("vendor.wb_reg", "marks")
+                .is_empty()
+        );
+        ws.request_workbench_region(
+            next,
+            "vendor.wb_reg",
+            "marks",
+            [200., 20.],
+            120.,
             std::slice::from_ref(&chapter),
         )
         .unwrap();
@@ -2071,7 +2107,9 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     });
 
     // Wake dormant plugin via request_workbench_region -> receives chapters without URI/title leak!
+    let instance = ws.open_workbench_instance().unwrap();
     ws.request_workbench_region(
+        instance,
         "vendor.chapters_only",
         "marks",
         [240.0, 240.0],
@@ -3088,6 +3126,445 @@ fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
             });
             rolled_back && summaries_restored
         });
+        host.shutdown();
+    }
+}
+
+fn component_archive(id: &str, ack: &str, permissions: &[&str]) -> Vec<u8> {
+    let wasm = reply_on_tag_wasm(b"nent_com", ack);
+    let manifest = serde_json::json!({
+        "id":id,"name":"Shared title","version":"1.0.0","protocol":2,"abi":2,
+        "api_version":iris_api::PLUGIN_API_VERSION,"entry":"plugin.wasm","permissions":permissions,
+        "subscribe_events":["component_use"],
+        "commands":[{"id":"reset","title":"Reset"},{"id":"private","title":"Other"}],
+        "component_slots":[{"id":"timer","slot_kind":"media.tools","view":"assets/tool.json"}]
+    });
+    zip_entries(&[("plugin.json",&serde_json::to_vec(&manifest).unwrap()),("plugin.wasm",&wasm),
+        ("assets/tool.json",br#"{"kind":"button","id":"reset_timer","action":"invoke_component_command","target":"reset","label":{"value":"Reset"}}"#)])
+}
+
+#[test]
+fn component_mount_is_bound_to_provider_window_and_one_acknowledgement() {
+    use crate::{ComponentKey, ComponentStatus};
+    use iris_api::v2::{ComponentInput, ComponentOutcome};
+    let dir = TestDir::new("component-turn");
+    let mut installer = dir.installer();
+    let mut keys = Vec::new();
+    for (name, ack) in [
+        (
+            "tool.alpha",
+            r#"{"ok":[{"command":"component_result","outcome":"applied"}]}"#,
+        ),
+        ("tool.beta", r#"{"ok":[]}"#),
+    ] {
+        let archive = component_archive(name, ack, &[]);
+        let rec = install_user_archive(&mut installer, &archive, None, None);
+        keys.push(ComponentKey {
+            plugin: name.into(),
+            installation: rec.installation_id,
+            digest: rec.digest,
+            contribution: "timer".into(),
+        });
+    }
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut a, _) = host.open_window(&[], "dark");
+    let (mut b, _) = host.open_window(&[], "dark");
+    wait(|| {
+        a.poll();
+        b.poll();
+        a.component_slots(Some("media.tools")).len() == 2 && b.list().len() == 2
+    });
+    assert!(
+        a.list()
+            .iter()
+            .all(|info| info.status == PluginStatus::Dormant)
+    );
+    let ai = a.open_workbench_instance().unwrap();
+    let bi = b.open_workbench_instance().unwrap();
+    let key = &keys[0];
+    a.mount_component(ai, 1, key).unwrap();
+    a.mount_component(ai, 2, key).unwrap();
+    wait(|| {
+        a.poll();
+        a.component_view(1, key).unwrap().status == ComponentStatus::Ready
+    });
+    assert!(!b.component_active(&key.plugin));
+    b.mount_component(bi, 1, key).unwrap();
+    a.mount_component(ai, 3, &keys[1]).unwrap();
+    wait(|| {
+        a.poll();
+        b.poll();
+        b.component_view(1, key).unwrap().status == ComponentStatus::Ready
+            && a.component_view(3, &keys[1]).unwrap().status == ComponentStatus::Ready
+    });
+    assert_eq!(
+        a.invoke_component(1, key, "private", ComponentInput::Trigger),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(
+        a.invoke_component(1, &keys[1], "reset", ComponentInput::Trigger),
+        Err(ErrorCode::StaleHandle)
+    );
+    a.invoke_component(1, key, "reset", ComponentInput::Trigger)
+        .unwrap();
+    assert_eq!(
+        a.invoke_component(2, key, "reset", ComponentInput::Trigger),
+        Err(ErrorCode::Backpressure)
+    );
+    assert!(a.component_command_busy(&key.plugin, "reset"));
+    assert!(!a.component_command_busy(&key.plugin, "private"));
+    assert!(!b.component_command_busy(&key.plugin, "reset"));
+    let duplicate = a.send_user_event(
+        &key.plugin,
+        HostEvent::Command {
+            id: "reset".into(),
+            snapshot: None,
+        },
+    );
+    assert!(matches!(
+        duplicate.notices.as_slice(),
+        [crate::Notice::Error {
+            code: ErrorCode::Backpressure,
+            ..
+        }]
+    ));
+    a.advance_seek().unwrap();
+    a.invoke_component(3, &keys[1], "reset", ComponentInput::Trigger)
+        .unwrap();
+    wait(|| {
+        a.poll();
+        let primary = a.component_view(1, key).unwrap().status;
+        let secondary = a.component_view(3, &keys[1]).unwrap().status;
+        assert!(
+            matches!(
+                primary,
+                ComponentStatus::Pending | ComponentStatus::Confirmed(ComponentOutcome::Applied)
+            ),
+            "{primary:?} {secondary:?}"
+        );
+        assert!(
+            matches!(
+                secondary,
+                ComponentStatus::Pending | ComponentStatus::Unknown
+            ),
+            "{primary:?} {secondary:?}"
+        );
+        primary == ComponentStatus::Confirmed(ComponentOutcome::Applied)
+            && secondary == ComponentStatus::Unknown
+    });
+    assert_eq!(
+        a.component_view(2, key).unwrap().status,
+        ComponentStatus::Ready
+    );
+    a.unmount_component(1);
+    assert!(a.component_view(1, key).is_none());
+    assert!(a.component_active(&key.plugin));
+    a.close_workbench_instance(ai);
+    assert!(!a.component_active(&key.plugin));
+    assert!(b.component_active(&key.plugin));
+    assert_eq!(a.mount_component(ai, 1, key), Err(ErrorCode::StaleHandle));
+    // Disable after the actor took the message from the queue, before it gained
+    // execution rights. The target window does not poll to assist cancellation.
+    {
+        use crate::actor::component::{Checkpoint, Phase};
+        use std::sync::{Arc, Mutex, mpsc};
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let callbacks = Arc::new(AtomicU64::new(0));
+        let observed = callbacks.clone();
+        let session = b.component_session(&key.plugin).clone();
+        session.lock().probe = Some(Arc::new(move |step, _| match step {
+            Checkpoint::Claim => {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Checkpoint::GuestReturned => {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Checkpoint::Dispatch => {}
+        }));
+        b.invoke_component(1, key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let report = a.set_enabled_with_snapshot(&key.plugin, false, PlaybackSnapshot::default());
+        assert!(report.notices.is_empty());
+        wait(|| {
+            a.poll();
+            a.list().iter().any(|p| p.id == key.plugin && !p.enabled)
+        });
+        resume.send(()).unwrap();
+        wait(|| {
+            matches!(
+                session.lock().receipt.as_ref().unwrap().phase,
+                Phase::Done(_)
+            )
+        });
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session.lock().receipt.as_ref().unwrap().phase,
+            Phase::Done(ComponentStatus::Unavailable)
+        );
+    }
+    wait(|| {
+        a.poll();
+        b.poll();
+        b.component_slots(Some("media.tools")).len() == 1 && !b.component_active(&key.plugin)
+    });
+    assert_eq!(
+        b.invoke_component(1, key, "reset", ComponentInput::Trigger),
+        Err(ErrorCode::StaleHandle)
+    );
+    let _ = b.set_enabled_with_snapshot(&key.plugin, true, PlaybackSnapshot::default());
+    wait(|| {
+        b.poll();
+        b.component_slots(Some("media.tools")).len() == 2
+    });
+    assert!(b.component_view(1, key).is_none());
+    b.mount_component(bi, 4, key).unwrap();
+    wait(|| {
+        b.poll();
+        b.component_view(4, key)
+            .is_some_and(|v| v.status == ComponentStatus::Ready)
+    });
+    let _ = b.uninstall(&key.plugin, false);
+    wait(|| {
+        b.poll();
+        b.list().len() == 1 && !b.component_active(&key.plugin)
+    });
+    assert_eq!(b.mount_component(bi, 5, key), Err(ErrorCode::StaleHandle));
+    b.close_workbench_instance(bi);
+    host.shutdown();
+}
+
+fn install_component_counter(dir: &TestDir) -> crate::ComponentKey {
+    let plugin = "tool.counter";
+    let archive = component_archive(
+        plugin,
+        r#"{"ok":[{"command":"set_sidebar","panel":{"title":"Reset"}},{"command":"component_result","outcome":"applied"}]}"#,
+        &["ui_sidebar"],
+    );
+    let installed = install_user_archive(&mut dir.installer(), &archive, None, None);
+    crate::ComponentKey {
+        plugin: plugin.into(),
+        installation: installed.installation_id,
+        digest: installed.digest,
+        contribution: "timer".into(),
+    }
+}
+
+/// A running reset owns the old receipt, not the next temporary session.
+#[test]
+fn component_last_mount_reopens_before_previous_guest_reply_is_delivered() {
+    use crate::{ComponentStatus, actor::component::Checkpoint};
+    use iris_api::v2::ComponentInput;
+    use std::sync::{Arc, Mutex, mpsc};
+    let dir = TestDir::new("component-reopen");
+    let key = install_component_counter(&dir);
+    let plugin = key.plugin.as_str();
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut window, _) = host.open_window(&[], "dark");
+    wait(|| {
+        window.poll();
+        window.component_slots(None).len() == 1
+    });
+    let old = window.open_workbench_instance().unwrap();
+    window.mount_component(old, 1, &key).unwrap();
+    wait(|| {
+        window.poll();
+        window.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+    });
+    let (entered, paused) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let released = Mutex::new(released);
+    let old_session = window.component_session(plugin);
+    let prior = Arc::downgrade(old_session);
+    let old_id = old_session.id;
+    old_session.lock().probe = Some(Arc::new(move |step, _| {
+        if step == Checkpoint::GuestReturned {
+            entered.send(()).unwrap();
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    }));
+    window
+        .invoke_component(1, &key, "reset", ComponentInput::Trigger)
+        .unwrap();
+    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    window.close_workbench_instance(old);
+    let ended = !window.component_active(plugin);
+    let next = window.open_workbench_instance().unwrap();
+    window.mount_component(next, 2, &key).unwrap();
+    let next_id = window.component_session(plugin).id;
+    resume.send(()).unwrap();
+    assert_ne!(old_id, next_id);
+    assert!(ended);
+    wait(|| {
+        window.poll();
+        window.component_view(2, &key).unwrap().status == ComponentStatus::Ready
+            && prior.upgrade().is_none()
+    });
+    assert!(window.sidebar_panels().is_empty());
+    assert!(window.component_view(1, &key).is_none());
+    window.close_workbench_instance(next);
+    assert!(!window.component_active(plugin));
+    host.shutdown();
+}
+
+/// Exercise real queue, mailbox, Wasm and window delivery with an explicit stop at
+/// each ownership boundary. No timing assumption about which worker runs first.
+#[test]
+fn component_exit_during_dispatch_claim_reply_and_slow_delivery() {
+    use crate::{
+        ComponentStatus,
+        actor::component::{Checkpoint, Phase},
+    };
+    use iris_api::v2::{ComponentInput, ComponentOutcome};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let applied = ComponentStatus::Confirmed(ComponentOutcome::Applied);
+    for stop in [
+        Some(Checkpoint::Dispatch),
+        Some(Checkpoint::Claim),
+        Some(Checkpoint::GuestReturned),
+        None, // The reply has been confirmed but has not yet been read by the window.
+    ] {
+        let dir = TestDir::new("component-exit");
+        let key = install_component_counter(&dir);
+        let plugin = key.plugin.as_str();
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut a, _) = host.open_window(&[], "dark");
+        let (mut b, _) = host.open_window(&[], "dark");
+        let left = a.open_workbench_instance().unwrap();
+        let sibling = a.open_workbench_instance().unwrap();
+        let right = b.open_workbench_instance().unwrap();
+        wait(|| {
+            a.poll();
+            b.poll();
+            a.component_slots(None).len() == 1 && b.component_slots(None).len() == 1
+        });
+        a.mount_component(left, 1, &key).unwrap();
+        wait(|| {
+            a.poll();
+            a.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+        });
+        a.mount_component(sibling, 2, &key).unwrap();
+        b.mount_component(right, 1, &key).unwrap();
+        wait(|| {
+            b.poll();
+            b.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+        });
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let target = a.subtitle_session_id;
+        let probe = Arc::new(move |at, window| {
+            if at == Checkpoint::GuestReturned {
+                observed.lock().unwrap().push(window);
+            }
+            if window == target && Some(at) == stop {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        });
+        for window in [&a, &b] {
+            window.component_session(plugin).lock().probe = Some(probe.clone());
+        }
+        a.invoke_component(1, &key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        if stop.is_some() {
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        } else {
+            wait(|| {
+                a.component_session(plugin)
+                    .lock()
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.phase == Phase::Done(applied))
+            });
+        }
+        // Same provider and local generation in another window. Its result must
+        // remain observable even with the first window stalled and the Hub full.
+        b.invoke_component(1, &key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        a.close_workbench_instance(left);
+        let replacement = a.open_workbench_instance().unwrap();
+        a.mount_component(replacement, 3, &key).unwrap();
+        assert!(a.component_view(1, &key).is_none());
+        if stop == Some(Checkpoint::Dispatch) {
+            let tick = HostEvent::Tick {
+                generation: a.generation(),
+                position: 0.,
+                duration: 10.,
+                paused: true,
+            };
+            let mut accepted = 0;
+            for _ in 0..64 {
+                if !a.send_to(plugin, tick.clone()).notices.is_empty() {
+                    break;
+                }
+                accepted += 1;
+            }
+            assert_eq!(accepted, 63);
+            a.poll();
+            assert_eq!(
+                a.invoke_component(3, &key, "reset", ComponentInput::Trigger),
+                Err(ErrorCode::Backpressure)
+            );
+            assert!(a.component_deadline().is_none());
+            a.advance_seek().unwrap();
+        }
+        if stop.is_some() {
+            resume.send(()).unwrap();
+        }
+        wait(|| {
+            b.poll();
+            b.component_view(1, &key).unwrap().status == applied
+        });
+        assert_eq!(b.sidebar_panels()[0].1.title, "Reset");
+        let executed = matches!(stop, None | Some(Checkpoint::GuestReturned));
+        let expected = if executed {
+            vec![target, b.subtitle_session_id]
+        } else {
+            vec![b.subtitle_session_id]
+        };
+        assert_eq!(*calls.lock().unwrap(), expected, "{stop:?}");
+        a.poll();
+        for generation in [2, 3] {
+            assert_eq!(
+                a.component_view(generation, &key).unwrap().status,
+                ComponentStatus::Ready
+            );
+        }
+        assert_eq!(a.sidebar_panels().len(), usize::from(executed));
+        if executed {
+            assert_eq!(a.sidebar_panels()[0].1.title, "Reset");
+        }
+        let usage = Arc::downgrade(a.component_session(plugin));
+        a.set_component_native(plugin, true).unwrap();
+        a.close_workbench_instance(sibling);
+        a.close_workbench_instance(replacement);
+        assert!(a.component_active(plugin));
+        assert_eq!(a.sidebar_panels().len(), usize::from(executed));
+        a.set_component_native(plugin, false).unwrap();
+        assert!(!a.component_active(plugin));
+        assert!(a.sidebar_panels().is_empty());
+        wait(|| usage.upgrade().is_none());
+        assert_eq!(b.component_view(1, &key).unwrap().status, applied);
+        assert_eq!(*calls.lock().unwrap(), expected);
+        b.close_workbench_instance(right);
         host.shutdown();
     }
 }

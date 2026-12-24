@@ -203,8 +203,26 @@ pub(super) fn render_row(
             let m = rctx.model.read(rctx.cx);
             Some(m.effective_sidebar_content_width(f32::from(window.viewport_size().width)))
         }
+        WidgetSurface::Panel { width, .. } => Some(*width),
         WidgetSurface::Modal { .. } => None,
     };
+    if let WidgetSurface::Panel { width, .. } = rctx.surface
+        && !wrap
+        && children.len() > 1
+        && *width < children.len() as f32 * 158.
+    {
+        return vstack(gap_px)
+            .w_full()
+            .min_w_0()
+            .children(render_children(
+                parent_scope,
+                rctx,
+                depth,
+                children,
+                RowMode::Stacked,
+            ))
+            .into_any_element();
+    }
     let has_poster_or_card = children.iter().any(widget_is_card_or_poster);
     if let Some(cols) =
         sidebar_w.and_then(|w| narrow_poster_row_columns(children.len(), has_poster_or_card, w))
@@ -315,6 +333,7 @@ pub(super) fn render_card(
             let m = rctx.model.read(rctx.cx);
             m.sidebar_is_narrow_for(f32::from(window.viewport_size().width))
         }
+        WidgetSurface::Panel { width, .. } => *width < 320.,
         WidgetSurface::Modal { .. } => false,
     };
     let card_gap = if narrow_sidebar { 4. } else { 6. };
@@ -372,7 +391,7 @@ pub(super) fn render_badge(ctx: &WidgetCx<'_>, row_mode: RowMode, spec: BadgeSpe
         .and_then(|name| custom_plugin_icon(name, t.icon_sm, fg_col));
     let action = action_id.filter(|a| !a.is_empty());
     let clickable = action.is_some();
-    let pid_owned = ctx.pid.to_string();
+    let pid_owned = ctx.target.clone();
     let pill = hstack(4.)
         .id(widget_element_id("pl-badge", &ctx.scope, None))
         .flex_none()
@@ -392,7 +411,7 @@ pub(super) fn render_badge(ctx: &WidgetCx<'_>, row_mode: RowMode, spec: BadgeSpe
         })
         .when_some(action, |d, act| {
             d.on_click(model_listener(ctx.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &act, w, cx);
+                pid_owned.button(this, &act, w, cx);
             }))
         })
         .children(icon_el)
@@ -472,7 +491,9 @@ fn schedule_missing_inline_svg(
         return;
     }
     let window = match rctx.surface {
-        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => *window,
+        WidgetSurface::Sidebar { window, .. }
+        | WidgetSurface::Panel { window, .. }
+        | WidgetSurface::Modal { window, .. } => *window,
     };
     let weak = rctx.model.downgrade();
     let req = InlineSvgRequest {
@@ -498,6 +519,7 @@ pub(super) fn render_image(
 ) -> AnyElement {
     let t = rctx.t;
     let (default_w, narrow_sidebar) = match rctx.surface {
+        WidgetSurface::Panel { width, .. } => (*width, *width < 320.),
         WidgetSurface::Modal { modal_w, .. } => ((*modal_w - 28.).max(120.), false),
         WidgetSurface::Sidebar { window, .. } => {
             let m = rctx.model.read(rctx.cx);
@@ -527,7 +549,9 @@ pub(super) fn render_image(
         resolve_remote_image_content(rctx, resource)
     } else if let Some(svg_doc) = spec.svg {
         let window = match rctx.surface {
-            WidgetSurface::Sidebar { window, .. } | WidgetSurface::Modal { window, .. } => *window,
+            WidgetSurface::Sidebar { window, .. }
+            | WidgetSurface::Panel { window, .. }
+            | WidgetSurface::Modal { window, .. } => *window,
         };
         let scale = window.scale_factor();
         let scale = if scale.is_finite() && scale > 0. {
@@ -548,7 +572,7 @@ pub(super) fn render_image(
 
     let action = spec.action_id.filter(|a| !a.is_empty());
     let clickable = action.is_some();
-    let pid_owned = rctx.pid.to_string();
+    let pid_owned = rctx.target();
     let frame = div()
         .id(widget_element_id("pl-img", scope, None))
         .when_some(resolved_w, |d, w| d.w(px(w)).max_w_full())
@@ -570,7 +594,7 @@ pub(super) fn render_image(
         })
         .when_some(action, |d, act| {
             d.on_click(model_listener(rctx.model, move |this, _, w, cx| {
-                this.invoke_plugin_action(&pid_owned, &act, w, cx);
+                pid_owned.button(this, &act, w, cx);
             }))
         })
         .children(content);

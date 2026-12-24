@@ -11,7 +11,7 @@ use gpui::{
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
-use super::actions::{OsCopy, OsCut, OsPaste, OsSelectAll};
+use super::actions::{FindMarkdown, OsCopy, OsCut, OsPaste, OsSelectAll, SaveMarkdown};
 use super::kit::text_buffer::{TextInputBuffers, TextInputState};
 use super::kit::text_field::{ActiveSlot, TextFieldDrag, TextFieldKind, TextFieldMouseDown};
 pub(super) use super::state::FocusTarget;
@@ -29,11 +29,12 @@ impl WindowShell {
             .cancel_temporary_speed_boost(iris_app::SpeedBoostCancelReason::SuppressUntilRelease);
         let for_trusted = self.has_trusted_modal();
         let ti = &mut self.text_inputs;
+        let form_focused = ti.form_focused_here(window);
         self.overlays.focus.capture(
             &mut ti.buffers,
             ti.search_focus.is_focused(window),
             ti.palette_focus.is_focused(window),
-            ti.form_focus.is_focused(window),
+            form_focused,
             for_trusted,
         );
         ti.reset_text_interaction();
@@ -43,8 +44,7 @@ impl WindowShell {
     pub(super) fn search_visible(&self) -> bool {
         self.text_inputs.search_open
             && self.app.active_custom_workbench().is_none()
-            && self.sidebar_is_visible()
-            && self.app.sidebar_mode() == SidebarMode::Browse
+            && self.native_panel_visible(SidebarMode::Browse)
             && self.effective_browse_page() == BrowsePage::Location
             && !self.has_blocking_overlay()
     }
@@ -77,7 +77,7 @@ impl WindowShell {
         self.overlays
             .sync_closed_overlay_inputs(&mut self.text_inputs.buffers);
         let ti = &self.text_inputs;
-        let form_focused = ti.form_focus.is_focused(window);
+        let form_focused = ti.form_focused_here(window);
         let form_visible = form_focused
             && ti.active_form_key.as_deref().is_some_and(|key| {
                 ti.form_fields.contains_key(key) && self.is_form_key_visible(key)
@@ -109,7 +109,9 @@ impl WindowShell {
             owns_handle,
             focused_field,
         );
-        let mut dirty = !form_visible && self.text_inputs.active_form_key.take().is_some();
+        let mut dirty = !form_visible
+            && ti.form_belongs_here(window)
+            && self.text_inputs.active_form_key.take().is_some();
         if !recording && self.overlays.recording_shortcut.take().is_some() {
             self.overlays.shortcut_conflict = None;
             dirty = true;
@@ -127,6 +129,7 @@ impl WindowShell {
                 Some(FocusTarget::Search) => self.text_inputs.search_focus.focus(window, cx),
                 Some(FocusTarget::Palette) => self.text_inputs.palette_focus.focus(window, cx),
                 Some(FocusTarget::Form(key)) => {
+                    self.text_inputs.panel_input_window = Some(window.window_handle().window_id());
                     self.text_inputs.active_form_key = Some(key);
                     self.text_inputs.form_focus.focus(window, cx);
                 }
@@ -190,6 +193,9 @@ impl WindowShell {
             return preview.field_visible(key);
         }
         let modal_visible = self.has_trusted_modal() || self.has_floating_plugin_modal();
+        if key.starts_with("doc:") || key.starts_with("dock:") {
+            return self.panel_key_visible(key);
+        }
         match classify_form_key(key) {
             FormKeyScope::PluginModal(_) => {
                 let blocked_by_overlay =
@@ -265,6 +271,24 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(mut drag) = self
+            .text_inputs
+            .active_drag
+            .as_ref()
+            .and_then(|d| d.picture)
+        {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.text_inputs.clear_drag();
+                self.notify_ui(cx);
+                return false;
+            }
+            if let Some(state) = slot_mut(self, ActiveSlot::Form) {
+                drag.update(state, ev.position);
+                self.text_inputs.active_drag.as_mut().unwrap().picture = Some(drag);
+                self.notify_ui(cx);
+            }
+            return true;
+        }
         let Some((slot_id, form_key, fallback_painted)) = self
             .text_inputs
             .active_drag
@@ -286,8 +310,7 @@ impl WindowShell {
             .as_ref()
             .filter(|layout| layout.matches(slot_id, form_key.as_deref()))
             .map_or(fallback_painted, |layout| layout.painted.clone());
-        let local_x = (ev.position.x - drag_painted.origin.x).max(px(0.));
-        let display_idx = drag_painted.line.closest_index_for_x(local_x);
+        let display_idx = drag_painted.index_at(ev.position);
         if let Some(state) = slot_mut(self, slot_id) {
             let prev_sel = state.selected_range.clone();
             let prev_rev = state.selection_reversed;
@@ -306,8 +329,34 @@ impl WindowShell {
         true
     }
 
-    pub(in crate::ui) fn handle_text_field_drag_up(&mut self) -> bool {
-        self.text_inputs.clear_drag()
+    pub(in crate::ui) fn handle_text_field_drag_up(
+        &mut self,
+        pos: Point<Pixels>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active) = self.text_inputs.active_drag.take() else {
+            return false;
+        };
+        if let Some(mut drag) = active.picture
+            && active.form_key == self.text_inputs.active_form_key
+            && let Some(field) = slot_mut(self, ActiveSlot::Form)
+            && field
+                .area
+                .as_ref()
+                .is_some_and(|a| a.revision == drag.revision)
+            && field
+                .selected_frame()
+                .is_some_and(|f| f.offset == drag.offset)
+        {
+            drag.update(field, pos);
+            if drag.crop.is_none() {
+                field.edit_frame(|frame| frame.picture.percent = drag.percent);
+                w.notify_text_input_changed(&self.text_inputs.form_focus);
+                on_slot_edited(self, ActiveSlot::Form, cx);
+            }
+        }
+        true
     }
 
     pub(in crate::ui) fn handle_text_field_clear_click(
@@ -336,7 +385,7 @@ impl WindowShell {
             TextFieldKind::Form {
                 key, seed, secret, ..
             } => {
-                focus_form_field(self, key.clone(), seed.as_deref(), *secret, w, cx);
+                self.focus_form_field(key.clone(), seed.as_deref(), *secret, w, cx);
                 if let Some(state) = self.text_inputs.form_fields.get_mut(key) {
                     state.clear();
                 }
@@ -369,28 +418,71 @@ impl WindowShell {
             TextFieldKind::Form {
                 key, seed, secret, ..
             } => {
-                focus_form_field(self, key.clone(), seed.as_deref(), *secret, w, cx);
+                self.focus_form_field(key.clone(), seed.as_deref(), *secret, w, cx);
                 ActiveSlot::Form
             }
         };
         if let Some(state) = slot_mut(self, slot) {
-            if ev.click_count >= 3 {
+            if let Some(painted) = click.layout
+                && !ev.modifiers.shift
+                && state.marked_range.is_none()
+                && let Some(drag) = super::kit::text_field::PictureDrag::start(state, ev.position)
+            {
+                self.text_inputs.active_drag = Some(TextFieldDrag {
+                    picture: Some(drag),
+                    slot,
+                    form_key: click.drag_target.1.clone(),
+                    painted: painted.clone(),
+                });
+                self.notify_ui(cx);
+                return;
+            }
+            if let Some(area) = state.area.as_mut() {
+                area.crop = None;
+            }
+            if !ev.modifiers.shift
+                && state.marked_range.is_none()
+                && let Some(offset) = click.layout.and_then(|p| p.frame_at(ev.position))
+            {
+                state.select_word_at_display(offset);
+                self.text_inputs.active_drag = None;
+            } else if ev.click_count >= 3 {
                 state.select_all();
                 self.text_inputs.active_drag = None;
             } else if ev.click_count == 2 {
                 if let Some(painted) = click.layout {
-                    let local_x = (ev.position.x - painted.origin.x).max(px(0.));
-                    let display_idx = painted.line.closest_index_for_x(local_x);
+                    let display_idx = painted.index_at(ev.position);
                     state.select_word_at_display(display_idx);
                 } else {
                     state.select_all();
                 }
                 self.text_inputs.active_drag = None;
             } else if let Some(painted) = click.layout {
-                let local_x = (ev.position.x - painted.origin.x).max(px(0.));
-                let display_idx = painted.line.closest_index_for_x(local_x);
+                let display_idx = painted.index_at(ev.position);
+                if state.marked_range.is_none()
+                    && !ev.modifiers.shift
+                    && state.toggle_task(display_idx)
+                {
+                    w.notify_text_input_changed(slot_focus_handle(self, slot));
+                    on_slot_edited(self, slot, cx);
+                    return;
+                }
+                if !ev.modifiers.shift
+                    && state.marked_range.is_none()
+                    && state.area.as_ref().is_some_and(|a| a.time_links)
+                    && let Some((ms, media)) = state.inline_timestamp(display_idx)
+                {
+                    if !state.selected_range.is_empty() {
+                        state.move_right(false);
+                        w.notify_text_selection_changed(slot_focus_handle(self, slot));
+                        self.notify_ui(cx);
+                    }
+                    self.seek_active_document(ms, media.as_deref(), cx);
+                    return;
+                }
                 state.set_cursor_from_display(display_idx, ev.modifiers.shift);
                 self.text_inputs.active_drag = Some(TextFieldDrag {
+                    picture: None,
                     slot: click.drag_target.0,
                     form_key: click.drag_target.1.clone(),
                     painted: painted.clone(),
@@ -418,9 +510,36 @@ impl WindowShell {
         let mut kc = KeyContext::default();
         kc.add(ctx_tag);
         kc.add("TextInput");
+        let save = kind_key.clone();
         let weak_key = model.downgrade();
         el.track_focus(focus_handle)
             .key_context(kc)
+            .on_action(model_listener(
+                model,
+                move |shell, _: &FindMarkdown, w, cx| {
+                    if active_slot(shell, w) == Some(slot_id)
+                        && let Some(key) = shell.text_inputs.active_form_key.clone()
+                    {
+                        shell.open_note_find(&key, w, cx);
+                    }
+                    cx.stop_propagation();
+                },
+            ))
+            .on_action(model_listener(
+                model,
+                move |shell, _: &SaveMarkdown, w, cx| {
+                    if active_slot(shell, w) == Some(slot_id)
+                        && slot_ref(shell, slot_id)
+                            .is_some_and(|i| i.is_markdown() && i.marked_range.is_none())
+                        && let TextFieldKind::Form {
+                            on_enter: Some(cb), ..
+                        } = &save
+                    {
+                        cb(shell, w, cx);
+                    }
+                    cx.stop_propagation();
+                },
+            ))
             .on_action(model_listener(model, move |this, _: &OsCut, w, cx| {
                 exec_cut(this, slot_id, w, cx);
                 cx.stop_propagation();
@@ -454,7 +573,11 @@ fn active_slot(shell: &WindowShell, window: &Window) -> Option<ActiveSlot> {
         Some(ActiveSlot::Palette)
     } else if ti.search_open && ti.search_focus.is_focused(window) {
         Some(ActiveSlot::Search)
-    } else if ti.form_focus.is_focused(window) && ti.active_form_key.is_some() {
+    } else if ti.form_focused_here(window)
+        && ti.active_form_key.as_deref().is_some_and(|key| {
+            !(key.starts_with("doc:") || key.starts_with("dock:")) || shell.panel_key_visible(key)
+        })
+    {
         Some(ActiveSlot::Form)
     } else {
         None
@@ -489,28 +612,30 @@ fn slot_focus_handle(shell: &WindowShell, slot: ActiveSlot) -> &FocusHandle {
     }
 }
 
-fn focus_form_field(
-    shell: &mut WindowShell,
-    key: String,
-    seed: Option<&str>,
-    secret: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    shell.overlays.recording_shortcut = None;
-    shell.overlays.shortcut_conflict = None;
-    let ti = &mut shell.text_inputs;
-    let state = ti
-        .form_fields
-        .entry(key.clone())
-        .or_insert_with(|| TextInputState::with_text(seed.unwrap_or("")));
-    if secret {
-        state.mark_secret();
+impl WindowShell {
+    pub(super) fn focus_form_field(
+        &mut self,
+        key: String,
+        seed: Option<&str>,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.overlays.recording_shortcut = None;
+        self.overlays.shortcut_conflict = None;
+        let ti = &mut self.text_inputs;
+        let state = ti
+            .form_fields
+            .entry(key.clone())
+            .or_insert_with(|| TextInputState::with_text(seed.unwrap_or("")));
+        if secret {
+            state.mark_secret();
+        }
+        ti.panel_input_window = Some(window.window_handle().window_id());
+        ti.active_form_key = Some(key);
+        ti.form_focus.focus(window, cx);
     }
-    ti.active_form_key = Some(key);
-    ti.form_focus.focus(window, cx);
 }
-
 fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<WindowShell>) {
     #[cfg(any(debug_assertions, feature = "devtools"))]
     if let Some(preview) = shell.control_preview.as_mut() {
@@ -528,6 +653,7 @@ fn on_slot_edited(shell: &mut WindowShell, slot: ActiveSlot, cx: &mut Context<Wi
             shell.overlays.palette_scroll.scroll_to_item(0);
         }
         ActiveSlot::Form => {
+            shell.document_edited(cx);
             if shell.text_inputs.active_form_key.as_deref() == Some(settings_keys::GLOBAL_SEARCH) {
                 shell.overlays.settings_search_index = None;
             }
@@ -632,7 +758,131 @@ fn handle_text_field_key(
         // The preview root navigates its own examples, outside the workspace.
         return;
     }
+    if key == "escape" && slot == ActiveSlot::Form && shell.finish_caption(false, w, cx) {
+        cx.stop_propagation();
+        return;
+    }
+    if key == "escape" && slot == ActiveSlot::Form && shell.close_note_find(w, cx) {
+        cx.stop_propagation();
+        return;
+    }
+    if let Some(input) = slot_mut(shell, slot)
+        && let Some(area) = input.area.as_mut()
+        && let Some((_, crop)) = area.crop.take()
+        && matches!(key, "escape" | "enter")
+    {
+        shell.text_inputs.clear_drag();
+        if key == "enter"
+            && let Some(i) = slot_mut(shell, slot)
+        {
+            i.edit_frame(|f| f.picture.crop = crop);
+            w.notify_text_input_changed(slot_focus_handle(shell, slot));
+            on_slot_edited(shell, slot, cx);
+        }
+        shell.notify_ui(cx);
+        cx.stop_propagation();
+        return;
+    }
     let secondary = mods.secondary(cx);
+    if let Some(i) = slot_ref(shell, slot).filter(|i| i.area.is_some()) {
+        if !secondary
+            && !mods.shift
+            && !mods.alt
+            && i.slash_menu().is_some()
+            && matches!(key, "up" | "down" | "enter" | "escape" | "tab")
+        {
+            if let Some(input) = slot_mut(shell, slot) {
+                input.slash_key(key);
+            }
+            if matches!(key, "enter" | "escape") {
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                on_slot_edited(shell, slot, cx);
+            } else {
+                shell.notify_ui(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "tab"
+            && !secondary
+            && !mods.alt
+            && i.is_markdown()
+            && slot_mut(shell, slot).is_some_and(|s| s.markdown_tab(mods.shift))
+        {
+            w.notify_text_input_changed(slot_focus_handle(shell, slot));
+            on_slot_edited(shell, slot, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(i) = slot_ref(shell, slot) else {
+            return;
+        };
+        let shortcut = i.is_markdown() && secondary && !mods.alt && !mods.shift;
+        if shortcut && matches!(key, "b" | "i") {
+            use super::kit::text_buffer::markdown::Format;
+            if let Some(i) = slot_mut(shell, slot) {
+                i.format_markdown(if key == "b" {
+                    Format::Bold
+                } else {
+                    Format::Italic
+                });
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                on_slot_edited(shell, slot, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "enter" {
+            if secondary {
+                if let TextFieldKind::Form {
+                    on_enter: Some(cb), ..
+                } = kind
+                {
+                    cb(shell, w, cx);
+                }
+            } else if let Some(i) = slot_mut(shell, slot) {
+                i.newline(mods.shift);
+                w.notify_text_input_changed(slot_focus_handle(shell, slot));
+                on_slot_edited(shell, slot, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end") && !secondary {
+            let pos = shell
+                .text_inputs
+                .active_layout
+                .borrow()
+                .as_ref()
+                .filter(|l| l.matches(slot, shell.text_inputs.active_form_key.as_deref()))
+                .map(|l| l.painted.navigate(i.display_caret_index(), key));
+            if let Some(pos) = pos
+                && let Some(i) = slot_mut(shell, slot)
+            {
+                i.set_cursor_from_display(pos, mods.shift);
+                shell.notify_ui(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" {
+            if let Some(i) = slot_mut(shell, slot)
+                && i.is_markdown()
+                && !i.selected_range.is_empty()
+            {
+                i.move_right(false);
+                w.notify_text_selection_changed(slot_focus_handle(shell, slot));
+                shell.notify_ui(cx);
+                cx.stop_propagation();
+                return;
+            }
+            shell.text_inputs.active_form_key = None;
+            shell.focus_surface(w, cx);
+            shell.notify_ui(cx);
+            cx.stop_propagation();
+            return;
+        }
+    }
     let edit = match key {
         "a" | "c" | "x" if secondary && !mods.alt && !mods.shift => Some(key),
         "v" if secondary && !mods.alt => Some("v"),
@@ -839,8 +1089,8 @@ impl EntityInputHandler for WindowShell {
         if let Some(s) = active_slot(self, w)
             && let Some(i) = slot_mut(self, s)
         {
-            i.marked_range = None;
-            self.notify_ui(cx);
+            i.finish_composition();
+            on_slot_edited(self, s, cx);
         }
     }
 
@@ -854,13 +1104,11 @@ impl EntityInputHandler for WindowShell {
         let Some(s) = active_slot(self, w) else {
             return;
         };
-        let clean: String = text
-            .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .filter(|c| !c.is_control())
-            .collect();
         if let Some(i) = slot_mut(self, s) {
-            i.replace_utf16(range, &clean);
+            let clean = i.normalize(text);
+            if range.is_some() || !i.smart_input(&clean) {
+                i.replace_utf16(range, &clean);
+            }
         }
         on_slot_edited(self, s, cx);
     }
@@ -900,14 +1148,26 @@ impl EntityInputHandler for WindowShell {
         };
         let range_u8 = state.range_from_utf16(&range_utf16);
         let display_range = state.display_range(&range_u8);
-        let x0 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.start);
-        let x1 = layout.painted.origin.x + layout.painted.line.x_for_index(display_range.end);
+        let start = layout.painted.position(display_range.start);
+        let end = layout.painted.position(display_range.end);
+        let x0 = start.x;
+        let x1 = if start.y == end.y {
+            end.x
+        } else {
+            layout.painted.bounds.right()
+        };
         let min_x = layout.painted.bounds.origin.x;
         let max_x = (min_x + layout.painted.bounds.size.width).max(min_x);
         let start_x = x0.clamp(min_x, max_x);
         let end_x = x1.clamp(start_x, max_x);
         Some(Bounds::new(
-            point(start_x, layout.painted.origin.y),
+            point(
+                start_x,
+                start.y.clamp(
+                    layout.painted.bounds.origin.y,
+                    layout.painted.bounds.bottom(),
+                ),
+            ),
             size((end_x - start_x).max(px(1.5)), layout.painted.line_height),
         ))
     }
@@ -925,8 +1185,7 @@ impl EntityInputHandler for WindowShell {
             .as_ref()
             .filter(|l| l.matches(slot, self.text_inputs.active_form_key.as_deref()))
         {
-            let local_x = (point_px.x - layout.painted.origin.x).max(px(0.));
-            let display_idx = layout.painted.line.closest_index_for_x(local_x);
+            let display_idx = layout.painted.index_at(point_px);
             let content_idx = state.content_offset_from_display(display_idx);
             return Some(state.offset_to_utf16(content_idx));
         }
@@ -934,7 +1193,9 @@ impl EntityInputHandler for WindowShell {
     }
 
     fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
-        active_slot(self, w).is_some()
+        active_slot(self, w)
+            .and_then(|s| slot_ref(self, s))
+            .is_some_and(|i| i.area.as_ref().is_none_or(|a| !a.read_only))
     }
 }
 
@@ -956,6 +1217,7 @@ mod tests {
         inputs.search_open = true;
         inputs.search_input.replace_and_mark_utf16(None, "中", None);
         overlays.open_context_menu(ContextMenu {
+            child: None,
             pos: Default::default(),
             target: ContextTarget::Viewport,
         });

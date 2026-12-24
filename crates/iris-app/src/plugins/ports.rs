@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iris_api::v2::Id;
 use iris_core::catalog::{QueueItem, QueueOrder, SidebarMode};
-use iris_core::ownership::{AutomationOwner, ControlledStateKey, SessionOwnership};
+use iris_core::ownership::{AutomationOwner, ControlledStateKey};
 use iris_core::settings::Settings;
 use iris_core::store::Store;
 use iris_plugin_host::DirtySlots;
@@ -22,7 +22,7 @@ pub struct PluginContext<'a, P: SessionPort> {
     pub store: &'a mut Store,
     pub settings: &'a Settings,
     pub active_source: &'a mut ActiveSource,
-    pub ownership: Option<&'a mut SessionOwnership>,
+    pub ownership: Option<crate::playback::AutomationContext<'a>>,
 }
 
 /// Pure domain change summary produced by [`super::PluginController`].
@@ -167,6 +167,7 @@ pub enum PluginSideEffect {
     ClearAllGlyphs,
     ResetThumbnails,
     AutomationConflict {
+        request: u64,
         key: ControlledStateKey,
         active_owner: AutomationOwner,
         challenger: AutomationOwner,
@@ -198,7 +199,6 @@ pub struct PluginBatchOutcome {
     /// playback and should yield any actively playing sibling windows.
     pub claimed_playback: bool,
     pub(crate) playback_mutation: Option<PluginPlaybackMutation>,
-    pub(crate) speed_mutated: bool,
     pub domain: PluginDomainChanges,
     pub effects: Vec<PluginSideEffect>,
 }
@@ -207,7 +207,6 @@ impl PluginBatchOutcome {
     pub fn merge(&mut self, mut other: Self) {
         self.dirty_slots.merge(other.dirty_slots);
         self.status_changed |= other.status_changed;
-        self.speed_mutated |= other.speed_mutated;
         if let Some(next) = other.playback_mutation {
             let had_unpause = self.claimed_playback
                 || matches!(

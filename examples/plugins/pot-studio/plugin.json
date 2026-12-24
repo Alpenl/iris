@@ -2,7 +2,7 @@
   "id": "example.pot-studio",
   "name": "双行精密工作台",
   "version": "0.1.0",
-  "api_version": "0.1.1",
+  "api_version": "0.1.4",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",

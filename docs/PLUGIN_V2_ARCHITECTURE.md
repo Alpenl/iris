@@ -35,7 +35,7 @@
 - 设置中的安装选择器先校验不可变包快照，再审核授权和原子安装；失败保留旧版本。禁止运行包内原生可执行文件。
 - 安装审核保留已读取的不可变包内容，后台完成格式及 Wasm 编译校验；批准前不实例化或执行 start/init。审核有效期 5 分钟，协调器最多保留两份；批准绑定所展示的摘要、权限及旧安装记录，在安装锁内再次比对旧记录。期间换文件或另一窗口完成更新都不能偷换审核对象。ZIP 中央目录最多 4 MiB，先验证记录数量、偏移及范围，再交给 ZIP 库解析。
 - 校验 ZIP 条目数、压缩及展开总量；拒绝绝对路径、盘符/UNC、`..`、反斜杠歧义、NUL、符号链接/reparse 越界、重复路径和大小写折叠冲突。开发目录也验证最终路径归属，不把 ZIP 路径规则当作目录安全替代品。
-- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.1.1"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按[接口兼容系列](PLUGIN_API_0_0_1_MIGRATION.md)执行 `check_api_compatibility`；`0.1.x` 接受冻结基线 `0.0.3` 和同系列不高于宿主的版本，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
+- 清单含 `protocol: 2`、`abi: 2`、`api_version`（必填，当前 `PLUGIN_API_VERSION = "0.1.4"`）、`entry`（或纯声明式 `theme` / `preset`）、能力与网络范围声明；未知协议、缺失或不兼容 `api_version`（按[接口兼容系列](PLUGIN_API_0_0_1_MIGRATION.md)执行 `check_api_compatibility`；`0.1.x` 接受冻结基线 `0.0.3` 和同系列不高于宿主的版本，在清单校验、安装、审核、加载与自动更新阶段统一强校验）、未知/退役字段、必需能力、导入或不支持的 Wasm 特性均严格拒绝。可选贡献项允许明确的能力发现与降级，不静默授予权限。`HostEvent::Init` 同步携带 `api_version: String`。
 - 首版上限：包 32 MiB、展开 64 MiB、1,024 项、单 Wasm 16 MiB、单清单 64 KiB。所有额度在读入/展开前及过程中核算。
 
 ### 2.2 身份、升级与凭据
@@ -359,11 +359,11 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 3. **官方包与交付演练**：构建 iris.guides/iris.webdav，准备 Rust Wasm 示例及打包流程；验证连接配置、凭据、稳定 source/media ID、收藏/续播、禁用状态和多实例行为。备份并测试失败回退；旧凭据在迁移成功前不删除。
 4. **一个切换变更**：同步提升 PROTOCOL_VERSION 到 2、更新所有示例/清单门禁/SDK fixtures、启用随包发现与发布打包、更新当前架构/开发文档，并删除 BuiltinPlugin、旧 process/Python 路径及已替代的内置实现。Windows 进程监管中被工具桥复用的通用部分应迁移保留，不能按旧目录整段误删。
 
-官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。全仓实行三层版本解耦：7 个宿主 crate 随 `[workspace.package].version` 递增，`iris-api`/`iris-plugin-sdk` 遵循接口版本 `0.1.1`，官方插件（`iris.guides` / `iris.webdav`）与示例插件独立版本（清单声明 `"api_version": "0.1.1"`）；`scripts/build-official-plugins.py`（`root_cargo_closure`）在哈希输入时排除 `[workspace.package].version`，确保宿主版本号递增不改变 `Resources/Plugins/` 的 `source_sha256`。启动扫描在后台先完成官方包校验与安装，再开放 ControlStore；损坏记录遵循 Fail-Closed 原则，不降级为空配置，只阻止对应安装加载并在修正后可重试。
+官方包在构建前生成到 `Resources/Plugins/`，归档与摘要索引一起嵌入宿主；源码戳和归档/规范内容双摘要可由构建脚本复核。宿主、Rust 包、插件协议和插件发行版独立管理：7 个宿主 crate 随 `[workspace.package].version` 递增，`iris-api`/`iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`，插件接口版本为 `0.1.4`，官方插件（`iris.guides` / `iris.webdav`）与示例插件独立版本（清单声明 `"api_version": "0.1.4"`）；`scripts/build-official-plugins.py`（`root_cargo_closure`）在哈希输入时排除 `[workspace.package].version`，确保宿主版本号递增不改变 `Resources/Plugins/` 的 `source_sha256`。启动扫描在后台先完成官方包校验与安装，再开放 ControlStore；损坏记录遵循 Fail-Closed 原则，不降级为空配置，只阻止对应安装加载并在修正后可重试。
 
 官方 `iris.webdav` 的连接配置与凭据全部保存在各自安装的 `plugin-v2.<installation_id>` 状态与凭据桶内；配置编辑先保存新的随机凭据键，再原子切换服务器列表引用，结果不确定时重读并保留旧凭据至明确成功回执。早期 `v1` 内置 WebDAV 资料迁移与旧 `plugin_state/` 兼容路径已按零历史兼容准则移除。
 
-切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.1.1"`）与官方/示例插件版本各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
+切换必须通过第 12 节；未就绪就推迟切换，不以删门禁过关。宿主版本发布、插件接口版本（`PLUGIN_API_VERSION = "0.1.4"`）与官方/示例插件版本各自独立管理；宿主当前仅准许 `0.0.x` 的发布门禁规则保持，宿主 `0.1.0` 发布需相应授权并同步版本门禁。
 
 ## 11. 演进路线图
 

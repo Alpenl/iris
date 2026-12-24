@@ -4,6 +4,7 @@
 //! - Declarative `PluginModal` built on `kit::modal::modal_shell` with async validation
 
 pub(super) mod overlay;
+pub(super) mod panels;
 mod svg_cache;
 mod widgets;
 
@@ -28,6 +29,62 @@ use widgets::{WidgetRenderCtx, WidgetSurface, render_plugin_widget};
 pub(in crate::ui) use svg_cache::InlineSvgCache;
 use svg_cache::{InlineSvgLookup, InlineSvgRequest, MAX_INLINE_SVG_RASTER_DIM};
 pub(in crate::ui) use widgets::ActiveSliderDrag;
+pub(in crate::ui) fn render_panel_contents(
+    model: &Entity<WindowShell>,
+    m: &iris_plugin_host::PanelMount,
+    width: f32,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let t = ThemeTokens::of(cx);
+    let mut missing = vec![];
+    let primary = panels::documents::primary(model.read(cx), m.mount_id);
+    let footer_group =
+        primary.is_some() && matches!(&m.widgets[..], [_, iris_api::Widget::ButtonGroup { .. }]);
+    let surface = WidgetSurface::Panel {
+        mount: m.mount_id,
+        footer_group,
+        revision: m.revision,
+        width: (width - 24.).max(1.),
+        window,
+    };
+    let mut ctx = WidgetRenderCtx {
+        model,
+        pid: m.plugin(),
+        surface: &surface,
+        missing_thumbs: &mut missing,
+        t,
+        cx,
+    };
+    let mut children = m
+        .widgets
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, w)| render_plugin_widget(&mut ctx, i, w))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        let weak = model.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |s, cx| s.request_widget_thumbnails(missing, cx));
+        });
+    }
+    if let Some(doc) = primary {
+        let extra = if footer_group { children.pop() } else { None };
+        children.extend(panels::documents::footer(model, doc, extra, cx));
+    }
+    vstack(if primary.is_some() { 2. } else { 8. })
+        .id(("panel-content", m.mount_id.0))
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .px(px(10.))
+        .py(px(if primary.is_some() { 4. } else { 10. }))
+        .overflow_y_scroll()
+        .children(children)
+        .when(m.revision.0 == 0, |d| d.child("正在载入…"))
+        .into_any_element()
+}
 
 fn ensure_svg_frame_budget(model: &Entity<WindowShell>, m: &WindowShell, window: &Window) {
     if m.plugin_ui.inline_svgs.arm_frame_budget() {
@@ -667,10 +724,7 @@ fn render_inline_form_active_body(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| loc.pick("取消", "Cancel").into());
     let submit_cb = submit_callback(&pid, &modal.id, None);
-    let sb_w = m.effective_sidebar_width_for(
-        f32::from(window.viewport_size().width),
-        m.sidebar_floats() || m.floating_sidebar_open(),
-    );
+    let sb_w = m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
     let mut missing_thumbs: Vec<(String, RemoteResource)> = Vec::new();
     let mut widget_nodes: Vec<AnyElement> = Vec::with_capacity(widgets.len());
     {

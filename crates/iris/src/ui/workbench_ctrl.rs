@@ -108,7 +108,7 @@ impl WindowShell {
         // shell snapshot for the old docked visibility while retaining the window-local floating
         // popup state.
         let sidebar_visible_before = self.app.active_custom_workbench().is_none()
-            && ((!self.sidebar_floats() && previous.directory_open)
+            && ((!self.is_fullscreen() && previous.directory_open)
                 || self.overlays.dir_popup.is_open());
         if changes.theme_changed {
             self.sync_theme_tokens(cx);
@@ -127,6 +127,7 @@ impl WindowShell {
                 self.on_sidebar_hidden(window.as_deref_mut(), cx);
             }
         }
+        self.sync_native_panels();
         let current = self.effective_shell_config();
         if self.playback_view().kind().is_none() || self.dock_is_flow_docked() {
             self.chrome.dock_revealed = false;
@@ -730,6 +731,7 @@ impl WindowShell {
             self.overlays.dir_popup = DirectoryPopup::Manual;
             self.wake_cursor(cx);
         }
+        self.focus_native_panel(mode, cx);
         self.sync_view_timer(cx);
         self.broadcast_workspace_changed_now(None, cx);
         self.notify_ui(cx);

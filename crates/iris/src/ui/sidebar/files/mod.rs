@@ -8,9 +8,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-    uniform_list,
+    AnyElement, App, Div, Entity, InteractiveElement, IntoElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use iris_app::{ActiveSource, BrowseRecentItem, DirRow, UiLocale};
 use iris_core::bookmarks::PinnedBookmark;
@@ -23,6 +22,7 @@ use self::banner::{SourceBannerSpec, login_card, source_banner, source_error_rec
 use self::rows::{DirRowCtx, render_dir_row};
 use crate::assets::Icon;
 use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
+use crate::ui::WindowShell;
 use crate::ui::actions::{OpenFile, OpenFolder};
 use crate::ui::kit::IconSize;
 use crate::ui::kit::list_row::{interactive_scrollbar, sidebar_row_height};
@@ -33,7 +33,6 @@ use crate::ui::kit::{
 use crate::ui::nav::ListCursor;
 use crate::ui::state::{AutoLoadMoreKey, PendingVideoThumbnails, ScrollbarTarget};
 use crate::ui::views::model_listener;
-use crate::ui::{IrisWindow, WindowShell};
 
 const FILTER_STRIP_PT: f32 = 5.;
 const FILTER_STRIP_PB: f32 = 3.;
@@ -487,7 +486,7 @@ fn schedule_files_list_followups(
     missing_thumbs: Vec<MediaUri>,
     videos: Option<PendingVideoThumbnails>,
     auto_load_more: Option<AutoLoadMoreKey>,
-    cx: &mut Context<IrisWindow>,
+    cx: &mut App,
 ) {
     if missing_thumbs.is_empty() && videos.is_none() && auto_load_more.is_none() {
         return;
@@ -525,7 +524,7 @@ pub(super) fn render_sidebar_files(
     compact_header: bool,
     sidebar_w: f32,
     window: &Window,
-    cx: &mut Context<IrisWindow>,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let m = model.read(cx);
     let loc = m.ui_locale();
@@ -612,11 +611,14 @@ pub(super) fn render_sidebar_files(
             });
         },
     );
+    let list_model = model.downgrade();
     let list = uniform_list(
         "sidebar-files-list",
         row_count,
-        cx.processor(|win: &mut IrisWindow, range: Range<usize>, window, cx| {
-            let model = win.model.clone();
+        move |range: Range<usize>, _, cx| {
+            let Some(model) = list_model.upgrade() else {
+                return vec![];
+            };
             let m = model.read(cx);
             let t = ThemeTokens::of(cx);
             let cur_uri = m.playback_view().current_media_uri();
@@ -631,10 +633,8 @@ pub(super) fn render_sidebar_files(
                 ActiveSource::Plugin(ps) => (ps.loading, ps.error.is_some()),
                 ActiveSource::Local => (false, false),
             };
-            let eff_sidebar_w =
-                m.effective_sidebar_content_width(f32::from(window.viewport_size().width));
             let density =
-                effective_sidebar_row_density(m.settings().sidebar_row_density, eff_sidebar_w);
+                effective_sidebar_row_density(m.settings().sidebar_row_density, sidebar_w);
             let row_h = sidebar_row_height(t, density);
             let row_ctx = DirRowCtx {
                 cur_uri: cur_uri.as_ref(),
@@ -694,7 +694,7 @@ pub(super) fn render_sidebar_files(
                 .then(|| m.video_preview.defer_thumbnails(missing_local_video_thumbs));
             schedule_files_list_followups(&model, missing_thumbs, videos, auto_load_more, cx);
             elements
-        }),
+        },
     )
     .track_scroll(dir_scroll)
     .size_full();

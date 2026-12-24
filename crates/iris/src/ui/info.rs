@@ -146,20 +146,16 @@ fn panel_on_left(side: Side, fullscreen: bool) -> bool {
 /// In a very narrow window leave feedback below the header instead of clipping it.
 pub(super) fn feedback_insets(m: &WindowShell, fullscreen: bool) -> Option<(f32, f32)> {
     let width = m.chrome.last_viewport_w;
-    let sidebar = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(width, false)
-    } else {
-        0.
-    };
+    let panels = m.panel_insets(width, m.chrome.last_viewport_h);
     let margin = if fullscreen { FLOAT_GAP } else { 12. };
-    let inset = sidebar + MAX_PANEL_WIDTH + 2. * margin;
-    if width - inset < 192. {
+    let inset = MAX_PANEL_WIDTH + 2. * margin;
+    if width - panels.left - panels.right - inset < 192. {
         return None;
     }
     Some(if panel_on_left(m.settings().directory_side, fullscreen) {
-        (inset, 12.)
+        (panels.left + inset, panels.right + 12.)
     } else {
-        (12., inset)
+        (panels.left + 12., panels.right + inset)
     })
 }
 
@@ -413,7 +409,9 @@ fn compute_info_panel_geometry(
     } else {
         0.
     };
-    let video_h = (f32::from(vp.height) - docked_tb_h - docked_dock_h).max(0.);
+    let panels = m.panel_insets(vp.width.into(), f32::from(vp.height) - docked_tb_h);
+    let video_h =
+        (f32::from(vp.height) - docked_tb_h - docked_dock_h - panels.top - panels.bottom).max(0.);
     let mut bottom_reserve = if pres.dock == super::chrome::DockState::Overlay {
         dock_h + pres.floating_dock.margin_bottom
     } else {

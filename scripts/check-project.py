@@ -1592,6 +1592,9 @@ def main():
             "iris-example-virtual-audio",
             "iris-example-amber-dial-marks",
             "iris-example-subtitle-translator",
+            "iris-example-notes",
+            "iris-example-text-preview",
+            "iris-example-study",
         )
         _require(
             set(pkgs) == set(host_crates) | set(plugin_crates),
@@ -1609,10 +1612,11 @@ def main():
                 isinstance(pkg_ver_spec, str),
                 f"Plugin-side crate {name} must declare explicit version instead of version.workspace = true",
             )
+        cli_sdk = re.search(r'(?m)^SDK_CRATE_VERSION\s*=\s*"([^"]+)"', cli_src)
         _require(
-            pkgs["iris-api"]["version"] == pkgs["iris-plugin-sdk"]["version"] == plugin_api_version,
-            f"Plugin interface crate versions differ: iris-api={pkgs['iris-api']['version']}, "
-            f"iris-plugin-sdk={pkgs['iris-plugin-sdk']['version']}, PLUGIN_API_VERSION={plugin_api_version}",
+            cli_sdk is not None
+            and pkgs["iris-api"]["version"] == pkgs["iris-plugin-sdk"]["version"] == cli_sdk.group(1),
+            "iris-api, iris-plugin-sdk and the scaffold must agree on the Cargo version",
         )
         for name in (
             "iris-plugin-guides",
@@ -1621,6 +1625,9 @@ def main():
             "iris-example-virtual-audio",
             "iris-example-amber-dial-marks",
             "iris-example-subtitle-translator",
+            "iris-example-notes",
+            "iris-example-text-preview",
+            "iris-example-study",
         ):
             manifest_path = Path(pkgs[name]["manifest_path"]).parent / "plugin.json"
             plugin_data = json.loads(manifest_path.read_text(encoding="utf-8"))

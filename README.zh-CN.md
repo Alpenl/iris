@@ -55,6 +55,7 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 - **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
 - **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：从图库总览到并排比较，按标记筛选并复制原图，也能循环看动图。远程照片只读取需要的部分。
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
+- **[系统视频缩略图](docs/SYSTEM-THUMBNAILS.md)** 默认关闭。在「设置 → 常规 → 基础设置」中为访达或 Windows 资源管理器开启，无需更改默认播放器。Windows 需使用安装版。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
 - **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
 - **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。
@@ -152,10 +153,10 @@ crates/
 ├── iris-updater/          客户端自动更新（只依赖 iris-base）：Ed25519 签名清单校验、
 │                          流式 SHA-256 下载暂存与跨平台原地替换
 │  # 插件接口与官方插件
-├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.0，仅依赖 serde）
+├── iris-api/              宿主与插件共用的协议（protocol 2 / ABI 2，源码接口 0.1.4，仅依赖 serde）
 ├── iris-plugin-sdk/       Wasm 插件开发 SDK（API 0.1 系列）
-├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.1）
-└── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.0）
+├── iris-plugin-webdav/    官方 WebDAV 数据源插件（iris.webdav，独立版本 0.1.5）
+└── iris-plugin-guides/    官方构图辅助线插件（iris.guides，独立版本 0.1.3）
 examples/
 ├── registry.json          社区发现目录样例（schema_version = 1，api_version = 0.0.3）
 └── plugins/               宿主回归测试夹具（写插件请用 iris-plugins 组织的模板）
@@ -174,7 +175,7 @@ scripts/                   项目检查与构建工具
 
 </details>
 
-设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [插件 API 0.1 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
+设计文档：[架构](docs/ARCHITECTURE.md) · [决策与路线图](docs/DECISIONS.md) · [决议讨论录](docs/DISCUSSIONS.md) · [插件契约](docs/PLUGINS.md) · [面板和多行文本](docs/PLUGIN_PANELS.md) · [插件 API 0.1 升级指南](docs/PLUGIN_API_0_0_1_MIGRATION.md) · [社区插件目录规范](docs/PLUGIN_REGISTRY.md) · [Plugin V2 架构](docs/PLUGIN_V2_ARCHITECTURE.md)与[决议](docs/PLUGIN_V2_DECISIONS.md) · [测试](docs/TESTING.md) · [变更日志](CHANGELOG.md)（英文）
 
 ## 许可
 

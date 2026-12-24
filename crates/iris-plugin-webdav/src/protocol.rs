@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::media::{self as library, Kind};
-pub(super) const MAX_PROPFIND_XML_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PROPFIND_XML_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const PROPFIND_REQUEST_XML: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>
 "#;
@@ -372,8 +372,9 @@ fn status_is_ok(status_text: &str) -> bool {
 /// A read completion is one bounded guest call. Consume complete direct
 /// children on each read; never expose a page until the actual XML ends.
 pub(super) const PROPFIND_READ_BYTES: u32 = 64 * 1024;
-const MAX_XML_NODES: u32 = 131_072;
+const MAX_XML_NODES: u32 = 524_288;
 const MAX_ITEMS: usize = 10_000;
+const MAX_CHILD_NAME_BYTES: usize = 1024;
 
 pub(super) struct Propfind {
     input: Vec<u8>,
@@ -504,11 +505,14 @@ impl Propfind {
             ..
         } = &mut self.listing;
         let seen = &mut self.seen;
+        if self.consumed_nodes >= MAX_XML_NODES {
+            return Err(ErrorCode::QuotaExceeded);
+        }
         let doc = roxmltree::Document::parse_with_options(
             xml,
             roxmltree::ParsingOptions {
                 allow_dtd: false,
-                nodes_limit: MAX_XML_NODES - self.consumed_nodes,
+                nodes_limit: MAX_XML_NODES.saturating_sub(self.consumed_nodes),
             },
         )
         .map_err(|err| match err {
@@ -599,13 +603,45 @@ impl Propfind {
                 continue;
             };
             is_collection |= directory_href;
+            let classify = |name: String| {
+                let path = Path::new(&name);
+                let kind = library::kind_of(path);
+                (kind.is_some() || library::is_subtitle(path)).then_some((name, kind))
+            };
+            let clean_display_name = |raw: String| -> Option<String> {
+                let cleaned: String = raw
+                    .chars()
+                    .filter(|&ch| {
+                        !matches!(ch, '/' | '\\')
+                            && !ch.is_control()
+                            && !iris_plugin_sdk::api::is_bidi_control(ch)
+                    })
+                    .collect();
+                let trimmed = cleaned.trim();
+                (!trimmed.is_empty() && trimmed.len() <= MAX_CHILD_NAME_BYTES)
+                    .then(|| trimmed.to_owned())
+            };
+            // Filter unsupported non-media files before checking path/name limits or
+            // directory item capacity so unrelated sidecars with long names never fail
+            // the whole directory (#317).
+            let classified = if is_collection {
+                None
+            } else {
+                let Some(found) = classify(child_name.clone())
+                    .or_else(|| classify(clean_display_name(display_name?)?))
+                else {
+                    continue;
+                };
+                Some(found)
+            };
+
             let mut item_rel = String::with_capacity(normalized_dir.len() + 1 + child_name.len());
             item_rel.push_str(normalized_dir);
             if normalized_dir != "/" {
                 item_rel.push('/');
             }
             item_rel.push_str(&child_name);
-            if item_rel.len() > 4096 || child_name.len() > 256 {
+            if item_rel.len() > 4096 || child_name.len() > MAX_CHILD_NAME_BYTES {
                 return Err(ErrorCode::InvalidArgument);
             }
             if seen.len() >= MAX_ITEMS && !seen.contains(&item_rel) {
@@ -622,29 +658,7 @@ impl Propfind {
                 continue;
             }
 
-            let classify = |name: String| {
-                let path = Path::new(&name);
-                let kind = library::kind_of(path);
-                (kind.is_some() || library::is_subtitle(path)).then_some((name, kind))
-            };
-            let clean_display_name = |raw: String| -> Option<String> {
-                let cleaned: String = raw
-                    .chars()
-                    .filter(|&ch| {
-                        !matches!(ch, '/' | '\\')
-                            && !ch.is_control()
-                            && !iris_plugin_sdk::api::is_bidi_control(ch)
-                    })
-                    .collect();
-                let trimmed = cleaned.trim();
-                (!trimmed.is_empty() && trimmed.len() <= 256).then(|| trimmed.to_owned())
-            };
-            let Some((classify_name, kind)) =
-                classify(child_name).or_else(|| classify(clean_display_name(display_name?)?))
-            else {
-                continue;
-            };
-
+            let (classify_name, kind) = classified.expect("non-collection already classified");
             if let Some(kind) = kind {
                 if seen.insert(item_rel.clone()) {
                     entries.push(WebDavEntry {
@@ -742,7 +756,7 @@ mod batches {
         assert_eq!(parser.push(&url, xml.as_bytes(), false), Ok(None));
         assert_eq!(parser.consumed_nodes, 10_000);
         assert_eq!(parser.received, xml.len());
-        let tail = format!("{}</multistatus>", "<x/>".repeat(122_000));
+        let tail = format!("{}</multistatus>", "<x/>".repeat(515_000));
         assert_eq!(
             parser.push(&url, tail.as_bytes(), true),
             Err(ErrorCode::QuotaExceeded)
@@ -781,5 +795,42 @@ mod batches {
             ),
             Err(ErrorCode::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn long_cjk_filenames_and_oversized_ignored_files_do_not_break_directory_listing() {
+        let url = Url::parse("https://nas.example/dav/").unwrap();
+        let long_cjk_stem = "中文长文件名测试合集".repeat(12); // 120 chars = 360 UTF-8 bytes (> 256B, <= 1024B)
+        let long_video = format!("{long_cjk_stem}.mp4");
+        let long_sub = format!("{long_cjk_stem}.zh.srt");
+        let long_dir = format!("{long_cjk_stem}_目录");
+        let oversized_ignored = format!("{}.nfo", "x".repeat(1200)); // > 1024B but unsupported extension
+        let enc = |s: &str| utf8_percent_encode(s, PATH_SEGMENT_ENCODE_SET).to_string();
+        let xml = format!(
+            concat!(
+                "<d:multistatus xmlns:d='DAV:'>",
+                "<d:response><d:href>/dav/{}/</d:href><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:response>",
+                "<d:response><d:href>/dav/{}</d:href><d:prop><d:getcontentlength>1024</d:getcontentlength></d:prop></d:response>",
+                "<d:response><d:href>/dav/{}</d:href><d:prop/></d:response>",
+                "<d:response><d:href>/dav/{}</d:href><d:prop/></d:response>",
+                "</d:multistatus>"
+            ),
+            enc(&long_dir),
+            enc(&long_video),
+            enc(&long_sub),
+            enc(&oversized_ignored),
+        );
+        let listing = Propfind::new(&url, "/")
+            .unwrap()
+            .push(&url, xml.as_bytes(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(listing.subfolders.len(), 1);
+        assert_eq!(listing.subfolders[0].name, long_dir);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, long_video);
+        assert_eq!(listing.subtitles.len(), 1);
+        assert_eq!(listing.subtitles[0].name, long_sub);
+        assert_eq!(matching_subtitles(&listing.subtitles, &long_video).len(), 1);
     }
 }

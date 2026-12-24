@@ -365,7 +365,7 @@ fn media_generation_fencing_drops_stale_actions_and_effects_while_seek_preserves
 #[test]
 fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     // Emit an ordered multi-command batch:
-    // 1. Player SetSpeed(1.5)
+    // 1. SetSpeed without an ownership context must be rejected, then SetVolume runs.
     // 2. StepQueue (+1)
     // 3. RefreshSource ("feed")
     // 4. ShowToast ("batch-done")
@@ -373,6 +373,7 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
     let ordered_reply = serde_json::to_string(&Reply::Ok {
         ok: vec![
             HostCommand::SetSpeed { speed: 1.5 },
+            HostCommand::SetVolume { volume: 50.0 },
             HostCommand::OpenNext,
             HostCommand::RefreshSource {
                 source_id: "feed".into(),
@@ -485,9 +486,9 @@ fn poll_batch_executes_actions_and_effects_in_strict_deterministic_order() {
             },
         ]
     );
-    // And verify exact player operation order: SetSpeed(1.5) BEFORE SetTimeline!
+    // And verify exact player operation order: SetVolume before SetTimeline, no untracked speed change.
     assert_eq!(rig.player.ops.len(), 2);
-    assert!(matches!(&rig.player.ops[0], RecordedOp::Execute(s) if s.contains("SetSpeed")));
+    assert!(matches!(&rig.player.ops[0], RecordedOp::Execute(s) if s.contains("SetVolume")));
     assert!(matches!(
         &rig.player.ops[1],
         RecordedOp::SetTimeline { count: 1, .. }
@@ -1715,4 +1716,112 @@ fn dormant_source_summaries_surface_in_browsable_sources_browse_locations_and_wa
     );
 
     ctrl2.shutdown();
+}
+
+#[test]
+fn workbench_replies_and_continuations_belong_to_the_issuing_visit() {
+    let pid = "demo.visit";
+    let descriptor = SourceDescriptor {
+        id: "src".into(),
+        name: "Movies".into(),
+        ..Default::default()
+    };
+    let opened = serde_json::to_string(&Reply::Ok {
+        ok: vec![HostCommand::SetSources {
+            sources: vec![descriptor.clone()],
+        }],
+    })
+    .unwrap();
+    let page = |folder: &str, entry: &str, next: Option<&str>| {
+        let value = serde_json::json!({"source_id":"src","folder_id":folder,"title":folder,
+            "entries":[{"id":entry,"name":entry,"kind":"video"}],"next_page":next});
+        serde_json::to_string(&Reply::Ok {
+            ok: vec![HostCommand::ProvideSourcePage {
+                request_id: Id(999_999_991),
+                page: Box::new(serde_json::from_value(value).unwrap()),
+            }],
+        })
+        .unwrap()
+        .replace("999999991", "{{REQ}}")
+    };
+    let wat = build_routed_wat(
+        &[
+            (b"w_opened", &opened),
+            (b"cursor_a", &page("folder_a", "a2", None)),
+            (b"folder_a", &page("folder_a", "a1", Some(" cursor_a "))),
+            (b"folder_b", &page("folder_b", "b1", None)),
+        ],
+        r#"{"ok":[]}"#,
+    );
+    let zip = super::support::package_zip_with_sources(
+        pid,
+        &[Capability::MediaSource],
+        &[],
+        &[],
+        &[descriptor],
+        None,
+        &wat,
+    );
+    let mut rig = AppRig::new("workbench-visit-fencing");
+    rig.install_zip_dormant(pid, &zip);
+    let installation = rig.ctrl.plugin_identity(pid).unwrap().0.to_owned();
+    let spec = |folder: &str| crate::NewCatalogVisit {
+        plugin_id: pid.into(),
+        provider_installation_id: installation.clone(),
+        source_id: "src".into(),
+        folder_id: Some(folder.into()),
+        ..Default::default()
+    };
+    let a = rig.ctrl.catalog_visits.open_visit(spec("folder_a"));
+    rig.ctrl.browse_visit(a, None, Instant::now());
+    let b = rig.ctrl.catalog_visits.open_visit(spec("folder_b"));
+    rig.ctrl.browse_visit(b, None, Instant::now());
+    let ids = |rig: &AppRig, id| {
+        rig.ctrl
+            .catalog_visits
+            .visit(id)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.entry.id.clone())
+            .collect::<Vec<_>>()
+    };
+    wait_until("both visits received their own initial pages", || {
+        rig.poll(Instant::now());
+        ids(&rig, a) == ["a1"] && ids(&rig, b) == ["b1"]
+    });
+    assert_eq!(rig.ctrl.catalog_visits.active_visit_id(), Some(b));
+    assert_eq!(
+        rig.ctrl.catalog_visits.visit(a).unwrap().next_cursor(),
+        Some(" cursor_a ")
+    );
+    assert!(
+        rig.ctrl
+            .browse_visit(a, Some("wrong".into()), Instant::now())
+            .effects
+            .is_empty()
+    );
+    let out = rig
+        .ctrl
+        .browse_visit(a, Some(" cursor_a ".into()), Instant::now());
+    let [PluginSideEffect::ScheduleBrowseTimeout { request_id, .. }] = out.effects.as_slice()
+    else {
+        panic!("no pagination request")
+    };
+    assert!(rig.ctrl.is_browse_pending(*request_id));
+    wait_until("inactive tab paginated using its original view", || {
+        rig.poll(Instant::now());
+        ids(&rig, a) == ["a1", "a2"]
+    });
+    assert!(!rig.ctrl.is_browse_pending(*request_id));
+    assert_eq!(ids(&rig, b), ["b1"]);
+    assert_eq!(rig.ctrl.catalog_visits.active_visit_id(), Some(b));
+    assert!(matches!(rig.active_source, ActiveSource::Local));
+    let c = rig.ctrl.catalog_visits.open_visit(spec("folder_b"));
+    rig.ctrl.browse_visit(c, None, Instant::now());
+    rig.ctrl.catalog_visits.retry_visit(c);
+    rig.ctrl.browse_visit(c, None, Instant::now());
+    rig.ctrl.catalog_visits.close_visit(c);
+    rig.poll(Instant::now());
+    assert_eq!(ids(&rig, b), ["b1"]);
 }

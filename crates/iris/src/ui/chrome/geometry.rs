@@ -623,12 +623,12 @@ impl WindowGeometryState {
         self.fit.snap_generation = generation;
     }
 
-    pub(super) fn take_ready_video_snap(
+    pub(super) fn video_snap_ready(
         &mut self,
         generation: Option<u64>,
         input: WindowFitInput,
     ) -> bool {
-        let Some(pending) = self.fit.snap_generation.take() else {
+        let Some(pending) = self.fit.snap_generation else {
             return false;
         };
         if generation != Some(pending)
@@ -638,13 +638,12 @@ impl WindowGeometryState {
             || self.is_pending_startup()
             || self.has_pending_exit_bounds()
         {
+            self.fit.snap_generation = None;
             return false;
         }
-        if input.active_video.is_none() || !rect_has_positive_geometry(input.actual_bounds) {
-            self.fit.snap_generation = Some(pending);
-            return false;
-        }
-        true
+        // Decoder updates can enqueue multiple fits before GPUI runs the native
+        // resize. Keep the gesture alive until its bounds are actually claimed.
+        input.active_video.is_some() && rect_has_positive_geometry(input.actual_bounds)
     }
 
     /// A frameless layout change can request a single fit using the insets of the
@@ -797,6 +796,10 @@ impl WindowGeometryState {
         self.fit.last_enabled = input.enabled;
         self.fit.applied_chrome_h = chrome_h;
 
+        if snap && target.is_none() && self.fit.pending_bounds_target.is_none() {
+            // The current frame already has the requested aspect.
+            self.fit.snap_generation = None;
+        }
         match resolve_window_bounds_apply(
             input.actual_bounds,
             target,
@@ -842,7 +845,9 @@ impl WindowGeometryState {
 
     pub(super) fn cancel_pending_bounds_apply(&mut self) {
         self.fit.bounds_apply_seq = self.fit.bounds_apply_seq.wrapping_add(1);
-        self.fit.pending_bounds_target = None;
+        if self.fit.pending_bounds_target.take().is_some() {
+            self.fit.snap_generation = None;
+        }
         self.fit.bounds_apply_task = None;
     }
 
@@ -874,6 +879,7 @@ impl WindowGeometryState {
             return false;
         }
         self.fit.pending_bounds_target = None;
+        self.fit.snap_generation = None;
         true
     }
 
@@ -2539,19 +2545,28 @@ mod tests {
         };
 
         geom.request_video_snap(Some(42));
-        assert!(!geom.take_ready_video_snap(Some(42), loading));
+        assert!(!geom.video_snap_ready(Some(42), loading));
         assert!(
             geom.plan_window_fit(loading, || display, None, now)
                 .schedule_bounds
                 .is_none()
         );
-        assert!(geom.take_ready_video_snap(Some(42), ready));
+        assert!(geom.video_snap_ready(Some(42), ready));
         let target = geom
             .plan_window_fit(ready, || display, Some(&|_, _| (0., 0.)), now)
             .schedule_bounds
             .expect("late dimensions must trigger the original snap");
         assert!(((target.w / target.h) - 16. / 9.).abs() < 0.01);
-        assert!(!geom.take_ready_video_snap(Some(42), ready));
+        let seq = geom.register_bounds_apply_target(target);
+        // A second decoder notification arrives before the deferred resize runs.
+        assert!(geom.video_snap_ready(Some(42), ready));
+        assert!(
+            geom.plan_window_fit(ready, || display, Some(&|_, _| (0., 0.)), now)
+                .schedule_bounds
+                .is_none()
+        );
+        assert!(geom.claim_bounds_apply(seq));
+        assert!(!geom.video_snap_ready(Some(42), ready));
         assert!(!geom.fit.last_enabled);
         assert!(geom.fit.last_aspect_lock.is_none());
 
@@ -2590,8 +2605,8 @@ mod tests {
             ),
         ] {
             geom.request_video_snap(Some(42));
-            assert!(!geom.take_ready_video_snap(generation, next));
-            assert!(!geom.take_ready_video_snap(Some(42), ready));
+            assert!(!geom.video_snap_ready(generation, next));
+            assert!(!geom.video_snap_ready(Some(42), ready));
         }
 
         // Manual sizing while the decoder is still waiting takes precedence.
@@ -2617,7 +2632,7 @@ mod tests {
             || display,
             now
         ));
-        assert!(!geom.take_ready_video_snap(Some(42), ready));
+        assert!(!geom.video_snap_ready(Some(42), ready));
     }
 
     #[test]

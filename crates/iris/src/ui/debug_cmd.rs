@@ -1067,6 +1067,13 @@ impl WindowShell {
         let disposable_profile =
             || platform::is_disposable_devtools_profile(|key| std::env::var_os(key).is_some());
         match cmd {
+            "panel-state" if disposable_profile() => self.debug_panels(),
+            "panel-open" if disposable_profile() => {
+                if let Some((pid, panel)) = arg.split_once(' ') {
+                    self.open_panel(pid, panel, cx);
+                }
+                self.debug_panels();
+            }
             "refresh-plugin-modal" => {
                 // Replay the modal invalidation delivered by plugin discovery
                 // through the same focus and input reconciliation as a poll.
@@ -1135,6 +1142,19 @@ impl WindowShell {
                     self.workbench_ui.seek_dispatches
                 );
             }
+            "workbench-components" => {
+                let rows=self.workbench_ui.probes.components.borrow().iter().map(|(plugin,view)|{
+                    let fields=view.values.iter().map(|(key,value)|{
+                        let rendered=match value{
+                            iris_api::v2::ComponentValue::DurationMs(ms)=>debug_json_string(&ms.0.to_string()),
+                            iris_api::v2::ComponentValue::Bool(b)=>b.to_string(),
+                        };
+                        format!("{}:{rendered}",debug_json_string(key))
+                    }).collect::<Vec<_>>().join(",");
+                    format!(r#"{{"plugin":{},"revision":"{}","status":{},"overlay":{},"values":{{{fields}}}}}"#,debug_json_string(plugin),view.revision,debug_json_string(&format!("{:?}",view.status)),view.overlay_accepted)
+                }).collect::<Vec<_>>().join(",");
+                eprintln!("[iris/control] workbench-components [{rows}]");
+            }
             "workbench-subtitle" => {
                 let wb = self.app.active_custom_workbench();
                 let translators = self
@@ -1176,7 +1196,7 @@ impl WindowShell {
                 let json = format_workbench_subtitle_json(&WorkbenchSubtitleJsonInput {
                     active_workbench: wb.map(|w| w.plugin_id.as_str()),
                     workbench_instance_id: wb.map(|w| w.workbench_instance_id.0),
-                    page: wb.and_then(|w| w.pages.current_page_id()),
+                    page: wb.and_then(|w| w.pages.single_visible_page()),
                     window_tokens: ThemeTokens::of(cx),
                     translators,
                     component_slots,
@@ -1196,7 +1216,7 @@ impl WindowShell {
                     Some(("aux", target)) => {
                         if let Some(wb) = self.app.active_custom_workbench() {
                             self.execute_workbench_action(
-                                wb.workbench_instance_id,
+                                &super::workbench_view::PageTarget::main(wb.workbench_instance_id),
                                 iris_api::ViewAction::OpenAuxiliary,
                                 Some(target),
                                 None,

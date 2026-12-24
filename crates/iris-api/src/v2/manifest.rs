@@ -24,6 +24,11 @@ pub enum Capability {
     Secrets,
     Notifications,
     UiSidebar,
+    UiDockPanel,
+    UiTextChanges,
+    InsertVideoFrame,
+    ReadSubtitleCue,
+    TranscribeAudio,
     UiStatus,
     UiOverlay,
     UiToolbar,
@@ -115,6 +120,8 @@ pub struct Manifest {
     #[serde(default)]
     pub commands: Vec<CommandSpec>,
     #[serde(default)]
+    pub dock_panels: Vec<crate::DockPanelSpec>,
+    #[serde(default)]
     pub sources: Vec<SourceDescriptor>,
     #[serde(default)]
     pub source_provider: Option<SourceProviderSpec>,
@@ -153,6 +160,52 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn component_role(&self) -> crate::WorkbenchRole {
+        crate::WorkbenchRole::Component {
+            commands: self.commands.iter().map(|c| c.id.clone()).collect(),
+            can_run: self.entry.is_some()
+                && self.subscribe_events.iter().any(|e| e == "component_use")
+                && self.supports_components(),
+            overlay: self.permissions.contains(&Capability::UiOverlay),
+        }
+    }
+    pub fn supports_markdown(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 4,
+                }
+            })
+    }
+    pub fn supports_text_areas(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 3,
+                }
+            })
+    }
+    pub fn supports_components(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 2,
+                }
+            })
+    }
+
     /// Checks whether this manifest's declared `api_version` is compatible with `host_api`.
     pub fn check_api_compatibility(&self, host_api: &str) -> crate::ApiCompatibility {
         crate::check_api_compatibility(self.api_version.as_deref(), host_api)
@@ -209,6 +262,58 @@ impl Manifest {
             if !crate::is_valid_id(ev) || !subscribed.insert(ev.as_str()) {
                 return Err("invalid subscribe event");
             }
+        }
+        let dock = self.permissions.contains(&Capability::UiDockPanel);
+        let changes = self.permissions.contains(&Capability::UiTextChanges);
+        let text = subscribed.contains("text_area");
+        if dock != subscribed.contains("dock_panel")
+            || dock == self.dock_panels.is_empty()
+            || self.dock_panels.len() > 4
+            || (changes && !text)
+            || (text && !dock && !self.permissions.contains(&Capability::UiSidebar))
+            || ((text || dock) && (!self.supports_text_areas() || self.entry.is_none()))
+        {
+            return Err("invalid panel permissions, subscriptions, entry or API version");
+        }
+        let speech = self.permissions.contains(&Capability::TranscribeAudio);
+        let media_notes = speech
+            || self.permissions.contains(&Capability::InsertVideoFrame)
+            || self.permissions.contains(&Capability::ReadSubtitleCue);
+        if speech != self.dock_panels.iter().any(|p| p.speech.is_some())
+            || (media_notes
+                && (!dock
+                    || !text
+                    || !self.supports_markdown()
+                    || !self.permissions.contains(&Capability::ReadState)
+                    || self.permissions.iter().any(|c| {
+                        matches!(
+                            c,
+                            Capability::NetHttp | Capability::NetTcp | Capability::NetWs
+                        )
+                    })))
+        {
+            return Err("media notes require API 0.1.4, panel, read_state and no raw network");
+        }
+        let mut panel_ids = std::collections::BTreeSet::new();
+        for panel in &self.dock_panels {
+            if let Some(service) = &panel.speech {
+                service.validate()?;
+            }
+            if !crate::is_valid_id(&panel.id)
+                || !panel_ids.insert(&panel.id)
+                || panel.title.trim().is_empty()
+                || panel.title.len() > 128
+                || has_disallowed_single_line_char(&panel.title)
+            {
+                return Err("invalid dock panel");
+            }
+        }
+        if subscribed.contains("component_use")
+            && (!self.supports_components()
+                || self.entry.is_none()
+                || self.component_slots.is_empty())
+        {
+            return Err("component_use requires API 0.1.2, Wasm and a component slot");
         }
         let mut sensitive = std::collections::BTreeSet::new();
         for key in &self.sensitive_keys {

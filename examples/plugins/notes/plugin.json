@@ -1,0 +1,24 @@
+{
+  "id": "example.notes",
+  "name": "随手记",
+  "version": "0.1.0",
+  "api_version": "0.1.4",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_dock_panel",
+    "ui_modal"
+  ],
+  "subscribe_events": [
+    "dock_panel",
+    "text_area"
+  ],
+  "dock_panels": [
+    {
+      "id": "notes",
+      "title": "随手记",
+      "default_edge": "right"
+    }
+  ]
+}

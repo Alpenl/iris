@@ -309,11 +309,8 @@ impl WindowShell {
     }
 
     pub(in crate::ui) fn docked_sidebar_width(&self, viewport_w: f32) -> f32 {
-        if self.docked_sidebar_open() {
-            self.effective_sidebar_width_for(viewport_w, false)
-        } else {
-            0.
-        }
+        let insets = self.panel_insets(viewport_w, self.chrome.last_viewport_h);
+        insets.left + insets.right
     }
 
     #[inline]
@@ -330,7 +327,7 @@ impl WindowShell {
             self.effective_shell_config(),
             self.is_fullscreen(),
             self.playback_view().kind().is_some(),
-            self.docked_sidebar_open(),
+            self.panels_reserve_space(),
             self.dock_suppressed(),
         )
     }
@@ -365,10 +362,10 @@ impl WindowShell {
         }
     }
 
-    /// The sidebar is open and docked beside the video, taking layout width.
+    /// The persistent native panel group is enabled in the player. Actual insets depend on placement.
     pub(in crate::ui) fn docked_sidebar_open(&self) -> bool {
         self.app.active_custom_workbench().is_none()
-            && !self.sidebar_floats()
+            && !self.is_fullscreen()
             && self.settings().directory_open
     }
 
@@ -379,6 +376,9 @@ impl WindowShell {
         } else {
             self.chrome.last_viewport_w
         };
+        if let Some(width) = self.browse_panel_width(live_vw) {
+            return width;
+        }
         let mode =
             resolve_sidebar_layout_mode(live_vw, self.chrome.last_viewport_h, self.is_fullscreen());
         if mode.is_bottom_drawer() {

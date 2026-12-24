@@ -419,6 +419,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
         mode: iris_app::ShortcutRecordMode::Replace(None),
     });
     ov.open_context_menu(ContextMenu {
+        child: None,
         pos: Point::new(px(4.), px(4.)),
         target: ContextTarget::Viewport,
     });
@@ -426,6 +427,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     ov.open_dialog(BuiltinDialog::OpenUrl);
     ov.dialog_error = Some("err".into());
     ov.open_context_menu(ContextMenu {
+        child: None,
         pos: Point::new(px(6.), px(6.)),
         target: ContextTarget::Viewport,
     });
@@ -433,6 +435,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     assert!(ov.toggle_palette());
     assert!(ov.palette_open && ov.context_menu.is_none());
     ov.open_context_menu(ContextMenu {
+        child: None,
         pos: Point::new(px(8.), px(8.)),
         target: ContextTarget::Viewport,
     });
@@ -449,6 +452,7 @@ fn overlay_mutual_exclusion_and_escape_priority_never_skip_or_stall() {
     ov.palette_open = true;
     buf.palette_input = TextInputState::with_text("speed");
     ov.context_menu = Some(ContextMenu {
+        child: None,
         pos: Point::new(px(10.), px(10.)),
         target: ContextTarget::Viewport,
     });
@@ -1203,6 +1207,7 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
         popover: Some(PopoverKind::Subtitles),
         popover_index: Some(2),
         context_menu: Some(ContextMenu {
+            child: None,
             pos: Point::new(px(12.), px(12.)),
             target: ContextTarget::Viewport,
         }),
@@ -1672,6 +1677,7 @@ fn app_menu_state_is_mutually_exclusive_with_menus_and_modals_and_dismisses_on_e
 
     // Context menu supersedes AppMenu cleanly.
     overlay.open_context_menu(ContextMenu {
+        child: None,
         target: ContextTarget::Viewport,
         pos: Point::new(px(12.), px(24.)),
     });
@@ -2225,6 +2231,7 @@ fn inline_plugin_form_demotes_escape_below_overlays_and_does_not_claim_modal_nav
     ov.palette_open = true;
     ov.settings_open = true;
     ov.context_menu = Some(ContextMenu {
+        child: None,
         pos: Point::new(px(12.), px(12.)),
         target: ContextTarget::Viewport,
     });

@@ -12,6 +12,8 @@ fn same(a: Generation, b: Generation) -> bool {
     a.media == b.media && a.seek == b.seek
 }
 pub(crate) struct WindowSendOpts {
+    pub component: Option<crate::actor::component::Turn>,
+    pub preset_activation: bool,
     pub request_cancel: Option<HttpCancel>,
     pub user_initiated: bool,
     pub scope: EventScope,
@@ -29,6 +31,32 @@ impl Mailbox {
                 .collect(),
         )
     }
+    /// A seek may start after next() removes a ready message. The actor now
+    /// owns that message. A surviving scope must wait for window_changed to
+    /// publish the new generation, not mistake the handoff for cancellation.
+    /// Queries and output delivery remain nonblocking.
+    pub(crate) fn callback_generation(
+        &self,
+        window: Option<Id>,
+        generation: Generation,
+        scope: EventScope,
+    ) -> Option<Generation> {
+        let Some(id) = window else {
+            return self.current_generation_for_scope(None, generation, scope);
+        };
+        let mut state = self.lock();
+        loop {
+            let win = state.windows.get(&id)?;
+            if self.cancel.is_cancelled() || !scope.matches(generation, win.generation) {
+                return None;
+            }
+            if win.ready {
+                return Some(win.generation);
+            }
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub(crate) fn current_generation_for_scope(
         &self,
         window: Option<Id>,
@@ -191,6 +219,8 @@ impl Mailbox {
             scope.ready = true;
         }
         state.events.push_back(Message::Event {
+            component: None,
+            preset_activation: false,
             bytes,
             initialization: false,
             user_initiated: false,
@@ -341,6 +371,7 @@ impl Mailbox {
             && matches!(
                 body,
                 iris_api::v2::HostEvent::Command { .. }
+                    | iris_api::v2::HostEvent::DockPanelAction { .. }
                     | iris_api::v2::HostEvent::Action { .. }
                     | iris_api::v2::HostEvent::ModalSubmit { .. }
                     | iris_api::v2::HostEvent::SourceEntryAction { .. }
@@ -351,6 +382,8 @@ impl Mailbox {
             generation,
             bytes,
             WindowSendOpts {
+                component: None,
+                preset_activation: false,
                 request_cancel,
                 user_initiated,
                 scope,
@@ -368,6 +401,8 @@ impl Mailbox {
         attachment: Option<(Id, DetachedBlob)>,
     ) -> Result<(), ErrorCode> {
         let WindowSendOpts {
+            component,
+            preset_activation,
             request_cancel,
             user_initiated,
             scope,
@@ -397,6 +432,8 @@ impl Mailbox {
             return Err(ErrorCode::Backpressure);
         }
         state.events.push_back(Message::Event {
+            component,
+            preset_activation,
             bytes,
             initialization: false,
             user_initiated,
@@ -440,6 +477,11 @@ fn is_context_deliverable_command(command: &HostCommand) -> bool {
         HostCommand::RequestOrigin { .. }
             | HostCommand::ProvideSourcePage { .. }
             | HostCommand::SourceError { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::OpenDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
             | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }

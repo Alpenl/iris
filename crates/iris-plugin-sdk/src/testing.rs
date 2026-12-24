@@ -194,6 +194,7 @@ pub fn subtitle_translate_request(
         target_lang: target_lang.into(),
         format,
         source_blob,
+        endpoint_index: None,
     }
 }
 
@@ -222,6 +223,7 @@ pub fn subtitle_translate_request_host_mediated(
         target_lang: target_lang.into(),
         format,
         source_blob,
+        endpoint_index: Some(0),
     }
 }
 

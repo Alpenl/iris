@@ -143,6 +143,10 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertTrue((proj / "rust-toolchain.toml").is_file())
                 cargo = tomllib.loads((proj / "Cargo.toml").read_text(encoding="utf-8"))
                 self.assertEqual(cargo["dependencies"]["iris-plugin-sdk"]["path"], "vendor/iris-plugin-sdk")
+                for crate in ("iris-api", "iris-plugin-sdk"):
+                    vendored = tomllib.loads((proj / "vendor" / crate / "Cargo.toml").read_text(encoding="utf-8"))
+                    self.assertEqual(vendored["package"]["version"], iris_plugin.SDK_CRATE_VERSION)
+                self.assertTrue(iris_plugin.compatible_api(manifest["api_version"]))
                 self.assertEqual(cargo["lib"]["crate-type"], ["cdylib", "rlib"])
                 lib_rs = (proj / "src/lib.rs").read_text(encoding="utf-8")
                 self.assertIn("MockHost", lib_rs)
@@ -220,6 +224,7 @@ class IrisPluginCliTests(unittest.TestCase):
             "workbench.auxiliary": ("workbench_view.rs", "AuxiliaryWindowSpec"),
             "locales": ("i18n.rs", "PluginLocalesSpec"),
             "subtitle_transfer": ("v2/enhance.rs", "SubtitleTransferSpec"),
+            "dock_panels": ("panel.rs", "DockPanelSpec"),
             "component_slots": ("v2/manifest.rs", "ComponentSlotSpec"),
             "auto_rules": ("v2/manifest.rs", "AutoRuleSpec"),
         }
@@ -520,6 +525,34 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("theme.mode", result.stderr)
                 self.assertFalse((project / "dist").exists())
+
+    def test_dock_panel_schema(self):
+        path = SCRIPT_DIR.parent / "examples/plugins/notes/plugin.json"
+        notes = json.loads(path.read_bytes())
+        spec = notes["dock_panels"][0]
+        iris_plugin.validate_manifest(notes)
+        for patch in ({"api_version": "0.1.2"}, {"permissions": []},
+                      {"subscribe_events": ["text_area"]}, {"dock_panels": [spec, spec]},
+                      {"dock_panels": [spec | {"default_edge": "center"}]},
+                      {"dock_panels": [spec | {"arbitrary": 42}]}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(notes | patch)
+
+    def test_notebook_service_is_bound_to_permission_and_version(self):
+        manifest = json.loads((SCRIPT_DIR.parent / "examples/plugins/study/plugin.json").read_bytes())
+        panel = manifest["dock_panels"][0]
+        grants = manifest["permissions"]
+        for patch in ({"api_version": "0.1.3"}, {"permissions": grants + ["net_http"]},
+                      {"permissions": [g for g in grants if g != "transcribe_audio"]},
+                      {"dock_panels": [panel | {"speech": None}]}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(manifest | patch)
+        for endpoint in ("http://127.0.0.1:80/asr", "http://example.org/test",
+                         "https://user@example.org/test", "https://example.org/../test",
+                         "https://example.org:65536/test", "https://example.org/asr?key=abc"):
+            speech = panel["speech"] | {"endpoint": endpoint}
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                iris_plugin.validate_manifest(manifest | {"dock_panels": [panel | {"speech": speech}]})
 
     def test_minimum_api_is_independent_of_app_and_sdk_patch_versions(self):
         for required in ("0.0.3", "0.1.0", "0.1.1"):

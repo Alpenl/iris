@@ -14,7 +14,7 @@ use gpui::{App, Bounds, Context, Pixels, Point, SharedString, Size, Window, px};
 use iris_app::{
     EffectiveShellConfig, FIT_ASPECT_DEADBAND, InitialWindowState, MIN_WINDOW_SIZE,
     WindowFitAnchor, aspect_within_deadband, compute_fitted_window_rect,
-    effective_video_display_size, resolve_sidebar_layout_mode,
+    effective_video_display_size,
 };
 use iris_core::library::Kind;
 use iris_core::settings::{DEFAULT_WINDOW_SIZE, Side};
@@ -756,7 +756,6 @@ pub(super) struct WindowChromeState {
     pub(super) cursor_visible: bool,
     pub(super) titlebar_hover: bool,
     pub(super) show_remaining: bool,
-    pub(super) resizing_dir: Option<(f32, f32)>,
     pub(super) last_cursor_activity: Instant,
     hide_armed: bool,
     hide_seq: u64,
@@ -803,7 +802,6 @@ impl WindowChromeState {
             cursor_visible: true,
             titlebar_hover: false,
             show_remaining: false,
-            resizing_dir: None,
             last_cursor_activity: now,
             hide_armed: false,
             hide_seq: 0,
@@ -1016,7 +1014,7 @@ impl WindowShell {
     #[inline]
     fn fit_window_to_video_active(&self) -> bool {
         self.effective_shell_config().fit_window_to_video
-            && !self.docked_sidebar_open()
+            && !self.panels_reserve_space()
             && self.app.active_custom_workbench().is_none()
     }
 
@@ -1028,14 +1026,16 @@ impl WindowShell {
         let t = ThemeTokens::of(cx);
         let titlebar_h = f32::from(t.titlebar_h);
         let dock_h = self.effective_dock_height(t);
-        let sidebar_width = self.sidebar_width_resolver(false);
+        let reserved = self.panel_insets_resolver();
         move |w, h| {
-            let docked = !custom_workbench
-                && shell.directory_open
-                && !resolve_sidebar_layout_mode(w, h, fs).is_floating();
+            let insets = reserved(w, h);
+            let sidebar_w = insets.left + insets.right;
+            let occupied = sidebar_w > 0. || insets.top + insets.bottom > 0.;
             let pres =
-                shell::resolve_shell_presentation(shell, fs, has_media, docked, custom_workbench);
-            shell::compute_fit_chrome_insets(pres, docked, sidebar_width(w), titlebar_h, dock_h)
+                shell::resolve_shell_presentation(shell, fs, has_media, occupied, custom_workbench);
+            let (width, height) =
+                shell::compute_fit_chrome_insets(pres, occupied, sidebar_w, titlebar_h, dock_h);
+            (width, height + insets.top + insets.bottom)
         }
     }
 
@@ -1184,16 +1184,13 @@ impl WindowShell {
             enabled: self.fit_window_to_video_active(),
             fullscreen: fs,
             maximized: max,
-            resizing_sidebar: self.chrome.resizing_dir.is_some(),
+            resizing_sidebar: self.panels.drag.is_some(),
             chrome_insets: insets(size.width.into(), size.height.into()),
             active_video: self.active_video_with_key(),
             actual_bounds: bounds_to_window_rect(window.bounds()),
         };
         let generation = self.frameless_video_generation();
-        let snap = self
-            .chrome
-            .geometry
-            .take_ready_video_snap(generation, input);
+        let snap = self.chrome.geometry.video_snap_ready(generation, input);
         let plan = self.chrome.geometry.plan_window_fit(
             input,
             || active_display_work_bounds(window, cx),
@@ -1261,7 +1258,7 @@ impl WindowShell {
                     this.chrome.geometry.clear_settle_task();
                     if !this.fit_window_to_video_active()
                         || !is_normal_window(window)
-                        || this.chrome.resizing_dir.is_some()
+                        || this.panels.drag.is_some()
                     {
                         return;
                     }
@@ -1717,7 +1714,7 @@ impl WindowShell {
         if self.is_fullscreen() && self.chrome.cursor_visible {
             let cursor_held_by_interaction = self.has_blocking_overlay()
                 || self.overlays.dir_popup.is_open()
-                || self.chrome.resizing_dir.is_some()
+                || self.panels.drag.is_some()
                 || self.chrome.scrub.seeking
                 || self.chrome.scrub.dragging_volume
                 || self.chrome.scrub.scrollbar_drag.is_some()

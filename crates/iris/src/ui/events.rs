@@ -38,6 +38,7 @@ impl WindowShell {
         }
         if changes.seeked {
             self.advance_plugin_seek(cx);
+            self.reconcile_note_jobs(cx);
             let pos = self.playback_view().state().time_pos;
             let seek_out = self.app.broadcast_plugin_seeked(pos, now);
             self.apply_plugin_outcome(seek_out, None, cx);
@@ -55,6 +56,9 @@ impl WindowShell {
         }
         if report.clock_changed || changes.seeked || changes.loaded_or_reconfigured {
             self.step_timed_overlay_frame(cx);
+        }
+        if changes.loaded_or_reconfigured || changes.other_session_changed {
+            self.reconcile_note_jobs(cx);
         }
         if changes.loaded_or_reconfigured || changes.other_session_changed {
             self.schedule_sync_window_fit(cx);
@@ -266,6 +270,7 @@ impl WindowShell {
         stopped: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.reset_note_media();
         {
             let vp = self.active_mut();
             vp.clear_viewport_gestures();

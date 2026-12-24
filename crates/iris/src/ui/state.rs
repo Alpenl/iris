@@ -107,6 +107,8 @@ pub(in crate::ui) enum ContextTarget {
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ContextMenu {
+    /// None belongs to the main window. Child coordinates must stay in the originating surface.
+    pub(in crate::ui) child: Option<gpui::WindowId>,
     pub(in crate::ui) pos: Point<Pixels>,
     pub(in crate::ui) target: ContextTarget,
 }
@@ -700,6 +702,7 @@ pub(super) struct OverlayState {
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) pending_confirm_task: Option<Task<()>>,
+    pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
     pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
@@ -739,6 +742,7 @@ impl Default for OverlayState {
             shortcut_conflict: None,
             pending_confirm: None,
             pending_confirm_task: None,
+            thumbnail_status: None,
             file_association_status: None,
             backup_selection: Default::default(),
         }
@@ -1275,7 +1279,7 @@ impl OverlayState {
 /// chrome, viewport, text inputs, and plugin controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) enum ActivePointerDrag {
-    SidebarResize,
+    Panel,
     TextField,
     Scrollbar(ScrollbarDrag),
     Volume,

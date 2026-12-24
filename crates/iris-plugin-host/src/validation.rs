@@ -217,9 +217,88 @@ pub(crate) fn remote(resource: &iris_api::v2::stream::RemoteResource) -> Result<
     super::url_resolver::normalize_url(&resource.url, super::url_resolver::TransportKind::Http)?;
     super::url_resolver::validate_headers(&resource.headers)
 }
+pub(crate) fn visit_text_areas(
+    nodes: &[iris_api::Widget],
+    visit: &mut impl FnMut(&str, &iris_api::TextAreaContent, Option<iris_api::MarkdownOptions>),
+) {
+    use iris_api::Widget;
+    for w in nodes {
+        match w {
+            Widget::TextArea {
+                id,
+                content,
+                markdown,
+                ..
+            } => visit(id, content, *markdown),
+            Widget::Row { children, .. }
+            | Widget::Column { children, .. }
+            | Widget::Card { children, .. } => visit_text_areas(children, visit),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn valid_panel_contract(
+    c: &HostCommand,
+    m: &iris_api::v2::Manifest,
+    grants: &BTreeSet<iris_api::v2::Capability>,
+    window: bool,
+) -> bool {
+    use iris_api::{TextAreaContent as Content, TextDelivery, v2::Capability};
+    let text = m.subscribe_events.iter().any(|e| e == "text_area");
+    let mut valid = true;
+    let mut check = |_: &str, content: &Content, markdown: Option<iris_api::MarkdownOptions>| {
+        if let Some(md) = markdown {
+            valid &= m.supports_markdown()
+                && (!md.time_links
+                    || (grants.contains(&Capability::ReadState)
+                        && grants.contains(&Capability::ControlPlayback)))
+                && (!md.video_frame || grants.contains(&Capability::InsertVideoFrame))
+                && (!md.subtitle_cue || grants.contains(&Capability::ReadSubtitleCue))
+                && (!md.transcription || grants.contains(&Capability::TranscribeAudio));
+        }
+        valid &= window && m.supports_text_areas();
+        if let Some((_, media)) = content.document() {
+            valid &= text
+                && (media.is_none() || grants.contains(&Capability::ReadState))
+                && (!matches!(
+                    content,
+                    Content::Editor {
+                        delivery: TextDelivery::Changes,
+                        ..
+                    }
+                ) || grants.contains(&Capability::UiTextChanges));
+        }
+    };
+    match c {
+        HostCommand::OpenDockPanel { panel_id } => {
+            return m.dock_panels.iter().any(|p| &p.id == panel_id);
+        }
+        HostCommand::SetDockPanel { widgets, .. } => visit_text_areas(widgets, &mut check),
+        HostCommand::OpenModal { modal } => visit_text_areas(&modal.widgets, &mut check),
+        HostCommand::SetSidebar { panel: Some(panel) } => {
+            for s in &panel.sections {
+                visit_text_areas(&s.widgets, &mut check)
+            }
+        }
+        HostCommand::WriteTextArea { .. } | HostCommand::ResolveTextAreaSubmit { .. } => {
+            return text && window;
+        }
+        _ => {}
+    }
+    valid
+}
+
 pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
+        ComponentResult { .. } | ComponentState { .. } => Err(ErrorCode::Denied),
+        ApplyAutoRule { rule_id, value } => {
+            if !iris_api::is_valid_id(rule_id) {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            self::command(&value.command())
+        }
         RequestOrigin { request_id, origin } => {
             if request_id.0 == 0 || request_id.0 > i64::MAX as u64 {
                 return Err(ErrorCode::InvalidArgument);
@@ -257,6 +336,11 @@ pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
         | ShowOsd { .. }
         | CopyToClipboard { .. }
         | SetOverlay { .. }
+        | OpenDockPanel { .. }
+        | SetDockPanel { .. }
+        | CloseDockPanel { .. }
+        | WriteTextArea { .. }
+        | ResolveTextAreaSubmit { .. }
         | SetSidebar { .. }
         | SetStatuses { .. }
         | SetToolbar { .. }
@@ -572,6 +656,29 @@ fn validate_ui_command(command: &HostCommand) -> Result<(), ErrorCode> {
         ShowToast { message } | ShowOsd { message } => text(message, 512),
         CopyToClipboard { text: value } => validate_clipboard_text(value),
         SetOverlay { nodes } => overlay(nodes, true),
+        OpenDockPanel { panel_id } => identifier(panel_id),
+        SetDockPanel {
+            mount_id,
+            revision,
+            widgets,
+        } if mount_id.0 > 0 && revision.0 > 0 => ui::panel(widgets),
+        CloseDockPanel { mount_id } if mount_id.0 > 0 => Ok(()),
+        WriteTextArea {
+            session_id,
+            request_id,
+            edit,
+            ..
+        } if session_id.0 > 0 && request_id.0 > 0 && edit.blob().0 > 0 => Ok(()),
+        ResolveTextAreaSubmit {
+            session_id,
+            delivery_id,
+            revision,
+            ..
+        } if session_id.0 > 0 && delivery_id.0 > 0 && revision.0 > 0 => Ok(()),
+        SetDockPanel { .. }
+        | CloseDockPanel { .. }
+        | WriteTextArea { .. }
+        | ResolveTextAreaSubmit { .. } => Err(ErrorCode::InvalidArgument),
         SetSidebar { panel } => {
             if let Some(panel) = panel {
                 text(&panel.title, 256)?;
@@ -855,6 +962,17 @@ pub(crate) fn annotation(edit: &iris_api::v2::enhance::AnnotationEdit) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_changes_validate_identity_and_playback_arguments() {
+        let speed = |rule_id: &str, speed| HostCommand::ApplyAutoRule {
+            rule_id: rule_id.to_owned(),
+            value: iris_api::v2::AutoRuleValue::SetSpeed { speed },
+        };
+        assert!(command(&speed("rule", 1.25)).is_ok());
+        assert!(command(&speed("", 1.25)).is_err());
+        assert!(command(&speed("rule", f64::INFINITY)).is_err());
+    }
+
     #[test]
     fn timeline_ranges_reject_overlap_reversal_and_excessive_horizon() {
         assert_eq!(timeline_ranges([(0, 10), (10, 20)].into_iter()), Ok(()));

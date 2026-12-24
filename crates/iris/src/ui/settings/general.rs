@@ -41,6 +41,7 @@ impl WindowShell {
         if view == GeneralView::Basic {
             self.overlays.file_association_status =
                 Some(crate::platform::file_association_status());
+            self.refresh_thumbnails(cx);
         }
         self.notify_ui(cx);
     }
@@ -393,6 +394,7 @@ pub(super) fn settings_general(
             .child(render_file_associations_section(
                 model,
                 m.overlays.file_association_status.as_ref(),
+                m.overlays.thumbnail_status,
                 loc,
                 t,
                 cx,

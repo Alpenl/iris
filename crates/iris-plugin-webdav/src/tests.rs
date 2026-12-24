@@ -2339,3 +2339,68 @@ fn startup_queue_enforces_bounds_modal_cancel_fifo_drain_and_context_reset() {
             .is_empty()
     );
 }
+
+#[test]
+fn large_cjk_directory_fits_cache_budget_and_clamps_long_subtitle_attachment_labels() {
+    use std::rc::Rc;
+
+    let conn = protocol::WebDavConnection {
+        id: "cd2".into(),
+        name: "CD2 115".into(),
+        endpoint: "https://nas.example/dav/".into(),
+        base_path: String::new(),
+        auth: protocol::WebDavAuth::None,
+        credential_key: None,
+    };
+    let long_stem = "超长中文影视资源合集文件名测试".repeat(9); // 126 chars = 378 UTF-8 bytes
+    let long_video = format!("{long_stem}.mp4");
+    let long_sub = format!("{long_stem}.chs.srt");
+    let mut entries = Vec::with_capacity(5_001);
+    entries.push(protocol::WebDavEntry {
+        path: format!("/115/{long_video}"),
+        name: long_video.clone(),
+        kind: media::Kind::Video,
+        size: 1024,
+        modified_secs: 0,
+    });
+    for i in 0..5_000 {
+        let name = format!("第{i:04}集_高清压制测试片源名称_{i:04}.mkv");
+        entries.push(protocol::WebDavEntry {
+            path: format!("/115/合集目录/{name}"),
+            name,
+            kind: media::Kind::Video,
+            size: 2048,
+            modified_secs: 0,
+        });
+    }
+    let listing = Rc::new(protocol::WebDavListResult {
+        path: "/115".into(),
+        parent_path: Some("/".into()),
+        subfolders: Vec::new(),
+        entries,
+        subtitles: vec![protocol::WebDavSubtitle {
+            path: format!("/115/{long_sub}"),
+            name: long_sub,
+        }],
+    });
+    let cache = browse::Cache::new(conn, listing, Id(1), None, Some("/115".into())).unwrap();
+    let page_cmds = cache.first_page(Id(1), Some("/115")).unwrap();
+    assert!(matches!(
+        page_cmds.as_slice(),
+        [HostCommand::ProvideSourcePage { .. }]
+    ));
+
+    let resolve_cmds = cache
+        .resolve(Id(2), &format!("/115/{long_video}"), &[], Some(Id(9)))
+        .unwrap();
+    let [HostCommand::ResolveStream { media, .. }] = resolve_cmds.as_slice() else {
+        panic!("expected ResolveStream, got {resolve_cmds:?}");
+    };
+    assert_eq!(media.stream.subtitles.len(), 1);
+    let label = &media.stream.subtitles[0].label;
+    assert!(
+        !label.is_empty() && label.len() <= 256,
+        "subtitle attachment label must be clamped to <= 256 bytes, got {}B",
+        label.len()
+    );
+}

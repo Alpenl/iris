@@ -359,9 +359,16 @@ impl<S: SessionPort> AppModel<S> {
     pub fn resolve_automation_conflict(
         &mut self,
         key: ControlledStateKey,
+        request: u64,
         winner: AutomationOwner,
-    ) {
-        self.playback.ownership_mut().resolve_conflict(key, winner);
+    ) -> anyhow::Result<()> {
+        // Package commands carry the binding captured at dispatch. Headless
+        // playback requests have no installed package to look up.
+        if winner.installation.is_some() {
+            self.reconcile_automation_owners();
+        }
+        self.playback
+            .resolve_automation_conflict(key, request, winner)
     }
 
     /// Bumps the monotonic `content_revision` for subtitle `track_id` and immediately notifies

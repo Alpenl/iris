@@ -23,7 +23,7 @@ struct WindowSend {
     event: HostEvent<serde_json::Value>,
     generation: Generation,
     request: Option<Arc<RequestTicket>>,
-    user_initiated: bool,
+    origin: crate::hub::EventOrigin,
     wake_if_dormant: bool,
     attachment: Option<(Id, Arc<Blob>)>,
 }
@@ -33,7 +33,7 @@ pub(super) struct AttachedSend<'a> {
     pub event: HostEvent<serde_json::Value>,
     pub generation: Generation,
     pub request: Option<&'a Arc<RequestTicket>>,
-    pub user_initiated: bool,
+    pub origin: crate::hub::EventOrigin,
     pub attachment: Option<(Id, Arc<Blob>)>,
 }
 
@@ -162,7 +162,7 @@ impl Worker {
                 event,
                 generation,
                 request,
-                user_initiated,
+                origin,
                 wake_if_dormant,
                 attachment,
             } => {
@@ -170,10 +170,10 @@ impl Worker {
                     &plugin,
                     WindowSend {
                         window,
-                        event,
+                        event: *event,
                         generation,
                         request,
-                        user_initiated,
+                        origin,
                         wake_if_dormant,
                         attachment,
                     },
@@ -252,19 +252,27 @@ impl Worker {
                         state.fault.is_suspended(),
                     )
                 };
-                if let (Some(rec), ver, true) = precheck
-                    && let Err(err) = self.fault_store.prepare_manual_retry(
-                        &rec.installation_id,
-                        ver.as_deref(),
-                        rec.digest,
-                    )
-                {
-                    log::warn!(
-                        "fault store manual retry failed for `{plugin}` ({err:?}); staying suspended Fail-Closed"
-                    );
-                    self.error(window, Some(plugin), None, err, None);
-                    return;
+                if let (Some(rec), ver, true) = precheck {
+                    match self
+                        .config
+                        .installer
+                        .prepare_manual_retry(&rec, ver.as_deref())
+                    {
+                        Ok(current) => {
+                            if let Some(state) = self.plugins.get_mut(&plugin) {
+                                state.record = Ok(current);
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "manual retry failed for `{plugin}` ({err:?}); staying suspended"
+                            );
+                            self.error(window, Some(plugin), None, err, None);
+                            return;
+                        }
+                    }
                 }
+                self.scan_state.invalidate_running();
                 let pending_sends = if let Some(state) = self.plugins.get_mut(&plugin) {
                     let pending = std::mem::take(&mut state.windows.pending_sends);
                     state.stop_and_retire(&telemetry, &mut self.retiring);
@@ -518,10 +526,19 @@ impl Worker {
             event,
             generation,
             request,
-            user_initiated,
+            origin,
             wake_if_dormant,
             attachment,
         } = send;
+        #[cfg(test)]
+        if let crate::hub::EventOrigin::Component(t) = &origin {
+            t.checkpoint(crate::actor::component::Checkpoint::Dispatch, window);
+        }
+        if matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
+            || matches!(&origin,crate::hub::EventOrigin::Region{cancel,..} if cancel.is_cancelled())
+        {
+            return Err((ErrorCode::Cancelled, request));
+        }
         let scope = event_scope(&event);
         let state = match self.active_window_mut(window) {
             Some(w) => w,
@@ -558,7 +575,15 @@ impl Worker {
         // finished between two ticks, sampling only after dispatch can see a
         // busy mailbox forever. Keep the same lease and pending-work checks as
         // the normal poll, and never evict in front of a foreground request.
+        let end_use = matches!(
+            event,
+            HostEvent::ComponentUse {
+                change: iris_api::v2::ComponentChange::End,
+                ..
+            }
+        );
         if !wake_if_dormant
+            && !end_use
             && self.plugins.get(plugin).is_some_and(|entry| {
                 entry.init_confirmed()
                     && entry.standby_since().is_none()
@@ -605,7 +630,7 @@ impl Worker {
             });
         if is_ready_attached {
             let is_standby = entry.running().is_some_and(|r| r.standby.is_standby());
-            if is_standby {
+            if is_standby && !end_use {
                 if !wake_if_dormant {
                     // Never deliver passive broadcasts/ticks to a Standby plugin
                     // (otherwise `pending_actor_work` resets `standby_since` every tick).
@@ -624,7 +649,7 @@ impl Worker {
                         event,
                         generation,
                         request: request.as_ref(),
-                        user_initiated,
+                        origin,
                         attachment,
                     },
                 )
@@ -644,7 +669,7 @@ impl Worker {
             event,
             generation,
             request,
-            user_initiated,
+            origin,
             attachment,
         });
         self.leave_standby_and_replay(plugin);
@@ -662,7 +687,7 @@ impl Worker {
             event,
             generation,
             request,
-            user_initiated,
+            origin,
             attachment,
         } = send;
         let state = self.active_window(window).ok_or(ErrorCode::StaleHandle)?;
@@ -674,6 +699,49 @@ impl Worker {
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
         let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
+        let (user_initiated, cancel) = match origin {
+            crate::hub::EventOrigin::Component(turn) => {
+                let installed = control.installed();
+                if turn.session.owner != installed.installation_id
+                    || turn.session.digest != installed.digest
+                    || !turn.eligible()
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                return control.send_component(window, event, turn);
+            }
+            crate::hub::EventOrigin::Panel {
+                installation,
+                digest,
+                binding,
+            } => {
+                if installation != control.installed().installation_id
+                    || digest != control.installed().digest
+                    || binding.is_some_and(|b| {
+                        plugin_entry
+                            .binding()
+                            .is_none_or(|live| !live.is_live() || !b.ptr_eq(&Arc::downgrade(live)))
+                    })
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                (matches!(event, HostEvent::DockPanelAction { .. }), None)
+            }
+            crate::hub::EventOrigin::Ordinary { user_initiated } => (user_initiated, None),
+            crate::hub::EventOrigin::Region {
+                installation,
+                digest,
+                cancel,
+            } => {
+                if cancel.is_cancelled()
+                    || installation != control.installed().installation_id
+                    || digest != control.installed().digest
+                {
+                    return Err(ErrorCode::StaleHandle);
+                }
+                (false, Some(cancel))
+            }
+        };
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
             && control
                 .installed()
@@ -705,7 +773,7 @@ impl Worker {
                 attachment,
             )
         } else {
-            control.send_with_blob(window, event, None, user_initiated, attachment)
+            control.send_with_blob(window, event, cancel, user_initiated, attachment)
         }
     }
 
@@ -737,6 +805,7 @@ impl Worker {
         let mut installer = self.config.installer.clone();
         let setup = self.config.runtime.clone();
         let result = self.submit_reserved(false, "install", lease, move || Work::Installed {
+            new_install: review.previous().is_none(),
             window,
             id,
             dev_source,
@@ -807,6 +876,17 @@ impl Worker {
         else {
             return;
         };
+        if update.commands.iter().any(|c| {
+            !crate::validation::valid_panel_contract(
+                c,
+                &binding.manifest,
+                &binding.installed.grants,
+                update.window.is_some(),
+            )
+        }) {
+            self.fail_plugin(plugin, ErrorCode::Denied);
+            return;
+        }
         if let Some(window) = update.window {
             let Some(current_gen) = self.active_window(window).map(|w| w.generation) else {
                 return;
@@ -1366,7 +1446,12 @@ fn binding_id(notice: &Notice) -> Option<String> {
 pub(super) fn is_slot_command(command: &HostCommand) -> bool {
     matches!(
         command,
-        HostCommand::SetSidebar { .. }
+        HostCommand::OpenDockPanel { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }

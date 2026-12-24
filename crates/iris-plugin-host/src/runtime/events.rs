@@ -33,6 +33,13 @@ pub(super) fn project_snapshot(
 
 fn opt_in_event_name(event: &HostEvent<serde_json::Value>) -> Option<&'static str> {
     match event {
+        HostEvent::DockPanelOpened { .. }
+        | HostEvent::DockPanelAction { .. }
+        | HostEvent::DockPanelClosed { .. } => Some("dock_panel"),
+        HostEvent::TextAreaReady { .. }
+        | HostEvent::TextAreaClosed { .. }
+        | HostEvent::TextAreaSubmit { .. }
+        | HostEvent::TextAreaWriteResult { .. } => Some("text_area"),
         HostEvent::MediaClosed { .. } => Some("media_closed"),
         HostEvent::MediaEnded { .. } => Some("media_ended"),
         HostEvent::Seeked { .. } => Some("seeked"),
@@ -87,6 +94,12 @@ pub(super) fn filter(
     let read = grants.contains(&Capability::ReadState);
     let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
+        HostEvent::ComponentUse { .. } | HostEvent::ComponentCommand { .. } => {
+            if !subscribe_events.iter().any(|e| e == "component_use") {
+                return Err(ErrorCode::Denied);
+            }
+            None
+        }
         HostEvent::Init { .. }
         | HostEvent::Window { .. }
         | HostEvent::WindowOpened { .. }
@@ -130,6 +143,21 @@ pub(super) fn filter(
             }
             None
         }
+        HostEvent::DockPanelOpened { .. } | HostEvent::DockPanelClosed { .. } => {
+            Some(Capability::UiDockPanel)
+        }
+        HostEvent::DockPanelAction { snapshot, .. } => {
+            *snapshot = snapshot.take().and_then(|s| project_snapshot(s, grants));
+            Some(Capability::UiDockPanel)
+        }
+        HostEvent::TextAreaSubmit {
+            cause: iris_api::TextSubmitCause::Change,
+            ..
+        } => Some(Capability::UiTextChanges),
+        HostEvent::TextAreaReady { .. }
+        | HostEvent::TextAreaClosed { .. }
+        | HostEvent::TextAreaSubmit { .. }
+        | HostEvent::TextAreaWriteResult { .. } => None,
         HostEvent::Command { snapshot, .. } | HostEvent::Action { snapshot, .. } => {
             *snapshot = snapshot
                 .take()

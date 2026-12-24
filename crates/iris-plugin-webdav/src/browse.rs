@@ -392,7 +392,7 @@ impl Job {
                 protocol::parent_dav_path(entry).ok_or(ErrorCode::InvalidArgument)?
             }
         };
-        let (op, id) = PropfindOp::start(&conn, &path, 30_000, host)?;
+        let (op, id) = PropfindOp::start(&conn, &path, 60_000, host)?;
         let cached = matches!(intent, Intent::Resolve { .. })
             .then_some(cache)
             .flatten()

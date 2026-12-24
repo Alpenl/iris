@@ -1,0 +1,168 @@
+visible=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+accessibility enabled active tree=(true, true, true)
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+action 1 accepted=1 expected=85
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+action -1 accepted=1 expected=80
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXUnknown name=- value=- min=- max=- enabled=0 focused=0
+stale action=0
+intents=[85, 80, 85]
+complete ax
+
+visible=1
+Video red=224256 blue=0 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=1.33 draws=34 errors=0
+Video native=2 overlay=1
+Small red=0 blue=123456 overlay=6144
+Small red=123456 blue=0 overlay=6144
+Small red=0 blue=123456 overlay=6144
+VIDEO attached=1 hidden=0 frame=140,97,240,135 visible=240x135 loads=1 t=2.62 draws=66 errors=0
+Small native=2 overlay=1
+Clip red=109056 blue=0 overlay=6144
+Clip red=109056 blue=0 overlay=6144
+Clip red=0 blue=109056 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=160x180 loads=1 t=3.88 draws=98 errors=0
+Clip native=1 overlay=1
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+VIDEO attached=1 hidden=1 frame=24,100,320,180 visible=0x0 loads=1 t=4.96 draws=98 errors=0
+Hidden native=0 overlay=0
+Video red=0 blue=224256 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=6.38 draws=131 errors=0
+Video native=2 overlay=1
+VIDEO attached=0 hidden=0 frame=0,0,0,0 visible=0x0 loads=1 t=6.67 draws=131 errors=0
+complete video
+
+visible=1
+Static visible=true/true renders=0 cpu_ms=1.25 wall_s=2.099 motion=false yellow=[(4470, 159, 147), (4470, 159, 147), (4470, 159, 147), (4470, 159, 147)]
+Manual visible=true/true renders=63 cpu_ms=182.51 wall_s=2.100 motion=true yellow=[(4390, 235, 213), (4397, 199, 289), (4394, 129, 294), (4399, 83, 217)]
+Timed visible=true/true renders=0 cpu_ms=132.93 wall_s=2.100 motion=true yellow=[(4397, 140, 297), (4394, 82, 228), (4399, 110, 164), (4399, 186, 151)]
+Limited visible=true/true renders=0 cpu_ms=75.01 wall_s=2.100 motion=true yellow=[(4395, 85, 244), (4400, 104, 169), (4398, 178, 149), (4396, 233, 202)]
+Hidden visible=true/true renders=0 cpu_ms=3.95 wall_s=2.098 motion=false yellow=[(0, 0, 0)]
+complete svg
+
+visible=1
+Static visible=true/true renders=0 cpu_ms=1.88 wall_s=2.095 motion=false yellow=[(4470, 159, 147), (4470, 159, 147), (4470, 159, 147), (4470, 159, 147)]
+Manual visible=true/true renders=63 cpu_ms=183.29 wall_s=2.099 motion=true yellow=[(4401, 235, 213), (4398, 192, 292), (4395, 109, 281), (4398, 83, 217)]
+Timed visible=true/true renders=0 cpu_ms=127.87 wall_s=2.100 motion=true yellow=[(4396, 138, 297), (4399, 82, 225), (4396, 126, 154), (4385, 195, 156)]
+Limited visible=true/true renders=0 cpu_ms=72.41 wall_s=2.100 motion=true yellow=[(4396, 83, 233), (4400, 112, 162), (4397, 188, 152), (4397, 235, 213)]
+Hidden visible=true/true renders=0 cpu_ms=4.29 wall_s=2.100 motion=false yellow=[(0, 0, 0)]
+complete svg
+
+visible=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+accessibility enabled active tree=(true, true, true)
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+action 1 accepted=1 expected=85
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+action -1 accepted=1 expected=80
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXUnknown name=- value=- min=- max=- enabled=0 focused=0
+stale action=0
+intents=[85, 80, 85]
+complete ax
+
+visible=1
+Video red=224256 blue=0 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=1.33 draws=34 errors=0
+Video native=2 overlay=1
+Small red=0 blue=123456 overlay=6144
+Small red=123456 blue=0 overlay=6144
+Small red=0 blue=123456 overlay=6144
+VIDEO attached=1 hidden=0 frame=140,97,240,135 visible=240x135 loads=1 t=2.62 draws=66 errors=0
+Small native=2 overlay=1
+Clip red=109056 blue=0 overlay=6144
+Clip red=109056 blue=0 overlay=6144
+Clip red=0 blue=109056 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=160x180 loads=1 t=3.92 draws=98 errors=0
+Clip native=1 overlay=1
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+VIDEO attached=1 hidden=1 frame=24,100,320,180 visible=0x0 loads=1 t=4.96 draws=98 errors=0
+Hidden native=0 overlay=0
+Video red=0 blue=224256 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=6.42 draws=131 errors=0
+Video native=2 overlay=1
+VIDEO attached=0 hidden=0 frame=0,0,0,0 visible=0x0 loads=1 t=6.62 draws=131 errors=0
+complete video
+
+visible=1
+Video red=224256 blue=0 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=1.29 draws=34 errors=0
+Video native=2 overlay=1
+Small red=0 blue=123456 overlay=6144
+Small red=123456 blue=0 overlay=6144
+Small red=0 blue=123456 overlay=6144
+VIDEO attached=1 hidden=0 frame=140,97,240,135 visible=240x135 loads=1 t=2.58 draws=66 errors=0
+Small native=2 overlay=1
+Clip red=109056 blue=0 overlay=6144
+Clip red=109056 blue=0 overlay=6144
+Clip red=0 blue=109056 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=160x180 loads=1 t=3.88 draws=97 errors=0
+Clip native=1 overlay=1
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+Hidden red=0 blue=0 overlay=0
+VIDEO attached=1 hidden=1 frame=24,100,320,180 visible=0x0 loads=1 t=4.92 draws=97 errors=0
+Hidden native=0 overlay=0
+Video red=0 blue=224256 overlay=6144
+Video red=0 blue=224256 overlay=6144
+Video red=224256 blue=0 overlay=6144
+VIDEO attached=1 hidden=0 frame=24,100,320,180 visible=320x180 loads=1 t=6.38 draws=130 errors=0
+Video native=2 overlay=1
+VIDEO attached=0 hidden=0 frame=0,0,0,0 visible=0x0 loads=1 t=6.67 draws=130 errors=0
+complete video
+
+visible=1
+Static visible=true/true renders=0 cpu_ms=1.83 wall_s=2.100 motion=false yellow=[(4470, 159, 147), (4470, 159, 147), (4470, 159, 147), (4470, 159, 147)]
+Manual visible=true/true renders=63 cpu_ms=185.00 wall_s=2.100 motion=true yellow=[(4395, 235, 229), (4396, 184, 295), (4396, 109, 281), (4398, 85, 201)]
+Timed visible=true/true renders=0 cpu_ms=113.27 wall_s=2.098 motion=true yellow=[(4403, 128, 293), (4395, 83, 231), (4401, 114, 161), (4401, 204, 161)]
+Limited visible=true/true renders=0 cpu_ms=30.28 wall_s=2.100 motion=true yellow=[(4396, 84, 239), (4400, 108, 166), (4393, 183, 150), (4396, 234, 207)]
+Hidden visible=true/true renders=0 cpu_ms=2.20 wall_s=2.099 motion=false yellow=[(0, 0, 0)]
+complete svg
+
+visible=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+accessibility enabled active tree=(true, true, true)
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+action 1 accepted=1 expected=85
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+action -1 accepted=1 expected=80
+AX role=AXSlider name=播放位置 value=80 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=85 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXSlider name=播放位置 value=240 min=0 max=240 enabled=1 focused=1
+AX role=AXUnknown name=- value=- min=- max=- enabled=0 focused=0
+stale action=0
+intents=[85, 80, 85]
+complete ax
+

@@ -15,6 +15,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import macos_identity
+import thumbnails
 
 
 def sha256(path: Path) -> str:
@@ -69,6 +70,15 @@ def verify_installed(archive: Path, folder: Path, *, windows: bool) -> None:
         raise ValueError("missing app executable or executable mode")
     if windows and "iris-updater.exe" not in expected:
         raise ValueError("missing Windows swap helper executable: iris-updater.exe")
+    if windows:
+        for name in (thumbnails.SERVER, thumbnails.CONTROL):
+            if name not in expected:
+                raise ValueError(f"missing Explorer thumbnail component: {name}")
+    else:
+        extension = f"Contents/Helpers/{thumbnails.EXTENSION}/Contents"
+        if (f"{extension}/Info.plist" not in expected or
+                not expected.get(f"{extension}/MacOS/IrisThumbnails", (None, 0))[1]):
+            raise ValueError("missing Quick Look extension or executable mode")
     actual = {}
     for path in folder.rglob("*"):
         if path.is_symlink() or (not path.is_dir() and not path.is_file()):

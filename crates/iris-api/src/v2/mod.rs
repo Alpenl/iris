@@ -9,8 +9,9 @@ pub mod task;
 pub mod task_result;
 pub mod wire;
 pub use wire::{
-    AspectMode, AudioChannelsMode, AudioEqPreset, DeinterlaceMode, HostCommand, HostEvent,
-    LogLevel, QueueOrder, SidebarTab, SourceErrorKind,
+    AspectMode, AudioChannelsMode, AudioEqPreset, AutoRuleValue, ComponentChange, ComponentFailure,
+    ComponentInput, ComponentOutcome, ComponentRejection, ComponentValue, DeinterlaceMode,
+    HostCommand, HostEvent, LogLevel, QueueOrder, SidebarTab, SourceErrorKind,
 };
 
 pub use crate::integer::{Id, WireU64};

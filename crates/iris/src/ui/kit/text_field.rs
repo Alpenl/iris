@@ -5,6 +5,8 @@
 //! `crate::ui::focus`, keeping `ui/kit/` free of `impl WindowShell` blocks and
 //! cyclic dependencies on `actions`, `nav`, or `state`.
 
+mod multiline;
+pub(in crate::ui) use multiline::NoteFrame;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
@@ -39,7 +41,7 @@ pub(in crate::ui) struct PaintedTextLayout {
     pub(in crate::ui) bounds: Bounds<Pixels>,
     pub(in crate::ui) origin: Point<Pixels>,
     pub(in crate::ui) line_height: Pixels,
-    pub(in crate::ui) line: ShapedLine,
+    lines: multiline::Lines,
 }
 
 pub(in crate::ui) struct ActiveTextLayout {
@@ -55,7 +57,10 @@ impl ActiveTextLayout {
     }
 }
 
+mod picture;
+pub(in crate::ui) use picture::PictureDrag;
 pub(in crate::ui) struct TextFieldDrag {
+    pub(in crate::ui) picture: Option<PictureDrag>,
     pub(in crate::ui) slot: ActiveSlot,
     pub(in crate::ui) form_key: Option<String>,
     pub(in crate::ui) painted: PaintedTextLayout,
@@ -66,6 +71,7 @@ pub(in crate::ui) struct TextInputHub {
     pub(in crate::ui) search_focus: FocusHandle,
     pub(in crate::ui) palette_focus: FocusHandle,
     pub(in crate::ui) form_focus: FocusHandle,
+    pub(in crate::ui) panel_input_window: Option<gpui::WindowId>,
     pub(in crate::ui) recorder_focus: FocusHandle,
     pub(in crate::ui) buffers: TextInputBuffers,
     pub(in crate::ui) modal_scroll: ScrollHandle,
@@ -95,6 +101,7 @@ impl TextInputHub {
             search_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
+            panel_input_window: None,
             recorder_focus: cx.focus_handle(),
             buffers: TextInputBuffers::default(),
             modal_scroll: ScrollHandle::new(),
@@ -144,7 +151,7 @@ impl TextInputHub {
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) fn focused_form_bounds(&self, window: &Window) -> Option<Bounds<Pixels>> {
-        if !self.form_focus.is_focused(window) {
+        if !self.form_focused_here(window) {
             return None;
         }
         let key = self.active_form_key.as_deref()?;
@@ -155,11 +162,26 @@ impl TextInputHub {
             .map(|layout| layout.painted.bounds)
     }
 
+    // A detached view shares the editor buffer and focus handle. GPUI can retain
+    // that handle in both windows. Only the window that focused the field may edit.
+    pub(in crate::ui) fn form_belongs_here(&self, window: &Window) -> bool {
+        !self
+            .active_form_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("doc:") || key.starts_with("dock:"))
+            || self
+                .panel_input_window
+                .is_none_or(|id| id == window.window_handle().window_id())
+    }
+    pub(in crate::ui) fn form_focused_here(&self, window: &Window) -> bool {
+        self.form_belongs_here(window) && self.form_focus.is_focused(window)
+    }
+
     pub(in crate::ui) fn is_any_focused(&self, window: &Window) -> bool {
         self.buffers.is_focused_given(
             self.search_focus.is_focused(window),
             self.palette_focus.is_focused(window),
-            self.form_focus.is_focused(window),
+            self.form_focused_here(window),
         )
     }
 }
@@ -253,6 +275,8 @@ fn build_text_runs(
 }
 
 struct TextFieldSnapshot {
+    projection: Option<Rc<super::text_buffer::markdown::Projection>>,
+    area: Option<super::text_buffer::AreaState>,
     focused: bool,
     focus_handle: FocusHandle,
     ctx_tag: &'static str,
@@ -295,7 +319,7 @@ fn capture_text_field_snapshot(
             key, seed, secret, ..
         } => {
             let active = ti.active_form_key.as_deref() == Some(key.as_str());
-            let is_foc = window.map_or(active, |w| active && ti.form_focus.is_focused(w));
+            let is_foc = window.map_or(active, |w| active && ti.form_focused_here(w));
             let st = if let Some(s) = ti.form_fields.get(key) {
                 s
             } else {
@@ -309,7 +333,11 @@ fn capture_text_field_snapshot(
                 st,
                 is_foc,
                 ti.form_focus.clone(),
-                "FormInput",
+                if st.is_markdown() {
+                    "MarkdownEditor"
+                } else {
+                    "FormInput"
+                },
                 ActiveSlot::Form,
                 Some(key.clone()),
             )
@@ -317,8 +345,13 @@ fn capture_text_field_snapshot(
     };
 
     let is_empty = state_ref.is_empty();
-    let shown = SharedString::from(state_ref.display_text());
-    let shown_len = shown.len();
+    let projection = state_ref.projection();
+    let shown = if projection.is_some() {
+        SharedString::default()
+    } else {
+        SharedString::from(state_ref.display_text())
+    };
+    let shown_len = projection.map_or(shown.len(), |v| v.shown.len());
     let caret_display = state_ref.display_caret_index();
     let sel_display = state_ref.display_range(&state_ref.selected_range);
     let all_selected = !is_empty && sel_display == (0..shown_len);
@@ -330,6 +363,8 @@ fn capture_text_field_snapshot(
 
     TextFieldSnapshot {
         focused,
+        projection: state_ref.projection().cloned(),
+        area: state_ref.area.clone(),
         focus_handle,
         ctx_tag,
         slot_id,
@@ -453,7 +488,7 @@ fn render_text_canvas(
                 bounds,
                 origin,
                 line_height,
-                line: content_line,
+                lines: multiline::Lines::Single(Rc::new(content_line)),
             };
             *paint_field_layout.borrow_mut() = Some(painted.clone());
             if focused {
@@ -516,14 +551,27 @@ pub(in crate::ui) fn render_text_field(
         .map_or(t, |preview| preview.tokens());
     let snap = capture_text_field_snapshot(&shell.text_inputs, &spec.kind, window);
     let loc = shell.ui_locale();
-    let show_clear = shell.text_field_supports_clear(&spec.kind) && !snap.is_empty;
+    let show_clear =
+        snap.area.is_none() && shell.text_field_supports_clear(&spec.kind) && !snap.is_empty;
     let dismiss_menu = shell.text_field_can_dismiss_menu();
     let min_field_h = shell.text_field_min_height(&spec.kind, t);
     let accent_ring = snap.focused
         && !(snap.slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
 
     let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
-    let text_el = render_text_canvas(model, &snap, spec.placeholder, t, field_layout.clone());
+    let text_el = if let Some(area) = &snap.area {
+        multiline::render(
+            model,
+            &snap,
+            spec.placeholder,
+            t,
+            field_layout.clone(),
+            area,
+            cx,
+        )
+    } else {
+        render_text_canvas(model, &snap, spec.placeholder, t, field_layout.clone())
+    };
     let clear_btn = show_clear.then(|| {
         render_clear_button(
             model,
@@ -564,6 +612,24 @@ pub(in crate::ui) fn render_text_field(
             ))
         });
 
+    if let Some(area) = snap.area {
+        let scroll = area.scroll;
+        el = el.py(px(6.)).on_scroll(model_listener(
+            model,
+            move |this, event: &gpui::ScrollEvent, _, cx| {
+                let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
+                let next = (scroll.y.get() - delta).clamp(0., scroll.max.get());
+                if next != scroll.y.get() {
+                    scroll.y.set(next);
+                    this.notify_ui(cx);
+                    cx.stop_propagation();
+                }
+            },
+        ));
+        if spec.height == px(0.) {
+            el = el.flex_1().min_h(px(54.)).h_full();
+        }
+    }
     let drag_target_click = (snap.slot_id, snap.form_key_for_layout);
     let kind_click = spec.kind.clone();
     let weak_click = model.downgrade();

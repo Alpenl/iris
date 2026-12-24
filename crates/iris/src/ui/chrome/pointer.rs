@@ -257,9 +257,10 @@ impl WindowShell {
     /// Returns the single active window-captured pointer drag (if any) across chrome,
     /// text inputs, plugin sliders, and viewport gestures.
     pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
-        if self.chrome.resizing_dir.is_some() {
-            Some(ActivePointerDrag::SidebarResize)
-        } else if self.text_inputs.is_dragging() {
+        if self.panels.drag.is_some() {
+            return Some(ActivePointerDrag::Panel);
+        }
+        if self.text_inputs.is_dragging() {
             Some(ActivePointerDrag::TextField)
         } else if let Some(drag) = self.chrome.scrub.scrollbar_drag {
             Some(ActivePointerDrag::Scrollbar(drag))
@@ -281,7 +282,7 @@ impl WindowShell {
     /// slider, and custom workbench dial/range drags) on window blur or focus loss.
     pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
         self.cancel_edge_hover_dwell();
-        let mut cancelled = self.chrome.resizing_dir.take().is_some();
+        let mut cancelled = self.cancel_panel_drag();
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
         cancelled |= self.text_inputs.clear_drag();
@@ -629,26 +630,9 @@ impl WindowShell {
             self.arm_chrome_hide(cx);
         }
         match self.active_pointer_drag() {
-            Some(ActivePointerDrag::SidebarResize) => {
-                if let Some((start_x, start_w)) = self.chrome.resizing_dir {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        let wb = self.app.workbench_mut().drag_sidebar_width(
-                            f32::from(ev.position.x),
-                            f32::from(window.viewport_size().width),
-                            start_x,
-                            start_w,
-                        );
-                        self.apply_workbench_changes(wb, None, cx);
-                    } else {
-                        self.chrome.resizing_dir = None;
-                        let wb = self.app.workbench_mut().commit_directory_width();
-                        self.apply_workbench_changes(wb, Some(window), cx);
-                        self.reconcile_dock_hover(window, cx);
-                        self.wake_cursor(cx);
-                        self.notify_ui(cx);
-                    }
-                }
-                return;
+            Some(ActivePointerDrag::Panel) => {
+                self.move_panel_drag(ev.position, window, false, cx);
+                cx.stop_propagation();
             }
             Some(ActivePointerDrag::TextField) => {
                 if self.handle_text_field_drag_move(ev, window, cx) {
@@ -785,7 +769,13 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.handle_text_field_drag_up() {
+        if self.panels.drag.is_some() {
+            self.move_panel_drag(ev.position, window, true, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_text_field_drag_up(ev.position, window, cx) {
+            self.notify_ui(cx);
             cx.stop_propagation();
         }
         if self.finish_plugin_slider_drag(Some(ev.position), window, cx) {
@@ -820,12 +810,6 @@ impl WindowShell {
                 });
             })
             .detach();
-        }
-        if self.chrome.resizing_dir.take().is_some() {
-            let wb = self.app.workbench_mut().commit_directory_width();
-            self.apply_workbench_changes(wb, Some(window), cx);
-            self.wake_cursor(cx);
-            self.notify_ui(cx);
         }
         let volume_released = std::mem::take(&mut self.chrome.scrub.dragging_volume);
         if volume_released {

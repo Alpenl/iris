@@ -4,7 +4,12 @@
 mod flow;
 mod grid;
 mod modals;
+mod tools;
+pub(super) use tools::ToolChoices;
+use tools::render_slot;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -13,6 +18,7 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 use iris_api::{FlowDirection, TextSpec, ViewNode};
+use iris_app::WorkbenchPages;
 
 pub(super) use self::flow::effective_flow_direction;
 use self::flow::{
@@ -35,6 +41,9 @@ use crate::theme::ThemeTokens;
 /// Shared layout geometry & binding context threaded through declarative workbench rendering.
 #[derive(Clone, Copy)]
 pub(super) struct LayoutNodeCtx<'a> {
+    // Structural path, including only ancestors of this node. Adjacent
+    // Pages and anonymous containers have no globally unique authored ID.
+    path: &'a str,
     pub(super) model: &'a Entity<WindowShell>,
     pub(super) rctx: &'a WorkbenchRenderCtx,
     pub(super) item: Option<&'a ItemBindContext>,
@@ -51,6 +60,7 @@ impl<'a> LayoutNodeCtx<'a> {
         allocated_h: f32,
     ) -> Self {
         Self {
+            path: "",
             model,
             rctx,
             item: None,
@@ -69,6 +79,7 @@ impl<'a> LayoutNodeCtx<'a> {
         allocated_h: f32,
     ) -> Self {
         Self {
+            path: "",
             model,
             rctx,
             item: None,
@@ -104,7 +115,56 @@ impl<'a> LayoutNodeCtx<'a> {
     }
 }
 
-/// Recursively renders any of the 13 declarative [`ViewNode`] variants inside a main workbench window.
+// Positionless containers share a row in the canvas bounds. Vector graphics
+// and positioned controls keep using the same aspect-fit transform.
+fn canvas_containers(children: &[ViewNode]) -> impl Iterator<Item = (usize, &ViewNode)> + Clone {
+    children.iter().enumerate().filter(|(_, node)| {
+        matches!(
+            node,
+            ViewNode::Pages { .. }
+                | ViewNode::Flow { .. }
+                | ViewNode::Canvas { .. }
+                | ViewNode::List { .. }
+                | ViewNode::Grid { .. }
+                | ViewNode::Slot { .. }
+                | ViewNode::Viewport { .. }
+        )
+    })
+}
+
+fn render_canvas_layout(
+    ctx: &LayoutNodeCtx<'_>,
+    children: &[ViewNode],
+    window: &mut Window,
+    cx: &mut Context<IrisWindow>,
+) -> Option<AnyElement> {
+    let containers = canvas_containers(children);
+    let count = containers.clone().count();
+    if count == 0 {
+        return None;
+    }
+    let width = ctx.allocated_w / count as f32;
+    let row = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_row()
+        .children(containers.map(|(i, node)| {
+            let path = WorkbenchPages::child_path(ctx.path, i);
+            render_view_node(
+                &LayoutNodeCtx {
+                    path: &path,
+                    ..ctx.child(true, width, ctx.allocated_h)
+                },
+                node,
+                window,
+                cx,
+            )
+        }));
+    Some(row.into_any_element())
+}
+
+/// Render declarative layout children with their structural paths intact.
 pub(super) fn render_view_node(
     ctx: &LayoutNodeCtx<'_>,
     node: &ViewNode,
@@ -121,6 +181,7 @@ pub(super) fn render_view_node(
         } => canvas::render_canvas(
             ctx.model,
             ctx.rctx,
+            render_canvas_layout(ctx, children, window, cx),
             &CanvasSpec {
                 node_id: id.as_deref(),
                 logical_size: *size,
@@ -157,16 +218,25 @@ pub(super) fn render_view_node(
             id,
             start,
             children,
-        } => render_pages(
-            ctx,
-            &PagesSpec {
+        } => {
+            let spec = PagesSpec {
                 id: id.as_deref(),
                 start,
                 children,
-            },
-            window,
-            cx,
-        ),
+            };
+            let mut scoped = ctx.rctx.clone();
+            scoped.page_path = Some(ctx.path.to_owned());
+            scoped.page_id = None;
+            render_pages(
+                &LayoutNodeCtx {
+                    rctx: &scoped,
+                    ..*ctx
+                },
+                &spec,
+                window,
+                cx,
+            )
+        }
         ViewNode::List {
             id,
             bind,
@@ -211,6 +281,7 @@ pub(super) fn render_view_node(
             canvas::render_canvas(
                 ctx.model,
                 ctx.rctx,
+                None,
                 &CanvasSpec {
                     node_id: Some(id),
                     logical_size: size,
@@ -222,6 +293,14 @@ pub(super) fn render_view_node(
                 cx,
             )
         }
+        ViewNode::ComponentValue { id, field, .. } => tools::value(ctx, id, field, cx),
+        ViewNode::ComponentSwitch {
+            id,
+            field,
+            target,
+            label,
+            ..
+        } => tools::switch(ctx, id, field, target, label, window, cx),
         ViewNode::Button {
             id,
             action,
@@ -236,6 +315,7 @@ pub(super) fn render_view_node(
             ctx,
             &FlowButtonSpec {
                 node_id: id,
+                toggled: None,
                 action: *action,
                 target: target.as_deref(),
                 label: label.as_ref(),
@@ -311,6 +391,7 @@ pub(super) fn render_view_node(
             canvas::render_canvas(
                 ctx.model,
                 ctx.rctx,
+                None,
                 &CanvasSpec {
                     node_id: id.as_deref(),
                     logical_size: sz,
@@ -435,12 +516,14 @@ pub(super) fn host_button(
     label: impl Into<SharedString>,
     enabled: bool,
     action: impl Fn(&mut WindowShell, &mut Window, &mut Context<WindowShell>) + Clone + 'static,
-) -> AnyElement {
+) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
     let click = action.clone();
     let weak = model.downgrade();
     div()
         .id(btn_id)
+        .min_w(px(0.))
+        .max_w_full()
         .h(px(24.))
         .px(px(8.))
         .rounded(t.radius_sm)
@@ -467,8 +550,7 @@ pub(super) fn host_button(
         })
         .role(Role::Button)
         .aria_label(label.clone())
-        .child(label)
-        .into_any_element()
+        .child(crate::ui::kit::ellipsis_text_lines(label, 1))
 }
 
 /// Host fallback rendered when a custom workbench view or active page is empty.
@@ -516,90 +598,57 @@ pub(super) fn render_empty_workbench_fallback(
         .into_any_element()
 }
 
-/// Renders matching consenting plugin component slots (e.g. `accept: "media.tools"`)
-/// with isolated pointer input and clean focus return if the plugin is removed.
-fn render_slot(
-    ctx: &LayoutNodeCtx<'_>,
-    id: &str,
-    accept: &str,
+fn history_key(ctx: &mut WorkbenchRenderCtx, branch: &str) -> SharedString {
+    let scope = ctx.slot_scope.as_mut().expect("inside component");
+    scope.push('/');
+    scope.push_str(branch);
+    ctx.element_id("history", "pages")
+}
+
+// A provider can remount with exactly the same authored path. GPUI gives
+// each keyed state a distinct lifetime, including same-package remounts.
+fn cancel_unmounted_range(range: &mut iris_app::WorkbenchRangeState, generation: u64) -> bool {
+    let scope = format!("mount-{generation}/");
+    let owner = range
+        .dragging()
+        .map(|drag| &drag.target_id)
+        .or_else(|| range.pending_confirm().map(|pending| &pending.target_id));
+    owner.is_some_and(|id| id.starts_with(&scope))
+        && range.cancel(iris_app::DialCancelReason::TargetReplaced)
+}
+
+fn mount_history(
+    model: &Entity<WindowShell>,
+    ctx: &mut WorkbenchRenderCtx,
+    branch: &str,
+    host_path: &str,
     window: &mut Window,
     cx: &mut Context<IrisWindow>,
-) -> AnyElement {
-    if ctx.rctx.in_slot() {
-        return div()
-            .id(SharedString::from(format!("wb-slot-nested-{id}")))
-            .into_any_element();
-    }
-    let matching: Vec<(
-        String,
-        String,
-        String,
-        Arc<iris_plugin_host::ValidatedWorkbenchBundle>,
-    )> = {
-        let shell = ctx.model.read(cx);
-        shell
-            .app
-            .component_slots(Some(accept))
-            .into_iter()
-            .filter_map(|(pid, spec, bundle)| {
-                let digest_hex = shell
-                    .plugins()
-                    .list()
-                    .iter()
-                    .find(|p| p.id == pid)
-                    .and_then(|info| info.installed.as_ref())
-                    .map(|inst| crate::assets::format_digest_hex(&inst.digest))?;
-                Some((pid.to_owned(), spec.id.clone(), digest_hex, bundle))
-            })
-            .collect()
-    };
-    if matching.is_empty() {
-        return div()
-            .id(SharedString::from(format!("wb-slot-empty-{id}")))
-            .into_any_element();
-    }
-    let mut slot_children = Vec::new();
-    for (slot_pid, slot_view_id, slot_digest_hex, slot_bundle) in matching {
-        let Some(doc) = slot_bundle.component_slot_views.get(&slot_view_id).cloned() else {
-            continue;
-        };
-        let Some(slot_ctx) = ctx.rctx.enter_slot(
-            id,
-            slot_pid.clone(),
-            &slot_view_id,
-            slot_digest_hex,
-            slot_bundle,
-        ) else {
-            continue;
-        };
-        let node_el = render_view_node(
-            &LayoutNodeCtx::slot(ctx.model, &slot_ctx, ctx.allocated_w, ctx.allocated_h),
-            &doc.root,
-            window,
-            cx,
-        );
-        slot_children.push(
-            div()
-                .id(SharedString::from(format!(
-                    "wb-slot-{id}-{slot_pid}-{slot_view_id}"
-                )))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                // Isolate slot pointer interaction from background viewport/player handlers.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(node_el)
-                .into_any_element(),
-        );
-    }
-
-    div()
-        .id(SharedString::from(format!("wb-slot-{id}")))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .children(slot_children)
-        .into_any_element()
+    init: impl FnOnce() -> WorkbenchPages,
+) {
+    let key = history_key(ctx, branch);
+    let state = window.use_keyed_state(key, cx, |_, cx| {
+        let generation = cx.entity_id().as_u64();
+        let weak = model.downgrade();
+        cx.on_release(move |_, cx| {
+            let _ = weak.update(cx, |shell, cx| {
+                shell.app.unmount_component(generation);
+                if let Some(wb) = shell.app.active_custom_workbench_mut()
+                    && cancel_unmounted_range(&mut wb.range, generation)
+                {
+                    shell.notify_ui(cx);
+                }
+            });
+        })
+        .detach();
+        Rc::new(RefCell::new(init()))
+    });
+    ctx.mount = Some(super::SlotMount {
+        component: None,
+        generation: state.entity_id().as_u64(),
+        pages: Rc::downgrade(state.read(cx)),
+        host_path: host_path.to_owned(),
+    });
 }
 
 #[cfg(test)]
@@ -611,8 +660,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canvas_layout_preserves_structural_indices_and_nested_page_routing() {
+        let page = |id: &str| ViewNode::Canvas {
+            id: Some(id.into()),
+            size: [120., 80.],
+            background: None,
+            children: vec![],
+        };
+        let mut panel = page("panel");
+        let ViewNode::Canvas { children, .. } = &mut panel else {
+            unreachable!()
+        };
+        children.push(ViewNode::Pages {
+            id: None,
+            start: "info".into(),
+            children: vec![page("info"), ViewNode::Viewport { id: "video".into() }],
+        });
+        let children = vec![
+            ViewNode::Region {
+                id: "decor".into(),
+                fallback: vec![],
+            },
+            ViewNode::Pages {
+                id: None,
+                start: "home".into(),
+                children: vec![page("home"), panel],
+            },
+            ViewNode::Pages {
+                id: None,
+                start: "tools".into(),
+                children: vec![page("tools"), page("detail")],
+            },
+        ];
+        assert_eq!(
+            canvas_containers(&children)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        let root = ViewNode::Canvas {
+            id: None,
+            size: [320., 240.],
+            background: None,
+            children,
+        };
+        iris_api::validate_workbench_view("main", &root, &Default::default()).unwrap();
+        let mut pages = WorkbenchPages::from_view(&root);
+        assert!(pages.navigate_to("/2", "detail", None, None));
+        assert!(pages.hidden_viewport().is_some());
+        let inner = "/1/page:panel/0";
+        assert!(!pages.navigate_to(inner, "video", None, None));
+        pages.reveal_viewport();
+        assert!(pages.hidden_viewport().is_none());
+        assert_eq!(pages.get(inner).unwrap().current_page_id(), Some("video"));
+        assert!(pages.navigate_to(inner, "home", None, None));
+        assert!(!pages.is_visible(inner));
+        assert_eq!(pages.get("/2").unwrap().current_page_id(), Some("detail"));
+    }
+
+    #[test]
     fn source_item_keys_include_installation_identity() {
         let mut item = ItemBindContext {
+            visit_id: None,
             item_name: "Photos".into(),
             source_plugin_id: Some("provider".into()),
             source_id: Some("library".into()),
@@ -667,6 +776,7 @@ mod tests {
             default_locale: None,
             icon_svgs: Default::default(),
             decor_svgs: Default::default(),
+            component_scopes: Default::default(),
             component_slot_views: Default::default(),
         });
         let root_ctx = WorkbenchRenderCtx {
@@ -678,6 +788,9 @@ mod tests {
             system_locale: None,
             tokens: ThemeTokens::resolve("graphite", None),
             slot_scope: None,
+            mount: None,
+            page_path: None,
+            page_id: None,
             render_viewport: None,
         };
         let slot_ctx = root_ctx
@@ -690,6 +803,26 @@ mod tests {
             )
             .expect("top-level view may enter a component slot");
         assert!(slot_ctx.in_slot());
+        // Anonymous siblings need distinct host controls even inside one mount.
+        for ctx in [&root_ctx, &slot_ctx] {
+            let button = |path: &str| {
+                let mut branch = ctx.clone();
+                branch.page_path = Some(path.into());
+                branch.element_id("host-back", "pages")
+            };
+            assert_ne!(button("/0"), button("/1"));
+            assert_eq!(button("/0"), button("/0"));
+            assert_ne!(button("/page:one/0"), button("/page:two/0"));
+        }
+        let mut a = slot_ctx.clone();
+        a.page_path = Some("/0".into());
+        a.page_id = Some("detail".into());
+        let mut b = a.clone();
+        b.page_path = Some("/1".into());
+        assert_ne!(a.scoped_node_id("seek"), b.scoped_node_id("seek"));
+        b.page_path = a.page_path.clone();
+        b.page_id = Some("player".into());
+        assert_ne!(a.scoped_node_id("seek"), b.scoped_node_id("seek"));
         // Slot element and button IDs must never collide with host workbench or sibling slots.
         assert_ne!(
             root_ctx.element_id("btn", "translate"),
@@ -712,6 +845,26 @@ mod tests {
             slot_ctx.element_id("flow", "root"),
             sibling_slot_ctx.element_id("flow", "root")
         );
+        let mut mounted = slot_ctx.clone();
+        let pages = Rc::new(RefCell::new(WorkbenchPages::default()));
+        mounted.mount = Some(super::super::SlotMount {
+            component: None,
+            generation: 7,
+            pages: Rc::downgrade(&pages),
+            host_path: String::new(),
+        });
+        let old = mounted.scoped_node_id("seek");
+        mounted.mount.as_mut().unwrap().generation = 70;
+        let new = mounted.scoped_node_id("seek");
+        assert_ne!(old, new);
+        let mut range = iris_app::WorkbenchRangeState::default();
+        assert!(range.press_bar(&old, 0.25, 120., true, iris_api::v2::Id(5)));
+        assert!(!range.is_dragging_target(&new));
+        assert!(cancel_unmounted_range(&mut range, 7));
+        assert!(!range.is_dragging());
+        assert!(range.press_bar(&new, 0.5, 120., true, iris_api::v2::Id(5)));
+        assert!(!cancel_unmounted_range(&mut range, 7));
+        assert!(range.is_dragging_target(&new));
         // Re-entering any slot from within a slot view must be rejected to prevent recursion.
         assert!(
             slot_ctx

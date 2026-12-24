@@ -22,6 +22,8 @@ pub struct DirtySlots {
     pub modal: bool,
     pub sources: bool,
     pub workbench_region: bool,
+    pub component: bool,
+    pub panels: bool,
 }
 impl DirtySlots {
     pub const fn all() -> Self {
@@ -35,6 +37,8 @@ impl DirtySlots {
             modal: true,
             sources: true,
             workbench_region: true,
+            component: true,
+            panels: true,
         }
     }
     pub fn merge(&mut self, o: Self) {
@@ -47,10 +51,15 @@ impl DirtySlots {
         self.modal |= o.modal;
         self.sources |= o.sources;
         self.workbench_region |= o.workbench_region;
+        self.component |= o.component;
+        self.panels |= o.panels;
     }
     pub const fn should_notify_ui(self, fullscreen: bool, chrome: bool, sidebar: bool) -> bool {
+        if self.panels {
+            return true;
+        }
         if fullscreen && !chrome && !sidebar {
-            self.overlay || self.modal || self.theme || self.workbench_region
+            self.overlay || self.modal || self.theme || self.workbench_region || self.component
         } else {
             self.overlay
                 || self.modal
@@ -60,17 +69,16 @@ impl DirtySlots {
                 || self.status
                 || self.toolbar
                 || self.workbench_region
+                || self.component
                 || (self.sidebar && sidebar)
         }
     }
 }
-struct Slot {
-    update: Arc<Update>,
-    index: usize,
-}
+// A durable UI slot must not pin unrelated, one-shot attachment handles.
+struct Slot(Box<HostCommand>);
 impl Slot {
     fn command(&self) -> &HostCommand {
-        &self.update.commands[self.index]
+        &self.0
     }
 }
 enum SlotState {
@@ -164,6 +172,9 @@ impl Slots {
             .get(region_id)
             .map_or(&[], Vec::as_slice)
     }
+    pub(crate) fn remove_workbench_region(&mut self, region_id: &str) {
+        self.workbench_regions.remove(region_id);
+    }
     pub(crate) fn clear_workbench_regions(&mut self) -> bool {
         let had = !self.workbench_regions.is_empty();
         self.workbench_regions.clear();
@@ -192,6 +203,11 @@ impl Slots {
             Some(HostCommand::SetOverlay { nodes }) => nodes,
             _ => &[],
         }
+    }
+    pub(crate) fn clear_component(&mut self) {
+        self.sidebar = None;
+        self.status = None;
+        self.overlay = None;
     }
     pub(crate) fn clear_overlay(&mut self) -> bool {
         self.overlay.take().is_some()
@@ -248,11 +264,17 @@ impl Slots {
         dirty: &mut DirtySlots,
         region_allowed: impl FnOnce(&str, iris_api::v2::Id) -> bool,
     ) -> bool {
-        let slot = || Slot {
-            update: update.clone(),
-            index,
-        };
+        let slot = || Slot(Box::new(update.commands[index].clone()));
         match &update.commands[index] {
+            HostCommand::OpenDockPanel { .. }
+            | HostCommand::SetDockPanel { .. }
+            | HostCommand::CloseDockPanel { .. }
+            | HostCommand::WriteTextArea { .. }
+            | HostCommand::ResolveTextAreaSubmit { .. }
+            | HostCommand::ComponentResult { .. }
+            | HostCommand::ComponentState { .. } => {
+                return false;
+            }
             HostCommand::SetSidebar { panel } => {
                 if self.sidebar() != panel.as_deref() {
                     dirty.sidebar = true;
@@ -363,6 +385,7 @@ impl Slots {
             | HostCommand::SelectChapter { .. }
             | HostCommand::SubSeekPrev
             | HostCommand::SubSeekNext
+            | HostCommand::ApplyAutoRule { .. }
             | HostCommand::SetSpeed { .. }
             | HostCommand::SetVolume { .. }
             | HostCommand::ToggleMute

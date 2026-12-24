@@ -33,7 +33,8 @@ ROOT = SCRIPT_DIR.parent
 
 PROTOCOL_VERSION = 2
 ABI_VERSION = 2
-PLUGIN_API_VERSION = "0.1.1"
+PLUGIN_API_VERSION = "0.1.4"
+SDK_CRATE_VERSION = "0.4.0"
 MESSAGE_LIMIT = 64 * 1024
 WASM_LIMIT = 16 * 1024 * 1024
 EXPANDED_LIMIT = 64 * 1024 * 1024
@@ -57,6 +58,9 @@ KNOWN_CAPABILITIES = frozenset({
     "secrets",
     "notifications",
     "ui_sidebar",
+    "ui_dock_panel",
+    "ui_text_changes",
+    "insert_video_frame", "read_subtitle_cue", "transcribe_audio",
     "ui_status",
     "ui_overlay",
     "ui_toolbar",
@@ -123,7 +127,7 @@ def validate_archive_path(name: str) -> None:
 MANIFEST_FIELDS = {
     "plugin": """id name version protocol abi api_version author description entry permissions network
                  commands sources source_provider theme url_patterns sensitive_keys subscribe_events
-                 settings_command_id preset workbench locales subtitle_transfer component_slots
+                 settings_command_id preset workbench locales subtitle_transfer component_slots dock_panels
                  auto_rules""",
     "network": "net_public net_hosts public_ports tcp_targets",
     "host_rule": "host schemes ports",
@@ -135,6 +139,7 @@ MANIFEST_FIELDS = {
     "workbench.auxiliary": "id view initial_size",
     "locales": "default_locale files",
     "subtitle_transfer": "mode endpoints max_payload_bytes disclosure",
+    "dock_panels": "id title default_edge speech",
     "component_slots": "id slot_kind view title",
     "auto_rules": "id title description controls default_enabled",
 }
@@ -256,6 +261,7 @@ def _validate_manifest_fields(manifest):
     for parent, key, section in ((manifest, "sources", "sources"), (manifest, "commands", "commands"),
                                  (network, "net_hosts", "host_rule"), (network, "tcp_targets", "host_rule"),
                                  (workbench, "auxiliary", "workbench.auxiliary"),
+                                 (manifest, "dock_panels", "dock_panels"),
                                  (manifest, "component_slots", "component_slots"),
                                  (manifest, "auto_rules", "auto_rules")):
         values = parent.get(key, [])
@@ -343,6 +349,47 @@ def validate_manifest(manifest: dict, *, allow_official: bool = False) -> None:
     if unknown:
         raise ValueError(f"manifest declares unknown permissions: {unknown}")
 
+    panels = manifest.get("dock_panels", [])
+    events = manifest.get("subscribe_events", [])
+    if not isinstance(events, list) or not all(isinstance(e, str) for e in events):
+        raise ValueError("invalid subscribe_events")
+    dock = "ui_dock_panel" in permissions
+    text = "text_area" in events
+    media_notes = set(permissions) & {"insert_video_frame", "read_subtitle_cue", "transcribe_audio"}
+    if ("transcribe_audio" in permissions) != any(panel.get("speech") is not None for panel in panels):
+        raise ValueError("speech requires transcribe_audio")
+    if media_notes and (not dock or not text or "read_state" not in permissions
+                        or not compatible_api("0.1.4", manifest["api_version"])
+                        or set(permissions) & {"net_http", "net_tcp", "net_ws"}):
+        raise ValueError("invalid media note permissions")
+    if (dock != bool(panels) or dock != ("dock_panel" in events) or len(panels) > 4
+            or ("ui_text_changes" in permissions and not text)
+            or (text and not dock and "ui_sidebar" not in permissions)
+            or ((dock or text) and (not entry or not compatible_api("0.1.3", manifest["api_version"])))):
+        raise ValueError("invalid panel permissions, subscriptions, entry or API version")
+    seen = set()
+    for panel in panels:
+        key, title = panel.get("id"), panel.get("title")
+        if (service := panel.get("speech")) is not None:
+            if (not isinstance(service, dict) or set(service) != {"endpoint", "model"}
+                    or not isinstance(service["endpoint"], str) or len(service["endpoint"]) > 240
+                    or not re.fullmatch(r"(?:http://127\.0\.0\.1:\d+|https://[\w.-]+\.[\w.-]+(?::\d+)?)(?:/[\w.-]+)+", service["endpoint"], re.ASCII)
+                    or not isinstance(service["model"], str) or not re.fullmatch(r"[\w.-]{1,80}", service["model"], re.ASCII)):
+                raise ValueError("invalid speech endpoint or model")
+            scheme, rest = service["endpoint"].split("://", 1)
+            authority, path = rest.split("/", 1)
+            host, _, port = authority.partition(":")
+            if (any(part in {".", ".."} for part in path.split("/"))
+                    or any(not part or "_" in part for part in host.split("."))
+                    or (port and not (1024 if scheme == "http" else 1) <= int(port) <= 65535)):
+                raise ValueError("invalid speech destination")
+        validate_plugin_id(key, allow_official=True)
+        if (key in seen or not isinstance(title, str) or not title.strip()
+                or len(title.encode()) > 128 or _has_disallowed_single_line_char(title)
+                or panel.get("default_edge", "right") not in ("left", "right", "top", "bottom")):
+            raise ValueError("invalid dock panel")
+        seen.add(key)
+
 
 def canonical_manifest_bytes(manifest: dict) -> bytes:
     data = (json.dumps(manifest, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -376,8 +423,8 @@ def _scaffold_sdk(target: Path, sdk_path: Path | None) -> None:
         if not manifest.is_file() or not (src / "src/lib.rs").is_file():
             raise ValueError(f"missing {name} source; pass --sdk-path /path/to/iris/crates/iris-plugin-sdk")
         package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
-        if (package.get("name"), package.get("version")) != (name, PLUGIN_API_VERSION):
-            raise ValueError(f"expected {name} {PLUGIN_API_VERSION} at {src}")
+        if (package.get("name"), package.get("version")) != (name, SDK_CRATE_VERSION):
+            raise ValueError(f"expected {name} {SDK_CRATE_VERSION} at {src}")
         # Only include the two crates' source and notices. Never copy build artifacts or local config.
         for path in (manifest, src / "README.md", *(src / "src").rglob("*.rs")):
             files[Path(name) / path.relative_to(src)] = path

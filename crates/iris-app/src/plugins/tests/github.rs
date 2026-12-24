@@ -863,3 +863,53 @@ fn github_install_single_flight_and_uninstalled_update_drop() {
         .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\n\r\n"));
     let _ = server.join();
 }
+
+#[test]
+fn approved_permission_update_keeps_a_disabled_plugin_disabled() {
+    let (mut rig, release) = installed_github_demo_with_available_update();
+    let prior = rig.ctrl.list()[0].installed.clone().unwrap();
+    release.state.lock().unwrap().zip_bytes =
+        declarative_plugin_zip("demo.github", "0.0.2", r#"["ui_theme","secrets"]"#);
+    rig.ctrl.toggle_plugin_enabled(
+        PluginContext {
+            player: &mut rig.player,
+            store: &mut rig.store,
+            settings: &rig.settings,
+            active_source: &mut rig.active_source,
+            ownership: None,
+        },
+        &prior.plugin_id,
+        false,
+        Instant::now(),
+    );
+    wait_until("disabled before review", || {
+        rig.poll(Instant::now());
+        !rig.ctrl.list()[0].enabled
+    });
+    assert_eq!(
+        rig.ctrl
+            .check_github_updates(true, Some(&prior.plugin_id), Instant::now()),
+        (true, 1)
+    );
+    wait_until("review for disabled plugin", || {
+        rig.poll(Instant::now());
+        rig.ctrl.review_summary().is_some()
+    });
+    assert!(!rig.ctrl.review_summary().unwrap().bundled_upgrade);
+    assert!(rig.ctrl.keep_identity());
+    rig.ctrl.approve_host_consent();
+    wait_until("reviewed version installed", || {
+        rig.poll(Instant::now());
+        rig.ctrl.list()[0]
+            .installed
+            .as_ref()
+            .is_some_and(|i| i.digest != prior.digest)
+    });
+    let plugin = &rig.ctrl.list()[0];
+    let updated = plugin.installed.as_ref().unwrap();
+    assert_eq!(updated.installation_id, prior.installation_id);
+    assert!(updated.grants.contains(&Capability::Secrets));
+    assert!(!plugin.enabled);
+    assert_eq!(plugin.status, PluginStatus::Disabled);
+    assert!(plugin.binding.is_none());
+}

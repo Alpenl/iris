@@ -62,14 +62,14 @@ impl<S: SessionPort> AppModel<S> {
     pub fn cancel_in_flight_media_loads(&mut self) -> bool {
         let was_resolving = self.plugins.cancel_resolve_load();
         let was_remote = self.catalog.cancel_remote_load();
-        self.catalog_visits.cancel_in_flight_play();
+        self.plugins.catalog_visits.cancel_in_flight_play();
         self.playback
             .cancel_in_flight_load(was_resolving || was_remote)
     }
 
     pub fn cancel_remote_media_load(&mut self) -> bool {
         let was_remote = self.catalog.cancel_remote_load();
-        self.catalog_visits.cancel_in_flight_play();
+        self.plugins.catalog_visits.cancel_in_flight_play();
         self.playback.cancel_in_flight_load(was_remote)
     }
 
@@ -126,7 +126,7 @@ impl<S: SessionPort> AppModel<S> {
         if let Some(wb) = self.custom_workbench.as_mut() {
             wb.cancel_interactions(DialCancelReason::MediaChanged);
         }
-        self.catalog_visits.cancel_in_flight_play();
+        self.plugins.catalog_visits.cancel_in_flight_play();
     }
 
     pub(super) fn finish_local_media_open(&mut self, resume: f64) {
@@ -818,7 +818,7 @@ impl AppModel<Session> {
         batch: bool,
         now: Instant,
     ) -> MediaOpenCommit {
-        self.catalog_visits.cancel_in_flight_play();
+        self.plugins.catalog_visits.cancel_in_flight_play();
         let now_playing = self.playback.on_media_open_failed(now);
         let message = match error.downcast::<UnreadablePhoto>() {
             Ok(failed) => {
@@ -956,7 +956,7 @@ impl AppModel<Session> {
             }
             Err(error) => {
                 log::warn!("open_remote failed: {error:#}");
-                self.catalog_visits.cancel_in_flight_play();
+                self.plugins.catalog_visits.cancel_in_flight_play();
                 let now_playing = self.playback.on_media_open_failed(now);
                 MediaOpenCommit::Failed {
                     message: self

@@ -3,6 +3,8 @@
 本文按时间顺序记录 Iris 在关键节点的设计讨论、作者的核心考量、候选方案的利弊推演以及最终为什么这样取舍。  
 结论速查表见 [DECISIONS.md](DECISIONS.md)，分层实现见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+2026-12-14 · [插件与工作台专题](plugin-workbench/README.md)汇集产品与界面设计、两次架构审查、问题复核和三组最小契约。[首轮可行性验证](plugin-workbench/07-feasibility.md)记录 GPUI 0.3.0 试编译与双窗实验。现行接口见[插件开发指南](PLUGINS.md)。
+
 ---
 
 ## 2026-11-20 · 立项定位与五个架构单向门

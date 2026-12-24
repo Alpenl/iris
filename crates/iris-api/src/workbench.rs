@@ -426,6 +426,19 @@ pub enum Widget {
     ButtonGroup {
         buttons: Vec<ButtonSpec>,
     },
+    TextArea {
+        id: String,
+        label: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        height: crate::TextAreaHeight,
+        content: crate::TextAreaContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        markdown: Option<crate::MarkdownOptions>,
+        #[serde(default)]
+        visible_when: Option<FieldCondition>,
+    },
     Input {
         id: String,
         #[serde(default)]
@@ -570,6 +583,7 @@ impl Widget {
     pub fn visible_when(&self) -> Option<&FieldCondition> {
         match self {
             Self::Label { visible_when, .. }
+            | Self::TextArea { visible_when, .. }
             | Self::Input { visible_when, .. }
             | Self::Toggle { visible_when, .. }
             | Self::Select { visible_when, .. }

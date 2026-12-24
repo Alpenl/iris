@@ -206,6 +206,7 @@ pub(crate) struct Catalog {
     pub plugins: Vec<PluginInfo>,
 }
 pub struct ReviewSummary {
+    pub bundled_upgrade: bool,
     pub id: Id,
     pub manifest: Manifest,
     pub digest: [u8; 32],
@@ -488,10 +489,10 @@ enum Command {
     Send {
         window: Id,
         plugin: String,
-        event: HostEvent<serde_json::Value>,
+        event: Box<HostEvent<serde_json::Value>>,
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
-        user_initiated: bool,
+        origin: crate::hub::EventOrigin,
         wake_if_dormant: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     },
@@ -620,7 +621,7 @@ impl Shared {
     }
 }
 
-struct Connection(Arc<Shared>);
+struct Connection(Arc<Shared>, std::path::PathBuf);
 impl Drop for Connection {
     fn drop(&mut self) {
         let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -659,12 +660,13 @@ impl Hub {
                 shared.signal();
             }
         });
+        let state_directory = config.runtime.state_directory.clone();
         let worker = worker::Worker::new(shared.clone(), config)?;
         iris_base::rt::spawn_thread(iris_base::rt::ThreadRole::PluginCoordinator, move || {
             worker.run()
         })
         .map_err(|_| ErrorCode::Internal)?;
-        Ok(Self(Arc::new(Connection(shared))))
+        Ok(Self(Arc::new(Connection(shared, state_directory))))
     }
 
     pub(crate) fn open_window(
@@ -823,3 +825,21 @@ impl Client {
 
 #[cfg(test)]
 mod tests;
+
+/// Host-only origin survives a wake and a deferred window attachment.
+pub(crate) enum EventOrigin {
+    Panel {
+        installation: String,
+        digest: [u8; 32],
+        binding: Option<std::sync::Weak<Binding>>,
+    },
+    Component(crate::actor::component::Turn),
+    Ordinary {
+        user_initiated: bool,
+    },
+    Region {
+        installation: String,
+        digest: [u8; 32],
+        cancel: iris_base::net::http_client::HttpCancel,
+    },
+}

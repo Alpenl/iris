@@ -1,0 +1,13 @@
+{
+  "id": "example.skyline",
+  "name": "Skyline",
+  "version": "0.1.0",
+  "api_version": "0.1.4",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "顶部工具行与独立播放视口。无需执行插件代码。",
+  "entry": null,
+  "permissions": [],
+  "workbench": { "view": "assets/skyline.json", "window": { "frame": "standard" } }
+}

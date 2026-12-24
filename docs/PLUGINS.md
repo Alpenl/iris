@@ -2,7 +2,11 @@
 
 > 写插件请从 [`iris-plugins`](https://github.com/iris-plugins) 组织开始：[插件文档](https://iris-plugins.github.io/iris-website/plugins/overview/)、[插件模板](https://github.com/iris-plugins/iris-plugin-template)、[主题模板](https://github.com/iris-plugins/iris-theme-template)。本文记录宿主侧契约与实现细节。
 
-当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.1"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`。清单的 `api_version` 指插件所需的最低线协议版本。当前源码使用 Wasm 插件协议 2（接口版本 `PLUGIN_API_VERSION = "0.1.4"`）。旧 Python/stdio 插件和 `BuiltinPlugin` 已退役；零调用方的外部工具（BYOB `external_tool` / `export_files`）、DASH 与受限 HLS 文本通道已精简移除。完整契约、配额与验收项见 [架构规范](PLUGIN_V2_ARCHITECTURE.md)，API 演进与版本策略见 [DECISIONS.md](DECISIONS.md)（4.13 / 4.17 / 4.20）与 [迁移指南](PLUGIN_API_0_0_1_MIGRATION.md)，实际测试和未验证范围见 [TESTING.md](TESTING.md) 与 [实施证据](PLUGIN_V2_IMPLEMENTATION.md)。
+
+[可组合面板与多行文本开发指南](PLUGIN_PANELS.md)介绍四边停靠、浮动、独立窗口、编辑器提交和只读输出，并附两个可运行的 Wasm 示例。文件目录及播放列表也使用这个容器。
+
+[学习笔记开发指南](PLUGIN_STUDY.md)介绍 Markdown、视频帧附件、字幕摘录和授权转写。早期调研见 [Markdown 与帧图片调研](PLUGIN_MARKDOWN_RESEARCH.md)和[视频联动讨论稿](PLUGIN_STUDY_RESEARCH.md)。当前接口以开发指南为准。
 
 ## 1. 安装、GitHub 分发与自动更新
 
@@ -40,13 +44,13 @@
 | `example.nordic-glass` | 纯声明式冰蓝暗色 Theme v2（保留半透明 `dock_bg`、显式 `danger` 与圆润静态 SVG 图标包），无 Wasm 实例 |
 | `example.pot-studio` | 纯声明式高对比工作台 Theme v2（显式 `danger` 与几何静态 SVG 图标包），无 Wasm 实例 |
 
-官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.1`、WebDAV `0.1.2`，目标接口 `api_version: "0.1.1"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
+官方包来自 `crates/iris-plugin-guides`、`crates/iris-plugin-webdav`，采用与宿主版本解耦的独立版本（Guides `0.1.3`、WebDAV `0.1.5`，目标接口 `api_version: "0.1.4"`），在构建前生成到 `Resources/Plugins/` 并嵌入宿主（宿主版本号递增不会改动 `Resources/Plugins/` 的源码哈希）。宿主使用编译时摘要验证身份；第三方包不能自称 `iris.*`。官方包遵守同样的能力与资源检查。社区扩展插件放在作者自己的仓库里（Bilibili、红果短剧、YouTube、百度网盘、Slate 等目前在 [`iris-plugins`](https://github.com/iris-plugins) 组织下），通过公开 `iris-plugin-sdk`（面向 v0.0.43 的发布包使用 `0.0.3`）构建并发布 `.irisplugin` 归档包。
 
 用户包存放于应用数据目录 `plugins-v2/`（开发时可用 `IRIS_PLUGINS_V2` 指定受管安装目录；初始化故障隔离记录存于 `plugins-v2/faults/<installation_id>.json`）；不要手工修改其中的安装授权记录。状态位于 `plugin-v2-state/`（含不透明源条目摘要 `<installation_id>.summaries.json`），临时产物位于 `plugin-v2-temp/`。敏感凭据按安装身份保存在系统凭据库，不降级写明文。
 
 ## 2. 选择与宿主接口对应的 SDK
 
-Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。当前源码 API `0.1.1` 延续 `0.1.x` 冻结契约，与 `0.0.3` / `0.1.0` 插件完全兼容。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。当前源码 API `0.1.4` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.4` 的插件。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
 API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 
@@ -82,7 +86,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
   "version": "0.1.0",
   "protocol": 2,
   "abi": 2,
-  "api_version": "0.1.1",
+  "api_version": "0.1.4",
   "entry": "plugin.wasm",
   "permissions": ["read_state", "ui_status"],
   "commands": [{"id":"reset","title":"重置计时","context_menu":true}]
@@ -91,7 +95,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 命令面板、快捷键与当前视口右键共用声明的命令；每插件最多 16 个右键项，菜单总共最多 32 个。清单支持可选 `settings_command_id`（必须指向 `commands` 中已声明的命令 ID），宿主将在「设置 → 插件 → 详情页」渲染「插件设置 / Settings」按钮一键触发该命令。
 
-**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.1"`）**：
+**接口版本控制、事件订阅与严格解码（`protocol: 2 / ABI: 2 / api_version: "0.1.4"`）**：
 - **接口版本控制**。清单和社区目录声明最低接口版本，安装、审核、加载与自动更新统一调用 `iris_api::check_api_compatibility`。宿主通过 `HostEvent::Init` 提供自身 API 与授权集合，插件使用 `Init::supports` 判断可选操作。
 - **Opt-in 增量事件**：宿主仅向在清单 `subscribe_events` 中显式声明订阅的插件派发增量事件：`media_closed`（`HostEvent::MediaClosed`）、`media_ended`（`HostEvent::MediaEnded`）、`seeked`（`HostEvent::Seeked`）、`workspace_changed`（`HostEvent::WorkspaceChanged`）、`queue_changed`（`HostEvent::QueueChanged`）；`HostEvent::SourceEntryAction` 仅派发给在自身 `SourceEntry.actions` 中声明了该动作的插件；单元事件 `HostEvent::PresetActivated` / `HostEvent::PresetDeactivated` 仅在用户进入或退出该插件自身的预设模式时单播给所属插件（无需 `read_state`）；工作台区域重绘 `HostEvent::WorkbenchRegionRequest` 与受限字幕翻译 `HostEvent::SubtitleTranslateRequest` / `HostEvent::SubtitleTransferCompleted` 按需定向单播给目标插件。
 - **全量严格解码（`bounded_json::decode_exact` / `deny_unknown_fields`）**：宿主解析 `Manifest`（含 `theme`/`theme.shell`/`preset`/`workbench`/`locales`/`subtitle_transfer`/`component_slots`/`auto_rules`）、`WorkbenchViewDoc`、`LocaleCatalog` 与 `HostCommand` 全程严格拒绝重复键、超深嵌套、未知键与非法枚举值，不保留任何静默跳过或历史字段兼容垫片。新增功能必须保持已发布报文可解码。
@@ -103,6 +107,7 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 - `notifications` 除 `ShowToast` 外另开放 `ShowOsd` 轻提示；`ui_sidebar` 开放 `FocusSidebar`；无需额外权限即可使用 `CopyToClipboard`（≤ 64 KiB UTF-8），但宿主强制校验当前事件回合为真实用户交互（`Command` / 点击 `Action` / `ModalSubmit` / `SourceEntryAction`），严禁 `Tick` / `ViewTimer` / `Completed` 后台静默写剪贴板。
 
 **声明式 UI 槽位、增量控件与矢量叠层（两层自由度哲学）**：
+- **面板与多行文本**　从清单 API `0.1.3` 起，`ui_dock_panel` 配合 `dock_panel` 事件与 `dock_panels` 声明提供原生面板。`TextArea` 可用于面板、侧栏和弹窗。文档需要订阅 `text_area`，自动交付编辑内容还需 `ui_text_changes`。详见[开发指南](PLUGIN_PANELS.md)。
 - **侧栏与弹窗（`UiSidebar` / `UiModal`）**：单面板上限为 **64** 分区、**512** 控件、容器嵌套深度 **≤ 4**；共用 `Widget` 控件树支持布局与富媒原语 `Row`、`Column`、`Card`、`Badge`、`Image`（远端 `NetHttp` 缩略图或安全子集静态内联 SVG，二选一）。仅在 `PluginModal`（含在侧栏中内联显示的弹窗）中，7 类表单/布局控件（`Label`/`Input`/`Toggle`/`Select`/`Row`/`Column`/`Card`）支持通用声明式条件显隐 `visible_when: Option<FieldCondition>`，同步控制渲染、Tab 焦点轮转与提交值收集。普通 `SidebarPanel` 不求值这些条件，插件应在生成面板时自行选择可见控件。宿主为 `Label`/`Stat`/`Progress`/`Button`/`ListItem`/`StatusBadge`/`ToolbarButton` 提供色彩、禁用、提示与次级操作等可选样式字段；`SidebarSection` 支持 `collapsible`/`collapsed` 折叠；`PluginModal` 支持自定义 `width`（`320..=920`）、`max_height`（`240..=820`）、`hide_footer`、次级提交动作 `secondary_actions: Vec<ModalAction>`（点击时收集当前可见字段并派发 `HostEvent::ModalSubmit { action: Some(id), .. }`，主提交 `action: None`）与页脚状态行 `status: Option<ModalStatus>`；`ViewTimer` 最小间隔为 `250..=300_000 ms`（隐藏面板自动停表）。侧栏提供「播放列表 / 浏览」（`SidebarTab::{Playlist, Browse}`）两页；数据源提供方在 `Manifest.source_provider` 可声明可选 `short_name`，失败时通过结构化 `HostCommand::SourceError { request_id, message, kind: SourceErrorKind, focus_field }` 驱动侧栏恢复与表单字段聚焦。
 - **底栏状态与工具栏槽位（`UiStatus` / `UiToolbar`）** 随底栏可用宽度变化。`UiStatus` 在有可用槽位时显示 **2 至 6** 枚徽标，每个插件经 `SetStatuses` 最多声明 **8** 枚。`UiToolbar` 有独立的内联槽位，底栏过窄时通过「更多」访问隐藏的插件按钮和状态徽标。槽位可用时，按实测底栏逻辑宽度除以界面缩放比例计算。归一化宽度小于 1120 时最多显示 **2** 枚，达到 1120、1440、1760 时分别增至 **4、8、12** 枚。多出的按钮和徽标由 `+N` 打开 `PluginOverflow` 浮层。按钮 ID 与 `plugin_id` 一起标识操作。
 - **视口叠层（`UiOverlay` / `TimedOverlay`）**：解除大面积 `OverlayNode::Box` 透明度封顶与强制边框，上限提升至 **256** 节点、总元素成本 **2,048**、`Bars` **256** 柱，并对齐校验与渲染边界（`Box` 圆角 `0..=64` / 描边 `0..=16`、`Line` 线宽 `0.5..=16`、`Text` 字号 `8..=160`、`Grid` `1..=32`、`Crosshair` `0.005..=1.0`）；支持矢量折线/多边形 `OverlayNode::Polyline`（≤ 256 点）与正圆 `OverlayNode::Circle`，`TimedOverlay` 文本弹幕/字幕（`CueContent::Text`）支持独立 `opacity` 与 `bg` 背景色。为确保完全可恢复，全局逃生键 `⌘⌥⇧R` / `Ctrl+Alt+Shift+R`（`ResetAppearance`）除禁用主题插件与关闭弹窗外，会同步清空全部静态与时间轴叠层，并自动禁用持有大面积不透明视口遮罩（`w * h > 0.65 && fill && opacity > 0.75`）的非主题插件以阻断重绘循环（良性参考线插件如 `iris.guides` 保持启用）。
@@ -119,9 +124,12 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 - **生命周期协作与用户交互门禁**：用户从标题栏右上角预设下拉菜单、命令面板、快捷键或插件详情页切入/切出插件预设（规范 ID `plugin:<plugin_id>`，与主题 `plugin:<plugin_id>` 对称）时，宿主自动单播单元事件 `HostEvent::PresetActivated` 与 `HostEvent::PresetDeactivated` 供插件同步开关弹幕/HUD/侧栏状态；插件在响应真实用户交互（`Command` / `Action` / `ModalSubmit` / `SourceEntryAction`）时可通过 `HostCommand::ActivatePreset { active: true | false }` 激活自身预设或退回 `"default"`，后台 `Tick`/`ViewTimer`/`Completed` 调用将返回 `ErrorCode::Denied`，且程序化激活同样校验对应权限（`ControlPlayback` / `UiTheme` / `UiSidebar`），禁止零权限插件借 `SetPreset` + `ActivatePreset` 越权改动播放或窗口状态。切回 `"default"` 始终完整恢复用户的个人基线配置，不污染 `settings.conf`。
 
 **声明式与 Wasm 增强自定义工作台、本地化、组件槽位与自动化规则（API `0.1.x`）**：
-- **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 13 类受控原语：`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）与 `Line`；单视图树限 **512** 节点、深度 **≤ 16**。宿主通过 `validate_workbench_view` 统一计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
+- **声明式工作台（`Manifest.workbench` / `WorkbenchViewDoc`）**：支持纯声明式工作台包（`entry: null`，零 Wasm / 零权限）与可选 Wasm 局部增强。`WorkbenchSpec` 声明主视图 JSON（`view`）、可选窗口初始尺寸与边框（`WorkbenchWindowSpec`，`240..=3840 × 120..=2160`）、最多 **128** 枚安全静态 SVG 图标（`icons`）及最多 **8** 个辅助窗（`AuxiliaryWindowSpec`，由 `ViewAction::OpenAuxiliary` 打开；辅助窗禁止放置媒体视口与嵌套再开辅助窗）。视图树 `ViewNode` 包含 15 类受控原语，分别为`Canvas`、`Flow`（含 `compact_below` 响应式切换）、`Pages`（多页声明式导航）、`List`、`Grid`（由 `GridMetrics` 统一计算列数与虚拟化可见行，`min_column_width >= 48`、`prefetch_rows <= 4`）、`Range`（支持条形与弧形 `ArcSpec` 拖动几何与中心死区保护）、`Button`、`Text`（`Time`/`Percent`/`Speed`/`Plain` 宿主格式化）、`Viewport`（每个主工作台布局至多 **1** 个原生矩形媒体视口，禁止置于模板或 `Region` 内）、`Slot`、`Region`（含无 Wasm 或故障时的静态 `fallback`）、`SvgDecor`（支持宿主时钟 `DecorClock::{Static, EffectivePlaybackTime, MediaPosition}` 零 Wasm 唤醒旋转）、`Line`、`ComponentValue` 与 `ComponentSwitch`。单视图树限 **512** 节点、深度 **≤ 16**。宿主通过 `validate_workbench_view` 统一计算 `DerivedWorkbenchScope`，在审核/切换界面向用户呈现工作台直接操作范围；激活态与临时几何覆盖严格为**窗口本地状态**，不影响其他窗口或持久化基线。
 - **可选 Wasm 非交互装饰区域与窄章节权限**：声明了 `ViewNode::Region` 的 Wasm 插件可响应 `HostEvent::WorkbenchRegionRequest` 并发送 `HostCommand::SetWorkbenchRegion { region_id, generation, nodes }`，仅可提交最多 **256** 个严格非交互矢量图元 `DecorNode::{Line, Arc, Circle, Polyline}`（零按钮、零动作、零文本/URL，不按帧驱动）。仅需绘制章节刻度而无需读取完整播放状态的插件可只申请窄权限 `Capability::ReadChapters`（`read_chapters`），宿主在未授 `read_state` 时仅提供章节信息（`PlaybackSnapshot.chapters`）。
 - **包内本地化目录（`Manifest.locales`）**：`PluginLocalesSpec` 声明 `default_locale` 与最多 **32** 份 `assets/*.json` `LocaleCatalog`（单文件 ≤ **512** 条消息、单条 ≤ **1024 B**、格式化结果 ≤ **2048 B**）。宿主按 BCP-47 校验标签并执行 CLDR 字形感知解析（`resolve_locale_tag`：`zh-TW`/`zh-HK`/`zh-MO` 归 `Hant`、`zh-CN`/`zh-SG` 归 `Hans`，`zh-Hant` 绝不回退至 `zh-Hans`）；缺失键按整条回退至 `default_locale`，`format_message_with_fallback` 仅执行单遍非递归 `{name}` 占位替换。
+- **工作台与组件分页**　每个 `Pages` 从自己的 `start` 开始，按视图内的结构路径独立保存历史。跳转从当前容器逐级向外查找，不跨组件边界。隐藏分支、卸载或替换后的组件不能再接收旧回调。`Canvas` 内没有坐标的布局容器按声明顺序横向排列，矢量图和带坐标的控件仍使用画布坐标。目录条目的显示、播放、菜单和导航使用该页绑定的访问记录，绑定失效后停止操作。进度控件的鼠标、键盘与辅助功能输入都校验所属挂载、当前页面和媒体代次。
+- **规则归属**　从 API `0.1.2` 起，SDK `ui::playback::apply_auto_rule` 可显式指定规则。例如 `{"command":"apply_auto_rule","rule_id":"podcast","value":{"command":"set_speed","speed":1.5}}`。宿主要求当前插件声明该 ID 及其控制键。普通播放命令统一归插件，不推断规则。安装标识、包摘要、播放控制授权和规则声明共同决定控制权是否有效。宿主按控制项分别保留待裁决命令。确认和取消都绑定具体请求，替换后的旧回调失效。裁决时复核双方，只有播放器接受提交才切换控制方并记录偏好。`default_enabled` 用于默认唤醒，不决定命令归属。自动倍速在规则释放、停止或切换媒体时恢复，手动或预设接管后保留新值。长按期间暂存规则目标，松键提交失败时恢复上一个已接受的倍速。手动或预设提交失败不会取消长按恢复。临时加速与自动倍速都不会写入用户设置。开启记忆倍速后，切换媒体再启动自动化也会保存先前手动选择的倍速。首选控制方接管会同时撤回该项已失效的冲突。
+- **工作台动态组件** 详见[组件作者指南](PLUGIN_COMPONENTS.md)。从清单 API `0.1.2` 起，订阅 `component_use` 的 Wasm 提供者可以在自己的组件中展示时长、触发本包已声明的命令、设置 HUD。首次使用由用户选择。宿主按当前贡献核对命令和字段，按使用期交付回执与快照，外层工作台只决定摆放位置。动态贡献不适用于列表模板、画布、区域回退或辅助窗。静态贡献保留原有宿主动作。
 - **声明式组件槽位、自动化规则与不透明源摘要**：`Manifest.component_slots` 允许声明最多 **16** 个 `ComponentSlotSpec` 嵌入工作台 `ViewNode::Slot`；`Manifest.auto_rules` 允许带 Wasm `entry` 且授予 `control_playback` 的插件声明最多 **16** 条 `AutoRuleSpec`（可控键 `PlaybackSpeed`/`AspectRatio`/`SubtitleSelection`/`Deinterlace`/`AudioEq`），运行期接入每会话 `SessionOwnership` 手动接管与冲突仲裁（用户主动改动立即接管当前媒体，多规则竞争显式呈报冲突）。拥有 `media_source` 的插件可通过 `HostCommand::PublishSourceSummaries` 为自身数据源发布最多 **256** 条轻量不透明 `SourceEntrySummary`（仅含 `entry_id`/`display_name`/可选 `icon`，严禁 URL、令牌或凭据），持久化于 `<state_dir>/<installation_id>.summaries.json`，使宿主在插件处于 `Dormant` 态时即可零 Wasm 唤醒展示源入口摘要（卸载、摘要变更或撤销 `media_source` 时自动失效）。
 
 **宿主中介受限字幕翻译传输（`Manifest.subtitle_transfer` + `Capability::SubtitleTranslate`）**：
@@ -151,15 +159,23 @@ Rust Guest 使用 `iris-plugin-sdk` 的 `export_typed_plugin!`、`guest::dispatc
 
 工作台确认只适用于当前窗口中用户看到的安装身份和内容摘要。替换或重装插件后需要重新确认。辅助窗归属于打开它的工作台实例，重复打开同一目标只聚焦已有窗口。退出或切换工作台时一并关闭辅助窗。
 
+工作台每个目录访问独立持有宿主视图，回包必须匹配原请求、访问代次、安装身份、内容摘要及分页游标。标签切换不转移请求。视图被回收后使用已有的有界重查流程。组件卸载时取消该挂载实例的进度拖动与待确认状态。
+
 工作台的“更多操作”使用宿主选择框。用户选择并确认后，宿主复查当前工作台实例、访问编号、提供者安装身份和摘要、来源、目录、条目与操作列表。条目已消失、操作重排或来源发生变化时，用户需要重新选择。返回历史页面不会代为提交。
 
-工作台的整轨翻译入口只读取当前选中的完整外部 WebVTT 或 SRT 文本字幕。宿主列出提供者和具体目的地。只有一条可用路线时预选，目标语言总由用户选择。用户确认后在后台读取，大小上限取插件声明与 1 MiB 中较小者。无法取得整轨时停止请求。切换媒体、字幕内容版本变化、提供者被替换或工作台退出后，旧确认失效。普通跳转保留当前轨道授权。当前 API 的请求不向插件传递选中的 URL。使用 `host_mediated` 的插件提交端点时必须与授权一致，不匹配即拒绝，宿主不会替换目的地重试。
+工作台的整轨翻译入口只读取当前选中的完整外部 WebVTT 或 SRT 文本字幕。宿主列出提供者和具体目的地。只有一条可用路线时预选，目标语言总由用户选择。用户确认后在后台读取，大小上限取插件声明与 1 MiB 中较小者。无法取得整轨时停止请求。切换媒体、字幕内容版本变化、提供者被替换或工作台退出后，旧确认失效。普通跳转保留当前轨道授权。从 API `0.1.2` 起，`SubtitleTranslateRequest.endpoint_index` 是用户所选端点在当前安装清单 `subtitle_transfer.endpoints` 中从零开始的序号。本地模式省略该字段。插件按清单原序向 SDK `ScopedSubtitleTransferBuilder::for_route` 提供端点表，缺失或越界时停止。事件不携带目标 URL，序号只用于选路。使用 `host_mediated` 的插件提交端点时必须与授权一致，不匹配即拒绝，宿主不会替换目的地重试。
 
 **本窗口的自动唤醒**　插件详情页可以选择关闭、视频、音频或照片。仅已启用、具备 `read_state` 和 `control_playback` 权限、声明至少一条 `default_enabled` 规则的 Wasm 插件提供此入口。初始为关闭，作者声明不能代替用户选择。选择绑定当前窗口、安装身份和内容摘要。同一媒体代次只公告一次，只有类型匹配才会因此唤醒插件。自动公告不表示用户点击，不增加文件、网络或字幕权限。关窗、停用、故障挂起、换包后需要重新选择。关闭唤醒不卸载已运行的实例，普通订阅事件和已有权限仍按各自规则处理。这里只配置唤醒时机，具体规则由插件处理。
 
-**官方 WebDAV 容量**　`0.1.1` 将 XML 节点上限和目录溢出归类为容量错误，保留选择更深起始目录的操作提示。响应上限 16 MiB，XML 节点上限 131,072，目录上限 10,000，解析后缓存另受 2 MiB 估算预算约束。名称较长、属性较多的目录可能更早触限。客户端从一次完整的 `PROPFIND` 结果分页，超限不会返回截断的成功页。
+**官方 WebDAV 容量**　将 XML 节点上限和目录溢出归类为容量错误，保留选择更深起始目录的操作提示。响应上限 32 MiB，XML 节点上限 524,288，目录上限 10,000，解析后缓存另受 8 MiB 估算预算约束，单文件名支持至 1,024 字节 UTF-8（完整覆盖 CJK 255 字符文件名且忽略无关非媒体文件），目录 `PROPFIND` 超时上限 60 秒。客户端从一次完整的 `PROPFIND` 结果分页，超限不会返回截断的成功页。
 
 **可归因故障隔离与 `PendingFirstUse` 更新提交边界**：可归因的 Wasm 初始化失败（trap、超时、非法 ABI/命令或 Guest 初始化报错）按 `(version, content_digest)` 持久化于 `plugins-v2/faults/<installation_id>.json`（`FaultStore`），非可归因的外部/宿主错误（取消、网络、配额、撤销、I/O）不计次，多窗共享初始化失败只计 1 次；正常安装连续 2 次可归因失败进入 `FaultSuspended`（用户可在插件详情页触发显式单次手动重试）。原地更新写入 `UpdateCommitState::PendingFirstUse` 并保留 `PreviousGoodRecord`：候选版本在首次激活即发生 1 次可归因失败时，宿主立即丢弃该候选的暂存状态写入，仅在旧包仍满足当前接口校验且未封禁时回滚至旧包——绝不覆写更新后已确认的新数据，也绝不复活更新后被用户撤销的权限；首次激活成功后原子晋升为 `UpdateCommitState::Confirmed`。
+
+**社区包原地升级**　同一安装身份下，自动更新跳过已暂停的候选内容摘要。手动检查该候选会要求审核。审核通过的候选仍为 `PendingFirstUse`。保留已确认包并重新审核时，本次首次使用的失败次数从零开始，故障记录仍保留暂停状态及上次错误，重启后也须显式重试才可启动。若首次启动失败且已记入暂停记录，回滚在写盘时被中断，下次正常扫描会复核已确认包并继续回滚。审核更新和开发目录热重载均保留禁用状态。策略变更只更新同一安装及仓库的偏好。安装变更或重试期间过期的扫描结果会丢弃并重新扫描。回滚保留同源安装最新的自动更新和版本固定策略，发布标签与归档摘要随已确认的包恢复。
+
+**官方包恢复**　当前包和恢复包均由宿主内嵌索引固定插件 ID、版本、完整归档 SHA-256 和内容摘要。安装、复用磁盘对象和加载时都必须匹配。官方包扩大权限时，用户审核的是原安装的权限变更，保留安装身份和禁用状态。在候选包首次使用前切回上次已确认的内嵌包，校验通过后仍为已确认状态。候选包首次使用失败并在该安装身份下暂停后，只能恢复该安装保留的已确认对象。恢复时复核接口和授权，不恢复已撤销的权限。连续换版遇到已暂停的内嵌版本时，未确认的中间包必须先退回其已确认对象，无法验证则阻止加载。重启后保留恢复结果，后续不同摘要的新包仍可升级。切回已暂停的已确认包或恢复包本身再被暂停时，仍显示已验证的身份，并阻止执行，直到用户显式重试。该索引不适用于社区包。
+
+**发版门禁**　在包含完整正式标签的检出目录执行 `python3 -B scripts/release/plugin_rollback.py --version <待发布版本号> --write`，版本号不带 v。提交生成的 `Resources/PluginRollback.json`。脚本从冻结契约的起始发行版 v0.0.43 到待发布版本之前的每个正式标签读取官方包，校验清单、接口、归档和内容摘要，按插件及内容摘要去重。当期内嵌包也必须通过校验并与历史归档比对，但只在发布后才可进入后续版本的恢复索引。缺失标签、同内容对应不同归档或校验失败均阻止生成。发布工作流只读重算并逐字节核对索引，不从用户安装记录获取信任。
 
 每个安装身份共享一个 ControlStore；进程级 `WindowManager` 持有共享 `Arc<PluginHost>`，支持最多 `MAX_PLUGIN_WINDOWS = 4` 个并发插件窗口会话（第 5 个及以上窗口优雅降级为原生播放、不打开新插件会话），线协议按单调递增的 `window: Id` 会话纪元令牌与 `WindowOpened`/`WindowClosed` 事件隔离多窗及关窗重开。每路需要 Guest 读取的播放会话有独立 StreamStore，共享已编译 Module；目录或配置等待不占播放 Store。
 

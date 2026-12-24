@@ -548,7 +548,7 @@ fn media_lifecycle_coalesces_past_a_full_ordinary_queue() {
         subtitle_transfers: crate::subtitle_transfer::SubtitleTransferRegistry::default(),
         _lease: lease,
     });
-    let hub = Hub(Arc::new(Connection(shared.clone())));
+    let hub = Hub(Arc::new(Connection(shared.clone(), Default::default())));
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     shared.gate.lock().unwrap().commands.clear();
     for _ in 0..64 {
@@ -1238,6 +1238,9 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
             if let Notice::Review(r) = n
                 && r.manifest.id == "iris.expand"
             {
+                assert!(r.bundled_upgrade);
+                assert!(r.github.is_none());
+                assert_eq!(r.previous.as_ref().unwrap().installation_id, v1_id);
                 review_id = Some(r.id);
             }
         }
@@ -1246,9 +1249,17 @@ fn official_upgrade_with_expanded_capabilities_routes_through_hub_review() {
     c2.approve(
         review_id.unwrap(),
         BTreeSet::from([Capability::UiOverlay, Capability::Notifications]),
-        true,
+        false, // Even an unchecked caller cannot discard a bundled identity.
     )
     .unwrap();
+    wait(|| {
+        i2.record("iris.expand")
+            .unwrap()
+            .is_some_and(|r| r.grants.contains(&Capability::Notifications))
+    });
+    let pending = i2.record("iris.expand").unwrap().unwrap();
+    assert_eq!(pending.installation_id, v1_id);
+    assert!(pending.previous_good.is_some());
     activate(&c2, "iris.expand");
     wait(|| ready(&c2, "iris.expand"));
     let v2 = i2.record("iris.expand").unwrap().unwrap();
@@ -1336,7 +1347,7 @@ fn subtitle_window_state_syncs_directly_into_inbox_past_full_command_queue() {
         subtitle_transfers: crate::subtitle_transfer::SubtitleTransferRegistry::default(),
         _lease: lease,
     });
-    let hub = Hub(Arc::new(Connection(shared.clone())));
+    let hub = Hub(Arc::new(Connection(shared.clone(), Default::default())));
     let (client, _) = hub.open_window(Generation::default(), None).unwrap();
     shared.gate.lock().unwrap().commands.clear();
     for _ in 0..64 {

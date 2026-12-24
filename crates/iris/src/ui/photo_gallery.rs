@@ -436,11 +436,7 @@ pub(super) fn render(
     let grid = &m.catalog_ui.gallery;
     let loc = m.ui_locale();
     let width = f32::from(window.viewport_size().width);
-    let sidebar = if m.docked_sidebar_open() {
-        m.effective_sidebar_width_for(width, false)
-    } else {
-        0.
-    };
+    let sidebar = m.docked_sidebar_width(width);
     let columns = (((width - sidebar - 16.) / CELL_WIDTH).floor() as usize).max(1);
     let count = grid.paths.len();
     if grid.columns != columns && count != 0 {

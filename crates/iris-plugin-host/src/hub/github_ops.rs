@@ -108,7 +108,7 @@ impl Worker {
                 if self.shutdown || cancelled || self.is_uninstalling(&installed.plugin_id) {
                     return;
                 }
-                if !self.apply_installed_record(&installed, meta, false, false) {
+                if !self.apply_installed_record(&installed, meta, false) {
                     return;
                 }
                 self.publish();
@@ -185,10 +185,17 @@ impl Worker {
         unpin: bool,
     ) -> Result<(), ErrorCode> {
         let installer = self.config.installer.clone();
+        let expected = self
+            .plugins
+            .get(&plugin)
+            .filter(|state| !state.is_uninstalling())
+            .and_then(|state| state.record.as_ref().ok())
+            .cloned()
+            .ok_or(ErrorCode::StaleHandle)?;
         self.submit(false, "github-policy", move || Work::GithubPolicyUpdated {
             window,
             plugin: plugin.clone(),
-            result: guarded(|| installer.update_github_policy(&plugin, auto_update, unpin)),
+            result: guarded(|| installer.update_github_policy(&expected, auto_update, unpin)),
         })
     }
 
@@ -198,14 +205,41 @@ impl Worker {
         plugin: &str,
         result: Result<Installed, ErrorCode>,
     ) {
-        match result {
-            Ok(updated) => {
-                if let Some(state) = self.plugins.get_mut(plugin) {
-                    state.record = Ok(updated.clone());
-                    self.dirty = true;
+        // Jobs can finish out of order or after confirmation/rollback. The
+        // job snapshot identifies the source, never the active executable.
+        let latest = result.and_then(|written| {
+            let current = self
+                .config
+                .installer
+                .record(plugin)?
+                .ok_or(ErrorCode::StaleHandle)?;
+            if !current.same_github_installation(&written) {
+                return Err(ErrorCode::StaleHandle);
+            }
+            Ok(current)
+        });
+        match latest {
+            Ok(current) => {
+                let Some(active) = self
+                    .plugins
+                    .get_mut(plugin)
+                    .filter(|state| !state.is_uninstalling())
+                    .and_then(|state| state.record.as_mut().ok())
+                else {
+                    return;
+                };
+                if !active.same_github_installation(&current) {
+                    return;
                 }
+                if let (Some(gh), Some(policy)) = (&mut active.github, &current.github) {
+                    gh.auto_update = policy.auto_update;
+                    gh.pinned_tag.clone_from(&policy.pinned_tag);
+                }
+                self.scan_state.invalidate_running();
+                self.dirty = true;
+                let notice = active.clone();
                 if let Some(win) = self.active_window(window)
-                    && let Err(err) = win.inbox.push(Notice::GithubPolicyUpdated(updated))
+                    && let Err(err) = win.inbox.push(Notice::GithubPolicyUpdated(notice))
                 {
                     log::warn!("failed to deliver GithubPolicyUpdated notice: {err:?}");
                 }

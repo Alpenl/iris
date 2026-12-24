@@ -27,6 +27,7 @@ sys.path.insert(0, str(RELEASE_DIR))
 
 import package  # noqa: E402
 import community_plugins  # noqa: E402
+import plugin_rollback  # noqa: E402
 from release_notes import changes_for_version  # noqa: E402
 
 _payload_spec = spec_from_file_location("verify_payload", RELEASE_DIR / "verify_payload.py")
@@ -97,6 +98,54 @@ class OfficialPluginVerificationTests(unittest.TestCase):
 
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.embedded.iterdir()}
+
+    def test_release_recovery_pins_are_exact_and_cover_prior_builds(self):
+        for path in (self.root / "crates").glob("*/plugin.json"):
+            manifest = json.loads(path.read_bytes())
+            manifest["api_version"] = "0.0.3"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.invoke("--output", self.embedded)
+        first = self.snapshot()
+        wasm = self.root / "target/wasm32-unknown-unknown/release/iris_plugin_webdav.wasm"
+        wasm.write_bytes(wasm.read_bytes() + b"\x00\x02\x01x")
+        self.invoke("--output", self.embedded)
+        second = self.snapshot()
+        releases = {"v0.0.43": first, "v0.0.44": second, "v0.0.45": second}
+        expected = plugin_rollback.build_index("0.0.46", lambda tag, name: releases[tag][name], self.embedded)
+        self.assertEqual(len(json.loads(expected)["packages"]), 3)
+        # A new archive is checked, never authorized for recovery prematurely.
+        history = lambda tag, name: first[name]
+        past = plugin_rollback.build_index("0.0.44", history, self.embedded)
+        self.assertEqual(json.loads(past)["packages"], json.loads(first["index.json"])["packages"])
+        index = json.loads(second["index.json"])
+        item = index["packages"][0]
+        archive = self.embedded / item["file"]
+        with zipfile.ZipFile(archive, "a") as package_file:
+            package_file.comment = b"repacked"
+        with self.assertRaisesRegex(ValueError, "archive digest"):
+            plugin_rollback.build_index("0.0.44", history, self.embedded)
+        item["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.embedded / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "ambiguous recovery archive"):
+            plugin_rollback.build_index("0.0.44", history, self.embedded)
+        for name, data in second.items():
+            (self.embedded / name).write_bytes(data)
+        path = self.root / "recovery.json"
+        path.write_bytes(expected)
+        plugin_rollback.check_index(expected, path)
+        path.write_bytes(second["index.json"])
+        with self.assertRaisesRegex(ValueError, "recovery index"):
+            plugin_rollback.check_index(expected, path)
+        for field in ("sha256", "content_sha256", "version"):
+            index = json.loads(first["index.json"])
+            index["packages"][0][field] = "0" * 64
+            invalid = {**first, "index.json": json.dumps(index).encode()}
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                plugin_rollback.build_index("0.0.44", lambda tag, name: invalid[name], self.embedded)
+        workflow = (RELEASE_DIR.parents[1] / ".github/workflows/release-build.yml").read_text(encoding="utf-8")
+        gate = workflow.split("- name: Enforce release gate", 1)[1].split("\n  official-plugins:", 1)[0]
+        self.assertIn('scripts/release/plugin_rollback.py --version "$VERSION"', gate)
+        self.assertNotIn("--write", gate)
 
     def test_verification_compares_independent_output_and_preserves_stale_embedded_bytes(self):
         self.invoke("--output", self.embedded)
@@ -834,6 +883,7 @@ class WindowsSigningTests(unittest.TestCase):
                 waited.append(seconds)
 
             with patch.object(check_windows_installer, "residue", return_value=[]), \
+                 patch.object(check_windows_installer, "value", return_value=None), \
                  patch.object(check_windows_installer, "key_exists", return_value=False), \
                  patch.object(check_windows_installer, "run_setup", side_effect=fake_run_setup), \
                  patch.object(check_windows_installer.time, "sleep", side_effect=fake_sleep):
@@ -2384,6 +2434,8 @@ class GuestPolicyDriftTests(unittest.TestCase):
             self.assertEqual(utis, ["public.movie", "public.audio", "public.image"])
             self.assertEqual(exts, list(package.MEDIA_EXTENSIONS))
             self.assertIn("mkv", exts)
+            for entry in plist["UTImportedTypeDeclarations"]:
+                self.assertIn(entry["UTTypeIdentifier"], package.thumbnails.CONTENT_TYPES)
             self.assertIn("heic", exts)
             self.assertIn("flac", exts)
 
@@ -3845,6 +3897,12 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
 
     @staticmethod
     def _fake_cargo_subprocess(cmd, **_kwargs):
+        if cmd[:2] == ["xcrun", "clang++"] and "-fapplication-extension" in cmd:
+            binary = Path(cmd[cmd.index("-o") + 1])
+            binary.write_bytes(b"quick-look")
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[:2] == ["otool", "-L"] and Path(cmd[2]).name == "IrisThumbnails":
+            return subprocess.CompletedProcess(cmd, 0, stdout="IrisThumbnails:\n\t@rpath/a.dylib\n")
         if cmd[:2] == ["cargo", "vendor"]:
             vendor_dir = Path(cmd[-1])
             crate_dir = vendor_dir / "demo-0.1.0"
@@ -4119,7 +4177,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 shutil.copytree(dist, fallback)
                 invoke(fallback, *phase)
                 self.assertEqual(events, ["smoke"])
-                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 3)
+                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 4)
                 with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
                     invoke(fallback, *phase, material=credentials)
 
@@ -4133,7 +4191,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 invoke(dist, *phase, material=credentials)
                 self.assertEqual(events, ["open", "closed", "verify", "smoke"])
                 verify.assert_called_once_with(app, pin)
-                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "Iris.app"])
+                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "IrisThumbnails.appex", "Iris.app"])
+                self.assertEqual(signed[-2][-2].name, "IrisThumbnails.entitlements")
+                self.assertEqual(signed[-2][-1].parent, app / "Contents/Helpers")
                 for cmd in signed:
                     self.assertEqual(cmd[2:7], ["--keychain", keychain, "--timestamp=none", "-s", sha1])
                 checkpoint = dist / "package-checkpoint.json"

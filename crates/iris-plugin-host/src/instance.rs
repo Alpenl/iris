@@ -61,6 +61,10 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
+    pub(crate) fn component_call(&mut self, active: bool) {
+        self.store.data_mut().component_call = active;
+    }
+
     pub(crate) fn request_scope(&mut self, cancel: Option<HttpCancel>) {
         if let Some(services) = self.store.data_mut().services.as_mut() {
             services.on_request(cancel);
@@ -152,6 +156,7 @@ impl Instance {
             started: now,
             deadline: Deadline::at(now + Duration::from_secs(5)),
             ready: false,
+            component_call: false,
             limits: StoreLimitsBuilder::new()
                 .memory_size(memory_limit as usize)
                 .table_elements(16384)

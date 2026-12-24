@@ -50,7 +50,7 @@ pub use custom_workbench::{
     DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
     RangeDragState, RangeGeometry, WorkbenchButtonState, WorkbenchConsentPrompt,
     WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry,
-    WorkbenchPageState, WorkbenchRangeState, build_workbench_consent_prompt,
+    WorkbenchPageState, WorkbenchPages, WorkbenchRangeState, build_workbench_consent_prompt,
     format_workbench_numeric_binding, resolve_workbench_text,
 };
 pub use directory::{
@@ -165,6 +165,7 @@ pub struct PluginController {
     deferred_preset_activation: Option<String>,
     subtitle_track_revisions: BTreeMap<i64, u64>,
     alive_workbench_ids: BTreeSet<Id>,
+    pub(crate) catalog_visits: CatalogVisitManager,
     browse: BrowseState,
     stream: StreamPlaybackState,
     consent: HostConsentState,
@@ -282,6 +283,7 @@ impl PluginController {
             deferred_preset_activation: None,
             subtitle_track_revisions: BTreeMap::new(),
             alive_workbench_ids: BTreeSet::new(),
+            catalog_visits: CatalogVisitManager::new(),
             browse: BrowseState::default(),
             stream: StreamPlaybackState::default(),
             consent: HostConsentState::default(),
@@ -369,6 +371,14 @@ impl PluginController {
         Arc::clone(&self.host)
     }
 
+    pub(crate) fn component_window(
+        &mut self,
+    ) -> Result<&mut WindowSession, iris_api::v2::ErrorCode> {
+        if self.safe_mode {
+            return Err(iris_api::v2::ErrorCode::Denied);
+        }
+        Ok(&mut self.window)
+    }
     pub fn window(&self) -> &WindowSession {
         &self.window
     }

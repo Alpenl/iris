@@ -1,6 +1,6 @@
 //! Canonical declarative workbench view validator shared by host loader and packager CLI.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::manifest::{has_disallowed_single_line_char, is_safe_asset_path};
@@ -14,12 +14,68 @@ use super::{
     valid_pos_finite,
 };
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkbenchRole {
+    #[default]
+    Main,
+    Auxiliary,
+    Component {
+        commands: BTreeSet<String>,
+        can_run: bool,
+        overlay: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComponentField {
+    DurationMs,
+    Bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentOperation {
+    Trigger,
+    SetBool { field: String },
+}
+
+/// The authority of one contribution. Only the field union is used for provider snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComponentContract {
+    pub fields: BTreeMap<String, ComponentField>,
+    pub commands: BTreeMap<String, ComponentOperation>,
+}
+impl ComponentContract {
+    pub fn dynamic(&self) -> bool {
+        !self.fields.is_empty() || !self.commands.is_empty()
+    }
+
+    pub fn merge(&mut self, other: &Self, file: &str) -> Result<(), WorkbenchDiagnostic> {
+        let conflict = |path: String| WorkbenchDiagnostic {
+            file: file.into(),
+            path,
+            code: "component_signature_conflict",
+            message: "use the same field type and command input across all contributions".into(),
+        };
+        for (key, value) in &other.fields {
+            if self.fields.get(key).is_some_and(|v| v != value) {
+                return Err(conflict(format!("field.{key}")));
+            }
+        }
+        for (key, value) in &other.commands {
+            if self.commands.get(key).is_some_and(|v| v != value) {
+                return Err(conflict(format!("target.{key}")));
+            }
+        }
+        self.fields.extend(other.fields.clone());
+        self.commands.extend(other.commands.clone());
+        Ok(())
+    }
+}
+
 /// Validation context supplied by the host or packager CLI when validating a workbench view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchValidationContext {
-    /// `true` when validating an auxiliary window or component-slot view rather than the main
-    /// workbench view.
-    pub is_auxiliary: bool,
+    pub role: WorkbenchRole,
     /// Auxiliary window IDs declared in `WorkbenchSpec.auxiliary`.
     pub auxiliary_ids: BTreeSet<String>,
     /// Optional packaged asset inventory (`assets/...`) used to verify `SvgDecor.asset` existence.
@@ -51,6 +107,7 @@ impl fmt::Display for WorkbenchDiagnostic {
 /// host's native install/activation consent UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DerivedWorkbenchScope {
+    pub component: ComponentContract,
     pub bindings: BTreeSet<ViewBinding>,
     pub actions: BTreeSet<ViewAction>,
     pub auxiliary_targets: BTreeSet<String>,
@@ -63,6 +120,7 @@ pub struct DerivedWorkbenchScope {
 #[derive(Clone, Copy)]
 struct VisitCtx<'a> {
     depth: usize,
+    in_canvas: bool,
     in_item: bool,
     in_region_fallback: bool,
     enclosing_pages: &'a [BTreeSet<String>],
@@ -95,6 +153,7 @@ impl<'a> VisitCtx<'a> {
     fn with_pages<'b>(self, enclosing_pages: &'b [BTreeSet<String>]) -> VisitCtx<'b> {
         VisitCtx {
             depth: self.depth + 1,
+            in_canvas: self.in_canvas,
             in_item: self.in_item,
             in_region_fallback: self.in_region_fallback,
             enclosing_pages,
@@ -258,6 +317,33 @@ impl<'a> Validator<'a> {
             ViewNode::List { .. } | ViewNode::Grid { .. } => {
                 self.visit_collection(node, path, vctx, page_ids)
             }
+            ViewNode::ComponentValue { id, field, .. } => {
+                self.check_interactive_id(path, id, page_ids);
+                self.component(path, vctx, Some((field, ComponentField::DurationMs)), None);
+                0
+            }
+            ViewNode::ComponentSwitch {
+                id,
+                field,
+                target,
+                label,
+                ..
+            } => {
+                self.check_interactive_id(path, id, page_ids);
+                self.check_text_spec(&format!("{path}.label"), label, false);
+                self.component(
+                    path,
+                    vctx,
+                    Some((field, ComponentField::Bool)),
+                    Some((
+                        target,
+                        ComponentOperation::SetBool {
+                            field: field.clone(),
+                        },
+                    )),
+                );
+                0
+            }
             ViewNode::Range { .. } | ViewNode::Button { .. } => {
                 self.visit_control(node, path, vctx, page_ids);
                 0
@@ -327,7 +413,15 @@ impl<'a> Validator<'a> {
                     );
                 }
                 self.check_opt_color(path, "background", background.as_ref());
-                self.visit_children_counting_viewports(path, children, vctx, page_ids)
+                self.visit_children_counting_viewports(
+                    path,
+                    children,
+                    VisitCtx {
+                        in_canvas: true,
+                        ..vctx
+                    },
+                    page_ids,
+                )
             }
             ViewNode::Flow {
                 id,
@@ -657,7 +751,27 @@ impl<'a> Validator<'a> {
                 } else {
                     self.scope.actions.insert(*action);
                 }
-                self.validate_button_target(path, *action, target.as_deref(), vctx.enclosing_pages);
+                if *action == ViewAction::InvokeComponentCommand {
+                    if label.is_none() || shape.is_some() {
+                        self.err(path, "component_button", "provide a labelled flow button");
+                    }
+                    self.component(
+                        path,
+                        vctx,
+                        None,
+                        Some((
+                            target.as_deref().unwrap_or_default(),
+                            ComponentOperation::Trigger,
+                        )),
+                    );
+                } else {
+                    self.validate_button_target(
+                        path,
+                        *action,
+                        target.as_deref(),
+                        vctx.enclosing_pages,
+                    );
+                }
                 if let Some(lbl) = label {
                     let lbl_path = format!("{path}.label");
                     self.check_text_spec(&lbl_path, lbl, vctx.in_item);
@@ -724,6 +838,75 @@ impl<'a> Validator<'a> {
         }
     }
 
+    fn component(
+        &mut self,
+        path: &str,
+        ctx: VisitCtx<'_>,
+        field: Option<(&str, ComponentField)>,
+        command: Option<(&str, ComponentOperation)>,
+    ) {
+        let WorkbenchRole::Component {
+            commands,
+            can_run,
+            overlay,
+        } = &self.ctx.role
+        else {
+            self.err(path, "component_role", "use a component slot view");
+            return;
+        };
+        if ctx.in_item || ctx.in_region_fallback || ctx.in_canvas {
+            self.err(
+                path,
+                "component_layout",
+                "use ordinary component flow outside lists and decoration",
+            );
+            return;
+        }
+        if !can_run {
+            self.err(
+                path,
+                "component_runtime",
+                "declare API >= 0.1.2, a Wasm entry and component_use subscription",
+            );
+            return;
+        }
+        let mut contract = ComponentContract::default();
+        if let Some((id, ty)) = field {
+            if !is_valid_id(id) {
+                self.err(
+                    &format!("{path}.field"),
+                    "component_field",
+                    "use a local field ID",
+                );
+                return;
+            }
+            if ty == ComponentField::Bool && !overlay {
+                self.err(
+                    &format!("{path}.presentation"),
+                    "component_overlay",
+                    "declare ui_overlay permission",
+                );
+                return;
+            }
+            contract.fields.insert(id.to_owned(), ty);
+        }
+        if let Some((target, op)) = command {
+            if !commands.contains(target) {
+                self.err(
+                    &format!("{path}.target"),
+                    "component_command",
+                    format!("declare local command {target:?} in commands"),
+                );
+                return;
+            }
+            contract.commands.insert(target.to_owned(), op);
+        }
+        if let Err(mut diagnostic) = self.scope.component.merge(&contract, self.file) {
+            diagnostic.path = format!("{path}.{}", diagnostic.path);
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
     fn validate_button_target(
         &mut self,
         path: &str,
@@ -733,7 +916,7 @@ impl<'a> Validator<'a> {
     ) {
         match action {
             ViewAction::OpenAuxiliary => {
-                if self.ctx.is_auxiliary {
+                if self.ctx.role != WorkbenchRole::Main {
                     self.err(
                         path,
                         "auxiliary_nested_open",
@@ -882,7 +1065,7 @@ impl<'a> Validator<'a> {
         match node {
             ViewNode::Viewport { id } => {
                 self.check_interactive_id(path, id, page_ids);
-                if self.ctx.is_auxiliary {
+                if self.ctx.role != WorkbenchRole::Main {
                     self.err(
                         path,
                         "auxiliary_viewport_forbidden",
@@ -910,7 +1093,7 @@ impl<'a> Validator<'a> {
                 1
             }
             ViewNode::Slot { id, accept } => {
-                if self.ctx.is_auxiliary {
+                if self.ctx.role != WorkbenchRole::Main {
                     self.err(
                         path,
                         "auxiliary_slot_forbidden",
@@ -938,7 +1121,10 @@ impl<'a> Validator<'a> {
                         "invalid_slot_accept",
                         format!("invalid slot accept contract `{accept}`"),
                     );
-                } else if !self.ctx.is_auxiliary && !vctx.in_region_fallback && !vctx.in_item {
+                } else if self.ctx.role == WorkbenchRole::Main
+                    && !vctx.in_region_fallback
+                    && !vctx.in_item
+                {
                     self.scope.slot_accepts.insert(accept.clone());
                 }
                 0
@@ -1145,6 +1331,7 @@ pub fn validate_workbench_view(
     let mut root_ids = BTreeSet::new();
     let root_ctx = VisitCtx {
         depth: 1,
+        in_canvas: false,
         in_item: false,
         in_region_fallback: false,
         enclosing_pages: &[],

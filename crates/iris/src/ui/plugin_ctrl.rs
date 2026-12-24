@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{ClipboardItem, Context, Window};
 use iris_api::v2::Id;
-use iris_app::{
-    ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect, StaleCursorRecoveryAction,
-};
+use iris_app::{ActiveSource, DialCancelReason, PluginBatchOutcome, PluginSideEffect};
 use iris_core::catalog::SidebarMode;
 
 use super::WindowShell;
@@ -16,7 +14,9 @@ use super::state::{BrowsePage, DirectoryPopup, InlinePluginForm};
 use super::views::should_repaint_plugin_outcome;
 use super::window_manager::{PluginLifecycleBroadcast, WindowManager};
 
-use super::workbench_view::{TrustedModal, TrustedModalKind};
+use super::workbench_view::TrustedModal;
+#[cfg(test)]
+use super::workbench_view::TrustedModalKind;
 
 #[derive(Default)]
 struct PluginEffectFlags {
@@ -34,15 +34,6 @@ fn plugin_outcome_non_empty(out: &PluginBatchOutcome) -> bool {
         || out.dirty_slots != Default::default()
         || out.domain != Default::default()
         || !out.effects.is_empty()
-}
-
-#[inline]
-fn is_stale_cursor_error(pagination: bool, kind: iris_api::SourceErrorKind) -> bool {
-    pagination
-        && matches!(
-            kind,
-            iris_api::SourceErrorKind::NotFound | iris_api::SourceErrorKind::Config
-        )
 }
 
 fn should_clear_slider_drag(
@@ -77,8 +68,7 @@ impl WindowShell {
     }
 
     fn is_plugin_modal_hosted_inline(&self) -> bool {
-        self.sidebar_is_visible()
-            && self.app.sidebar_mode() == SidebarMode::Browse
+        self.native_panel_visible(SidebarMode::Browse)
             && self.effective_browse_page() == BrowsePage::InlineForm
             && self
                 .plugins()
@@ -262,6 +252,9 @@ impl WindowShell {
             }
         }
 
+        if combined_slots.panels || status_changed {
+            self.sync_panels(cx);
+        }
         self.finalize_plugin_outcome(
             &combined_domain,
             combined_slots,
@@ -287,7 +280,8 @@ impl WindowShell {
                 d,
                 self.dock_is_visible(),
                 sidebar_plugins_visible,
-            ) || outcome.dirty_slots.workbench_region
+            ) || outcome.dirty_slots.component
+                || outcome.dirty_slots.workbench_region
                 || d.workbench_region_changed,
             workspace_dirty: d.theme_changed,
             ..Default::default()
@@ -321,7 +315,8 @@ impl WindowShell {
             self.plugin_ui
                 .active_slider_drag
                 .as_ref()
-                .map(|d| (d.plugin_id.as_str(), d.modal_id.as_deref())),
+                .filter(|d| d.target.panel.is_none())
+                .map(|d| (d.target.plugin.as_str(), d.modal_id.as_deref())),
             d.close_overlays,
             self.has_trusted_modal(),
             self.plugins()
@@ -337,7 +332,15 @@ impl WindowShell {
                         .any(|(pid, _)| *pid == owner)
             },
         );
-        if clear_slider_drag {
+        if clear_slider_drag
+            || self
+                .plugin_ui
+                .active_slider_drag
+                .as_ref()
+                .is_some_and(|drag| {
+                    drag.target.panel.is_some() && (d.close_overlays || self.has_active_modal())
+                })
+        {
             self.clear_plugin_slider_drag();
         }
         if d.stream_meta_cleared {
@@ -358,9 +361,6 @@ impl WindowShell {
         // Revealing the playing row would undo the scroll that requested this page.
         if d.catalog_changed && !d.catalog_pagination && self.catalog_ui.sidebar_kb_active {
             self.sync_sidebar_kb_cursor();
-        }
-        if d.catalog_changed && self.app.active_custom_workbench().is_some() {
-            self.sync_custom_workbench_catalog_visit(d.catalog_pagination, cx);
         }
         flags
     }
@@ -483,8 +483,8 @@ impl WindowShell {
                 request_id,
                 timeout,
             } => {
-                self.plugin_ui.browse_timeout =
-                    Some(self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx));
+                let task = self.spawn_plugin_source_timeout(plugin_id, request_id, timeout, cx);
+                self.plugin_ui.browse_timeouts.insert(request_id, task);
             }
             PluginSideEffect::ScheduleResolveTimeout {
                 plugin_id,
@@ -565,9 +565,13 @@ impl WindowShell {
             }
             PluginSideEffect::AutomationConflict {
                 key,
+                request,
                 active_owner,
                 challenger,
             } => {
+                if self.app.playback().pending_automation_id(key) != Some(request) {
+                    return;
+                }
                 let notice = iris_app::i18n::automation_conflict_notice(
                     self.ui_locale(),
                     key,
@@ -576,6 +580,7 @@ impl WindowShell {
                 );
                 self.trusted_modals.push(TrustedModal::AutomationConflict {
                     key,
+                    request,
                     active_owner,
                     challenger,
                 });
@@ -607,7 +612,7 @@ impl WindowShell {
         if open == Some(false) {
             self.cancel_edge_hover_dwell();
             self.overlays.dir_popup = DirectoryPopup::Hidden;
-            if !self.sidebar_floats()
+            if !self.is_fullscreen()
                 && let Some(wb) = self.app.workbench_mut().set_docked_directory_open(false)
             {
                 self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
@@ -627,6 +632,7 @@ impl WindowShell {
                     self.apply_workbench_changes(wb, window, cx);
                 }
             }
+            self.focus_native_panel(self.app.sidebar_mode(), cx);
         }
     }
 
@@ -744,11 +750,18 @@ impl WindowShell {
         mut flags: PluginEffectFlags,
         cx: &mut Context<Self>,
     ) {
-        if !self.plugins().has_pending_browse() {
-            self.plugin_ui.browse_timeout = None;
-        }
+        self.plugin_ui
+            .browse_timeouts
+            .retain(|id, _| self.app.plugins().is_browse_pending(*id));
         if !self.plugins().has_pending_resolve() {
             self.plugin_ui.resolve_timeout = None;
+        }
+        if self
+            .trusted_modals
+            .retain_pending_conflicts(|key| self.app.playback().pending_automation_id(key))
+        {
+            flags.focus_reconcile = true;
+            flags.dirty = true;
         }
         if dirty_slots.preset || status_changed || d.uninstalled_changed || d.presets_changed {
             self.reconcile_plugin_presets(window.as_deref_mut(), cx);
@@ -757,6 +770,7 @@ impl WindowShell {
             self.sync_custom_workbench_assets();
         }
         if status_changed || d.uninstalled_changed {
+            self.reconcile_tool_choices();
             self.reconcile_plugin_workbench_pending(None);
             if let Some(pid) = self
                 .catalog_ui
@@ -787,6 +801,7 @@ impl WindowShell {
         let needs_modal_sync = self.plugins().modal().focus_pending() || d.consent_changed;
         // A deferred modal dismissal or workbench teardown may be consumed by a later poll.
         let needs_focus_reconcile = self.chrome.pending_focus_reconcile
+            || dirty_slots.panels
             || flags.focus_reconcile
             || workbench_exited
             || needs_modal_sync
@@ -1155,7 +1170,7 @@ impl WindowShell {
             .plugin_ui
             .active_slider_drag
             .as_ref()
-            .is_some_and(|d| d.modal_id.is_none() && d.plugin_id == id)
+            .is_some_and(|d| d.modal_id.is_none() && d.target.plugin == id)
         {
             self.clear_plugin_slider_drag();
         }
@@ -1180,14 +1195,21 @@ impl WindowShell {
     pub(in crate::ui) fn resolve_pending_automation_conflict(
         &mut self,
         key: iris_core::ownership::ControlledStateKey,
+        request: u64,
         winner: iris_core::ownership::AutomationOwner,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.trusted_modals
-            .remove_kind(TrustedModalKind::AutomationConflict);
-        if self.is_plugin_enabled_live(&winner.plugin_id) {
-            self.app.resolve_automation_conflict(key, winner);
+        if !matches!(self.trusted_modals.top(), Some(TrustedModal::AutomationConflict {key: k,request:r,..}) if *k==key && *r==request)
+        {
+            return;
+        }
+        self.trusted_modals.take_automation_conflict();
+        if let Err(error) = self.app.resolve_automation_conflict(key, request, winner) {
+            self.show_error_toast(
+                iris_app::i18n::player_action_error_label(self.ui_locale(), &error).to_owned(),
+                cx,
+            );
         }
         self.reconcile_input_focus(window, cx);
         self.notify_ui(cx);
@@ -1198,15 +1220,21 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((key, _active_owner, challenger)) = self.trusted_modals.take_automation_conflict()
-        else {
-            return;
-        };
-        if self.is_plugin_enabled_live(&challenger.plugin_id) {
-            self.app.resolve_automation_conflict(key, challenger);
+        if let Some(TrustedModal::AutomationConflict {
+            key,
+            request,
+            challenger,
+            ..
+        }) = self.trusted_modals.top()
+        {
+            self.resolve_pending_automation_conflict(
+                *key,
+                *request,
+                challenger.clone(),
+                window,
+                cx,
+            );
         }
-        self.reconcile_input_focus(window, cx);
-        self.notify_ui(cx);
     }
 
     pub(in crate::ui) fn cancel_pending_automation_conflict(
@@ -1214,7 +1242,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.trusted_modals.take_automation_conflict().is_some() {
+        if let Some((key, request, _)) = self.trusted_modals.take_automation_conflict() {
+            self.app
+                .playback_mut()
+                .cancel_automation_conflict(key, request);
             self.reconcile_input_focus(window, cx);
             self.notify_ui(cx);
         }
@@ -1261,115 +1292,16 @@ impl WindowShell {
         );
     }
 
-    fn sync_custom_workbench_catalog_visit(&mut self, pagination: bool, cx: &mut Context<Self>) {
-        let ActiveSource::Plugin(ps) = self.catalog().active_source() else {
-            return;
-        };
-        let plugin_id = ps.plugin_id.clone();
-        let source_id = ps.source_id.clone();
-        let folder_id = ps.folder_id.clone();
-        let next_page = ps.next_page.clone();
-        let loading = ps.loading;
-        let has_loaded = ps.has_loaded;
-        let error = ps.error.clone();
-
-        let matching_visit_id = self
+    pub(in crate::ui) fn browse_workbench_visit(
+        &mut self,
+        visit: u64,
+        cursor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let out = self
             .app
-            .catalog_visits()
-            .active_visit()
-            .filter(|v| {
-                v.plugin_id == plugin_id && v.source_id == source_id && v.folder_id == folder_id
-            })
-            .or_else(|| {
-                self.app
-                    .catalog_visits()
-                    .active_visit()
-                    .filter(|v| v.plugin_id == plugin_id && v.source_id == source_id)
-            })
-            .map(|v| v.visit_id);
-        let Some(visit_id) = matching_visit_id else {
-            return;
-        };
-
-        if let Some(err) = error {
-            if is_stale_cursor_error(pagination, err.kind) {
-                let already_recovering = self
-                    .app
-                    .catalog_visits()
-                    .visit(visit_id)
-                    .is_some_and(|v| v.is_stale_requery_in_progress());
-                if !already_recovering
-                    && matches!(
-                        self.app
-                            .catalog_visits_mut()
-                            .on_stale_cursor_evicted(visit_id),
-                        StaleCursorRecoveryAction::FetchInitialPage
-                    )
-                {
-                    self.browse_plugin_source(&plugin_id, &source_id, folder_id, None, None, cx);
-                    return;
-                }
-            }
-            self.app
-                .catalog_visits_mut()
-                .record_visit_error(visit_id, err.message);
-            return;
-        }
-        if loading || !has_loaded {
-            return;
-        }
-
-        let Some(page_gen) = self
-            .app
-            .catalog_visits()
-            .visit(visit_id)
-            .map(iris_app::CatalogVisit::page_generation)
-        else {
-            return;
-        };
-
-        if pagination {
-            let Some(last_entries) = self
-                .plugins()
-                .pages()
-                .last()
-                .filter(|p| p.page.source_id == source_id && p.append)
-                .map(|p| p.page.entries.clone())
-            else {
-                return;
-            };
-            let req_cursor = self
-                .app
-                .catalog_visits()
-                .visit(visit_id)
-                .and_then(|v| v.next_cursor().map(str::to_owned));
-            let _ = self.app.catalog_visits_mut().apply_page(
-                visit_id,
-                page_gen,
-                req_cursor.as_deref(),
-                last_entries,
-                next_page,
-            );
-        } else {
-            let entries: Vec<_> = self.plugins().source_entries(&source_id).cloned().collect();
-            let _ = self
-                .app
-                .catalog_visits_mut()
-                .apply_page(visit_id, page_gen, None, entries, next_page);
-        }
-
-        if self
-            .app
-            .catalog_visits()
-            .visit(visit_id)
-            .is_some_and(|v| v.is_stale_requery_in_progress())
-            && let StaleCursorRecoveryAction::FetchFollowUpPage { cursor } = self
-                .app
-                .catalog_visits()
-                .next_stale_requery_action(visit_id)
-        {
-            self.browse_plugin_source(&plugin_id, &source_id, folder_id, Some(cursor), None, cx);
-        }
+            .browse_workbench_visit(visit, cursor, Instant::now());
+        self.apply_plugin_outcome(out, None, cx);
     }
 
     /// Reconciles active custom workbench UI resources with [`AppModel::reconcile_custom_workbench`]:
@@ -1660,22 +1592,8 @@ mod tests {
     use super::super::workbench_view::TrustedModalStack;
     use super::{
         TrustedModal, TrustedModalKind, arm_overlay_wake, is_plugin_info_live,
-        is_stale_cursor_error, should_clear_slider_drag,
+        should_clear_slider_drag,
     };
-
-    #[test]
-    fn stale_cursor_recovery_uses_structured_error_kind_only() {
-        use iris_api::SourceErrorKind;
-
-        assert!(is_stale_cursor_error(true, SourceErrorKind::NotFound));
-        assert!(is_stale_cursor_error(true, SourceErrorKind::Config));
-        // Non-pagination errors never trigger stale-cursor pagination recovery.
-        assert!(!is_stale_cursor_error(false, SourceErrorKind::NotFound));
-        assert!(!is_stale_cursor_error(false, SourceErrorKind::Config));
-        // Auth/Network errors never trigger stale-cursor requery regardless of text.
-        assert!(!is_stale_cursor_error(true, SourceErrorKind::Auth));
-        assert!(!is_stale_cursor_error(true, SourceErrorKind::Network));
-    }
 
     #[test]
     fn slider_drag_clearing_matches_modal_identity_and_sidebar_visibility() {
@@ -1815,6 +1733,7 @@ mod tests {
             super::super::workbench_view::SubtitleTransferPromptState::test_for_plugin("plugin.d"),
         ));
         stack.push(TrustedModal::AutomationConflict {
+            request: 1,
             key: ControlledStateKey::PlaybackSpeed,
             active_owner: AutomationOwner::new("plugin.a", "rule.1"),
             challenger: AutomationOwner::new("plugin.b", "rule.2"),
@@ -1838,6 +1757,7 @@ mod tests {
         // Reload leaving only plugin.c enabled clears consent (plugin.a), subtitle transfer
         // (plugin.d), and any conflict where active_owner is disabled.
         stack.push(TrustedModal::AutomationConflict {
+            request: 1,
             key: ControlledStateKey::PlaybackSpeed,
             active_owner: AutomationOwner::new("plugin.a", "rule.1"),
             challenger: AutomationOwner::new("plugin.c", "rule.2"),

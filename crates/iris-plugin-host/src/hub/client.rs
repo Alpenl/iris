@@ -213,6 +213,18 @@ impl Client {
         Some(hub.subtitle_transfers())
     }
 
+    pub(crate) fn panel_layout_path(&self, installation: &str, panel: &str) -> Option<PathBuf> {
+        let ClientState::Connected { hub, .. } = &self.state else {
+            return None;
+        };
+        Some(
+            crate::installation::panel_layout_dir(&hub.0.1, installation).join(format!(
+                "{}.tsv",
+                crate::installation::hex(panel.as_bytes())
+            )),
+        )
+    }
+
     pub(crate) fn ledger(&self) -> Option<Ledger> {
         let ClientState::Connected { hub, .. } = &self.state else {
             return None;
@@ -512,6 +524,7 @@ impl Client {
         let user_initiated = matches!(
             event,
             HostEvent::Command { .. }
+                | HostEvent::DockPanelAction { .. }
                 | HostEvent::Action { .. }
                 | HostEvent::ModalSubmit { .. }
                 | HostEvent::SourceEntryAction { .. }
@@ -539,7 +552,9 @@ impl Client {
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
-            HostEvent::SourceBrowse { .. }
+            HostEvent::ComponentUse { .. }
+                | HostEvent::ComponentCommand { .. }
+                | HostEvent::SourceBrowse { .. }
                 | HostEvent::SourceResolve { .. }
                 | HostEvent::ResolveUrl { .. }
                 | HostEvent::RequestCancelled { .. }
@@ -550,10 +565,36 @@ impl Client {
             plugin,
             event,
             None,
-            user_initiated,
+            crate::hub::EventOrigin::Ordinary { user_initiated },
             wake_if_dormant,
             attachment,
         )
+    }
+
+    pub(crate) fn send_panel(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        origin: crate::hub::EventOrigin,
+        attachment: Option<(Id, Arc<Blob>)>,
+    ) -> Result<(), ErrorCode> {
+        let wake = matches!(event, HostEvent::DockPanelOpened { .. });
+        self.send_request(plugin, event, None, origin, wake, attachment)
+    }
+    pub(crate) fn send_workbench(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        origin: crate::hub::EventOrigin,
+    ) -> Result<(), ErrorCode> {
+        let wake = !matches!(
+            event,
+            HostEvent::ComponentUse {
+                change: iris_api::v2::ComponentChange::End,
+                ..
+            }
+        );
+        self.send_request(plugin, event, None, origin, wake, None)
     }
 
     fn send_request(
@@ -561,7 +602,7 @@ impl Client {
         plugin: &str,
         event: HostEvent<serde_json::Value>,
         request: Option<Arc<RequestTicket>>,
-        user_initiated: bool,
+        origin: crate::hub::EventOrigin,
         wake_if_dormant: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
@@ -578,10 +619,10 @@ impl Client {
         self.queue(Command::Send {
             window: inbox.id,
             plugin: plugin.into(),
-            event,
+            event: Box::new(event),
             generation,
             request,
-            user_initiated,
+            origin,
             wake_if_dormant,
             attachment,
         })
@@ -725,7 +766,16 @@ impl Client {
             filters: target.filters,
         };
         let id = ticket.id;
-        if let Err(error) = self.send_request(plugin, event, Some(ticket), false, true, None) {
+        if let Err(error) = self.send_request(
+            plugin,
+            event,
+            Some(ticket),
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            true,
+            None,
+        ) {
             let _ = inbox.lock().requests.close_view(&owner, view);
             return Err(error);
         }
@@ -758,7 +808,9 @@ impl Client {
                 filters: target.filters,
             },
             Some(ticket),
-            false,
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
             true,
             None,
         );
@@ -820,7 +872,16 @@ impl Client {
             state.requests.issue(&owner, context_gen, target)?
         };
         let id = ticket.id;
-        let result = self.send_request(plugin, event(id), Some(ticket), false, true, None);
+        let result = self.send_request(
+            plugin,
+            event(id),
+            Some(ticket),
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            true,
+            None,
+        );
         self.finish_send(inbox, &owner, id, result)?;
         Ok(id)
     }
@@ -1059,7 +1120,9 @@ impl Drop for Client {
 fn is_wake_event(event: &HostEvent<serde_json::Value>) -> bool {
     matches!(
         event,
-        HostEvent::Command { .. }
+        HostEvent::DockPanelOpened { .. }
+            | HostEvent::DockPanelAction { .. }
+            | HostEvent::Command { .. }
             | HostEvent::Action { .. }
             | HostEvent::ModalSubmit { .. }
             | HostEvent::SourceEntryAction { .. }

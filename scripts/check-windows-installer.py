@@ -39,6 +39,10 @@ def _installer_extensions():
     return tuple(match.group(1).split())
 
 
+THUMBNAILS = _pkg_mod.thumbnails
+THUMB_CLASS = rf"{CLASSES}\CLSID\{{{THUMBNAILS.CLASS_ID}}}"
+THUMB_KEYS = [rf"{CLASSES}\.{ext}\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}}"
+              for ext in THUMBNAILS.FORMATS]
 EXTENSIONS = _installer_extensions()
 # Exercise every advertised media extension from the installer manifest.
 OPEN_WITH = [rf"{CLASSES}\.{ext}\OpenWithProgids" for ext in EXTENSIONS]
@@ -61,7 +65,7 @@ def key_exists(key):
 
 
 def residue():
-    keys = [key for key in (UNINSTALL, CAPABILITIES, APP_ROOT, rf"{CLASSES}\{PROGID}") if key_exists(key)]
+    keys = [key for key in (UNINSTALL, CAPABILITIES, APP_ROOT, THUMB_CLASS, rf"{CLASSES}\{PROGID}") if key_exists(key)]
     keys.extend(key for key in OPEN_WITH if value(key, PROGID) is not None)
     if value(REGISTRATION, "Iris") is not None:
         keys.append(REGISTRATION)
@@ -92,17 +96,30 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
         command = rf"{CLASSES}\{PROGID}\shell\open\command"
         if residue():
             raise RuntimeError("An Iris installation already exists. Use a clean runner.")
+        initial = [value(key) for key in THUMB_KEYS]
         primary_error = None
         try:
             run_setup(installer, f"/DIR={dest}", "/NOICONS")
             if not exe.is_file() or not (dest / "iris-updater.exe").is_file() or not (dest / "unins000.exe").is_file() or not key_exists(UNINSTALL):
                 raise RuntimeError("Installation is incomplete")
+            controller = dest / THUMBNAILS.CONTROL
+            provider = dest / THUMBNAILS.SERVER
+            if not controller.is_file() or not provider.is_file():
+                raise RuntimeError("Missing Explorer thumbnail components")
+
+            def thumbnails(action):
+                return subprocess.check_output([controller, action], text=True, timeout=15).strip()
+
+            if thumbnails("status") not in {"off", "blocked"} or [value(k) for k in THUMB_KEYS] != initial:
+                raise RuntimeError("Unexpected thumbnail registration on first install")
             if portable is not None:
                 from release.verify_payload import verify_installed
                 verify_installed(portable, dest, windows=True)
             if signed:
                 verify_signed(exe)
                 verify_signed(dest / "iris-updater.exe")
+                verify_signed(controller)
+                verify_signed(provider)
                 verify_signed(dest / "unins000.exe")
             if value(REGISTRATION, "Iris") != (CAPABILITIES, winreg.REG_SZ):
                 raise RuntimeError("Missing RegisteredApplications entry")
@@ -114,6 +131,15 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
                     raise RuntimeError(f"Missing application capability for {extension}")
                 if value(key, PROGID) != ("", winreg.REG_SZ):
                     raise RuntimeError(f"Missing Open With registration in {key}")
+            # Only on this disposable runner, exercise opt-in, reinstall and the real uninstaller.
+            if thumbnails("enable") not in {"on", "partial"}:
+                raise RuntimeError("No free thumbnail format on clean installer runner")
+            active = [value(key) for key in THUMB_KEYS]
+            if initial == active or any(a is not None and a != b for a, b in zip(initial, active)):
+                raise RuntimeError("Existing thumbnail association overwritten or no registration")
+            run_setup(installer, f"/DIR={dest}", "/NOICONS")
+            if thumbnails("status") not in {"on", "partial"} or [value(k) for k in THUMB_KEYS] != active:
+                raise RuntimeError("Thumbnail bindings changed during reinstall")
         except BaseException as exc:
             primary_error = exc
             raise
@@ -128,7 +154,7 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
             finally:
                 deadline = time.monotonic() + wait_timeout
                 # Inno delegates to a temporary child. Wait for the complete install tree and registrations.
-                while dest.exists() or residue():
+                while dest.exists() or residue() or [value(k) for k in THUMB_KEYS] != initial:
                     if time.monotonic() >= deadline:
                         if primary_error is None and uninstall_error is None:
                             raise RuntimeError(

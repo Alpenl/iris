@@ -41,6 +41,7 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path.insert(0, str(Path(__file__).parent))
 import macos_identity
+import thumbnails
 from package_manifest import AD_HOC_SIGNING, CONTINUITY_SIGNING, RUST_TARGETS
 from plugin_runtime import verify_runtime_receipt
 from importlib.util import spec_from_file_location, module_from_spec
@@ -319,7 +320,7 @@ def windows_dependencies(executable, prefix, manifest, destination, *, debug_exe
     system = set("advapi32 avrt bcrypt cabinet cfgmgr32 comctl32 comdlg32 crypt32 cryptbase cryptnet d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dbghelp dnsapi dwrite dwmapi dxgi dxva2 gdi32 hid imm32 iphlpapi kernel32 kernelbase mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32 msvcrt ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi synchronization ucrtbase user32 userenv usp10 uxtheme version windowscodecs winhttp wininet winmm winscard winspool wintrust ws2_32 wtsapi32".split())
     # The Windows photo renderer calls GetStandardColorSpaceProfileW from mscms.dll.
     # GPUI's AccessKit backend calls UiaReturnRawElementProvider from UIAutomationCore.dll.
-    system.update({"bcryptprimitives", "icuuc", "mscms", "uiautomationcore"})
+    system.update({"bcryptprimitives", "icuuc", "mscms", "uiautomationcore", "ktmw32"})
     queue = [executable]
     seen = set()
     graph = {}
@@ -784,6 +785,11 @@ def stage_payload(payload, built, windows, version, updater=None):
                            "CFBundleName": "Iris", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
                            "CFBundleVersion": version, "LSMinimumSystemVersion": "11.0", "NSHighResolutionCapable": True,
                            "LSApplicationCategoryType": "public.app-category.video",
+                           "UTImportedTypeDeclarations": [
+                               {"UTTypeIdentifier": uti, "UTTypeConformsTo": ["public.movie"],
+                                "UTTypeTagSpecification": {"public.filename-extension": [ext]}}
+                               for ext, uti in thumbnails.IMPORTED_TYPES.items()
+                           ],
                            "CFBundleDocumentTypes": [
                                {"CFBundleTypeName": "Media", "CFBundleTypeRole": "Viewer",
                                 "LSHandlerRank": "Alternate",
@@ -1036,6 +1042,10 @@ def sign_payload(payload, executable, frameworks, notices, graph, target, mode, 
             for file in sorted(frameworks.glob("*.dylib")):
                 run(["codesign", "--force", *signing, file])
                 run(["codesign", "--verify", "--strict", file])
+            extension = payload / "Contents/Helpers" / thumbnails.EXTENSION
+            run(["codesign", "--force", *signing, "--entitlements",
+                 thumbnails.SOURCE / "IrisThumbnails.entitlements", extension])
+            run(["codesign", "--verify", "--strict", extension])
             run(["codesign", "--force", *signing, "--entitlements", entitlements, payload])
         verify_macos_signature(payload, continuity)
         signed = run(["codesign", "--display", "--entitlements", ":-", payload])
@@ -1376,6 +1386,10 @@ def main():
             build_cmd += ["-p", "iris-updater", "--bins"]
         run(build_cmd, ROOT, env)
         built.parent.mkdir(exist_ok=True)
+        if windows:
+            thumbnails.windows(prefix, prepared, env)
+        else:
+            thumbnails.macos(prefix, prepared, manifest["target"].removeprefix("macos-"), args.version, env)
         shutil.copy2(cargo_target / target / "release" / built.name, built)
         state["build"] = sha(built)
         if built_updater is not None:
@@ -1479,6 +1493,7 @@ def main():
         if stage.exists():
             shutil.rmtree(stage)
         executable, frameworks = stage_payload(payload, built, windows, args.version, updater=built_updater)
+        thumbnails.stage(prepared, payload, windows)
         shutil.copytree(notices, packaged_notices)
         (packaged_notices / "CORRESPONDING-SOURCE.txt").write_text(
             "Full third-party license notices, pinned upstream revisions (sources.lock.json), and\n"
@@ -1491,9 +1506,13 @@ def main():
         )
         graph = windows_dependencies(
             executable, prefix, manifest, frameworks,
-            standalone_executables=(payload / "iris-updater.exe",),
+            standalone_executables=(payload / "iris-updater.exe", payload / thumbnails.SERVER, payload / thumbnails.CONTROL),
         ) if windows else mac_dependencies(
             executable, prefix, manifest, frameworks, manifest["target"].removeprefix("macos-"))
+        if windows:
+            thumbnails.check_windows_media(prefix, payload)
+        else:
+            thumbnails.check_frameworks(payload, graph)
         package = sign_payload(payload, executable, frameworks, packaged_notices, graph,
                                target, args.mode, args.version, windows, output, continuity=continuity)
         # Execute the actual staged/signed host before notarizing or checkpointing.

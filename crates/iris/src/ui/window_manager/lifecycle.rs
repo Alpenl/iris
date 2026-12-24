@@ -1255,6 +1255,19 @@ impl WindowManager {
     ///    so its final window geometry, volume, and speed win cleanly on disk.
     /// 4. Tears down app-level singletons (`UpdaterController`, `PluginUpdaterHandle`,
     ///    macOS `MediaKeyBridge`, and `PluginHost::shutdown()`).
+    pub(crate) fn request_quit(cx: &mut App) {
+        for entry in Self::live_windows(cx) {
+            if let Some(shell) = entry.shell.upgrade()
+                && shell.update(cx, |s, cx| s.guard_drafts(cx))
+            {
+                let _ = entry
+                    .handle
+                    .update(cx, |_, window, _| window.activate_window());
+                return;
+            }
+        }
+        cx.quit();
+    }
     pub(crate) fn shutdown_all_for_quit(cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;

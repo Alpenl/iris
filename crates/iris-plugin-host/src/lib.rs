@@ -26,6 +26,7 @@ mod runtime;
 mod scope;
 mod selection;
 mod services;
+pub mod speech;
 mod storage;
 mod stream;
 mod subtitle_transfer;
@@ -73,18 +74,20 @@ pub use subtitle_transfer::{
 /// aligned with `iris_plugin_sdk::window::MAX_WINDOWS` for zero-change ABI v2 compatibility.
 /// Native playback windows beyond this cap still open cleanly in degraded native-only mode.
 pub const MAX_PLUGIN_WINDOWS: usize = 4;
-pub use requests::{AcceptedPage, BrowseTarget, RequestTarget, RequestTicket};
+pub use actor::component::ComponentStatus;
+pub use requests::{AcceptedPage, BrowseTarget, MAX_SOURCE_VIEWS, RequestTarget, RequestTicket};
 pub use runtime::BackgroundResult;
 pub use selection::{HostAnnotationJob, HostAnnotationLease, annotation_error_code};
 pub use stream::prepare::{AttachmentView, Playback};
 #[cfg(feature = "test-support")]
 pub use test_support::{StreamReadMemoryProbe, open_host_with_bundled_package};
 pub use ui::{
-    ActionKind, DirtySlots, EnhancementOutcome, EnhancementRequest, Event, OverlayStep,
-    POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, PollReport, REMOTE_THUMB_LEASE_BYTES,
-    REMOTE_THUMB_SCRATCH_BYTES, ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut,
-    ReadyOverlayUpdate, ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements,
-    ThumbnailReceiver, TimelineLease, WindowAction, WindowSession, snapshot_from_input,
+    ActionKind, ComponentKey, ComponentView, DirtySlots, EnhancementOutcome, EnhancementRequest,
+    Event, OverlayStep, POLL_ACTION_LIMIT, POLL_EFFECT_LIMIT, POLL_NOTICE_LIMIT, PanelMount,
+    PanelUpdate, PollReport, REMOTE_THUMB_LEASE_BYTES, REMOTE_THUMB_SCRATCH_BYTES,
+    ReadyAnnotations, ReadyAttachment, ReadyEffect, ReadyMonitorLut, ReadyOverlayUpdate,
+    ReadyStreamUpdate, RetainedThumbnail, RevokedEnhancements, TextSession, ThumbnailReceiver,
+    TimelineLease, WindowAction, WindowSession, snapshot_from_input,
 };
 
 /// Formats a localized user-facing diagnostic when a plugin's declared `api_version`
