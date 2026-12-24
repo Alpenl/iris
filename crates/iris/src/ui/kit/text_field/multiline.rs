@@ -563,7 +563,7 @@ pub(super) fn render(
                         }
                     }
                 }
-                if focused && !read_only && sel.is_empty() {
+                if focused && w.is_window_active() && !read_only && sel.is_empty() {
                     let mut at = painted.position(caret);
                     if let Some(row) = rows.get(
                         rows.partition_point(|r| r.offset <= caret)

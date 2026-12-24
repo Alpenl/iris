@@ -509,7 +509,15 @@ pub(in crate::ui) fn render_panel(
                 }
             },
         ))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // The field consumes its own presses. Other sidebar clicks never reach
+        // the window's focus handler, so release text entry here.
+        .on_mouse_down(
+            MouseButton::Left,
+            model_listener(model, |this, _, window, cx| {
+                this.leave_directory_search(window, cx);
+                cx.stop_propagation();
+            }),
+        )
         .children(mode_actions)
         .child(body)
         .into_any_element()

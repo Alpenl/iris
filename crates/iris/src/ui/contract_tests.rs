@@ -1194,11 +1194,11 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     // Files sidebar search Enter decision: explicit cursor wins, else remote search, else local first row.
     assert_eq!(
         resolve_dir_search_enter(Some(2), 5, "ep", true),
-        DirSearchEnterAction::OpenFocused(2)
+        DirSearchEnterAction::OpenRow(2)
     );
     assert_eq!(
         resolve_dir_search_enter(Some(9), 3, "ep", false),
-        DirSearchEnterAction::OpenFocused(2)
+        DirSearchEnterAction::OpenRow(2)
     );
     assert_eq!(
         resolve_dir_search_enter(None, 5, "ep", true),
@@ -1206,7 +1206,7 @@ fn root_nav_priority_settings_tabs_and_dir_search_enter_respect_five_layer_stack
     );
     assert_eq!(
         resolve_dir_search_enter(None, 5, "ep", false),
-        DirSearchEnterAction::OpenFirst
+        DirSearchEnterAction::OpenRow(0)
     );
     assert_eq!(
         resolve_dir_search_enter(None, 5, "   ", false),

@@ -384,6 +384,7 @@ fn render_text_canvas(
     model: &Entity<WindowShell>,
     snap: &TextFieldSnapshot,
     placeholder: SharedString,
+    show_caret: bool,
     t: ThemeTokens,
     paint_field_layout: Rc<RefCell<Option<PaintedTextLayout>>>,
 ) -> AnyElement {
@@ -474,7 +475,7 @@ fn render_text_canvas(
                 } else if !is_empty {
                     let _ = content_line.paint(origin, line_height, TextAlign::Left, None, w, cx);
                 }
-                if focused && sel_display.is_empty() {
+                if show_caret && sel_display.is_empty() {
                     w.paint_quad(fill(
                         Bounds::new(
                             point(origin.x + caret_x, origin.y + px(1.)),
@@ -556,6 +557,7 @@ pub(in crate::ui) fn render_text_field(
     let dismiss_menu = shell.text_field_can_dismiss_menu();
     let min_field_h = shell.text_field_min_height(&spec.kind, t);
     let accent_ring = snap.focused
+        && window.is_none_or(Window::is_window_active)
         && !(snap.slot_id == ActiveSlot::Search && shell.catalog_ui.dir_focus_index.is_some());
 
     let field_layout: Rc<RefCell<Option<PaintedTextLayout>>> = Rc::new(RefCell::new(None));
@@ -570,7 +572,14 @@ pub(in crate::ui) fn render_text_field(
             cx,
         )
     } else {
-        render_text_canvas(model, &snap, spec.placeholder, t, field_layout.clone())
+        render_text_canvas(
+            model,
+            &snap,
+            spec.placeholder,
+            accent_ring,
+            t,
+            field_layout.clone(),
+        )
     };
     let clear_btn = show_clear.then(|| {
         render_clear_button(

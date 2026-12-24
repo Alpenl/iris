@@ -636,8 +636,9 @@ fn panel_body(
                 // The button keeps the press for its click, so start the drag before it.
                 .capture_any_mouse_down(model_listener(
                     model,
-                    move |s, e: &MouseDownEvent, _, cx| {
+                    move |s, e: &MouseDownEvent, window, cx| {
                         if e.button == MouseButton::Left {
+                            s.leave_directory_search(window, cx);
                             s.begin_panel_drag(k, false, e.position, cx);
                         }
                     },
@@ -672,7 +673,8 @@ fn panel_body(
         .text_size(t.text_sm)
         .child(heading.flex_1().min_w_0().cursor_pointer().on_mouse_down(
             MouseButton::Left,
-            model_listener(model, move |s, e: &MouseDownEvent, _, cx| {
+            model_listener(model, move |s, e: &MouseDownEvent, window, cx| {
+                s.leave_directory_search(window, cx);
                 s.begin_panel_drag(id, false, e.position, cx);
                 cx.stop_propagation();
             }),

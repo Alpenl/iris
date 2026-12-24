@@ -828,7 +828,7 @@ impl WindowShell {
         eprintln!(
             concat!(
                 "[iris/control] interaction {{\"window_id\":{},\"viewport_focus\":{},",
-                "\"search_focus\":{},\"overlay_focus\":{},\"form_focus\":{},",
+                "\"search_focus\":{},\"search_row_selected\":{},\"overlay_focus\":{},\"form_focus\":{},",
                 "\"add_source\":{},\"focused_form\":{},",
                 "\"dialog_open\":{},\"context_menu_scene\":{},",
                 "\"palette_open\":{},\"palette_focus\":{},\"query_chars\":{},",
@@ -846,6 +846,8 @@ impl WindowShell {
             self.window_id,
             self.focus.is_focused(window),
             self.text_inputs.search_focus.is_focused(window),
+            self.text_inputs.search_focus.is_focused(window)
+                && self.catalog_ui.dir_focus_index.is_some(),
             self.text_inputs.overlay_focus.is_focused(window),
             self.text_inputs.form_focus.is_focused(window),
             json_bounds(self.chrome.probes.add_source.get()),
