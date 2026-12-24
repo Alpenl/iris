@@ -622,7 +622,9 @@ pub(super) fn render_sidebar_files(
             let cur_uri = m.playback_view().current_media_uri();
             let total_rows = m.catalog().rows().len();
             let range_end = range.end;
-            let focused_ix = if m.text_inputs.search_open || m.catalog_ui.sidebar_kb_active {
+            let focused_ix = if m.text_inputs.search_focus.is_focused(window)
+                || m.catalog_ui.sidebar_kb_active
+            {
                 ListCursor::clamp(m.catalog_ui.dir_focus_index, total_rows)
             } else {
                 None

@@ -88,7 +88,6 @@ fn render_source_breadcrumbs(
             .text_size(t.text_sm)
             .text_color(t.text_dim)
             .hover(|s| s.bg(t.hover).text_color(t.text))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(ellipsis_text(label))
     };
 
@@ -415,7 +414,6 @@ fn render_source_tabs_row(
             .border_color(if dropdown_open { t.accent } else { t.line })
             .cursor_pointer()
             .hover(|s| s.border_color(t.line_strong))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(model_listener(model, |this, _, _, cx| {
                 this.catalog_ui.source_tab_dropdown_open =
                     !this.catalog_ui.source_tab_dropdown_open;
@@ -470,7 +468,6 @@ fn render_source_tabs_row(
                         .when(active, |d| {
                             d.child(icon(Icon::Check, IconSize::Sm, t.accent, t))
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(model_listener(model, move |this, _, _, cx| {
                             this.catalog_ui.source_tab_dropdown_open = false;
                             if !active {
@@ -517,7 +514,6 @@ fn render_source_tabs_row(
                             .hover(|s| s.bg(t.hover).text_color(t.text))
                     })
                     .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(model_listener(model, move |this, _, _, cx| {
                         if !active {
                             this.browse_plugin_source(&pid, &sid, None, None, None, cx);
