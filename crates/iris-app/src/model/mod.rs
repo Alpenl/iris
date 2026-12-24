@@ -73,7 +73,6 @@ pub struct AppModel<S = Session> {
     pub(crate) pending_workbench_exit: Option<WorkbenchExitOutcome>,
     pub(crate) approved_custom_workbenches: BTreeMap<String, (String, [u8; 32])>,
     pub(crate) last_workbench_fault_notice: Option<String>,
-    pub(crate) catalog_visits: CatalogVisitManager,
     pub(crate) system_locale_tag: Option<String>,
     pub(crate) active_locale: UiLocale,
     pub(crate) last_non_loop_on_eof: OnEof,
@@ -231,7 +230,6 @@ impl<S> AppModel<S> {
             pending_workbench_exit: None,
             approved_custom_workbenches: BTreeMap::new(),
             last_workbench_fault_notice: None,
-            catalog_visits: CatalogVisitManager::new(),
             system_locale_tag: None,
             active_locale: UiLocale::default(),
             last_non_loop_on_eof,
@@ -283,12 +281,12 @@ impl<S> AppModel<S> {
 
     /// Returns this window's multi-tab/multi-page catalog visit manager (strictly window-local).
     pub fn catalog_visits(&self) -> &CatalogVisitManager {
-        &self.catalog_visits
+        &self.plugins.catalog_visits
     }
 
     /// Mutable access to this window's multi-tab/multi-page catalog visit manager.
     pub fn catalog_visits_mut(&mut self) -> &mut CatalogVisitManager {
-        &mut self.catalog_visits
+        &mut self.plugins.catalog_visits
     }
 
     /// Resolves the UI locale for the current settings against an optional OS/environment tag.

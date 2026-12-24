@@ -1,11 +1,14 @@
 """Unit tests for pure-Python Contract 3 subtitle & component-slot fixtures and CLI wiring."""
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -151,6 +154,30 @@ class SubtitleFixturesTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             parse_args(["--bin", "target/debug/iris", "--movie", "clip.mp4"])
+
+
+    def test_workbench_suite_keeps_independent_results_but_rejects_partial_run(self):
+        suite = INTERACTIONS["check_workbench_suite"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / "input.mp4"
+            video.write_bytes(b"clip")
+            output = root / "out.json"
+
+            def failed(*args):
+                raise AssertionError("private marker")
+
+            with patch.dict(suite.__globals__, check_startup_recovery=failed,
+                            check_plugin_lifecycle=lambda *_: {"verified": True}, IrisHarnessSession=failed):
+                with (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+                      self.assertRaises(ExceptionGroup) as errors):
+                    suite(root / "iris", root, video, output)
+            receipt = json.loads(output.read_bytes())
+            self.assertEqual(len(errors.exception.exceptions), 7)
+            self.assertEqual(receipt["lifecycle"], {"verified": True})
+            self.assertEqual(len(receipt["failed"]), 7)
+            self.assertIn("components", receipt["failed"])
+            self.assertNotIn("private marker", output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

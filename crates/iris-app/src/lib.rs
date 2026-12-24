@@ -77,7 +77,7 @@ pub use plugins::{
     StartedThumbnailFetch, ThumbKey, ThumbnailCache, ThumbnailFetchKey, ViewTimerSlot,
     VisitPaginationState, WorkbenchButtonState, WorkbenchConsentPrompt, WorkbenchEnterOutcome,
     WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry, WorkbenchPageState,
-    WorkbenchRangeState, build_workbench_consent_prompt, can_seek_skip_range,
+    WorkbenchPages, WorkbenchRangeState, build_workbench_consent_prompt, can_seek_skip_range,
     capability_audit_groups, error_code_label, filtered_registry_entries,
     find_plugin_playlist_index, format_workbench_numeric_binding, plugin_theme_options,
     plugin_theme_status_for, remote_search_query, resolve_playlist_current, resolve_workbench_text,

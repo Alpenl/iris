@@ -778,13 +778,29 @@ impl WindowShell {
         });
 
         let plugin_events = cx.spawn_in(window, async move |this, cx| {
-            while plugin_wake_rx.next().await.is_some() {
-                if this
-                    .update_in(cx, |this, window, cx| this.poll_plugins(window, cx))
-                    .is_err()
-                {
+            use futures::future::{Either, select};
+            let mut deadline: Option<Instant> = None;
+            loop {
+                if let Some(at) = deadline {
+                    let timer = cx
+                        .background_executor()
+                        .timer(at.saturating_duration_since(Instant::now()));
+                    if matches!(
+                        select(plugin_wake_rx.next(), timer).await,
+                        Either::Left((None, _))
+                    ) {
+                        break;
+                    }
+                } else if plugin_wake_rx.next().await.is_none() {
                     break;
                 }
+                let Ok(next) = this.update_in(cx, |this, window, cx| {
+                    this.poll_plugins(window, cx);
+                    this.plugins().window().component_deadline()
+                }) else {
+                    break;
+                };
+                deadline = next;
             }
         });
 

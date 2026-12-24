@@ -93,7 +93,9 @@ def _zig_matches_verified_archive(zig: Path, archive: Path, extension: str, memb
         return False
 
 
-ZIG_DOWNLOAD_ATTEMPTS = 3
+ZIG_ORIGIN = f"https://ziglang.org/download/{ZIG_VERSION}"
+ZIG_SOURCES = (ZIG_ORIGIN, "https://pkg.hexops.org/zig", ZIG_ORIGIN)
+ZIG_DOWNLOAD_ATTEMPTS = len(ZIG_SOURCES)
 ZIG_DOWNLOAD_RETRY_SECONDS = 10
 
 
@@ -105,10 +107,12 @@ def _is_transient_download_error(error: BaseException) -> bool:
 
 
 def _download_zig(archive: Path, digest: str):
-    url = f"https://ziglang.org/download/{ZIG_VERSION}/{archive.name}"
-    for attempt in range(1, ZIG_DOWNLOAD_ATTEMPTS + 1):
+    # Only transient failures advance to the next source. The project-listed
+    # mirror serves the same pinned archive (ziglang.org/download/community-mirrors.txt).
+    for attempt, source in enumerate(ZIG_SOURCES, start=1):
         try:
-            _fetch_zig_archive(url, archive, digest)
+            print(f"Downloading {archive.name} from {source}", flush=True)
+            _fetch_zig_archive(f"{source}/{archive.name}", archive, digest)
             return
         except Exception as error:
             if attempt == ZIG_DOWNLOAD_ATTEMPTS or not _is_transient_download_error(error):
@@ -123,9 +127,13 @@ def _fetch_zig_archive(url: str, archive: Path, digest: str):
     partial = archive.with_suffix(archive.suffix + ".part")
     partial.unlink(missing_ok=True)
     try:
-        with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as output:
+        # A socket timeout alone never fires when a server trickles bytes.
+        deadline = time.monotonic() + 90
+        with urllib.request.urlopen(url, timeout=30) as response, partial.open("wb") as output:
             size = 0
-            while block := response.read(1 << 20):
+            while block := response.read1(1 << 20):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Zig archive download exceeded 90 seconds after {size} bytes")
                 size += len(block)
                 if size > 100 << 20:
                     raise RuntimeError("Zig archive exceeds pinned distribution bounds")
@@ -559,6 +567,9 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
 
     with tempfile.TemporaryDirectory() as folder:
         for label, plugin, changes in (
+            ("component-opt-in", "watch-stats", {"subscribe_events": []}),
+            ("component-version", "watch-stats", {"api_version": "0.1.1"}),
+            ("component-overlay", "watch-stats", {"permissions": ["ui_status", "ui_sidebar"]}),
             ("dangling", "amber-dial", {"settings_command_id": "missing"}),
             ("permissions", "subtitle-translator", {"permissions": ["subtitle_translate", "net_http"]}),
             ("budget", "watch-stats", {"settings_command_id": "cmd0",
@@ -572,6 +583,23 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
                         data = json.dumps({**json.loads(data), **changes}).encode()
                     out.writestr(entry, data)
             check(bad, valid=False)
+
+        # Run the same malformed component through all three author/install paths.
+        view = "assets/watch-tools.json"
+        with zipfile.ZipFile(examples / "example.watch-stats.irisplugin") as source:
+            raw = source.read(view).decode()
+            for label, replacement in (
+                ("undeclared", raw.replace('"reset"', '"not_registered"')),
+                ("cross-package", raw.replace('"reset"', '"other.reset"')),
+                ("conflicting-type", raw.replace("watched_ms", "hud_enabled")),
+                ("private-action", raw.replace("invoke_component_command", "invoke_action")),
+                ("fallback", json.dumps(dict(kind="region", id="r", fallback=[json.loads(raw)]))),
+            ):
+                bad = Path(folder) / f"component-{label}.irisplugin"
+                with zipfile.ZipFile(bad, "w") as out:
+                    for entry in source.namelist():
+                        out.writestr(entry, replacement.encode() if entry == view else source.read(entry))
+                check(bad, valid=False)
 
 
 def run_checks(directory: Path, evidence: RunEvidence):

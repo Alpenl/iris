@@ -12,6 +12,12 @@ use std::{
 use wasmtime::{Caller, Engine, Linker, Memory};
 
 fn check_entry(caller: &Caller<'_, State>, require_ready: bool) -> Result<(), ErrorCode> {
+    if caller.data().component_call {
+        return Err(ErrorCode::Denied);
+    }
+    check_ready(caller, require_ready)
+}
+fn check_ready(caller: &Caller<'_, State>, require_ready: bool) -> Result<(), ErrorCode> {
     if require_ready && !caller.data().ready {
         return Err(ErrorCode::BadState);
     }
@@ -329,7 +335,7 @@ pub(crate) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
             "host_clock",
             |caller: Caller<'_, State>, kind: i32| -> i64 {
                 finish((|| {
-                    check_entry(&caller, true)?;
+                    check_ready(&caller, true)?;
                     let elapsed = match kind {
                         0 => SystemTime::now()
                             .duration_since(UNIX_EPOCH)

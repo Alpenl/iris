@@ -255,7 +255,7 @@ fn circular_turntable_and_multipage_media_views_roundtrip_and_validate() {
     }"##;
     let doc: WorkbenchViewDoc = assert_decode_exact(turntable_raw);
     let ctx = WorkbenchValidationContext {
-        is_auxiliary: false,
+        role: super::WorkbenchRole::Main,
         auxiliary_ids: BTreeSet::from(["lyrics".into()]),
         available_assets: Some(BTreeSet::from(["assets/platter.svg".into()])),
         default_locale_keys: Some(BTreeSet::from(["seek.label".into(), "lyrics.open".into()])),
@@ -357,7 +357,7 @@ fn circular_turntable_and_multipage_media_views_roundtrip_and_validate() {
 #[test]
 fn validator_catches_all_contract_violations() {
     let base_ctx = WorkbenchValidationContext {
-        is_auxiliary: false,
+        role: super::WorkbenchRole::Main,
         auxiliary_ids: BTreeSet::from(["lyrics".into()]),
         available_assets: Some(BTreeSet::from(["assets/ok.svg".into()])),
         default_locale_keys: Some(BTreeSet::from(["ok.key".into()])),
@@ -365,7 +365,7 @@ fn validator_catches_all_contract_violations() {
 
     // 1. Auxiliary views forbid Viewport and OpenAuxiliary.
     let aux_ctx = WorkbenchValidationContext {
-        is_auxiliary: true,
+        role: super::WorkbenchRole::Auxiliary,
         ..base_ctx.clone()
     };
     let aux_bad = ViewNode::Flow {
@@ -693,7 +693,7 @@ fn decor_clock_ccw_arc_asset_paths_and_simultaneous_viewport_rules() {
 fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting() {
     let base_ctx = WorkbenchValidationContext::default();
     let aux_ctx = WorkbenchValidationContext {
-        is_auxiliary: true,
+        role: super::WorkbenchRole::Auxiliary,
         ..WorkbenchValidationContext::default()
     };
 
@@ -867,4 +867,66 @@ fn validator_forbids_slot_in_auxiliary_and_recursive_region_or_template_nesting(
         }),
     };
     assert!(validate_workbench_view("assets/ok_item.json", &ok_item, &base_ctx).is_ok());
+}
+
+#[test]
+fn component_authority_is_derived_for_each_contribution() {
+    let mut manifest: crate::v2::Manifest = serde_json::from_str(r#"{
+        "id":"test.time", "name":"Timer", "version":"1.0.0",
+        "api_version":"0.1.2", "protocol":2, "abi":2, "entry":"plugin.wasm",
+        "permissions":["ui_overlay"], "subscribe_events":["component_use"],
+        "component_slots":[{"id":"tools","slot_kind":"media.tools","view":"assets/watch-tools.json","title":"Tools"}],
+        "commands":[{"id":"reset","title":"Reset"},{"id":"toggle_hud","title":"HUD"},{"id":"copy_summary","title":"Private"}]
+    }"#).unwrap();
+    manifest.validate().unwrap();
+    let fixture = r#"{"kind":"flow","direction":"row","children":[
+        {"kind":"component_value","id":"elapsed","field":"watched_ms","format":"duration_ms"},
+        {"kind":"button","id":"restart","action":"invoke_component_command","target":"reset","label":{"value":"Reset"}},
+        {"kind":"component_switch","id":"hud","field":"hud_enabled","target":"toggle_hud","presentation":"overlay","label":{"value":"HUD"}}
+    ]}"#;
+    let check = |text: &str, role: WorkbenchRole| {
+        let doc: WorkbenchViewDoc = assert_decode_exact(text);
+        doc.validate(
+            "assets/watch-tools.json",
+            &WorkbenchValidationContext {
+                role,
+                ..Default::default()
+            },
+        )
+    };
+    let scope = check(fixture, manifest.component_role()).unwrap();
+    assert_eq!(scope.component.commands.len(), 2);
+    assert!(!scope.component.commands.contains_key("copy_summary"));
+    assert_eq!(
+        scope.component.fields["watched_ms"],
+        ComponentField::DurationMs
+    );
+    for role in [WorkbenchRole::Main, WorkbenchRole::Auxiliary] {
+        assert!(check(fixture, role).is_err());
+    }
+    for bad in [
+        fixture.replace("\"reset\"", "\"private\""),
+        fixture.replace("\"reset\"", "\"foreign.reset\""),
+        fixture.replace("watched_ms", "hud_enabled"),
+        fixture.replace("toggle_hud", "reset"),
+        format!(r#"{{"kind":"region","id":"r","fallback":[{fixture}]}}"#),
+    ] {
+        let diagnostics = check(&bad, manifest.component_role()).unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.file == "assets/watch-tools.json" && d.path.starts_with("root"))
+        );
+    }
+    manifest
+        .permissions
+        .retain(|g| *g != crate::v2::Capability::UiOverlay);
+    assert!(check(fixture, manifest.component_role()).is_err());
+    manifest.permissions.push(crate::v2::Capability::UiOverlay);
+    manifest.api_version = Some("0.1.1".into());
+    assert!(manifest.validate().is_err());
+    assert!(check(fixture, manifest.component_role()).is_err());
+    manifest.api_version = Some(crate::PLUGIN_API_VERSION.into());
+    manifest.subscribe_events.clear();
+    assert!(check(fixture, manifest.component_role()).is_err());
 }

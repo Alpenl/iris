@@ -1530,6 +1530,24 @@ class PluginV2CiTests(unittest.TestCase):
                 self.assertEqual(zig_exe.read_bytes(), b"MZ-valid")
                 dl_mock.assert_called_once()
 
+    def test_zig_slow_transfer_discards_partial_and_rechecks_pinned_mirror(self):
+        ci = run_plugin_v2_ci
+        data = b"pinned archive"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "zig-x86_64-linux-0.14.1.tar.xz"
+            with (
+                patch.object(ci.urllib.request, "urlopen", side_effect=[
+                    io.BytesIO(b"partial"), io.BytesIO(data)
+                ]) as fetch,
+                patch.object(ci.time, "monotonic", side_effect=[0, 91, 100, 101]),
+                patch.object(ci.time, "sleep"),
+            ):
+                ci._download_zig(archive, hashlib.sha256(data).hexdigest())
+            self.assertEqual([c.args[0] for c in fetch.call_args_list],
+                             [f"{url}/{archive.name}" for url in ci.ZIG_SOURCES[:2]])
+            self.assertEqual(list(archive.parent.iterdir()), [archive])
+            self.assertEqual(archive.read_bytes(), data)
+
     def test_download_zig_retries_only_transient_network_errors(self):
         payload = b"pinned zig archive"
         digest = hashlib.sha256(payload).hexdigest()

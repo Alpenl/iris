@@ -1,8 +1,8 @@
 {
   "id": "example.watch-stats",
   "name": "窗口观影计时与媒体概览",
-  "version": "0.1.0",
-  "api_version": "0.1.1",
+  "version": "0.2.0",
+  "api_version": "0.1.2",
   "protocol": 2,
   "abi": 2,
   "author": "Iris Examples",
@@ -21,8 +21,16 @@
     "workspace_changed",
     "media_closed",
     "media_ended",
-    "seeked"
+    "seeked",
+    "component_use"
   ],
+  "component_slots": [
+    { "id": "watch_tools", "slot_kind": "media.tools", "view": "assets/watch-tools.json", "title": "观影统计" }
+  ],
+  "locales": {
+    "default_locale": "zh-Hans",
+    "files": { "zh-Hans": "assets/locales/zh-Hans.json", "en": "assets/locales/en.json" }
+  },
   "settings_command_id": "open_settings",
   "commands": [
     {

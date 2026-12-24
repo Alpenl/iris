@@ -547,6 +547,10 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
 - Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
 
+### 工作台工具组件验收（#338）
+
+使用[作者指南](PLUGIN_COMPONENTS.md)中的构建和实窗命令。`--workbench-components` 单独运行两种布局和容量测试，`--workbench-suite` 包含同一用例和其余工作台场景。两种模式均使用独立测试配置，实窗记录通过 `--output-report` 指定路径。运行前保持测试桌面可交互。实窗、受控故障注入、升级路径与未验收项分列在[实施记录](plugin-design-review/composition-acceptance.md)。自动检查不能代替人工读屏与真机触控。
+
 ### 插件生态与工作台契约验证（Issue #269 / API 0.0.3 → 0.1.1）
 
 `gpui-0.3.0` 分支已合入 `main` 并自 `v0.0.43`（API `0.0.3`）起持续发版至 `v0.0.56`（API `0.1.0` → `0.1.1`，兼容冻结的 `0.0.3` 与 `0.1.0`；`iris-api` 与 `iris-plugin-sdk` 三版均已发布至 crates.io，`0.1.1` 发布见 [run 50814710353](https://github.com/Alpenl/iris/actions/runs/50814710353)）。Issue #269 已于 2026-12-22 依 `AGENTS.md` §1.6 修订关闭条件并将 5 项非首版项拆出至 [#315](https://github.com/Alpenl/iris/issues/315) 与 [#316](https://github.com/Alpenl/iris/issues/316)，剩余物理设备/人工读屏/外部 WebDAV 验收项仍保持开放。下方先保留 `gpui-0.3.0` 候选阶段的 Linux 无头验证与 macOS 原生复审历史记录，后续双平台复测与 2026-12-22 补充见本节末尾及 [15-platform-verification.md](plugin-workbench/15-platform-verification.md)（§9–§10）。

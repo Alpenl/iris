@@ -876,6 +876,12 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
         (msg, ready_gen)
     });
 
+    // Also exercise a surviving message already dequeued just before advance.
+    // A stale media-bound callback must not block on this handoff.
+    assert_eq!(
+        shared.callback_generation(Some(Id(1)), gen0, crate::scope::EventScope::MediaScoped),
+        None
+    );
     // Release advance_window; consumer should wake only after scope.ready is restored.
     release_change.wait();
     adv_thread.join().unwrap().unwrap();
@@ -891,6 +897,22 @@ fn mailbox_next_holds_context_completion_until_advance_window_becomes_ready() {
             ..
         }) if operation == op
     ));
+    // next() has already returned a message. The actor and the Hub then race
+    // between generation lookup and a seek in the same window.
+    let after_seek = Generation {
+        seek: Id(1),
+        ..gen_next_media
+    };
+    arm_block.store(true, std::sync::atomic::Ordering::Release);
+    let advancing = shared.clone();
+    let change = std::thread::spawn(move || advancing.advance_window(Id(1), after_seek));
+    enter_change.wait();
+    let handoff = std::thread::spawn(move || release_change.wait());
+    let selected =
+        shared.callback_generation(Some(Id(1)), gen0, crate::scope::EventScope::ContextScoped);
+    handoff.join().unwrap();
+    change.join().unwrap().unwrap();
+    assert_eq!(selected, Some(after_seek));
     shared.stop();
 }
 
@@ -1009,4 +1031,282 @@ fn context_and_media_scoped_events_survive_advances_per_unified_event_scope() {
             .is_none()
     );
     shared.stop();
+}
+
+#[test]
+fn component_claim_cancellation_and_late_results_have_one_terminal_state() {
+    use crate::actor::component::{ComponentStatus, Phase, Purpose, Session};
+    let shared = mailbox();
+    let session = Arc::new(Session {
+        id: Id(1),
+        owner: "fixture".into(),
+        digest: [0; 32],
+        fields: BTreeMap::new(),
+        wake: Arc::new(|| {}),
+        delivery: Default::default(),
+        _memory: shared
+            .ledger
+            .reserve("fixture", &[(Resource::Handle, 1)])
+            .unwrap(),
+    });
+    let queued = session.turn(Purpose::Command).unwrap();
+    assert!(queued.eligible());
+    assert!(matches!(
+        session.turn(Purpose::Command),
+        Err(ErrorCode::Backpressure)
+    ));
+    session.lock().receipt.as_mut().unwrap().cancel();
+    assert!(!queued.claim(&shared.cancel));
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Cancelled)
+    );
+    let later = session.turn(Purpose::Command).unwrap();
+    drop(queued);
+    assert!(later.claim(&shared.cancel));
+    assert!(!later.claim(&shared.cancel));
+    {
+        let mut state = session.lock();
+        let r = state.receipt.as_mut().unwrap();
+        r.cancel();
+        assert_eq!(r.phase, Phase::Running);
+        r.expire(r.deadline);
+        assert_eq!(r.phase, Phase::Done(ComponentStatus::Unknown));
+    }
+    drop(later);
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Unknown)
+    );
+    let abandoned = session.turn(Purpose::Command).unwrap();
+    drop(abandoned);
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Unavailable)
+    );
+}
+
+fn component_fixture(
+    fields: BTreeMap<String, iris_api::ComponentField>,
+) -> (Mailbox, Arc<crate::actor::component::Session>) {
+    use crate::actor::component::Session;
+    let shared = Mailbox::new(
+        "fixture".into(),
+        Role::Control,
+        Generation::default(),
+        BTreeSet::from([
+            Capability::Notifications,
+            Capability::ControlPlayback,
+            Capability::UiOverlay,
+        ]),
+        Ledger::default(),
+        Arc::new(Reject),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let session = Arc::new(Session {
+        id: Id(2),
+        owner: "fixture".into(),
+        digest: [0; 32],
+        fields,
+        wake: Arc::new(|| {}),
+        delivery: Default::default(),
+        _memory: shared
+            .ledger
+            .reserve("fixture", &[(Resource::Handle, 1)])
+            .unwrap(),
+    });
+    (shared, session)
+}
+
+#[test]
+fn component_overlay_activation_survives_unmount_only_until_a_decision_or_projection() {
+    use crate::actor::component::{Purpose, receive};
+    use iris_api::{
+        Color, ComponentField, OverlayNode,
+        v2::{ComponentOutcome, ComponentRejection, ComponentValue, WireU64},
+    };
+    let (shared, session) =
+        component_fixture(BTreeMap::from([("hud".into(), ComponentField::Bool)]));
+    for accepted in [false, true] {
+        let mut turn = session.turn(Purpose::Switch(true)).unwrap();
+        turn.switch_field = Some("hud".into());
+        assert!(!session.lock().awaiting_overlay());
+        assert!(turn.claim(&shared.cancel));
+        assert!(session.lock().awaiting_overlay());
+        let mut reply = vec![HostCommand::ComponentResult {
+            outcome: if accepted {
+                ComponentOutcome::Applied
+            } else {
+                ComponentOutcome::Rejected {
+                    reason: ComponentRejection::Denied,
+                }
+            },
+        }];
+        if accepted {
+            reply.push(HostCommand::ComponentState {
+                use_id: session.id,
+                revision: WireU64(1),
+                values: BTreeMap::from([("hud".into(), ComponentValue::Bool(true))]),
+            });
+            reply.push(HostCommand::SetOverlay {
+                nodes: vec![OverlayNode::Line {
+                    x1: 0.1,
+                    y1: 0.1,
+                    x2: 0.9,
+                    y2: 0.9,
+                    color: Color::Accent,
+                    width: 1.5,
+                    opacity: 0.8,
+                }],
+            });
+        }
+        receive(
+            &shared,
+            Id(7),
+            Generation::default(),
+            &session,
+            Some(&turn),
+            &mut reply,
+            None,
+        )
+        .unwrap();
+        drop(turn);
+        let mut delivery = session.lock();
+        assert_eq!(delivery.awaiting_overlay(), accepted);
+        assert_eq!(delivery.overlay_requested, accepted);
+        delivery.receipt.take();
+        assert_eq!(delivery.awaiting_overlay(), accepted);
+        delivery.slots.clear();
+        assert!(!delivery.awaiting_overlay());
+    }
+}
+
+#[test]
+fn component_snapshots_commit_atomically_and_never_authorize_extra_effects() {
+    use crate::actor::component::{ComponentStatus, Phase, Purpose, receive};
+    use iris_api::{
+        ComponentField,
+        v2::{ComponentOutcome, ComponentRejection, ComponentValue, WireU64},
+    };
+    let (shared, session) = component_fixture(BTreeMap::from([(
+        "duration".to_owned(),
+        ComponentField::DurationMs,
+    )]));
+    let snapshot = |rev, value| HostCommand::ComponentState {
+        use_id: Id(2),
+        revision: WireU64(rev),
+        values: BTreeMap::from([(
+            "duration".into(),
+            ComponentValue::DurationMs(WireU64(value)),
+        )]),
+    };
+    let send = |turn: Option<&crate::actor::component::Turn>, mut batch: Vec<HostCommand>| {
+        receive(
+            &shared,
+            Id(7),
+            Generation::default(),
+            &session,
+            turn,
+            &mut batch,
+            None,
+        )
+    };
+    let applied = HostCommand::ComponentResult {
+        outcome: ComponentOutcome::Applied,
+    };
+    send(None, vec![snapshot(102, 900)]).unwrap();
+    let operation = session.turn(Purpose::Command).unwrap();
+    assert!(operation.claim(&shared.cancel));
+    send(Some(&operation), vec![applied.clone(), snapshot(103, 0)]).unwrap();
+    send(None, vec![snapshot(104, 1)]).unwrap();
+    send(None, vec![snapshot(103, 0)]).unwrap();
+    send(None, vec![snapshot(102, 900)]).unwrap();
+    assert_eq!(session.lock().revision, 104);
+    assert_eq!(
+        session.lock().values["duration"],
+        ComponentValue::DurationMs(WireU64(1))
+    );
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Confirmed(ComponentOutcome::Applied))
+    );
+    drop(operation);
+    assert_eq!(send(None, vec![applied.clone()]), Err(ErrorCode::Denied));
+    let mut wrong = snapshot(105, 2);
+    if let HostCommand::ComponentState { use_id, .. } = &mut wrong {
+        *use_id = Id(42);
+    }
+    for extra in [
+        wrong,
+        snapshot(105, 2),
+        applied.clone(),
+        HostCommand::SetSpeed { speed: 1.5 },
+        HostCommand::CopyToClipboard {
+            text: "never".into(),
+        },
+    ] {
+        let turn = session.turn(Purpose::Command).unwrap();
+        assert!(turn.claim(&shared.cancel));
+        assert_eq!(
+            send(Some(&turn), vec![applied.clone(), snapshot(105, 2), extra]),
+            Err(ErrorCode::Denied)
+        );
+        drop(turn);
+        assert_eq!(
+            session.lock().receipt.take().unwrap().phase,
+            Phase::Done(ComponentStatus::Unknown)
+        );
+        assert_eq!(session.lock().revision, 104);
+    }
+    for incomplete in [
+        vec![],
+        vec![applied.clone()],
+        vec![applied.clone(), snapshot(104, 9)],
+    ] {
+        let turn = session.turn(Purpose::Command).unwrap();
+        assert!(turn.claim(&shared.cancel));
+        send(Some(&turn), incomplete).unwrap();
+        assert_eq!(
+            session.lock().receipt.take().unwrap().phase,
+            Phase::Done(ComponentStatus::Unknown)
+        );
+        assert_eq!(session.lock().revision, 104);
+    }
+    // A timed-out observer cannot turn the late projection into a success signal.
+    let expired = session.turn(Purpose::Command).unwrap();
+    assert!(expired.claim(&shared.cancel));
+    {
+        let mut delivery = session.lock();
+        let receipt = delivery.receipt.as_mut().unwrap();
+        receipt.expire(receipt.deadline);
+    }
+    send(Some(&expired), vec![applied.clone(), snapshot(105, 42)]).unwrap();
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Unknown)
+    );
+    assert_eq!(session.lock().revision, 105);
+    let mut replay = vec![
+        snapshot(105, 42),
+        HostCommand::SetStatuses { badges: Vec::new() },
+        HostCommand::SetOverlay { nodes: vec![] },
+        HostCommand::SetSpeed { speed: 1.5 },
+    ];
+    crate::actor::component::discard_projection(&mut replay);
+    assert!(matches!(replay.as_slice(), [HostCommand::SetSpeed { .. }]));
+    let rejection = ComponentOutcome::Rejected {
+        reason: ComponentRejection::Conflict,
+    };
+    let turn = session.turn(Purpose::Command).unwrap();
+    assert!(turn.claim(&shared.cancel));
+    send(
+        Some(&turn),
+        vec![HostCommand::ComponentResult { outcome: rejection }],
+    )
+    .unwrap();
+    assert_eq!(
+        session.lock().receipt.take().unwrap().phase,
+        Phase::Done(ComponentStatus::Confirmed(rejection))
+    );
 }

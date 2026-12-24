@@ -1,6 +1,8 @@
 //! Explicit [`WindowSession`] presentation and stream-lifecycle facade.
 //! References keep the runtime's resource leases alive; polling is strictly
 //! batch-bounded and never performs filesystem/network I/O or joins workers.
+mod components;
+pub use components::{ComponentKey, ComponentView};
 mod diagnostics;
 mod effects;
 mod enhance;
@@ -68,6 +70,18 @@ impl PollReport {
 
 type UiOverrides = Option<UiThemeSpec>;
 
+struct RegionUse {
+    instance: Id,
+    media: Id,
+    cancel: iris_base::net::http_client::HttpCancel,
+}
+
+impl Drop for RegionUse {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// Unified window-scoped plugin facade owning declarative view slots, active
 /// [`crate::stream::session::StreamSession`] registration, and bounded [`ReadyEffect`] delivery.
 pub struct WindowSession {
@@ -76,7 +90,8 @@ pub struct WindowSession {
     catalog_synced: bool,
     ready: BTreeSet<String>,
     slots: BTreeMap<String, slots::Slots>,
-    active_workbench_regions: BTreeMap<(String, String), Id>,
+    components: BTreeMap<String, components::Use>,
+    active_workbench_regions: BTreeMap<(String, String), RegionUse>,
     pub(super) subtitle_session_id: Id,
     pub(super) subtitle_track_revisions: BTreeMap<i64, u64>,
     pub(super) active_subtitle_track_id: Option<i64>,
@@ -99,6 +114,7 @@ impl WindowSession {
             catalog_synced: false,
             ready: BTreeSet::new(),
             slots: BTreeMap::new(),
+            components: Default::default(),
             active_workbench_regions: BTreeMap::new(),
             subtitle_session_id,
             subtitle_track_revisions: BTreeMap::new(),
@@ -290,6 +306,7 @@ impl WindowSession {
     /// Enforces [`Capability::ReadChapters`] whenever `chapters` is non-empty.
     pub fn request_workbench_region(
         &mut self,
+        instance: Id,
         plugin_id: &str,
         region_id: &str,
         canvas_size: [f32; 2],
@@ -298,6 +315,9 @@ impl WindowSession {
     ) -> Result<(), ErrorCode> {
         super::validation::identifier(plugin_id)?;
         super::validation::identifier(region_id)?;
+        if !self.alive_workbenches.contains(&instance) {
+            return Err(ErrorCode::StaleHandle);
+        }
         if !canvas_size[0].is_finite()
             || !canvas_size[1].is_finite()
             || canvas_size[0] <= 0.0
@@ -329,12 +349,21 @@ impl WindowSession {
                 .sync_chapters(duration_secs, chapters.to_vec())?;
         }
         let generation = self.generation();
-        self.active_workbench_regions.insert(
-            (plugin_id.to_owned(), region_id.to_owned()),
-            generation.media,
-        );
-        self.sync_retained_dependencies();
-        self.client.send_wake_with_blob(
+        let installed = info.installed.as_ref().ok_or(ErrorCode::StaleHandle)?;
+        let key = (plugin_id.to_owned(), region_id.to_owned());
+        if self
+            .active_workbench_regions
+            .get(&key)
+            .is_some_and(|r| r.instance != instance)
+        {
+            return Err(ErrorCode::BadState);
+        }
+        let usage = RegionUse {
+            instance,
+            media: generation.media,
+            cancel: Default::default(),
+        };
+        self.client.send_workbench(
             plugin_id,
             HostEvent::WorkbenchRegionRequest {
                 region_id: region_id.to_owned(),
@@ -345,9 +374,18 @@ impl WindowSession {
                 duration: duration_secs,
                 paused: false,
             },
-            false,
-            None,
-        )
+            crate::hub::EventOrigin::Bound {
+                preset: None,
+                installation: installed.installation_id.clone(),
+                digest: installed.digest,
+                cancel: usage.cancel.clone(),
+            },
+        )?;
+        // Replace only on admission. Dropping the old use also fences a reply
+        // already in the window inbox, including a same-media refresh.
+        self.active_workbench_regions.insert(key, usage);
+        self.sync_retained_dependencies();
+        Ok(())
     }
 
     /// Returns the currently active decorative nodes for `(plugin_id, region_id)`,
@@ -374,6 +412,18 @@ impl WindowSession {
     /// subtitle translation grants bound to it.
     pub fn close_workbench_instance(&mut self, workbench_instance_id: Id) {
         self.alive_workbenches.remove(&workbench_instance_id);
+        self.close_components(workbench_instance_id);
+        self.active_workbench_regions
+            .retain(|(plugin_id, region_id), usage| {
+                if usage.instance != workbench_instance_id {
+                    return true;
+                }
+                if let Some(slots) = self.slots.get_mut(plugin_id) {
+                    slots.remove_workbench_region(region_id);
+                }
+                false
+            });
+        self.sync_retained_dependencies();
         if let Some(transfers) = self.client.subtitle_transfers() {
             transfers.revoke_workbench(workbench_instance_id);
         }
@@ -719,7 +769,7 @@ impl WindowSession {
                     |region_id, media_gen| {
                         self.active_workbench_regions
                             .get(&(id.clone(), region_id.to_owned()))
-                            == Some(&media_gen)
+                            .is_some_and(|usage| usage.media == media_gen)
                             && media_gen == current_generation.media
                     },
                 ) && let Some(action) =
@@ -730,6 +780,7 @@ impl WindowSession {
                 }
             }
         }
+        self.poll_components(&mut report);
         // Catalogue invalidations and closing a background modal do not change
         // the active form. Receipts are consumed separately by the submitter.
         report.dirty.modal = report.dirty.modal && prior_modal != self.modal_order_in_slots();
@@ -760,6 +811,7 @@ impl WindowSession {
                 owners.insert(slots.binding.installed.installation_id.clone());
             }
         }
+        owners.extend(self.components.values().map(|u| u.session.owner.clone()));
         for (plugin_id, _) in self.active_workbench_regions.keys() {
             if let Some(owner) = resolve_owner(plugin_id) {
                 owners.insert(owner);
@@ -825,6 +877,11 @@ impl WindowSession {
     /// Dispatches a user-initiated interactive event (`Command`, clicked `Action`,
     /// `ModalSubmit`, or `SourceEntryAction`) that permits `CopyToClipboard` / `ActivatePreset`.
     pub fn send_user_event(&self, plugin: &str, event: HostEvent<serde_json::Value>) -> PollReport {
+        if let HostEvent::Command { id, .. } | HostEvent::Action { id, .. } = &event
+            && self.component_command_busy(plugin, id)
+        {
+            return Self::sent(Some(plugin), Err(ErrorCode::Backpressure));
+        }
         Self::sent(Some(plugin), self.client.send_user_event(plugin, event))
     }
 

@@ -153,6 +153,28 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn component_role(&self) -> crate::WorkbenchRole {
+        crate::WorkbenchRole::Component {
+            commands: self.commands.iter().map(|c| c.id.clone()).collect(),
+            can_run: self.entry.is_some()
+                && self.subscribe_events.iter().any(|e| e == "component_use")
+                && self.supports_components(),
+            overlay: self.permissions.contains(&Capability::UiOverlay),
+        }
+    }
+    pub fn supports_components(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 2,
+                }
+            })
+    }
+
     /// Checks whether this manifest's declared `api_version` is compatible with `host_api`.
     pub fn check_api_compatibility(&self, host_api: &str) -> crate::ApiCompatibility {
         crate::check_api_compatibility(self.api_version.as_deref(), host_api)
@@ -209,6 +231,13 @@ impl Manifest {
             if !crate::is_valid_id(ev) || !subscribed.insert(ev.as_str()) {
                 return Err("invalid subscribe event");
             }
+        }
+        if subscribed.contains("component_use")
+            && (!self.supports_components()
+                || self.entry.is_none()
+                || self.component_slots.is_empty())
+        {
+            return Err("component_use requires API 0.1.2, Wasm and a component slot");
         }
         let mut sensitive = std::collections::BTreeSet::new();
         for key in &self.sensitive_keys {

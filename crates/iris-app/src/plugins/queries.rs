@@ -486,6 +486,13 @@ impl PluginController {
         self.browse.pending_resolve.is_some() || self.has_pending_resolve_intent()
     }
 
+    pub fn is_browse_pending(&self, id: iris_api::v2::Id) -> bool {
+        self.browse
+            .pending_browse
+            .as_ref()
+            .is_some_and(|p| p.req_id == id)
+            || self.catalog_visits.has_request(id)
+    }
     pub fn has_pending_browse(&self) -> bool {
         self.browse.pending_browse.is_some() || self.has_pending_browse_intent()
     }

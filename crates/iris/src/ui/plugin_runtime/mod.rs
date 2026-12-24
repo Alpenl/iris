@@ -42,7 +42,7 @@ pub(in crate::ui) fn source_icon_for_name(name: Option<&str>) -> Icon {
 #[derive(Default)]
 pub(in crate::ui) struct PluginUiState {
     pub(super) view_timers: BTreeMap<ViewTimerSlot, ((String, u32), gpui::Task<()>)>,
-    pub(in crate::ui) browse_timeout: Option<gpui::Task<()>>,
+    pub(in crate::ui) browse_timeouts: BTreeMap<iris_api::v2::Id, gpui::Task<()>>,
     pub(in crate::ui) resolve_timeout: Option<gpui::Task<()>>,
     pub(in crate::ui) inline_form_timeout: Option<gpui::Task<()>>,
     pub(in crate::ui) overlay_wake: Option<gpui::Task<()>>,
@@ -192,7 +192,9 @@ impl WindowShell {
 
     pub(super) fn close_plugin_browse(&mut self) {
         let out = self.app.close_plugin_browse();
-        self.plugin_ui.browse_timeout = None;
+        self.plugin_ui
+            .browse_timeouts
+            .retain(|id, _| self.app.plugins().is_browse_pending(*id));
         if out
             .effects
             .contains(&iris_app::PluginSideEffect::ResetThumbnails)

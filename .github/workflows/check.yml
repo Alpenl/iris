@@ -224,13 +224,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A previous desktop build may already have cached the exact clip.
+          # Never trust a filename alone. Other encoder outputs are regenerated.
+          clip="$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
+          if [[ -f "$clip" ]] && echo "15dd3c9622a0fc8000ab030c9ed079f1cedbec94915d234414ed0576e01bd604  $clip" | sha256sum --check --status; then
+            echo "Reusing verified workbench playback fixture"
+            exit 0
+          fi
           if ! command -v ffmpeg > /dev/null; then
             sudo apt-get update -q
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -y -v error -nostdin -f lavfi -i color=c=red:duration=100:size=256x144:rate=4 \
             -an -c:v libx264 -g 4 -crf 28 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
-            "$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
+            "$clip"
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

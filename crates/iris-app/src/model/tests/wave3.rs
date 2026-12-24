@@ -712,7 +712,7 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     app.select_custom_workbench(id, Some((1024, 768)), Some(&prompt))
         .unwrap();
     let instance = app.active_custom_workbench().unwrap().workbench_instance_id;
-    app.request_workbench_region(id, "marks", [240., 240.], 100., &[], Instant::now())
+    app.request_workbench_region(id, "marks", [240., 240.], 100., &[])
         .unwrap();
     wait_until_app("decoration failed", || {
         let _ = app.poll_plugins(Instant::now());
@@ -723,10 +723,10 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
     });
     let wb = app.active_custom_workbench().unwrap();
     assert_eq!(wb.workbench_instance_id, instance);
-    assert!(wb.region_nodes.is_empty());
+    assert!(app.workbench_region_nodes(id, "marks").is_empty());
     assert_eq!(app.effective_shell_config().frame, WindowFrame::Frameless);
     assert!(
-        app.request_workbench_region(id, "marks", [240., 240.], 100., &[], Instant::now())
+        app.request_workbench_region(id, "marks", [240., 240.], 100., &[])
             .is_err()
     );
     let exited = app

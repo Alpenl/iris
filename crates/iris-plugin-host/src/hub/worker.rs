@@ -444,26 +444,10 @@ impl Worker {
         }
     }
 
-    fn reap_quiescent_control(&mut self, id: &str) -> bool {
-        let has_window = !self.windows.is_empty();
-        let Some(plugin) = self.plugins.get_mut(id) else {
-            return false;
-        };
-        // An ordinary control trap may leave authorized independent
-        // media alive. Keep that Control until an explicit stop/reload.
-        if plugin.wants_control_reap(has_window)
-            && plugin.control().is_some_and(Control::is_quiescent)
-        {
-            plugin.runtime = RuntimeSlot::Idle;
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
     fn sync_plugin_status(&mut self, id: &str) {
-        self.reap_quiescent_control(id);
+        if let Some(plugin) = self.plugins.get_mut(id) {
+            self.dirty |= plugin.reap_quiescent_control(!self.windows.is_empty());
+        }
         if self.dirty {
             return;
         }
@@ -1002,7 +986,7 @@ impl Worker {
                     event: send.event,
                     generation: send.generation,
                     request: send.request.as_ref(),
-                    user_initiated: send.user_initiated,
+                    origin: send.origin,
                     attachment: send.attachment,
                 },
             );
@@ -1090,11 +1074,7 @@ impl Worker {
         // quiescent control is never published as `Stopping` for an already-`Idle` slot.
         let has_window = !self.windows.is_empty();
         for plugin in self.plugins.values_mut() {
-            if plugin.wants_control_reap(has_window)
-                && plugin.control().is_some_and(Control::is_quiescent)
-            {
-                plugin.runtime = RuntimeSlot::Idle;
-            }
+            plugin.reap_quiescent_control(has_window);
         }
         self.revision = self.revision.saturating_add(1);
         let plugins: Vec<PluginInfo> = self
@@ -1720,13 +1700,15 @@ mod state_machine_tests {
         rig.worker.command(Command::Send {
             window: Id(1),
             plugin: "vendor.gate".into(),
-            event: HostEvent::Command {
+            event: Box::new(HostEvent::Command {
                 id: "run".into(),
                 snapshot: None,
-            },
+            }),
             generation: Generation::default(),
             request: None,
-            user_initiated: true,
+            origin: crate::hub::EventOrigin::Ordinary {
+                user_initiated: true,
+            },
             wake_if_dormant: true,
             attachment: None,
         });

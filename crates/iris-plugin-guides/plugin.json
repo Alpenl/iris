@@ -1,8 +1,8 @@
 {
   "id": "iris.guides",
   "name": "构图辅助线",
-  "version": "0.1.1",
-  "api_version": "0.1.1",
+  "version": "0.1.2",
+  "api_version": "0.1.2",
   "author": "Iris",
   "description": "三分线、黄金分割、中心十字、电影画幅与安全区参考线",
   "protocol": 2,

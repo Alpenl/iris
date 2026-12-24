@@ -220,6 +220,7 @@ pub(crate) fn remote(resource: &iris_api::v2::stream::RemoteResource) -> Result<
 pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
+        ComponentResult { .. } | ComponentState { .. } => Err(ErrorCode::Denied),
         RequestOrigin { request_id, origin } => {
             if request_id.0 == 0 || request_id.0 > i64::MAX as u64 {
                 return Err(ErrorCode::InvalidArgument);

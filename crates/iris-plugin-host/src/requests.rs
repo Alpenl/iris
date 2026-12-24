@@ -8,6 +8,9 @@ use iris_base::net::http_client::HttpCancel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
+/// Maximum simultaneous source views in one host window.
+pub const MAX_SOURCE_VIEWS: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowseTarget {
     pub source: String,
@@ -85,7 +88,7 @@ impl SourceRequests {
         generation: Id,
         target: BrowseTarget,
     ) -> Result<(Id, Arc<RequestTicket>), ErrorCode> {
-        if self.views.len() >= 16 {
+        if self.views.len() >= MAX_SOURCE_VIEWS {
             return Err(ErrorCode::Backpressure);
         }
         super::validation::identifier(&target.source)?;

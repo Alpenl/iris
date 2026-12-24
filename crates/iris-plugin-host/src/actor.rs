@@ -1,5 +1,6 @@
 //! One owning thread per bounded Store. No UI caller joins a Store or I/O job.
 mod bridge;
+pub(crate) mod component;
 mod mailbox;
 mod operation;
 mod read;
@@ -432,11 +433,15 @@ fn run(
     updates: &SharedUpdates,
     diag: &ActorDiag,
 ) -> Result<(), ErrorCode> {
+    let mut subscriptions = component::Subscriptions::new();
     while let Some(mut message) = shared.next() {
         let _in_callback =
             (!matches!(message, Message::Sweep)).then_some(CallbackGuard(&shared.in_callback));
         let (global, windows) = shared.contexts();
         instance.retain_contexts(global, &windows);
+        // Keep the expired weak entry until the next Begin or window close.
+        // Standby replay can reach the guest before Begin, even if End was dropped.
+        subscriptions.retain(|window, _| windows.contains_key(window));
         if matches!(message, Message::Sweep) {
             continue;
         }
@@ -481,8 +486,7 @@ fn run(
             };
             current
         } else {
-            let Some(current) =
-                shared.current_generation_for_scope(window, generation, delivery_scope)
+            let Some(current) = shared.callback_generation(window, generation, delivery_scope)
             else {
                 continue;
             };
@@ -591,7 +595,32 @@ fn run(
                 ..
             }
         );
-        let reply = match if initialization {
+        let turn = match &message {
+            Message::Event { component, .. } => component.as_ref(),
+            _ => None,
+        };
+        if let Some(t) = turn {
+            let Some(w) = window else {
+                continue;
+            };
+            #[cfg(test)]
+            t.checkpoint(component::Checkpoint::Claim, w);
+            let begin = t.purpose == component::Purpose::Use(iris_api::v2::ComponentChange::Begin);
+            let session = Arc::downgrade(&t.session);
+            // A stale subscription has not entered the guest. Do not claim
+            // execution and then report a possibly applied write.
+            if !begin && !subscriptions.get(&w).is_some_and(|s| s.ptr_eq(&session)) {
+                continue;
+            }
+            if !t.claim(&shared.cancel) {
+                continue;
+            }
+            if begin {
+                subscriptions.insert(w, session);
+            }
+        }
+        instance.component_call(turn.is_some());
+        let mut reply = match if initialization {
             instance.call(&bytes, Duration::from_secs(5))
         } else {
             instance.on_event(&bytes)
@@ -616,6 +645,27 @@ fn run(
                 return Err(code);
             }
         };
+        instance.component_call(false);
+        #[cfg(test)]
+        if let Some(t) = turn {
+            t.checkpoint(component::Checkpoint::GuestReturned, window.unwrap());
+        }
+        if let Reply::Ok { ok } = &mut reply
+            && let Some(w) = window
+            && let Some(channel) = subscriptions.get(&w)
+            && (turn.is_some() || !ok.is_empty())
+        {
+            if let Some(session) = channel.upgrade() {
+                if let Err(code) =
+                    component::receive(shared, w, generation, &session, turn, ok, Some(&message))
+                {
+                    record_actor_error(diag, code, "Invalid component reply or forbidden effect");
+                    return Err(code);
+                }
+            } else {
+                component::discard_projection(ok);
+            }
+        }
         match reply {
             Reply::Ok { ok } if !ok.is_empty() => {
                 if let Err((code, detail)) =

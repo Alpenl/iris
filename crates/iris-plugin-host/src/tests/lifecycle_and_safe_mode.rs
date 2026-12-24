@@ -1502,11 +1502,17 @@ fn fault_isolation_two_strike_persistence_update_one_strike_rollback_and_runtime
         ws.retry_suspended_plugin("vendor.trap").unwrap();
         wait(|| {
             ws.poll();
+            // The catalog can still contain the pre-retry suspension. The
+            // attempt clears it on disk before instantiating the guest.
             host.telemetry().wasm_instantiations == 1
                 && ws
                     .list()
                     .iter()
                     .any(|p| p.id == "vendor.trap" && p.status == PluginStatus::FaultSuspended)
+                && fault_store
+                    .version_state(&trap_rec.installation_id, Some("1.0.0"), trap_rec.digest)
+                    .unwrap()
+                    .is_some_and(|f| f.suspended && f.consecutive_init_failures == 2)
         });
 
         ws.shutdown();
@@ -1752,6 +1758,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
             })
         });
 
+        let instance = ws.open_workbench_instance().unwrap();
         // `request_workbench_region` enforces `ReadChapters` when chapters non-empty.
         let chapter = ApiChapter {
             start_ms: 1000.into(),
@@ -1759,6 +1766,7 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
         };
         assert_eq!(
             ws.request_workbench_region(
+                instance,
                 "vendor.wb_nocap",
                 "marks",
                 [200.0, 20.0],
@@ -1768,10 +1776,43 @@ fn workbench_validation_check_archive_versioned_assets_source_summaries_and_regi
             Err(ErrorCode::Denied)
         );
         ws.request_workbench_region(
+            instance,
             "vendor.wb_reg",
             "marks",
             [200.0, 20.0],
             120.0,
+            std::slice::from_ref(&chapter),
+        )
+        .unwrap();
+        wait(|| {
+            ws.poll();
+            ws.workbench_region_nodes("vendor.wb_reg", "marks").len() == 1
+        });
+        // Closing and reopening the same region without a media advance cannot
+        // resurrect the old nodes or deliver an already queued old callback.
+        ws.request_workbench_region(instance, "vendor.wb_reg", "marks", [300., 30.], 120., &[])
+            .unwrap();
+        ws.close_workbench_instance(instance);
+        assert!(
+            ws.workbench_region_nodes("vendor.wb_reg", "marks")
+                .is_empty()
+        );
+        assert_eq!(
+            ws.request_workbench_region(instance, "vendor.wb_reg", "marks", [300., 30.], 120., &[]),
+            Err(ErrorCode::StaleHandle)
+        );
+        let next = ws.open_workbench_instance().unwrap();
+        ws.poll();
+        assert!(
+            ws.workbench_region_nodes("vendor.wb_reg", "marks")
+                .is_empty()
+        );
+        ws.request_workbench_region(
+            next,
+            "vendor.wb_reg",
+            "marks",
+            [200., 20.],
+            120.,
             std::slice::from_ref(&chapter),
         )
         .unwrap();
@@ -2071,7 +2112,9 @@ fn read_chapters_only_plugin_receives_chapters_without_state_leak() {
     });
 
     // Wake dormant plugin via request_workbench_region -> receives chapters without URI/title leak!
+    let instance = ws.open_workbench_instance().unwrap();
     ws.request_workbench_region(
+        instance,
         "vendor.chapters_only",
         "marks",
         [240.0, 240.0],
@@ -3088,6 +3131,569 @@ fn pending_first_use_rollback_preserves_and_reloads_source_summaries() {
             });
             rolled_back && summaries_restored
         });
+        host.shutdown();
+    }
+}
+
+const RESET_VIEW: &[u8] = br#"{"kind":"button","id":"reset_timer","action":"invoke_component_command","target":"reset","label":{"value":"Reset"}}"#;
+
+fn component_archive(id: &str, ack: &str, permissions: &[&str], view: &[u8]) -> Vec<u8> {
+    let wasm = reply_on_tag_wasm(b"nent_com", ack);
+    let manifest = serde_json::json!({
+        "id":id,"name":"Shared title","version":"1.0.0","protocol":2,"abi":2,
+        "api_version":iris_api::PLUGIN_API_VERSION,"entry":"plugin.wasm","permissions":permissions,
+        "subscribe_events":["component_use"],
+        "commands":[{"id":"reset","title":"Reset"},{"id":"private","title":"Other"}],
+        "component_slots":[{"id":"timer","slot_kind":"media.tools","view":"assets/tool.json"}]
+    });
+    zip_entries(&[
+        ("plugin.json", &serde_json::to_vec(&manifest).unwrap()),
+        ("plugin.wasm", &wasm),
+        ("assets/tool.json", view),
+    ])
+}
+
+#[test]
+fn component_mount_is_bound_to_provider_window_and_one_acknowledgement() {
+    use crate::{ComponentKey, ComponentStatus};
+    use iris_api::v2::{ComponentInput, ComponentOutcome};
+    let dir = TestDir::new("component-turn");
+    let mut installer = dir.installer();
+    let mut keys = Vec::new();
+    for (name, ack) in [
+        (
+            "tool.alpha",
+            r#"{"ok":[{"command":"component_result","outcome":"applied"}]}"#,
+        ),
+        ("tool.beta", r#"{"ok":[]}"#),
+    ] {
+        let archive = component_archive(name, ack, &[], RESET_VIEW);
+        let rec = install_user_archive(&mut installer, &archive, None, None);
+        keys.push(ComponentKey {
+            plugin: name.into(),
+            installation: rec.installation_id,
+            digest: rec.digest,
+            contribution: "timer".into(),
+        });
+    }
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut a, _) = host.open_window(&[], "dark");
+    let (mut b, _) = host.open_window(&[], "dark");
+    wait(|| {
+        a.poll();
+        b.poll();
+        a.component_slots(Some("media.tools")).len() == 2 && b.list().len() == 2
+    });
+    assert!(
+        a.list()
+            .iter()
+            .all(|info| info.status == PluginStatus::Dormant)
+    );
+    let ai = a.open_workbench_instance().unwrap();
+    let bi = b.open_workbench_instance().unwrap();
+    let key = &keys[0];
+    a.mount_component(ai, 1, key).unwrap();
+    // Re-registering a live mount is idempotent. A different provider
+    // cannot reuse its generation, since release only names the generation.
+    a.mount_component(ai, 1, key).unwrap();
+    assert_eq!(
+        a.mount_component(ai, 1, &keys[1]),
+        Err(ErrorCode::StaleHandle)
+    );
+    assert!(!a.component_active(&keys[1].plugin));
+    a.mount_component(ai, 2, key).unwrap();
+    wait(|| {
+        a.poll();
+        a.component_view(1, key).unwrap().status == ComponentStatus::Ready
+    });
+    assert!(!b.component_active(&key.plugin));
+    b.mount_component(bi, 1, key).unwrap();
+    a.mount_component(ai, 3, &keys[1]).unwrap();
+    wait(|| {
+        a.poll();
+        b.poll();
+        b.component_view(1, key).unwrap().status == ComponentStatus::Ready
+            && a.component_view(3, &keys[1]).unwrap().status == ComponentStatus::Ready
+    });
+    assert_eq!(
+        a.invoke_component(1, key, "private", ComponentInput::Trigger),
+        Err(ErrorCode::Denied)
+    );
+    assert_eq!(
+        a.invoke_component(1, &keys[1], "reset", ComponentInput::Trigger),
+        Err(ErrorCode::StaleHandle)
+    );
+    a.invoke_component(1, key, "reset", ComponentInput::Trigger)
+        .unwrap();
+    assert_eq!(
+        a.invoke_component(2, key, "reset", ComponentInput::Trigger),
+        Err(ErrorCode::Backpressure)
+    );
+    assert!(a.component_command_busy(&key.plugin, "reset"));
+    assert!(!a.component_command_busy(&key.plugin, "private"));
+    assert!(!b.component_command_busy(&key.plugin, "reset"));
+    let duplicate = a.send_user_event(
+        &key.plugin,
+        HostEvent::Command {
+            id: "reset".into(),
+            snapshot: None,
+        },
+    );
+    assert!(matches!(
+        duplicate.notices.as_slice(),
+        [crate::Notice::Error {
+            code: ErrorCode::Backpressure,
+            ..
+        }]
+    ));
+    a.advance_seek().unwrap();
+    a.invoke_component(3, &keys[1], "reset", ComponentInput::Trigger)
+        .unwrap();
+    wait(|| {
+        a.poll();
+        let primary = a.component_view(1, key).unwrap().status;
+        let secondary = a.component_view(3, &keys[1]).unwrap().status;
+        assert!(
+            matches!(
+                primary,
+                ComponentStatus::Pending | ComponentStatus::Confirmed(ComponentOutcome::Applied)
+            ),
+            "{primary:?} {secondary:?}"
+        );
+        assert!(
+            matches!(
+                secondary,
+                ComponentStatus::Pending | ComponentStatus::Unknown
+            ),
+            "{primary:?} {secondary:?}"
+        );
+        primary == ComponentStatus::Confirmed(ComponentOutcome::Applied)
+            && secondary == ComponentStatus::Unknown
+    });
+    assert_eq!(
+        a.component_view(2, key).unwrap().status,
+        ComponentStatus::Ready
+    );
+    // Each independent missing acknowledgement gets one read-only refresh.
+    // The first successful refresh must not consume the window's retry budget.
+    let incomplete = &keys[1];
+    wait(|| {
+        a.poll();
+        a.component_session(&incomplete.plugin)
+            .lock()
+            .receipt
+            .is_none()
+    });
+    a.invoke_component(3, incomplete, "reset", ComponentInput::Trigger)
+        .unwrap();
+    wait(|| {
+        a.poll();
+        a.component_session(&incomplete.plugin)
+            .lock()
+            .receipt
+            .is_none()
+    });
+    assert_eq!(
+        a.component_view(3, incomplete).unwrap().status,
+        ComponentStatus::Unknown
+    );
+    a.unmount_component(1);
+    assert!(a.component_view(1, key).is_none());
+    assert!(a.component_active(&key.plugin));
+    a.close_workbench_instance(ai);
+    assert!(!a.component_active(&key.plugin));
+    assert!(b.component_active(&key.plugin));
+    assert_eq!(a.mount_component(ai, 1, key), Err(ErrorCode::StaleHandle));
+    // Disable after the actor took the message from the queue, before it gained
+    // execution rights. The target window does not poll to assist cancellation.
+    {
+        use crate::actor::component::{Checkpoint, Phase};
+        use std::sync::{Arc, Mutex, mpsc};
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let callbacks = Arc::new(AtomicU64::new(0));
+        let observed = callbacks.clone();
+        let session = b.component_session(&key.plugin).clone();
+        session.lock().probe = Some(Arc::new(move |step, _| match step {
+            Checkpoint::Claim => {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Checkpoint::GuestReturned => {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Checkpoint::Dispatch => {}
+        }));
+        b.invoke_component(1, key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let report = a.set_enabled_with_snapshot(&key.plugin, false, PlaybackSnapshot::default());
+        assert!(report.notices.is_empty());
+        wait(|| {
+            a.poll();
+            a.list().iter().any(|p| p.id == key.plugin && !p.enabled)
+        });
+        resume.send(()).unwrap();
+        wait(|| {
+            matches!(
+                session.lock().receipt.as_ref().unwrap().phase,
+                Phase::Done(_)
+            )
+        });
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session.lock().receipt.as_ref().unwrap().phase,
+            Phase::Done(ComponentStatus::Unavailable)
+        );
+    }
+    wait(|| {
+        a.poll();
+        b.poll();
+        b.component_slots(Some("media.tools")).len() == 1 && !b.component_active(&key.plugin)
+    });
+    assert_eq!(
+        b.invoke_component(1, key, "reset", ComponentInput::Trigger),
+        Err(ErrorCode::StaleHandle)
+    );
+    let _ = b.set_enabled_with_snapshot(&key.plugin, true, PlaybackSnapshot::default());
+    wait(|| {
+        b.poll();
+        b.component_slots(Some("media.tools")).len() == 2
+    });
+    assert!(b.component_view(1, key).is_none());
+    b.mount_component(bi, 4, key).unwrap();
+    wait(|| {
+        b.poll();
+        b.component_view(4, key)
+            .is_some_and(|v| v.status == ComponentStatus::Ready)
+    });
+    let _ = b.uninstall(&key.plugin, false);
+    wait(|| {
+        b.poll();
+        b.list().len() == 1 && !b.component_active(&key.plugin)
+    });
+    assert_eq!(b.mount_component(bi, 5, key), Err(ErrorCode::StaleHandle));
+    b.close_workbench_instance(bi);
+    host.shutdown();
+}
+
+#[test]
+fn component_invalid_refresh_stops_until_explicit_retry_on_a_shared_use() {
+    use crate::{ComponentStatus, actor::component::Purpose};
+    use iris_api::v2::ComponentChange;
+    let dir = TestDir::new("component-missing-state");
+    let plugin = "tool.missing";
+    // The guest always omits the required field, even on a read-only refresh.
+    let archive = component_archive(
+        plugin,
+        r#"{"ok":[]}"#,
+        &[],
+        br#"{"kind":"component_value","id":"elapsed","field":"watched_ms","format":"duration_ms"}"#,
+    );
+    let rec = install_user_archive(&mut dir.installer(), &archive, None, None);
+    let key = crate::ComponentKey {
+        plugin: plugin.into(),
+        installation: rec.installation_id,
+        digest: rec.digest,
+        contribution: "timer".into(),
+    };
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut window, _) = host.open_window(&[], "dark");
+    wait(|| {
+        window.poll();
+        window.component_slots(None).len() == 1
+    });
+    let instance = window.open_workbench_instance().unwrap();
+    window.set_component_native(plugin, true).unwrap();
+    window.mount_component(instance, 1, &key).unwrap();
+    let session = window.component_session(plugin).clone();
+    for attempt in 0..2 {
+        if attempt == 1 {
+            window.unmount_component(1);
+            window.mount_component(instance, 1, &key).unwrap();
+            assert_eq!(window.component_session(plugin).id, session.id);
+            assert!(
+                session
+                    .lock()
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.purpose == Purpose::Use(ComponentChange::Refresh))
+            );
+        }
+        wait(|| {
+            window.poll();
+            window.component_view(1, &key).unwrap().status == ComponentStatus::Unavailable
+        });
+        assert!(session.lock().receipt.is_none());
+    }
+}
+
+fn install_component_counter(dir: &TestDir) -> crate::ComponentKey {
+    let plugin = "tool.counter";
+    let archive = component_archive(
+        plugin,
+        r#"{"ok":[{"command":"set_sidebar","panel":{"title":"Reset"}},{"command":"component_result","outcome":"applied"}]}"#,
+        &["ui_sidebar"],
+        RESET_VIEW,
+    );
+    let installed = install_user_archive(&mut dir.installer(), &archive, None, None);
+    crate::ComponentKey {
+        plugin: plugin.into(),
+        installation: installed.installation_id,
+        digest: installed.digest,
+        contribution: "timer".into(),
+    }
+}
+
+/// A running reset owns the old receipt, not the next temporary session.
+#[test]
+fn component_last_mount_reopens_before_previous_guest_reply_is_delivered() {
+    use crate::{ComponentStatus, actor::component::Checkpoint};
+    use iris_api::v2::ComponentInput;
+    use std::sync::{Arc, Mutex, mpsc};
+    let dir = TestDir::new("component-reopen");
+    let key = install_component_counter(&dir);
+    let plugin = key.plugin.as_str();
+    let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+    let (mut window, _) = host.open_window(&[], "dark");
+    wait(|| {
+        window.poll();
+        window.component_slots(None).len() == 1
+    });
+    let old = window.open_workbench_instance().unwrap();
+    window.mount_component(old, 1, &key).unwrap();
+    wait(|| {
+        window.poll();
+        window.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+    });
+    let (entered, paused) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let released = Mutex::new(released);
+    let old_session = window.component_session(plugin);
+    let prior = Arc::downgrade(old_session);
+    let old_id = old_session.id;
+    old_session.lock().probe = Some(Arc::new(move |step, _| {
+        if step == Checkpoint::GuestReturned {
+            entered.send(()).unwrap();
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    }));
+    window
+        .invoke_component(1, &key, "reset", ComponentInput::Trigger)
+        .unwrap();
+    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    window.close_workbench_instance(old);
+    let ended = !window.component_active(plugin);
+    let next = window.open_workbench_instance().unwrap();
+    window.mount_component(next, 2, &key).unwrap();
+    let next_id = window.component_session(plugin).id;
+    resume.send(()).unwrap();
+    assert_ne!(old_id, next_id);
+    assert!(ended);
+    wait(|| {
+        window.poll();
+        window.component_view(2, &key).unwrap().status == ComponentStatus::Ready
+            && prior.upgrade().is_none()
+    });
+    assert!(window.sidebar_panels().is_empty());
+    assert!(window.component_view(1, &key).is_none());
+    window.close_workbench_instance(next);
+    assert!(!window.component_active(plugin));
+    host.shutdown();
+}
+
+/// Exercise real queue, mailbox, Wasm and window delivery with an explicit stop at
+/// each ownership boundary. No timing assumption about which worker runs first.
+#[test]
+fn component_exit_during_dispatch_claim_reply_and_slow_delivery() {
+    use crate::{
+        ComponentStatus,
+        actor::component::{Checkpoint, Phase},
+    };
+    use iris_api::v2::{ComponentInput, ComponentOutcome};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let applied = ComponentStatus::Confirmed(ComponentOutcome::Applied);
+    for stop in [
+        Some(Checkpoint::Dispatch),
+        Some(Checkpoint::Claim),
+        Some(Checkpoint::GuestReturned),
+        None, // The reply has been confirmed but has not yet been read by the window.
+    ] {
+        let dir = TestDir::new("component-exit");
+        let key = install_component_counter(&dir);
+        let plugin = key.plugin.as_str();
+        let host = PluginHost::open_in(&dir.0, CredentialVault::in_memory(), &[], false).unwrap();
+        let (mut a, _) = host.open_window(&[], "dark");
+        let (mut b, _) = host.open_window(&[], "dark");
+        let (mut cold, _) = host.open_window(&[], "dark");
+        let left = a.open_workbench_instance().unwrap();
+        let sibling = a.open_workbench_instance().unwrap();
+        let right = b.open_workbench_instance().unwrap();
+        wait(|| {
+            a.poll();
+            b.poll();
+            a.component_slots(None).len() == 1 && b.component_slots(None).len() == 1
+        });
+        a.mount_component(left, 1, &key).unwrap();
+        wait(|| {
+            a.poll();
+            a.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+        });
+        a.mount_component(sibling, 2, &key).unwrap();
+        b.mount_component(right, 1, &key).unwrap();
+        wait(|| {
+            b.poll();
+            b.component_view(1, &key).unwrap().status == ComponentStatus::Ready
+        });
+        if matches!(stop, Some(Checkpoint::Dispatch | Checkpoint::Claim)) {
+            wait(|| {
+                cold.poll();
+                cold.component_slots(None).len() == 1
+            });
+            a.set_component_preset(plugin, true).unwrap();
+            wait(|| a.component_session(plugin).lock().preset_sent);
+        }
+        let (entered, paused) = mpsc::sync_channel(1);
+        let (resume, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let target = a.subtitle_session_id;
+        let probe = Arc::new(move |at, window| {
+            if at == Checkpoint::GuestReturned {
+                observed.lock().unwrap().push(window);
+            }
+            if window == target && Some(at) == stop {
+                entered.send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        });
+        for window in [&a, &b] {
+            window.component_session(plugin).lock().probe = Some(probe.clone());
+        }
+        a.invoke_component(1, &key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        if stop.is_some() {
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        } else {
+            wait(|| {
+                a.component_session(plugin)
+                    .lock()
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|r| r.phase == Phase::Done(applied))
+            });
+        }
+        // Same provider and local generation in another window. Its result must
+        // remain observable even with the first window stalled and the Hub full.
+        b.invoke_component(1, &key, "reset", ComponentInput::Trigger)
+            .unwrap();
+        a.close_workbench_instance(left);
+        let replacement = a.open_workbench_instance().unwrap();
+        a.mount_component(replacement, 3, &key).unwrap();
+        assert!(a.component_view(1, &key).is_none());
+        if stop == Some(Checkpoint::Dispatch) {
+            let tick = HostEvent::Tick {
+                generation: a.generation(),
+                position: 0.,
+                duration: 10.,
+                paused: true,
+            };
+            // Leave exactly one place for Begin. The preset itself cannot
+            // be queued, so no use may survive on the new window.
+            for _ in 0..62 {
+                assert!(a.send_to(plugin, tick.clone()).notices.is_empty());
+            }
+            assert_eq!(
+                cold.set_component_preset(plugin, true),
+                Err(ErrorCode::Backpressure)
+            );
+            assert!(!cold.component_active(plugin));
+            assert!(!a.send_to(plugin, tick).notices.is_empty());
+            // The old preset is leaving while an independent mount remains.
+            // A full queue must not leave that mount locked in preset mode.
+            a.set_component_preset(plugin, false).unwrap();
+            a.poll();
+            assert_eq!(
+                a.invoke_component(3, &key, "reset", ComponentInput::Trigger),
+                Err(ErrorCode::Backpressure)
+            );
+            assert!(a.component_session(plugin).lock().receipt.is_none());
+            assert!(a.component_deadline().is_some()); // only the unsent preset exit
+            a.advance_seek().unwrap();
+        } else if stop == Some(Checkpoint::Claim) {
+            // The Hub still drains, but the Actor is paused with a full mailbox.
+            // Preset events, unlike ticks, are independent of manifest subscriptions.
+            for _ in 0..32 {
+                assert!(
+                    a.send_to(plugin, HostEvent::PresetActivated)
+                        .notices
+                        .is_empty()
+                );
+            }
+            a.set_component_preset(plugin, false).unwrap();
+            let session = a.component_session(plugin);
+            wait(|| session.lock().preset_in_flight == 0);
+            let state = session.lock();
+            assert!(state.preset_sent);
+            assert!(state.preset_retry.is_some());
+        }
+        if stop.is_some() {
+            resume.send(()).unwrap();
+        }
+        wait(|| {
+            b.poll();
+            b.component_view(1, &key).unwrap().status == applied
+        });
+        assert_eq!(b.sidebar_panels()[0].1.title, "Reset");
+        let executed = matches!(stop, None | Some(Checkpoint::GuestReturned));
+        let expected = if executed {
+            vec![target, b.subtitle_session_id]
+        } else {
+            vec![b.subtitle_session_id]
+        };
+        assert_eq!(*calls.lock().unwrap(), expected, "{stop:?}");
+        wait(|| {
+            a.poll();
+            !a.component_view(2, &key).unwrap().preset && a.component_deadline().is_none()
+        });
+        for generation in [2, 3] {
+            assert!(!a.component_view(generation, &key).unwrap().preset);
+            assert_eq!(
+                a.component_view(generation, &key).unwrap().status,
+                ComponentStatus::Ready
+            );
+        }
+        assert_eq!(a.sidebar_panels().len(), usize::from(executed));
+        if executed {
+            assert_eq!(a.sidebar_panels()[0].1.title, "Reset");
+        }
+        let usage = Arc::downgrade(a.component_session(plugin));
+        a.set_component_native(plugin, true).unwrap();
+        a.close_workbench_instance(sibling);
+        a.close_workbench_instance(replacement);
+        assert!(a.component_active(plugin));
+        assert_eq!(a.sidebar_panels().len(), usize::from(executed));
+        a.set_component_native(plugin, false).unwrap();
+        assert!(!a.component_active(plugin));
+        assert!(a.sidebar_panels().is_empty());
+        wait(|| usage.upgrade().is_none());
+        assert_eq!(b.component_view(1, &key).unwrap().status, applied);
+        assert_eq!(*calls.lock().unwrap(), expected);
+        b.close_workbench_instance(right);
         host.shutdown();
     }
 }

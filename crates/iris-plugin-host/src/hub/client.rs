@@ -539,7 +539,9 @@ impl Client {
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
-            HostEvent::SourceBrowse { .. }
+            HostEvent::ComponentUse { .. }
+                | HostEvent::ComponentCommand { .. }
+                | HostEvent::SourceBrowse { .. }
                 | HostEvent::SourceResolve { .. }
                 | HostEvent::ResolveUrl { .. }
                 | HostEvent::RequestCancelled { .. }
@@ -550,10 +552,26 @@ impl Client {
             plugin,
             event,
             None,
-            user_initiated,
+            crate::hub::EventOrigin::Ordinary { user_initiated },
             wake_if_dormant,
             attachment,
         )
+    }
+
+    pub(crate) fn send_workbench(
+        &self,
+        plugin: &str,
+        event: HostEvent<serde_json::Value>,
+        origin: crate::hub::EventOrigin,
+    ) -> Result<(), ErrorCode> {
+        let wake = !matches!(
+            event,
+            HostEvent::ComponentUse {
+                change: iris_api::v2::ComponentChange::End,
+                ..
+            }
+        );
+        self.send_request(plugin, event, None, origin, wake, None)
     }
 
     fn send_request(
@@ -561,7 +579,7 @@ impl Client {
         plugin: &str,
         event: HostEvent<serde_json::Value>,
         request: Option<Arc<RequestTicket>>,
-        user_initiated: bool,
+        origin: crate::hub::EventOrigin,
         wake_if_dormant: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
@@ -578,10 +596,10 @@ impl Client {
         self.queue(Command::Send {
             window: inbox.id,
             plugin: plugin.into(),
-            event,
+            event: Box::new(event),
             generation,
             request,
-            user_initiated,
+            origin,
             wake_if_dormant,
             attachment,
         })
@@ -725,7 +743,16 @@ impl Client {
             filters: target.filters,
         };
         let id = ticket.id;
-        if let Err(error) = self.send_request(plugin, event, Some(ticket), false, true, None) {
+        if let Err(error) = self.send_request(
+            plugin,
+            event,
+            Some(ticket),
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            true,
+            None,
+        ) {
             let _ = inbox.lock().requests.close_view(&owner, view);
             return Err(error);
         }
@@ -758,7 +785,9 @@ impl Client {
                 filters: target.filters,
             },
             Some(ticket),
-            false,
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
             true,
             None,
         );
@@ -820,7 +849,16 @@ impl Client {
             state.requests.issue(&owner, context_gen, target)?
         };
         let id = ticket.id;
-        let result = self.send_request(plugin, event(id), Some(ticket), false, true, None);
+        let result = self.send_request(
+            plugin,
+            event(id),
+            Some(ticket),
+            crate::hub::EventOrigin::Ordinary {
+                user_initiated: false,
+            },
+            true,
+            None,
+        );
         self.finish_send(inbox, &owner, id, result)?;
         Ok(id)
     }

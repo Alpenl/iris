@@ -165,12 +165,43 @@ fn detail_header_actions(
         }
     }
 
+    let component_provider = m.plugins().window().has_dynamic_components(&f.info.id);
+    if enabled && !attention && component_provider {
+        let pid = f.info.id.clone();
+        let active = m.plugins().window().component_native(&pid);
+        let label = if active {
+            s_ws::component_stop(loc)
+        } else {
+            s_ws::component_start(loc)
+        };
+        buttons.push(
+            a11y_action_button(
+                "plugin-component-native",
+                label,
+                format!("{label} · {}", f.name),
+                ButtonVariant::Secondary,
+                t,
+            )
+            .on_click(model_listener(model, move |this, _, _, cx| {
+                if let Err(code) = this.app.set_component_native(&pid, !active) {
+                    this.show_error_toast(
+                        iris_app::error_code_label(this.ui_locale(), code).to_owned(),
+                        cx,
+                    );
+                }
+                this.notify_ui(cx);
+            }))
+            .into_any_element(),
+        );
+    }
+
     // Toolbar/status-only guests have no static command to trigger first use.
     // A process-wide Ready guest may still be detached from this window.
     if enabled
         && !attention
         && matches!(f.info.status, PluginStatus::Dormant | PluginStatus::Ready)
         && f.manifest.is_some_and(|mf| mf.entry.is_some())
+        && !component_provider
         && !m.plugins().is_ready(&f.info.id)
     {
         let pid = f.info.id.clone();

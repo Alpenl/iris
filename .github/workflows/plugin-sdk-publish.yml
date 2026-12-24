@@ -163,12 +163,11 @@ jobs:
           iris-plugin-sdk = "${version}"
           TOML
           cat > "$work/src/lib.rs" <<'RS'
-          use iris_api::PLUGIN_API_VERSION;
-
-          #[no_mangle]
-          pub extern "C" fn iris_api_version_is_frozen() -> bool {
-              PLUGIN_API_VERSION == "0.1.1"
+          #[test]
+          fn sdk_and_api_share_the_wire_version() {
+              assert_eq!(iris_api::PLUGIN_API_VERSION, "0.1.2");
+              assert_eq!(iris_plugin_sdk::api::PLUGIN_API_VERSION, iris_api::PLUGIN_API_VERSION);
           }
           RS
           cargo generate-lockfile --manifest-path "$work/Cargo.toml"
-          cargo check --manifest-path "$work/Cargo.toml" --locked
+          cargo test --lib --manifest-path "$work/Cargo.toml" --locked

@@ -8,12 +8,13 @@ use iris_plugin_sdk::{
     api::{
         Color, MediaKind, TextAlign, Widget,
         v2::{
-            Capability, ErrorCode, HostCommand, HostEvent, SidebarTab,
+            Capability, ComponentChange, ComponentInput, ComponentRejection, ComponentValue,
+            ErrorCode, HostCommand, HostEvent, Id, SidebarTab, WireU64,
             source::{PlaybackSnapshot, TrackSummary},
         },
     },
     client::{Host, Init},
-    preset,
+    component, preset,
     serde_json::Value,
     ui::{
         ModalBuilder, OverlayBuilder, SectionBuilder, SidebarBuilder, StatusBadgeBuilder,
@@ -45,6 +46,8 @@ struct WorkspaceInfo {
 }
 
 struct WindowState {
+    usage: Option<Id>,
+    revision: u64,
     last_tick_ms: Option<u64>,
     watched_ms: u64,
     snapshot: Option<PlaybackSnapshot>,
@@ -58,6 +61,8 @@ struct WindowState {
 impl Default for WindowState {
     fn default() -> Self {
         Self {
+            usage: None,
+            revision: 0,
             last_tick_ms: None,
             watched_ms: 0,
             snapshot: None,
@@ -71,6 +76,26 @@ impl Default for WindowState {
 }
 
 impl WindowState {
+    fn hud(&self) -> bool {
+        self.hud_enabled || self.hud_preset_active
+    }
+    fn playing(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| !s.paused && (s.media.is_some() || s.uri.is_some()))
+    }
+    fn reset(&mut self, now: u64) {
+        self.watched_ms = 0;
+        self.last_tick_ms = self.playing().then_some(now);
+        self.pace_samples.clear();
+    }
+    fn set_hud(&mut self, desired: bool) -> bool {
+        if self.hud_preset_active {
+            return false;
+        }
+        self.hud_enabled = desired;
+        true
+    }
     fn accumulate(&mut self, now_ms: u64) {
         if let Some(last) = self.last_tick_ms {
             self.watched_ms = self
@@ -94,6 +119,10 @@ impl WindowState {
     }
 
     fn apply_snapshot(&mut self, snapshot: PlaybackSnapshot, now_ms: u64, reset_clock: bool) {
+        if self.usage.is_none() {
+            self.snapshot = Some(snapshot);
+            return;
+        }
         if reset_clock {
             self.last_tick_ms = None;
         }
@@ -108,7 +137,11 @@ impl WindowState {
         self.snapshot = Some(snapshot);
     }
 
-    fn render_ui(&self, init: &Init, include_overlay: bool) -> Vec<HostCommand> {
+    fn render_ui(&mut self, init: &Init, include_overlay: bool) -> Vec<HostCommand> {
+        let Some(use_id) = self.usage else {
+            return Vec::new();
+        };
+        self.revision = self.revision.saturating_add(1);
         let snap = self.snapshot.as_ref();
         let watched_secs = self.watched_ms / 1000;
         let badge = StatusBadgeBuilder::new("watch-timer", format_badge_text(watched_secs, snap))
@@ -120,11 +153,25 @@ impl WindowState {
             watched_secs,
             snap,
             self.workspace.as_ref(),
-            self.hud_enabled,
+            self.hud(),
             self.hud_preset_active,
         )
         .into_command();
-        let mut cmds = vec![badge, sidebar];
+        let mut cmds = vec![
+            badge,
+            sidebar,
+            component::state(
+                use_id,
+                self.revision,
+                [
+                    (
+                        "watched_ms".into(),
+                        ComponentValue::DurationMs(WireU64(self.watched_ms)),
+                    ),
+                    ("hud_enabled".into(), ComponentValue::Bool(self.hud())),
+                ],
+            ),
+        ];
         if include_overlay && init.has_capability(Capability::UiOverlay) {
             cmds.push(build_overlay(self));
         }
@@ -163,7 +210,12 @@ impl Stats {
                     .route(
                         window,
                         generation,
-                        |state, _, _| state.last_tick_ms = None,
+                        |state, old, new| {
+                            // Seeking changes media position, not the wall clock.
+                            if old.context != new.context || old.media != new.media {
+                                state.last_tick_ms = None;
+                            }
+                        },
                         |state| handle_window_event(state, *body, init, host),
                     )
                     .unwrap_or_else(|| Ok(Vec::new()))
@@ -181,27 +233,81 @@ fn handle_window_event(
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     match event {
         HostEvent::WindowOpened { snapshot } => {
+            state.snapshot = snapshot;
             state.last_tick_ms = None;
-            if let Some(snap) = snapshot {
-                let now = host.clock(true)?.0;
-                state.apply_snapshot(snap, now, true);
-            } else {
-                state.snapshot = None;
+            Ok(Vec::new())
+        }
+        HostEvent::ComponentUse { use_id, change } => {
+            match change {
+                ComponentChange::Begin if state.usage != Some(use_id) => {
+                    state.usage = Some(use_id);
+                    state.hud_enabled = false;
+                    state.hud_preset_active = false;
+                    state.reset(host.clock(true)?.0);
+                }
+                _ if state.usage != Some(use_id) => return Ok(Vec::new()),
+                ComponentChange::End => {
+                    state.usage = None;
+                    state.last_tick_ms = None;
+                    state.hud_enabled = false;
+                    state.hud_preset_active = false;
+                    return Ok(Vec::new());
+                }
+                _ => {}
             }
-            Ok(state.render_ui(init, false))
+            Ok(state.render_ui(init, true))
+        }
+        HostEvent::ComponentCommand {
+            use_id,
+            component_id,
+            command_id,
+            input,
+        } => {
+            if state.usage != Some(use_id) || component_id != "watch_tools" {
+                return Ok(vec![component::rejected(ComponentRejection::Unavailable)]);
+            }
+            let result = match (command_id.as_str(), input) {
+                ("reset", ComponentInput::Trigger) => {
+                    state.reset(host.clock(true)?.0);
+                    component::applied()
+                }
+                (
+                    "toggle_hud",
+                    ComponentInput::SetBool {
+                        field,
+                        expected,
+                        desired,
+                    },
+                ) if field == "hud_enabled" => {
+                    if !init.has_capability(Capability::UiOverlay) {
+                        component::rejected(ComponentRejection::Denied)
+                    } else if state.hud_preset_active {
+                        component::rejected(ComponentRejection::Preset)
+                    } else if state.hud() == desired {
+                        component::applied()
+                    } else if state.hud() != expected {
+                        component::rejected(ComponentRejection::Conflict)
+                    } else {
+                        state.set_hud(desired);
+                        component::applied()
+                    }
+                }
+                _ => component::rejected(ComponentRejection::Denied),
+            };
+            let mut reply = state.render_ui(init, true);
+            reply.push(result);
+            Ok(reply)
         }
         HostEvent::MediaOpened { snapshot, .. } => {
-            state.last_tick_ms = None;
-            state.record_pace_sample(snapshot.speed, snapshot.paused);
-            state.snapshot = Some(snapshot);
-            Ok(state.render_ui(init, state.hud_enabled))
+            state.apply_snapshot(snapshot, host.clock(true)?.0, true);
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::MediaClosed { .. } => {
             let now = host.clock(true)?.0;
             state.accumulate(now);
             state.last_tick_ms = None;
             state.snapshot = None;
-            Ok(state.render_ui(init, state.hud_enabled))
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::MediaEnded { .. } => {
             let now = host.clock(true)?.0;
@@ -210,8 +316,10 @@ fn handle_window_event(
             if let Some(snap) = state.snapshot.as_mut() {
                 snap.paused = true;
             }
-            state.record_pace_sample(0.0, true);
-            Ok(state.render_ui(init, state.hud_enabled))
+            if state.usage.is_some() {
+                state.record_pace_sample(0.0, true);
+            }
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::Seeked { position, .. } => {
             if let Some(snap) = state.snapshot.as_mut()
@@ -220,7 +328,7 @@ fn handle_window_event(
             {
                 snap.position = position;
             }
-            Ok(state.render_ui(init, state.hud_enabled))
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::WorkspaceChanged {
             locale,
@@ -247,7 +355,7 @@ fn handle_window_event(
         HostEvent::StateChanged { snapshot, .. } => {
             let now = host.clock(true)?.0;
             state.apply_snapshot(snapshot, now, false);
-            Ok(state.render_ui(init, state.hud_enabled))
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::Tick {
             position,
@@ -255,39 +363,51 @@ fn handle_window_event(
             paused,
             ..
         } => {
-            let now = host.clock(true)?.0;
-            if !paused {
-                state.accumulate(now);
-            }
-            state.last_tick_ms = (!paused).then_some(now);
-            let speed = state.snapshot.as_ref().map_or(1.0, |s| s.speed);
             if let Some(snap) = state.snapshot.as_mut() {
                 snap.position = position;
                 snap.duration = duration;
                 snap.paused = paused;
             }
+            if state.usage.is_none() {
+                return Ok(Vec::new());
+            }
+            let now = host.clock(true)?.0;
+            let playing = state.playing();
+            let changed = playing != state.last_tick_ms.is_some();
+            let prior = state.watched_ms / 1000;
+            if playing {
+                state.accumulate(now);
+            }
+            state.last_tick_ms = playing.then_some(now);
+            let speed = state.snapshot.as_ref().map_or(1.0, |s| s.speed);
+            if !changed && prior == state.watched_ms / 1000 {
+                return Ok(Vec::new());
+            }
             state.record_pace_sample(speed, paused);
-            Ok(state.render_ui(init, state.hud_enabled))
+            Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::Command { id, snapshot } | HostEvent::Action { id, snapshot, .. } => {
             if let Some(snap) = snapshot {
                 state.snapshot = Some(snap);
             }
-            handle_action(state, &id, init)
+            if state.usage.is_none() {
+                return Ok(Vec::new());
+            }
+            handle_action(state, &id, init, host.clock(true)?.0)
         }
         HostEvent::ModalSubmit { id, values, .. } if id == SETTINGS_MODAL_ID => {
             let next_hud = values.get("hud_enabled").map(String::as_str) == Some("true");
             let next_osd = values.get("osd_feedback").map(String::as_str) == Some("true");
             let hud_changed = next_hud != state.hud_enabled;
-            state.hud_enabled = next_hud;
+            state.set_hud(next_hud);
             state.osd_feedback = next_osd;
             let mut cmds = vec![close_modal(Some(SETTINGS_MODAL_ID.into()))];
             cmds.push(feedback_command(
                 state.osd_feedback,
-                if state.hud_enabled {
-                    "已应用设置（矢量 HUD 开启）"
+                if state.hud_preset_active {
+                    "已保存提示设置，HUD 由预设控制"
                 } else {
-                    "已应用设置（矢量 HUD 关闭）"
+                    "已保存本窗口的显示偏好"
                 },
             ));
             cmds.extend(state.render_ui(init, hud_changed || state.hud_enabled));
@@ -296,12 +416,10 @@ fn handle_window_event(
         HostEvent::ModalCancel { .. } => Ok(Vec::new()),
         HostEvent::PresetActivated => {
             state.hud_preset_active = true;
-            state.hud_enabled = true;
             Ok(state.render_ui(init, true))
         }
         HostEvent::PresetDeactivated => {
             state.hud_preset_active = false;
-            state.hud_enabled = false;
             Ok(state.render_ui(init, true))
         }
         _ => Ok(Vec::new()),
@@ -321,14 +439,13 @@ fn handle_action(
     state: &mut WindowState,
     action_id: &str,
     init: &Init,
+    now: u64,
 ) -> Result<Vec<HostCommand>, ErrorCode> {
     let mut cmds = Vec::new();
-    let mut sync_overlay = state.hud_enabled;
+    let mut sync_overlay = state.hud();
     match action_id {
         "reset" => {
-            state.watched_ms = 0;
-            state.last_tick_ms = None;
-            state.pace_samples.clear();
+            state.reset(now);
             cmds.push(toast("已重置当前窗口观影计时"));
             if state.osd_feedback {
                 cmds.push(playback::show_osd("观影计时已归零"));
@@ -338,22 +455,12 @@ fn handle_action(
             let currently_paused = state.snapshot.as_ref().is_some_and(|s| s.paused);
             let target_paused = !currently_paused;
             cmds.push(playback::set_paused(target_paused));
-            cmds.push(feedback_command(
-                state.osd_feedback,
-                if target_paused {
-                    "已暂停播放"
-                } else {
-                    "继续播放"
-                },
-            ));
         }
         "speed_1x" => {
             cmds.push(playback::set_speed(1.0));
-            cmds.push(feedback_command(state.osd_feedback, "倍速已重置为 1.0x"));
         }
         "speed_1_5x" => {
             cmds.push(playback::set_speed(1.5));
-            cmds.push(feedback_command(state.osd_feedback, "倍速已切换为 1.5x"));
         }
         "toggle_subs" => {
             cmds.push(HostCommand::ToggleSubtitles);
@@ -361,33 +468,18 @@ fn handle_action(
         "set_ab_15s" => {
             if let Some((start, end)) = compute_ab_window(state.snapshot.as_ref()) {
                 cmds.push(HostCommand::SetAbLoop { start, end });
-                cmds.push(feedback_command(
-                    state.osd_feedback,
-                    format!(
-                        "已设置 A-B 循环：{} – {}",
-                        format_mmss(start),
-                        format_mmss(end)
-                    ),
-                ));
             } else {
                 cmds.push(toast("当前媒体长度不足，无法设置 15 秒 A-B 循环"));
             }
         }
         "clear_ab" => {
             cmds.push(HostCommand::ClearAbLoop);
-            cmds.push(feedback_command(state.osd_feedback, "已清除 A-B 循环"));
         }
         "toggle_hud" => {
-            state.hud_enabled = !state.hud_enabled;
+            if !state.set_hud(!state.hud()) {
+                return Ok(vec![toast("HUD 由预设控制，请先退出预设")]);
+            }
             sync_overlay = true;
-            cmds.push(feedback_command(
-                state.osd_feedback,
-                if state.hud_enabled {
-                    "已开启视口矢量 HUD"
-                } else {
-                    "已关闭视口矢量 HUD"
-                },
-            ));
         }
         "toggle_hud_preset" => {
             if state.hud_preset_active {
@@ -403,10 +495,6 @@ fn handle_action(
                 state.workspace.as_ref(),
             );
             cmds.push(playback::copy_to_clipboard(summary));
-            cmds.push(feedback_command(
-                state.osd_feedback,
-                "已复制当前窗口媒体摘要",
-            ));
         }
         "open_settings" => {
             if init.has_capability(Capability::UiModal) {
@@ -449,7 +537,7 @@ fn handle_action(
 }
 
 fn build_overlay(state: &WindowState) -> HostCommand {
-    if !state.hud_enabled {
+    if !state.hud() {
         return HostCommand::SetOverlay { nodes: Vec::new() };
     }
     let watched_secs = state.watched_ms / 1000;
@@ -874,6 +962,42 @@ mod tests {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
+    fn begin(stats: &mut Stats, host: &mut MockHost, window: u64, g: Generation) {
+        let snap = PlaybackSnapshot {
+            media: Some(Id(1)),
+            paused: true,
+            ..Default::default()
+        };
+        assert!(
+            stats
+                .event(
+                    scoped(
+                        window,
+                        g,
+                        HostEvent::WindowOpened {
+                            snapshot: Some(snap)
+                        }
+                    ),
+                    host
+                )
+                .unwrap()
+                .is_empty()
+        );
+        stats
+            .event(
+                scoped(
+                    window,
+                    g,
+                    HostEvent::ComponentUse {
+                        use_id: Id(window),
+                        change: super::ComponentChange::Begin,
+                    },
+                ),
+                host,
+            )
+            .unwrap();
+    }
+
     fn tick(paused: bool) -> HostEvent<Value> {
         HostEvent::Tick {
             generation: Generation::default(),
@@ -881,6 +1005,142 @@ mod tests {
             duration: 60.0,
             paused,
         }
+    }
+
+    #[test]
+    fn component_timer_uses_real_time_and_explicit_hud_preference() {
+        use super::{ComponentChange, ComponentInput, ComponentValue, WireU64};
+        let mut stats = Stats::default();
+        let mut host = MockHost::default();
+        let g = Generation::default();
+        stats.event(init_with_grants(), &mut host).unwrap();
+        assert!(
+            stats
+                .event(scoped(1, g, tick(false)), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+        begin(&mut stats, &mut host, 1, g);
+        let action = |id: &str, input| {
+            scoped(
+                1,
+                g,
+                HostEvent::ComponentCommand {
+                    use_id: Id(1),
+                    component_id: "watch_tools".into(),
+                    command_id: id.into(),
+                    input,
+                },
+            )
+        };
+        let switch = || {
+            action(
+                "toggle_hud",
+                ComponentInput::SetBool {
+                    field: "hud_enabled".into(),
+                    expected: false,
+                    desired: true,
+                },
+            )
+        };
+        let snap = PlaybackSnapshot {
+            media: Some(Id(1)),
+            speed: 1.5,
+            paused: false,
+            ..Default::default()
+        };
+        stats
+            .event(
+                scoped(
+                    1,
+                    g,
+                    HostEvent::StateChanged {
+                        generation: g,
+                        snapshot: snap,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        host.clock_ms = 3100;
+        let cmds = stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        assert_eq!(badge_text(&cmds), "本窗口已看 3 秒");
+        for _ in 0..2 {
+            let cmds = stats.event(switch(), &mut host).unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c,HostCommand::SetOverlay{nodes} if !nodes.is_empty()))
+            );
+        }
+        stats
+            .event(scoped(1, g, HostEvent::PresetActivated), &mut host)
+            .unwrap();
+        let cmds = stats
+            .event(scoped(1, g, HostEvent::PresetDeactivated), &mut host)
+            .unwrap();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c,HostCommand::SetOverlay{nodes} if !nodes.is_empty()))
+        );
+        let cmds = stats
+            .event(action("reset", ComponentInput::Trigger), &mut host)
+            .unwrap();
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(
+                    c,
+                    HostCommand::ComponentResult {
+                        outcome: iris_plugin_sdk::api::v2::ComponentOutcome::Applied
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(cmds.iter().any(|c|matches!(c,HostCommand::ComponentState{values,..} if values["watched_ms"]==ComponentValue::DurationMs(WireU64(0)) && values["hud_enabled"]==ComponentValue::Bool(true))));
+        host.clock_ms += 1500;
+        assert_eq!(
+            badge_text(&stats.event(scoped(1, g, tick(false)), &mut host).unwrap()),
+            "本窗口已看 1 秒"
+        );
+        let usage = |id, change| {
+            scoped(
+                1,
+                g,
+                HostEvent::ComponentUse {
+                    use_id: Id(id),
+                    change,
+                },
+            )
+        };
+        stats
+            .event(usage(1, ComponentChange::End), &mut host)
+            .unwrap();
+        assert!(
+            stats
+                .event(scoped(1, g, tick(false)), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            badge_text(
+                &stats
+                    .event(usage(2, ComponentChange::Begin), &mut host)
+                    .unwrap()
+            ),
+            "本窗口已看 0 秒"
+        );
+        assert!(
+            stats
+                .event(usage(1, ComponentChange::End), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !stats
+                .event(usage(2, ComponentChange::Refresh), &mut host)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn badge_text(cmds: &[HostCommand]) -> String {
@@ -922,6 +1182,81 @@ mod tests {
     }
 
     #[test]
+    fn seeking_keeps_wall_time_and_inactive_windows_only_cache_playback() {
+        let mut stats = Stats::default();
+        let mut host = MockHost::default();
+        let mut g = Generation::default();
+        stats.event(init_with_grants(), &mut host).unwrap();
+        begin(&mut stats, &mut host, 1, g);
+        stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        // A succession of seeks must neither add the target position nor
+        // discard real playing time between ticks.
+        for step in 1..=4 {
+            host.clock_ms = 300 * step;
+            g.seek = Id(step);
+            stats
+                .event(
+                    scoped(
+                        1,
+                        g,
+                        HostEvent::Seeked {
+                            generation: g,
+                            position: 10.0 * step as f64,
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+            stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        }
+        assert_eq!(stats.windows.get(&Id(1)).unwrap().watched_ms, 1200);
+        let usage = |id, change| {
+            scoped(
+                1,
+                g,
+                HostEvent::ComponentUse {
+                    use_id: Id(id),
+                    change,
+                },
+            )
+        };
+        stats
+            .event(usage(1, super::ComponentChange::End), &mut host)
+            .unwrap();
+        for n in 1..=2 {
+            host.clock_ms += 1000;
+            stats
+                .event(
+                    scoped(
+                        1,
+                        g,
+                        HostEvent::StateChanged {
+                            generation: g,
+                            snapshot: PlaybackSnapshot {
+                                media: Some(Id(1)),
+                                paused: n == 2,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+        }
+        let idle = stats.windows.get(&Id(1)).unwrap();
+        assert_eq!(idle.watched_ms, 1200);
+        assert!(idle.last_tick_ms.is_none());
+        assert!(idle.snapshot.as_ref().unwrap().paused);
+        stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        stats
+            .event(usage(2, super::ComponentChange::Begin), &mut host)
+            .unwrap();
+        let active = stats.windows.get(&Id(1)).unwrap();
+        assert_eq!(active.watched_ms, 0);
+        assert_eq!(active.last_tick_ms, Some(host.clock_ms));
+    }
+
+    #[test]
     fn ticks_accumulate_per_window_respect_pause_and_clamp_gaps() {
         let mut stats = Stats::default();
         let mut host = MockHost::default();
@@ -934,6 +1269,7 @@ mod tests {
                 .is_empty()
         );
 
+        begin(&mut stats, &mut host, 1, gen0);
         host.clock_ms = 1_000;
         let cmds = stats
             .event(scoped(1, gen0, tick(false)), &mut host)
@@ -971,6 +1307,7 @@ mod tests {
         assert_eq!(badge_text(&cmds), "本窗口已看 9 秒");
 
         // Window 2 stays isolated from window 1.
+        begin(&mut stats, &mut host, 2, gen0);
         let cmds = stats
             .event(scoped(2, gen0, tick(false)), &mut host)
             .unwrap();
@@ -991,6 +1328,7 @@ mod tests {
         let grants = manifest_grants();
 
         stats.event(init_with_grants(), &mut host).unwrap();
+        begin(&mut stats, &mut host, 1, gen0);
 
         let rich = PlaybackSnapshot {
             media: Some(Id(1)),
@@ -1126,6 +1464,10 @@ mod tests {
             )
             .unwrap();
         assert!(speed_reset.iter().all(|c| c.authorized(&grants)));
+        assert!(speed_reset.iter().all(|c| !matches!(
+            c,
+            HostCommand::ShowOsd { .. } | HostCommand::ShowToast { .. }
+        )));
         assert!(speed_reset.iter().any(|c| matches!(
             c,
             HostCommand::SetSpeed { speed } if (*speed - 1.0).abs() < 1e-6
@@ -1156,6 +1498,7 @@ mod tests {
         let grants = manifest_grants();
 
         stats.event(init_with_grants(), &mut host).unwrap();
+        begin(&mut stats, &mut host, 1, gen0);
 
         // WorkspaceChanged updates workspace chips & stat row.
         let ws_cmds = stats
@@ -1189,7 +1532,10 @@ mod tests {
                 if label == "工作区状态" && value.contains("example.slate-minimal") && value.contains("置顶")
         )));
 
-        // SetPaused + ShowOsd via pause_toggle.
+        stats
+            .event(scoped(1, gen0, tick(false)), &mut host)
+            .unwrap();
+        // Playback effects are arbitrated by the host. Never announce them in advance.
         let pause_cmds = stats
             .event(
                 scoped(
@@ -1210,11 +1556,10 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, HostCommand::SetPaused { paused: true }))
         );
-        assert!(
-            pause_cmds
-                .iter()
-                .any(|c| matches!(c, HostCommand::ShowOsd { .. }))
-        );
+        assert!(pause_cmds.iter().all(|c| !matches!(
+            c,
+            HostCommand::ShowOsd { .. } | HostCommand::ShowToast { .. }
+        )));
 
         // CopyToClipboard on user-initiated command.
         let copy_cmds = stats
@@ -1311,6 +1656,7 @@ mod tests {
         no_modal
             .event(init_event(Role::Control), &mut host)
             .unwrap();
+        begin(&mut no_modal, &mut host, 1, gen0);
         let fallback_settings = no_modal
             .event(
                 scoped(
@@ -1343,7 +1689,7 @@ mod tests {
             ..gen0
         };
         stats.event(init_with_grants(), &mut host).unwrap();
-
+        begin(&mut stats, &mut host, 1, gen0);
         host.clock_ms = 1_000;
         let cmds = stats
             .event(scoped(1, gen0, tick(false)), &mut host)
@@ -1414,6 +1760,7 @@ mod tests {
 
         // At most 4 windows are tracked; closing one frees a slot.
         for w in 2..=4 {
+            begin(&mut stats, &mut host, w, gen0);
             assert!(
                 !stats
                     .event(scoped(w, gen0, tick(false)), &mut host)
@@ -1433,6 +1780,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        begin(&mut stats, &mut host, 5, gen0);
         let cmds = stats
             .event(scoped(5, gen0, tick(false)), &mut host)
             .unwrap();
@@ -1455,7 +1803,8 @@ mod tests {
             media: Id(0),
             seek: Id(0),
         };
-        let _ = stats.event(init_with_grants(), &mut host).unwrap();
+        stats.event(init_with_grants(), &mut host).unwrap();
+        begin(&mut stats, &mut host, 1, gen0);
         let cmds = stats
             .event(
                 scoped(

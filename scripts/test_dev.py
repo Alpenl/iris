@@ -283,7 +283,7 @@ class Reports(unittest.TestCase):
     def publish_plugins(self):
         packages = json.loads((SCRIPTS.parent / "Resources/Plugins/index.json").read_bytes())["packages"]
         system, arch = evidence.host()
-        api = tomllib.loads((SCRIPTS.parent / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        api = json.loads((SCRIPTS.parent / "crates/iris-plugin-guides/plugin.json").read_bytes())["api_version"]
         smoke = {"status": "ok", "protocol": 2, "abi": 2, "api_version": api, "engine": "pulley64",
                  "os": system, "arch": "aarch64" if arch == "arm64" else arch, "debug": True,
                  "plugins": [{"plugin": row["id"], "content_sha256": row["content_sha256"], "wasm_bytes": 100,
@@ -657,6 +657,18 @@ class Reports(unittest.TestCase):
         self.publish_plugins()
         next((self.binary.parent / "deps").glob("plugin_v2_examples-*")).unlink()
         self.assertEqual(report.collect(self.target)["records"]["ignored-tests"]["status"], "invalid")
+
+    def test_plugin_report_checks_wire_version_independently_of_rust_package(self):
+        self.publish_plugins()
+        self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "passed")
+        path = self.paths["jit-smoke"]
+        raw = json.loads(path.read_bytes())
+        crate = tomllib.loads((SCRIPTS.parent / "crates/iris-api/Cargo.toml").read_text(encoding="utf-8"))
+        if crate["package"]["version"] != raw["api_version"]:
+            sidecar = evidence.evidence_path(path)
+            sha = evidence.write_json(path, {**raw, "api_version": crate["package"]["version"]})
+            evidence.write_json(sidecar, {**json.loads(sidecar.read_bytes()), "result_sha256": sha})
+            self.assertEqual(report.collect(self.target)["records"]["jit-smoke"]["status"], "invalid")
 
     def test_rehashed_fake_inventory_and_wrong_api_never_receive_credit(self):
         self.publish_plugins()

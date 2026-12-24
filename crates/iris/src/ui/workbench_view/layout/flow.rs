@@ -107,15 +107,17 @@ pub(super) fn render_flow(
     // so even a resize uses the current frame's bounds, not the last layout.
     if let Some(color) = bg {
         let shell = ctx.model.read(cx);
-        let page = shell
-            .app
-            .active_custom_workbench()
-            .and_then(|wb| wb.pages.current_page_id());
-        let has_video = spec.children.iter().any(|child| {
-            super::super::active_subtree_contains(child, page, &|node| {
-                matches!(node, ViewNode::Viewport { .. })
-            })
-        });
+        let has_video = !ctx.rctx.in_slot()
+            && shell.app.active_custom_workbench().is_some_and(|wb| {
+                spec.children.iter().enumerate().any(|(index, child)| {
+                    super::super::active_subtree_contains(
+                        child,
+                        &iris_app::WorkbenchPages::child_path(ctx.path, index),
+                        &wb.pages,
+                        &|node| matches!(node, ViewNode::Viewport { .. }),
+                    )
+                })
+            });
         if has_video {
             let probe = shell.active().probe.clone();
             container = container.relative().child(
@@ -155,6 +157,10 @@ pub(super) fn render_flow(
         FlowDirection::Column => container.flex_col(),
     };
 
+    if matches!(eff_dir, FlowDirection::Row) && matches!(spec.children, [ViewNode::Slot { .. }]) {
+        container = container.w_full().justify_end();
+    }
+
     // A compact column can be taller than its window. Keep its controls
     // reachable without scrolling a native surface or a virtualized list.
     if !has_flex_child {
@@ -187,8 +193,10 @@ pub(super) fn render_flow(
     let rendered: Vec<AnyElement> = spec
         .children
         .iter()
-        .map(|child| {
+        .enumerate()
+        .map(|(index, child)| {
             let cw = match child {
+                ViewNode::Slot { .. } => inner_w,
                 ViewNode::Canvas { size, .. } => size[0].min(inner_w),
                 ViewNode::Grid { .. } | ViewNode::List { .. } | ViewNode::Viewport { .. } => {
                     inner_w
@@ -199,7 +207,16 @@ pub(super) fn render_flow(
                 ViewNode::Canvas { size, .. } => size[1].min(inner_h),
                 _ => child_h,
             };
-            render_view_node(&ctx.child(false, cw, ch), child, window, cx)
+            let path = iris_app::WorkbenchPages::child_path(ctx.path, index);
+            render_view_node(
+                &LayoutNodeCtx {
+                    path: &path,
+                    ..ctx.child(false, cw, ch)
+                },
+                child,
+                window,
+                cx,
+            )
         })
         .collect();
 
@@ -222,22 +239,22 @@ pub(super) fn render_pages(
     let t = ctx.rctx.tokens;
     let (active_page_id, can_back, can_fwd, loc, visit_tabs) = {
         let m = model.read(cx);
-        let active_id = m
+        let target = ctx.rctx.page_target();
+        let (active_id, wb_back, wb_fwd) = m
             .app
             .active_custom_workbench()
-            .and_then(|wb| wb.pages.current_page_id())
-            .unwrap_or(spec.start)
-            .to_owned();
-        let wb_back = m
-            .app
-            .active_custom_workbench()
-            .is_some_and(|wb| wb.pages.can_go_back());
-        let wb_fwd = m
-            .app
-            .active_custom_workbench()
-            .is_some_and(|wb| wb.pages.can_go_forward());
+            .and_then(|wb| {
+                target.read(wb, |pages| {
+                    (
+                        pages.current_page_id().unwrap_or(spec.start).to_owned(),
+                        pages.can_go_back(),
+                        pages.can_go_forward(),
+                    )
+                })
+            })
+            .unwrap_or_else(|| (spec.start.to_owned(), false, false));
         let visits = m.app.catalog_visits();
-        let active_vid = visits.active_visit_id();
+        let active_vid = target.visit(m).map(|v| v.visit_id);
         let tabs: Vec<(u64, String, bool)> = visits
             .ordered_visits()
             .into_iter()
@@ -254,8 +271,10 @@ pub(super) fn render_pages(
 
     // Host fallback & navigation bar: ALWAYS present even if a plugin page is empty!
     let host_bar_h = 34.0_f32;
+    let back = ctx.rctx.page_target();
+    let forward = back.clone();
     let mut host_bar = div()
-        .id("wb-pages-host-bar")
+        .id(ctx.rctx.element_id("host-bar", spec.id.unwrap_or("pages")))
         .w_full()
         .h(px(host_bar_h))
         .flex_none()
@@ -272,61 +291,73 @@ pub(super) fn render_pages(
                 .child(host_button(
                     model,
                     t,
-                    "wb-host-back",
+                    ctx.rctx.element_id("host-back", spec.id.unwrap_or("pages")),
                     loc.pick("后退", "Back"),
                     can_back,
-                    WindowShell::navigate_workbench_back,
+                    move |shell, window, cx| {
+                        shell.navigate_workbench_history(&back, false, window, cx)
+                    },
                 ))
                 .child(host_button(
                     model,
                     t,
-                    "wb-host-forward",
+                    ctx.rctx
+                        .element_id("host-forward", spec.id.unwrap_or("pages")),
                     loc.pick("前进", "Forward"),
                     can_fwd,
-                    WindowShell::navigate_workbench_forward,
-                ))
-                .when(model.read(cx).hidden_playback_page().is_some(), |bar| {
-                    bar.child(host_button(
-                        model,
-                        t,
-                        "wb-host-now-playing",
-                        loc.pick("播放页", "Now Playing"),
-                        true,
-                        WindowShell::show_workbench_playback,
-                    ))
-                }),
-        )
-        .child(
-            hstack(6.)
-                .child(host_button(
-                    model,
-                    t,
-                    "wb-host-open-local",
-                    loc.pick("打开本地文件", "Open Local File"),
-                    true,
-                    WindowShell::trigger_workbench_open_local_file,
+                    move |shell, window, cx| {
+                        shell.navigate_workbench_history(&forward, true, window, cx)
+                    },
                 ))
                 .when(
-                    model.read(cx).shell_presentation().titlebar != TitlebarState::Docked,
+                    !ctx.rctx.in_slot() && model.read(cx).hidden_playback_page().is_some(),
                     |bar| {
                         bar.child(host_button(
                             model,
                             t,
-                            "wb-host-exit-wb",
-                            loc.pick("退出工作台", "Exit Workbench"),
+                            "wb-host-now-playing",
+                            loc.pick("播放页", "Now Playing"),
                             true,
-                            WindowShell::trigger_workbench_exit,
+                            WindowShell::show_workbench_playback,
                         ))
                     },
                 ),
-        );
+        )
+        .when(!ctx.rctx.in_slot(), |bar| {
+            bar.child(
+                hstack(6.)
+                    .child(host_button(
+                        model,
+                        t,
+                        "wb-host-open-local",
+                        loc.pick("打开本地文件", "Open Local File"),
+                        true,
+                        WindowShell::trigger_workbench_open_local_file,
+                    ))
+                    .when(
+                        model.read(cx).shell_presentation().titlebar != TitlebarState::Docked,
+                        |bar| {
+                            bar.child(host_button(
+                                model,
+                                t,
+                                "wb-host-exit-wb",
+                                loc.pick("退出工作台", "Exit Workbench"),
+                                true,
+                                WindowShell::trigger_workbench_exit,
+                            ))
+                        },
+                    ),
+            )
+        });
 
-    if visit_tabs.len() > 1 {
+    if !ctx.rctx.in_slot() && visit_tabs.len() > 1 {
         let tab_strip = hstack(4.)
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()
             .children(visit_tabs.into_iter().map(|(vid, tab_label, active)| {
+                let click_pages = ctx.rctx.page_target();
+                let a11y_pages = click_pages.clone();
                 let weak_tab = model.downgrade();
                 let weak_a11y = model.downgrade();
                 let label_a11y = tab_label.clone();
@@ -348,16 +379,14 @@ pub(super) fn render_pages(
                     .role(Role::Tab)
                     .aria_label(label_a11y)
                     .aria_selected(active)
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = weak_tab.update(cx, |shell, cx| {
-                            shell.app.catalog_visits_mut().activate_visit(vid);
-                            shell.notify_ui(cx);
+                            click_pages.activate_tab(shell, vid, window, cx)
                         });
                     })
-                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                         let _ = weak_a11y.update(cx, |shell, cx| {
-                            shell.app.catalog_visits_mut().activate_visit(vid);
-                            shell.notify_ui(cx);
+                            a11y_pages.activate_tab(shell, vid, window, cx)
                         });
                     })
                     .child(ellipsis_text(tab_label))
@@ -373,9 +402,15 @@ pub(super) fn render_pages(
         .or_else(|| spec.children.first());
 
     let page_h = (ctx.allocated_h - host_bar_h).max(1.0);
+    let mut page_ctx = ctx.rctx.clone();
+    page_ctx.page_id = Some(active_page_id.clone());
     let page_content = match page_node {
         Some(node) => render_view_node(
-            &ctx.with_item(None, true, ctx.allocated_w, page_h),
+            &LayoutNodeCtx {
+                rctx: &page_ctx,
+                path: &iris_app::WorkbenchPages::page_path(ctx.path, &active_page_id),
+                ..ctx.with_item(None, true, ctx.allocated_w, page_h)
+            },
             node,
             window,
             cx,
@@ -395,7 +430,7 @@ pub(super) fn render_pages(
         .child(
             div()
                 // Interactive ids are unique only within their own page.
-                .id(SharedString::from(format!("wb-page-{active_page_id}")))
+                .id(ctx.rctx.element_id("page", &active_page_id))
                 .flex_1()
                 .min_w(px(0.))
                 .min_h(px(0.))
@@ -409,6 +444,7 @@ pub(super) fn render_pages(
 }
 
 pub(super) struct FlowButtonSpec<'a> {
+    pub(super) toggled: Option<bool>,
     pub(super) node_id: &'a str,
     pub(super) action: ViewAction,
     pub(super) target: Option<&'a str>,
@@ -440,7 +476,11 @@ pub(super) fn render_flow_button(
             .icon
             .and_then(|ic| resolve_button_icon_uri(shell, rctx, ic, spec.action));
         let is_disabled = match spec.action {
-            ViewAction::EntryActions => shell.entry_menu(item).is_none(),
+            ViewAction::InvokeComponentCommand => spec
+                .target
+                .and_then(|target| rctx.page_target().component_input(shell, target))
+                .is_none(),
+            ViewAction::EntryActions => shell.entry_menu(&rctx.page_target(), item).is_none(),
             ViewAction::TranslateTrack => {
                 shell.app.subtitle_translators().is_empty()
                     || shell.app.readable_subtitle_tracks().is_empty()
@@ -448,7 +488,7 @@ pub(super) fn render_flow_button(
             ViewAction::NavigateBack => !shell
                 .app
                 .active_custom_workbench()
-                .is_some_and(|wb| wb.pages.can_go_back()),
+                .is_some_and(|wb| rctx.page_target().read(wb, |p| p.can_go_back()) == Some(true)),
             _ => false,
         };
         let (thumb, need_fetch) = if spec.image.is_some()
@@ -480,6 +520,11 @@ pub(super) fn render_flow_button(
         label_text.clone()
     } else {
         spec.node_id.to_owned()
+    };
+    let aria_label = if rctx.in_slot() {
+        format!("{aria_label} · {}", rctx.plugin_id)
+    } else {
+        aria_label
     };
     let bg = if disabled {
         t.window_bg
@@ -514,6 +559,9 @@ pub(super) fn render_flow_button(
         .bg(bg)
         .text_color(fg)
         .role(Role::Button)
+        .when_some(spec.toggled, |button, value| {
+            button.role(Role::Switch).aria_toggled(value.into())
+        })
         .aria_label(aria_label);
 
     match spec.shape {
@@ -637,6 +685,7 @@ pub(super) fn render_flow_button(
 #[cfg(any(debug_assertions, feature = "devtools"))]
 const fn view_action_wire_name(action: ViewAction) -> &'static str {
     match action {
+        ViewAction::InvokeComponentCommand => "invoke_component_command",
         ViewAction::SeekAbsolute => "seek_absolute",
         ViewAction::TogglePlayback => "toggle_playback",
         ViewAction::ToggleFullscreen => "toggle_fullscreen",

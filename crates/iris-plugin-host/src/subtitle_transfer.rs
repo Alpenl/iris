@@ -306,7 +306,7 @@ impl SubtitleTransferRegistry {
         )
         .map_err(|code| reject(code, "subtitle_source_validation_failed"))?;
 
-        let approved_destination = match spec.mode {
+        let (approved_destination, endpoint_index) = match spec.mode {
             SubtitleTransferMode::LocalOnly => {
                 if !spec.endpoints.is_empty() || params.approved_destination.is_some() {
                     return Err(reject(
@@ -314,7 +314,7 @@ impl SubtitleTransferRegistry {
                         "subtitle_local_only_destination_forbidden",
                     ));
                 }
-                None
+                (None, None)
             }
             SubtitleTransferMode::HostMediated => {
                 let Some(dest) = params.approved_destination.as_deref() else {
@@ -326,14 +326,15 @@ impl SubtitleTransferRegistry {
                 let normalized_dest = normalize_subtitle_transfer_url(dest)
                     .map_err(|code| reject(code, "subtitle_destination_invalid"))?;
                 let normalized_dest_str = normalized_dest.to_string();
-                let declared_match = spec.endpoints.iter().any(|ep| ep == &normalized_dest_str);
-                if !declared_match {
-                    return Err(reject(
-                        ErrorCode::Denied,
-                        "subtitle_destination_not_declared",
-                    ));
-                }
-                Some(normalized_dest_str)
+                let index = spec
+                    .endpoints
+                    .iter()
+                    .position(|ep| ep == &normalized_dest_str)
+                    .and_then(|i| u8::try_from(i).ok())
+                    .ok_or_else(|| {
+                        reject(ErrorCode::Denied, "subtitle_destination_not_declared")
+                    })?;
+                (Some(normalized_dest_str), Some(index))
             }
         };
 
@@ -414,6 +415,7 @@ impl SubtitleTransferRegistry {
             target_lang: params.target_lang,
             format: params.format,
             source_blob: source_blob_id,
+            endpoint_index,
         };
         Ok(IssuedSubtitleTranslation {
             grant,
@@ -1772,5 +1774,143 @@ mod tests {
                 .get(&issued.grant.request_id)
                 .is_some_and(|e| e.source_text.is_none())
         );
+    }
+    #[test]
+    fn selected_route_is_identifiable_without_disclosing_url_or_changing_authority() {
+        let a = "https://translate-a.example.invalid/v1/translate";
+        let b = "https://translate-b.example.invalid/v2/text";
+        let reg = SubtitleTransferRegistry::default();
+        let ledger = Ledger::default();
+        let spec = SubtitleTransferSpec {
+            mode: SubtitleTransferMode::HostMediated,
+            endpoints: vec![a.into(), b.into()],
+            max_payload_bytes: None,
+            disclosure: None,
+        };
+        let issue_one = |approved: Option<&str>| {
+            let grants = BTreeSet::from([Capability::SubtitleTranslate]);
+            reg.begin(
+                BeginSubtitleTranslationParams {
+                    plugin_id: "vendor.tr".into(),
+                    session_id: Id(1),
+                    media_id: Id(1),
+                    generation: Generation {
+                        media: Id(1),
+                        seek: Id(0),
+                        context: Id(0),
+                    },
+                    track_id: 1,
+                    track_revision: 1,
+                    source_lang: Some("en".into()),
+                    target_lang: "zh-Hans".into(),
+                    format: SubtitleFormat::WebVtt,
+                    source_text: "WEBVTT\n\n00:00.000 --> 00:01.000\nLine \"quoted\"\n".into(),
+                    approved_destination: approved.map(str::to_owned),
+                    workbench_instance_id: None,
+                },
+                SubtitlePluginIdentity {
+                    installation_id: "inst-ct".into(),
+                    content_digest: [7u8; 32],
+                    grants: &grants,
+                    transfer_spec: Some(&spec),
+                },
+                &ledger,
+                None,
+            )
+        };
+        let ctx = SubtitleBindingContext {
+            session_id: Id(1),
+            media_id: Id(1),
+            media_generation: Id(1),
+            track_id: 1,
+            track_revision: 1,
+            installation_id: "inst-ct".into(),
+            content_digest: [7u8; 32],
+            workbench_alive: true,
+        };
+
+        // Model a recipient that stores the approved selection but loses the reply.
+        // An identical track key in another installation must confer no authority.
+        assert_eq!(issue_one(None).err(), Some(ErrorCode::Denied));
+        assert_eq!(reg.active_grant_count_for("inst-ct"), 0);
+        let issued = issue_one(Some(a)).unwrap();
+        let mut received = Vec::new();
+        let mut deliver = |binding: &SubtitleBindingContext| -> Result<(), ErrorCode> {
+            let plan = reg.prepare_scoped_transfer(
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: issued.grant.request_id,
+                    transfer_id: issued.grant.transfer_ref.unwrap(),
+                    endpoint: a,
+                    content_type: Some("text/plain"),
+                    headers: &[],
+                    payload_template: b"{{subtitle}}",
+                },
+                binding,
+                None,
+            )?;
+            received.push((plan.owner, plan.body));
+            // The operation started. A lost reply cannot restore its single-use grant.
+            Err(ErrorCode::Timeout)
+        };
+        for changed in [
+            SubtitleBindingContext {
+                installation_id: "other".into(),
+                ..ctx.clone()
+            },
+            SubtitleBindingContext {
+                content_digest: [0; 32],
+                ..ctx.clone()
+            },
+            SubtitleBindingContext {
+                track_revision: 2,
+                ..ctx.clone()
+            },
+        ] {
+            assert_eq!(deliver(&changed), Err(ErrorCode::Denied));
+        }
+        assert_eq!(deliver(&ctx), Err(ErrorCode::Timeout));
+        assert_eq!(deliver(&ctx), Err(ErrorCode::Denied));
+        assert_eq!(
+            reg.get_grant(issued.grant.request_id).unwrap().state,
+            SubtitleTransferGrantState::TransferExecuted
+        );
+        reg.revoke_installation("inst-ct");
+        assert_eq!(deliver(&ctx), Err(ErrorCode::Denied));
+        assert_eq!(
+            received,
+            [(
+                "inst-ct".into(),
+                b"WEBVTT\n\n00:00.000 --> 00:01.000\nLine \"quoted\"\n".to_vec()
+            )]
+        );
+
+        let mut events = Vec::new();
+        for (dest, submitted) in [(a, a), (b, a), (b, b)] {
+            let issued = issue_one(Some(dest)).unwrap();
+            let mut ev = serde_json::to_value(&issued.event).unwrap();
+            ev.as_object_mut().unwrap().remove("request_id");
+            ev.as_object_mut().unwrap().remove("source_blob");
+            events.push(ev);
+            let plan = reg.prepare_scoped_transfer(
+                ScopedTransferRequest {
+                    plugin_id: "vendor.tr",
+                    request_id: issued.grant.request_id,
+                    transfer_id: issued.grant.transfer_ref.unwrap(),
+                    endpoint: submitted,
+                    content_type: Some("text/plain"),
+                    headers: &[],
+                    payload_template: b"{{subtitle}}",
+                },
+                &ctx,
+                None,
+            );
+
+            assert_eq!(plan.is_ok(), dest == submitted);
+        }
+        assert_eq!(events[0]["endpoint_index"], 0);
+        assert_eq!(events[1]["endpoint_index"], 1);
+        assert_eq!(events[1], events[2]);
+        assert!(!events.iter().any(|e| e.to_string().contains("https://")));
     }
 }

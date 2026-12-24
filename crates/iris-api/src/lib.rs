@@ -42,16 +42,17 @@ pub use workbench::{
     UiShellSpec, UiThemeSpec, ViewTimer, Widget, is_valid_hex_color, validate_theme_spec,
 };
 pub use workbench_view::{
-    ArcDragSample, ArcEdge, ArcSpec, AuxiliaryWindowSpec, ButtonShape, DecorClock, DecorNode,
-    DerivedWorkbenchScope, FlowDirection, GridMetrics, ImageBindSpec, RangeShape, TextFormat,
-    TextSpec, ViewAction, ViewBinding, ViewNode, WorkbenchDiagnostic, WorkbenchSpec,
-    WorkbenchValidationContext, WorkbenchViewDoc, WorkbenchWindowSpec,
+    ArcDragSample, ArcEdge, ArcSpec, AuxiliaryWindowSpec, ButtonShape, ComponentContract,
+    ComponentField, ComponentFormat, ComponentOperation, ComponentPresentation, DecorClock,
+    DecorNode, DerivedWorkbenchScope, FlowDirection, GridMetrics, ImageBindSpec, RangeShape,
+    TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode, WorkbenchDiagnostic, WorkbenchRole,
+    WorkbenchSpec, WorkbenchValidationContext, WorkbenchViewDoc, WorkbenchWindowSpec,
     is_valid_workbench_window_size, validate_decor_nodes, validate_workbench_view,
 };
 /// Canonical package/control protocol. ABI has its own versioned constant.
 pub const PROTOCOL_VERSION: u32 = 2;
 /// Canonical plugin interface version decoupled from host application version.
-pub const PLUGIN_API_VERSION: &str = "0.1.1";
+pub const PLUGIN_API_VERSION: &str = "0.1.2";
 /// Maximum byte size for a declarative workbench view JSON document (matches host `MESSAGE_LIMIT`).
 pub const VIEW_JSON_LIMIT: usize = v2::MESSAGE_LIMIT;
 /// Maximum byte size for a packaged locale catalog JSON document (matches host `MESSAGE_LIMIT`).
@@ -68,7 +69,16 @@ pub const ENTRY_LIMIT: usize = 1024;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn plugin_api_version_matches_cargo_pkg_version() {
-        assert_eq!(super::PLUGIN_API_VERSION, env!("CARGO_PKG_VERSION"));
+    fn wire_compatibility_is_independent_of_rust_source_breaks() {
+        // Published SDK 0.1.x constructs SubtitleTranslateRequest without endpoint_index.
+        // Its ^0.1 dependency must never select this Rust type.
+        let rust = super::ApiVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!((rust.major, rust.minor) >= (0, 2));
+        for version in ["0.0.3", "0.1.0", "0.1.1", "0.1.2"] {
+            assert!(
+                super::check_api_compatibility(Some(version), super::PLUGIN_API_VERSION)
+                    .is_compatible()
+            );
+        }
     }
 }

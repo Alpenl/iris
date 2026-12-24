@@ -56,7 +56,7 @@ impl Control {
         window: Id,
         event: HostEvent<serde_json::Value>,
     ) -> Result<(), ErrorCode> {
-        self.send_scoped_with_blob(window, event, None, false, None)
+        self.send_with_blob(window, event, None, false, None)
     }
     pub(crate) fn send_with_blob(
         &self,
@@ -66,16 +66,32 @@ impl Control {
         user_initiated: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     ) -> Result<(), ErrorCode> {
-        self.send_scoped_with_blob(window, event, cancel, user_initiated, attachment)
+        self.enqueue_event(window, event, cancel, user_initiated, attachment, None)
     }
-    fn send_scoped_with_blob(
+    pub(crate) fn send_component(
+        &self,
+        window: Id,
+        event: HostEvent<serde_json::Value>,
+        turn: crate::actor::component::Turn,
+    ) -> Result<(), ErrorCode> {
+        self.enqueue_event(window, event, None, false, None, Some(turn))
+    }
+    fn enqueue_event(
         &self,
         window: Id,
         event: HostEvent<serde_json::Value>,
         cancel: Option<HttpCancel>,
         user_initiated: bool,
         attachment: Option<(Id, Arc<Blob>)>,
+        component: Option<crate::actor::component::Turn>,
     ) -> Result<(), ErrorCode> {
+        if matches!(
+            event,
+            HostEvent::ComponentUse { .. } | HostEvent::ComponentCommand { .. }
+        ) != component.is_some()
+        {
+            return Err(ErrorCode::Denied);
+        }
         self.live()?;
         let state = self.windows.get(&window).ok_or(ErrorCode::StaleHandle)?;
         let stale = event_generation_stale(&event, state.generation);
@@ -108,6 +124,8 @@ impl Control {
             state.generation,
             bytes,
             WindowSendOpts {
+                component,
+                preset_activation: matches!(event, HostEvent::PresetActivated),
                 request_cancel: cancel,
                 user_initiated,
                 scope,

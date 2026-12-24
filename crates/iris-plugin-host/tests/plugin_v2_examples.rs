@@ -166,6 +166,11 @@ fn install_example_package(manager: &mut WindowSession, pkg_path: PathBuf, id: &
                 )
         })
     });
+    if manager.has_dynamic_components(id) {
+        assert!(!manager.component_active(id));
+        assert!(!manager.is_ready(id));
+        return;
+    }
     if has_wasm {
         manager.activate_plugin(id).unwrap();
     }
@@ -386,6 +391,25 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
         if DECLARATIVE_THEME_EXAMPLES.contains(name) {
             assert_theme_overrides(name, &host, &manager);
         } else if *name == "watch-stats" {
+            use iris_api::v2::{ComponentInput, ComponentOutcome, ComponentValue, WireU64};
+            use iris_plugin_host::{ComponentKey, ComponentStatus};
+            let installed = manager
+                .list()
+                .iter()
+                .find(|info| info.id == id)
+                .unwrap()
+                .installed
+                .as_ref()
+                .unwrap();
+            let key = ComponentKey {
+                plugin: id.clone(),
+                installation: installed.installation_id.clone(),
+                digest: installed.digest,
+                contribution: "watch_tools".into(),
+            };
+            let instance = manager.open_workbench_instance().unwrap();
+            manager.mount_component(instance, 1, &key).unwrap();
+            manager.mount_component(instance, 2, &key).unwrap();
             wait(|| {
                 manager.poll();
                 !manager.status_badges().is_empty() && !manager.sidebar_panels().is_empty()
@@ -465,14 +489,40 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 })
             });
 
-            // Toggle vector HUD overlay -> verifies OverlayNode::Circle & OverlayNode::Polyline.
-            let _ = manager.send_user_event(
-                &id,
-                HostEvent::Command {
-                    id: "toggle_hud".into(),
-                    snapshot: None,
-                },
+            manager
+                .invoke_component(1, &key, "reset", ComponentInput::Trigger)
+                .unwrap();
+            wait(|| {
+                manager.poll();
+                manager.component_view(1, &key).is_some_and(|v| {
+                    v.status == ComponentStatus::Confirmed(ComponentOutcome::Applied)
+                })
+            });
+            let second = manager.component_view(2, &key).unwrap();
+            assert_eq!(second.status, ComponentStatus::Ready);
+            assert_eq!(
+                second.values["watched_ms"],
+                ComponentValue::DurationMs(WireU64(0))
             );
+            assert!(
+                manager
+                    .status_badges()
+                    .iter()
+                    .any(|(_, badge)| badge.text.contains("0 秒"))
+            );
+            // Toggle vector HUD through a target value, not an unqualified toggle.
+            manager
+                .invoke_component(
+                    2,
+                    &key,
+                    "toggle_hud",
+                    ComponentInput::SetBool {
+                        field: "hud_enabled".into(),
+                        expected: false,
+                        desired: true,
+                    },
+                )
+                .unwrap();
             wait(|| {
                 manager.poll();
                 let mut has_circle = false;
@@ -487,7 +537,12 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 has_circle && has_polyline
             });
 
-            // Pause toggle -> verifies SetPaused + ShowOsd actions.
+            assert!(manager.component_view(1, &key).unwrap().overlay_accepted);
+            manager.close_workbench_instance(instance);
+            assert!(manager.component_active(&id));
+            assert!(manager.component_view(2, &key).is_none());
+            manager.set_component_native(&id, true).unwrap();
+            // Pause is only a request until the player confirms it.
             let _ = manager.send_user_event(
                 &id,
                 HostEvent::Action {
@@ -496,18 +551,18 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                     snapshot: None,
                 },
             );
-            let (mut saw_set_paused, mut saw_osd) = (false, false);
+            let mut saw_set_paused = false;
             wait(|| {
                 for act in manager.poll().actions {
                     match act.kind {
                         ActionKind::Player(PlayerCommand::SetPaused(true)) => {
                             saw_set_paused = true;
                         }
-                        ActionKind::ShowOsd { .. } => saw_osd = true,
+                        ActionKind::ShowOsd { .. } => panic!("unconfirmed pause"),
                         _ => {}
                     }
                 }
-                saw_set_paused && saw_osd
+                saw_set_paused
             });
 
             // User-initiated copy_summary -> verifies CopyToClipboard gate passes.
@@ -572,21 +627,57 @@ fn user_packages_provide_theme_timer_and_real_random_access_pcm() {
                 }
                 saw_activate_preset
             });
-            let _ = manager.send_preset_deactivated(&id);
+            manager.set_component_preset(&id, true).unwrap();
+            manager.set_component_preset(&id, false).unwrap();
+            // Manual HUD preference survives the preset. The native action closes it.
+            let _ = manager.send_user_event(
+                &id,
+                HostEvent::Command {
+                    id: "toggle_hud".into(),
+                    snapshot: None,
+                },
+            );
             wait(|| {
                 manager.poll();
                 manager.overlay_nodes().next().is_none()
             });
-            let _ = manager.send_preset_activated(&id);
+            manager.set_component_native(&id, false).unwrap();
+            assert!(!manager.component_active(&id));
+            assert!(manager.status_badges().is_empty() && manager.sidebar_panels().is_empty());
+            let replacement = manager.open_workbench_instance().unwrap();
+            let _ = manager.uninstall(&id, false);
             wait(|| {
                 manager.poll();
-                manager.overlay_nodes().next().is_some()
+                manager.list().iter().all(|p| p.id != id)
             });
-            let _ = manager.send_preset_deactivated(&id);
+            install_example_package(&mut manager, input.join(format!("{id}.irisplugin")), &id);
+            assert!(manager.mount_component(replacement, 3, &key).is_err());
+            let installed = manager
+                .list()
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .installed
+                .as_ref()
+                .unwrap();
+            assert_ne!(key.installation, installed.installation_id);
+            let mut new_key = key.clone();
+            new_key.installation = installed.installation_id.clone();
+            manager.mount_component(replacement, 4, &new_key).unwrap();
             wait(|| {
                 manager.poll();
-                manager.overlay_nodes().next().is_none()
+                manager.component_view(4, &new_key).is_some_and(|v| {
+                    v.status == ComponentStatus::Ready
+                        && v.values["hud_enabled"] == ComponentValue::Bool(false)
+                        && !v.overlay_accepted
+                })
             });
+            assert!(
+                manager
+                    .invoke_component(4, &key, "reset", ComponentInput::Trigger)
+                    .is_err()
+            );
+            manager.close_workbench_instance(replacement);
         } else {
             wait(|| {
                 manager.poll();

@@ -488,10 +488,10 @@ enum Command {
     Send {
         window: Id,
         plugin: String,
-        event: HostEvent<serde_json::Value>,
+        event: Box<HostEvent<serde_json::Value>>,
         generation: Generation,
         request: Option<Arc<RequestTicket>>,
-        user_initiated: bool,
+        origin: crate::hub::EventOrigin,
         wake_if_dormant: bool,
         attachment: Option<(Id, Arc<Blob>)>,
     },
@@ -823,3 +823,17 @@ impl Client {
 
 #[cfg(test)]
 mod tests;
+
+/// Host-only origin survives a wake and a deferred window attachment.
+pub(crate) enum EventOrigin {
+    Component(crate::actor::component::Turn),
+    Ordinary {
+        user_initiated: bool,
+    },
+    Bound {
+        preset: Option<crate::actor::component::PresetDispatch>,
+        installation: String,
+        digest: [u8; 32],
+        cancel: iris_base::net::http_client::HttpCancel,
+    },
+}

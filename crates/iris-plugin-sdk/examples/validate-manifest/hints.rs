@@ -77,6 +77,15 @@ pub(crate) fn resolve_object_id(doc: &Value, path: &str) -> Option<String> {
 
 pub(crate) fn view_hint(code: &str) -> &'static str {
     match code {
+        "component_role" | "component_layout" | "component_button" => {
+            "put the labelled control in a component slot flow outside canvases, lists and fallback"
+        }
+        "component_runtime" => "declare a Wasm entry and component_use on API 0.1.2 or later",
+        "component_command" => "target an existing command in this package",
+        "component_overlay" => "declare ui_overlay and check the actual grant",
+        "component_signature_conflict" | "component_field" => {
+            "use one local field type and command input across all contributions"
+        }
         "duplicate_id" => "give every interactive node a unique `id` within its view or page",
         "duplicate_region_id" => {
             "give every workbench `region` a unique `id` across all views and component slots"

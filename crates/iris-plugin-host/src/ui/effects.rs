@@ -199,6 +199,7 @@ pub(super) fn classify_command(
     index: usize,
 ) -> Option<WindowAction> {
     let kind = match &update.commands[index] {
+        HostCommand::ComponentResult { .. } | HostCommand::ComponentState { .. } => return None,
         HostCommand::TogglePlayback => ActionKind::Player(PlayerCommand::TogglePlayback),
         HostCommand::SetPaused { paused } => ActionKind::Player(PlayerCommand::SetPaused(*paused)),
         HostCommand::StopPlayback => ActionKind::StopPlayback,
