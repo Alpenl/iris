@@ -70,6 +70,20 @@ pub(super) struct FlowSpec<'a> {
     pub(super) children: &'a [ViewNode],
 }
 
+// A nested flow holding a native viewport or virtual list needs a definite
+// cross-axis size. Centered, wrapping rows otherwise measure its height as zero.
+fn needs_viewport_space(node: &ViewNode) -> bool {
+    match node {
+        ViewNode::Viewport { .. }
+        | ViewNode::ContentPanel { .. }
+        | ViewNode::List { .. }
+        | ViewNode::Grid { .. }
+        | ViewNode::Pages { .. } => true,
+        ViewNode::Flow { children, .. } => children.iter().any(needs_viewport_space),
+        _ => false,
+    }
+}
+
 pub(super) fn render_flow(
     ctx: &LayoutNodeCtx<'_>,
     spec: &FlowSpec<'_>,
@@ -85,15 +99,7 @@ pub(super) fn render_flow(
     let bg = spec
         .background
         .map(|c| resolve_view_color(Some(c), t.window_bg, t));
-    let has_flex_child = spec.children.iter().any(|c| {
-        matches!(
-            c,
-            ViewNode::Viewport { .. }
-                | ViewNode::List { .. }
-                | ViewNode::Grid { .. }
-                | ViewNode::Pages { .. }
-        )
-    });
+    let has_flex_child = spec.children.iter().any(needs_viewport_space);
 
     let mut container = div()
         .id(ctx.rctx.element_id("flow", spec.id.unwrap_or("flow")))
@@ -153,6 +159,7 @@ pub(super) fn render_flow(
     }
 
     container = match eff_dir {
+        FlowDirection::Row if has_flex_child => container.flex_row(),
         FlowDirection::Row => container.flex_row().items_center().flex_wrap(),
         FlowDirection::Column => container.flex_col(),
     };

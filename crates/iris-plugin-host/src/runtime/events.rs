@@ -87,6 +87,26 @@ pub(super) fn filter(
     let read = grants.contains(&Capability::ReadState);
     let read_chapters = grants.contains(&Capability::ReadChapters);
     let required = match &mut event {
+        HostEvent::CollectionRead { .. } | HostEvent::ContentAction { .. } => {
+            if !subscribe_events.iter().any(|e| e == "content") {
+                return Err(ErrorCode::Denied);
+            }
+            match &event {
+                HostEvent::ContentAction { action }
+                    if matches!(
+                        action.target,
+                        iris_api::content::ContentTarget::Modal { .. }
+                            | iris_api::content::ContentTarget::Editor {
+                                modal_id: Some(_),
+                                ..
+                            }
+                    ) =>
+                {
+                    Some(Capability::UiModal)
+                }
+                _ => Some(Capability::UiSidebar),
+            }
+        }
         HostEvent::ComponentUse { .. } | HostEvent::ComponentCommand { .. } => {
             if !subscribe_events.iter().any(|e| e == "component_use") {
                 return Err(ErrorCode::Denied);

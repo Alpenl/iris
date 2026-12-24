@@ -1,0 +1,35 @@
+{
+  "id": "example.notebook",
+  "name": "时间笔记示例",
+  "version": "0.1.0",
+  "api_version": "0.1.3",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "description": "在当前媒体中记录、重开和检索时间笔记，点击时间点跳回。笔记保存到插件私有存储，未共享媒体身份时仅临时保存。不联网。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "ui_sidebar",
+    "read_state",
+    "control_playback"
+  ],
+  "subscribe_events": [
+    "content"
+  ],
+  "commands": [
+    {
+      "id": "open_panel",
+      "title": "打开时间笔记",
+      "context_menu": true
+    }
+  ],
+  "preset": {
+    "name": "时间笔记模式",
+    "layout": {
+      "directory_side": "right",
+      "directory_open": true,
+      "sidebar_mode": "browse",
+      "exclusive_sidebar": true
+    }
+  }
+}

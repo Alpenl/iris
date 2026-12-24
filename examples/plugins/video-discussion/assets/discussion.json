@@ -1,0 +1,13 @@
+{
+  "kind": "flow", "id": "discussion", "direction": "row", "gap": 8,
+  "children": [
+    {
+      "kind": "flow", "id": "player", "direction": "column", "gap": 6,
+      "children": [
+        { "kind": "viewport", "id": "video" },
+        { "kind": "button", "id": "play", "action": "toggle_playback", "label": { "value": "播放 / 暂停" } }
+      ]
+    },
+    { "kind": "content_panel", "id": "details" }
+  ]
+}

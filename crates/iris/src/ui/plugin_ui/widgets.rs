@@ -1,4 +1,4 @@
-//! Unified renderer for all 18 `iris_api::Widget` variants shared between
+//! Unified renderer for all `iris_api::Widget` variants shared between
 //! `SidebarPanel` and `PluginModal`, backed by `kit::text_field` and `kit::form`.
 
 use std::rc::Rc;
@@ -45,6 +45,12 @@ pub(super) enum RowMode {
 
 #[derive(Clone)]
 pub(super) enum WidgetSurface<'a> {
+    Row {
+        window: &'a Window,
+        mount_id: iris_api::v2::Id,
+        row_key: &'a str,
+        revision: iris_api::v2::WireU64,
+    },
     Sidebar {
         section_ix: usize,
         window: &'a Window,
@@ -60,6 +66,18 @@ pub(super) enum WidgetSurface<'a> {
 
 fn widget_id_scope(pid: &str, surface: &WidgetSurface<'_>, base_id: usize) -> String {
     match surface {
+        WidgetSurface::Row {
+            mount_id,
+            row_key,
+            revision,
+            ..
+        } => format!(
+            "row:{}:{}:{}:{row_key}:{}:{base_id}",
+            mount_id.0,
+            pid.len(),
+            row_key.len(),
+            revision.0
+        ),
         WidgetSurface::Sidebar { section_ix, .. } => {
             format!("sb:{}:{pid}:{section_ix}:{base_id}", pid.len())
         }
@@ -90,7 +108,10 @@ pub(super) fn widget_scope_id(widget: &Widget, fallback: usize) -> usize {
 
 fn widget_scope_key(widget: &Widget) -> Option<String> {
     let key = match widget {
-        Widget::Slider { id, .. }
+        Widget::RichText { id, .. }
+        | Widget::TextArea { id, .. }
+        | Widget::Collection { id, .. }
+        | Widget::Slider { id, .. }
         | Widget::Input { id, .. }
         | Widget::Toggle { id, .. }
         | Widget::Select { id, .. }
@@ -725,7 +746,7 @@ fn resolve_pixel_grid_bounds(
         WidgetSurface::Modal {
             window, modal_w, ..
         } => ((*modal_w - 64.0).clamp(160.0, 320.0), window.scale_factor()),
-        WidgetSurface::Sidebar { window, .. } => {
+        WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
             let m = model.read(cx);
             let sb_w = m.effective_sidebar_width_for(
                 f32::from(window.viewport_size().width),
@@ -761,6 +782,7 @@ fn render_single_button_widget(
     action_id: String,
     icon_name: Option<String>,
     style_flags: (bool, Option<iris_api::Color>, bool, Option<String>),
+    origin: Option<super::content::Origin>,
 ) -> AnyElement {
     let (accent, color, disabled, tooltip) = style_flags;
     let t = ctx.t;
@@ -769,7 +791,7 @@ fn render_single_button_widget(
     let icon_path = icon_name
         .as_deref()
         .and_then(crate::assets::custom_icon_path);
-    icon_pill_button(
+    let button = icon_pill_button(
         widget_element_id("pl-btn", &ctx.scope, None),
         label,
         PillButtonStyle {
@@ -783,11 +805,43 @@ fn render_single_button_widget(
         ctx.rest_bg,
         t,
         ctx.loc,
-    )
-    .on_click(model_listener(ctx.model, move |this, _, w, cx| {
-        this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
-    }))
-    .into_any_element()
+    );
+    let button = button.busy(
+        origin
+            .as_ref()
+            .is_some_and(|source| source.busy(ctx.model.read(ctx.cx), &action_id)),
+    );
+    #[cfg(any(debug_assertions, feature = "devtools"))]
+    let button = if origin.is_none() {
+        let id = action_id.clone();
+        button.relative().child(super::content::probe(
+            ctx.model.read(ctx.cx),
+            move |p, b| {
+                p.buttons.insert(id, b);
+            },
+        ))
+    } else {
+        button
+    };
+    button
+        .on_click(model_listener(ctx.model, move |this, _, w, cx| {
+            if disabled {
+                return;
+            }
+            if let Some(origin) = &origin {
+                origin.activate(
+                    this,
+                    iris_api::content::TextAction::Plugin {
+                        action_id: action_id.clone(),
+                    },
+                    w,
+                    cx,
+                );
+            } else {
+                this.invoke_plugin_action(&pid_owned, &action_id, w, cx);
+            }
+        }))
+        .into_any_element()
 }
 
 pub(super) fn resolve_widget_thumbnail(
@@ -927,7 +981,7 @@ pub(super) fn render_widget_node(
         scope,
         modal_id: match rctx.surface {
             WidgetSurface::Modal { modal_id, .. } => Some(*modal_id),
-            WidgetSurface::Sidebar { .. } => None,
+            WidgetSurface::Sidebar { .. } | WidgetSurface::Row { .. } => None,
         },
         is_modal,
         rest_bg: if is_modal { t.window_bg } else { t.panel },
@@ -936,7 +990,34 @@ pub(super) fn render_widget_node(
         cx: rctx.cx,
     };
 
+    let is_collection = matches!(widget, Widget::Collection { .. });
     let content = match widget {
+        Widget::RichText {
+            id,
+            content,
+            max_lines,
+            expandable,
+        } => {
+            let origin = super::content::Origin::capture(rctx, Some(id.clone()));
+            super::rich_text::render(
+                rctx,
+                ctx.scope.clone(),
+                id,
+                content,
+                max_lines,
+                expandable,
+                move |shell, action, window, cx| origin.activate(shell, action, window, cx),
+            )
+        }
+        Widget::Collection { id, .. } => super::collection::render(rctx.model, rctx.pid, &id),
+        area @ Widget::TextArea { .. } => {
+            let window = match rctx.surface {
+                WidgetSurface::Sidebar { window, .. }
+                | WidgetSurface::Modal { window, .. }
+                | WidgetSurface::Row { window, .. } => *window,
+            };
+            ctx.text_area(area, window)
+        }
         Widget::Label {
             text,
             muted,
@@ -1008,6 +1089,8 @@ pub(super) fn render_widget_node(
             action_id,
             icon_name,
             (accent, color, disabled, tooltip),
+            matches!(rctx.surface, WidgetSurface::Row { .. })
+                .then(|| super::content::Origin::capture(rctx, None)),
         ),
         Widget::ButtonGroup { buttons } => render_button_group_widget(&ctx, buttons),
         Widget::Input {
@@ -1034,7 +1117,9 @@ pub(super) fn render_widget_node(
                     window,
                     ..
                 } => ctx.modal_input(spec, modal_id, on_submit.clone(), window),
-                WidgetSurface::Sidebar { window, .. } => ctx.sidebar_input(spec, window),
+                WidgetSurface::Sidebar { window, .. } | WidgetSurface::Row { window, .. } => {
+                    ctx.sidebar_input(spec, window)
+                }
             }
         }
         Widget::Toggle {
@@ -1108,7 +1193,20 @@ pub(super) fn render_widget_node(
     };
     let wrapper = div().id(widget_element_id("plugin-widget", &ctx.scope, None));
     match row_mode {
-        RowMode::Stacked => wrapper.w_full().child(content).into_any_element(),
+        RowMode::Stacked if is_collection => wrapper
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(content)
+            .into_any_element(),
+        RowMode::Stacked => wrapper
+            .w_full()
+            .flex_none()
+            .child(content)
+            .into_any_element(),
         RowMode::Wrapped => wrapper.min_w_0().child(content).into_any_element(),
         RowMode::Inline if is_intrinsic => wrapper
             .flex_none()

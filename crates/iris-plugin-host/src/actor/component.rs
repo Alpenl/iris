@@ -103,6 +103,12 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    pub(crate) fn take_live_slots(&mut self) -> impl Iterator<Item = (Arc<Update>, usize)> {
+        std::mem::take(&mut self.slots)
+            .into_values()
+            .filter(|(update, _)| !update.is_cancelled())
+    }
+
     pub(crate) fn awaiting_overlay(&self) -> bool {
         self.receipt
             .as_ref()
@@ -333,7 +339,8 @@ pub(super) fn receive(
             || outcome == Some(ComponentOutcome::Applied)
             || !surfaces.is_empty());
     let mut state = session.lock();
-    if state.closed {
+    let request_cancel = message.and_then(super::Message::request_cancel);
+    if state.closed || request_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         *commands = rest;
         return Ok(());
     }
@@ -385,7 +392,7 @@ pub(super) fn receive(
                 generation,
                 window: Some(window),
                 user_initiated: false,
-                request_cancel: None,
+                request_cancel,
                 _memory: memory,
             });
             for (index, c) in update.commands.iter().enumerate() {

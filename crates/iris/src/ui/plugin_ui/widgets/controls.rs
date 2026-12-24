@@ -14,17 +14,22 @@ use gpui::{
 
 use super::super::super::WindowShell;
 use super::super::super::kit::form::{StepAvailability, checkbox_row, chip_button, stepper_box};
-use super::super::super::kit::text_buffer::format_slider_value;
+use super::super::super::kit::text_buffer::{TextInputState, format_slider_value, text_area_key};
+use super::super::super::kit::text_field::{AreaOptions, render_text_area};
 use super::super::super::kit::text_field::{FormEnterCallback, TextFieldSpec, render_text_field};
+use super::super::super::kit::{Button, ButtonSize, ButtonVariant};
 use super::super::super::kit::{badge_pill, hbetween, hstack, surface_card, tip, vstack};
 use super::super::super::views::model_listener;
+use super::super::content::{editor_footer, submitting, target};
 use super::super::overlay::resolve_overlay_color;
 use super::{
     PillButtonStyle, ValCallback, WidgetCx, dispatch_widget_value, finite_value, icon_pill_button,
     row_box, sanitize_range, step_clamped, trunc_txt, txt, widget_element_id,
 };
 use iris_api::{ButtonSpec, Color, SelectOption};
+use iris_api::{Widget, content::SubmitKeys};
 use iris_core::locale::UiLocale;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::assets::Icon;
 use crate::theme::{SPACE_LG, SPACE_SM, SPACE_XS, ThemeFonts};
@@ -417,6 +422,280 @@ impl WidgetCx<'_> {
                 d.child(txt(l, t.text_sm, t.text_muted))
             })
             .child(render_text_field(self.model, spec, Some(window), self.cx))
+            .into_any_element()
+    }
+
+    pub(super) fn text_area(&self, area: Widget, window: &Window) -> AnyElement {
+        let Widget::TextArea {
+            id,
+            draft_key,
+            initial,
+            placeholder,
+            min_rows,
+            max_rows,
+            max_chars,
+            submit_keys,
+            ..
+        } = &area
+        else {
+            return div().into_any_element();
+        };
+        let shell = self.model.read(self.cx);
+        let owner = shell.plugins().content_owner(self.pid).unwrap_or_default();
+        let key = text_area_key(self.pid, self.modal_id, id, draft_key);
+        let state = shell
+            .text_inputs
+            .form_fields
+            .get(&key)
+            .filter(|_| shell.text_inputs.owns_text_area(self.pid, &owner));
+        let text = state.map_or(initial.as_str(), |s| s.text());
+        let count = text.graphemes(true).count();
+        let limit = *max_chars as usize;
+        let overflow = state
+            .and_then(|s| s.draft.as_ref())
+            .is_some_and(|d| d.oversized);
+        let busy = submitting(shell, self.pid, id, draft_key, self.modal_id);
+        let composing = state.is_some_and(|s| s.marked_range.is_some());
+        let unavailable = owner.is_empty() || composing || count > limit || overflow;
+        let pid = self.pid.to_owned();
+        let field = key.clone();
+        let submit_owner = owner.clone();
+        let submit_modal = self.modal_id.map(str::to_owned);
+        let widget = area.clone();
+        let submit: FormEnterCallback = Rc::new(move |shell, _, cx| {
+            let Widget::TextArea {
+                id,
+                draft_key,
+                initial,
+                ..
+            } = &widget
+            else {
+                return;
+            };
+            if submit_owner.is_empty()
+                || shell.plugins().content_owner(&pid).as_deref() != Some(submit_owner.as_str())
+                || !shell.is_form_key_visible(&field)
+                || submitting(shell, &pid, id, draft_key, submit_modal.as_deref())
+            {
+                return;
+            }
+            shell.text_inputs.bind_text_area_owner(&pid, &submit_owner);
+            if !shell.text_inputs.ensure_text_area(&field, initial) {
+                shell.show_toast(
+                    shell.ui_locale().pick(
+                        "请先处理现有草稿",
+                        "Finish or discard existing drafts first",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            let Some(current) = shell.text_inputs.form_fields.get(&field) else {
+                return;
+            };
+            let Some(draft) = &current.draft else { return };
+            if current.marked_range.is_some()
+                || draft.oversized
+                || current.text().graphemes(true).count() > limit
+            {
+                return;
+            }
+            shell.submit_text_area(
+                &pid,
+                &widget,
+                current.text().to_owned(),
+                draft.revision,
+                (&submit_owner, submit_modal.as_deref()),
+                cx,
+            );
+        });
+        let t = self.t;
+        let loc = self.loc;
+        let shortcut = match submit_keys {
+            SubmitKeys::Enter => "Enter",
+            SubmitKeys::CommandEnter if crate::platform::IS_MACOS => "⌘↵",
+            SubmitKeys::CommandEnter => "Ctrl+Enter",
+        };
+        let spec = TextFieldSpec::form(
+            key.clone(),
+            Some(initial.clone()),
+            placeholder.clone(),
+            false,
+            Some(submit.clone()),
+        );
+        let field = render_text_area(
+            self.model,
+            spec,
+            AreaOptions {
+                owner: Some((self.pid.to_owned(), owner.clone())),
+                min_rows: *min_rows,
+                max_rows: *max_rows,
+                submit_keys: *submit_keys,
+            },
+            window,
+            self.cx,
+        );
+        let button = Button::text(
+            widget_element_id("area-submit", &self.scope, Some(&key)),
+            loc.pick("提交", "Submit"),
+            ButtonVariant::Primary,
+            ButtonSize::Sm,
+            t,
+        )
+        .disabled(unavailable)
+        .busy(busy)
+        .tooltip(tip(loc.pick("提交", "Submit"), Some(shortcut.into())))
+        .on_click(model_listener(self.model, move |shell, _, window, cx| {
+            submit(shell, window, cx)
+        }));
+        let counter = if overflow {
+            loc.pick("输入过长，未插入", "Input too large to insert")
+                .to_string()
+        } else {
+            format!("{count}/{limit}")
+        };
+        let mut actions = hstack(4.).flex_wrap().min_w_0();
+        if shell.text_inputs.active_form_key.as_deref() == Some(&key) && state.is_some() {
+            for insertion in [Some("👍"), Some("❤️"), Some("😂"), None] {
+                // GPUI 0.3 implements show_character_palette only on macOS.
+                if insertion.is_none() && !crate::platform::IS_MACOS {
+                    continue;
+                }
+                let field = key.clone();
+                let owner = owner.clone();
+                let pid = self.pid.to_owned();
+                let symbol = insertion.unwrap_or("…");
+                let label = if insertion.is_none() {
+                    loc.pick("更多表情", "More emoji")
+                } else {
+                    loc.pick("插入表情", "Insert emoji")
+                };
+                actions = actions.child(
+                    Button::text(
+                        widget_element_id(
+                            "area-emoji",
+                            &self.scope,
+                            Some(&format!("{key}:{symbol}")),
+                        ),
+                        symbol,
+                        ButtonVariant::Chip,
+                        ButtonSize::Xs,
+                        t,
+                    )
+                    .disabled(composing)
+                    .tooltip(tip(label, None))
+                    .on_click(model_listener(
+                        self.model,
+                        move |shell, _, window, cx| {
+                            if !shell.is_form_key_visible(&field)
+                                || shell.text_inputs.active_form_key.as_deref() != Some(&field)
+                                || shell.plugins().content_owner(&pid).as_deref()
+                                    != Some(owner.as_str())
+                                || !shell.text_inputs.owns_text_area(&pid, &owner)
+                            {
+                                return;
+                            }
+                            let Some(current) = shell.text_inputs.form_fields.get_mut(&field)
+                            else {
+                                return;
+                            };
+                            if current.marked_range.is_some() {
+                                return;
+                            }
+                            if let Some(emoji) = insertion {
+                                current.insert_paste(emoji);
+                                window.notify_text_input_changed(&shell.text_inputs.form_focus);
+                            }
+                            shell.text_inputs.form_focus.focus(window, cx);
+                            shell.notify_ui(cx);
+                            if insertion.is_none() {
+                                window.show_character_palette();
+                            }
+                        },
+                    )),
+                );
+            }
+        }
+        if let Some(draft) = state.and_then(|s| s.draft.as_ref()).filter(|d| d.dirty) {
+            let revision = draft.revision;
+            let confirm = format!("discard-draft:{revision}");
+            let pid = self.pid.to_owned();
+            let id = id.clone();
+            let draft_key = draft_key.clone();
+            let modal = self.modal_id.map(str::to_owned);
+            let label = if shell.is_confirming(&confirm) {
+                loc.pick("确认放弃", "Confirm")
+            } else {
+                loc.pick("放弃", "Discard")
+            };
+            actions = actions.child(
+                Button::text(
+                    widget_element_id("area-discard", &self.scope, Some(&key)),
+                    label,
+                    ButtonVariant::Chip,
+                    ButtonSize::Xs,
+                    t,
+                )
+                .disabled(busy || composing)
+                .on_click(model_listener(
+                    self.model,
+                    move |shell, _, window, cx| {
+                        if !shell.is_form_key_visible(&key)
+                            || shell.plugins().content_owner(&pid).as_ref() != Some(&owner)
+                            || !shell.text_inputs.owns_text_area(&pid, &owner)
+                            || submitting(shell, &pid, &id, &draft_key, modal.as_deref())
+                            || !shell.confirm_destructive(confirm.clone(), cx)
+                        {
+                            return;
+                        }
+                        let Some(current) = shell.text_inputs.form_fields.get_mut(&key) else {
+                            return;
+                        };
+                        if current
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.revision == revision)
+                            && current.marked_range.is_none()
+                        {
+                            *current = TextInputState::multiline("");
+                            shell
+                                .plugin_ui
+                                .content
+                                .remove_file(&owner, &target(&id, &draft_key, modal.as_deref()));
+                            window.notify_text_input_changed(&shell.text_inputs.form_focus);
+                            shell.notify_ui(cx);
+                        }
+                    },
+                )),
+            );
+        }
+        vstack(5.)
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .child(field)
+            .child(editor_footer(
+                self.model,
+                self.pid,
+                &area,
+                self.cx,
+                self.modal_id,
+            ))
+            .child(
+                hbetween(5.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(txt(
+                        counter,
+                        t.text_xs,
+                        if count > limit || overflow {
+                            t.danger
+                        } else {
+                            t.text_dim
+                        },
+                    ))
+                    .child(actions.child(button)),
+            )
             .into_any_element()
     }
 

@@ -1414,7 +1414,11 @@ fn binding_id(notice: &Notice) -> Option<String> {
 pub(super) fn is_slot_command(command: &HostCommand) -> bool {
     matches!(
         command,
-        HostCommand::SetSidebar { .. }
+        HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
+            | HostCommand::SetSidebar { .. }
             | HostCommand::SetStatuses { .. }
             | HostCommand::SetToolbar { .. }
             | HostCommand::SetOverlay { .. }

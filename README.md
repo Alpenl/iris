@@ -159,7 +159,7 @@ crates/
 ├── iris-updater/          Client self-updater (depends only on iris-base): Ed25519-signed
 │                          manifest verification, SHA-256 staging, and in-place replacement
 │  # Plugin API and official plugins
-├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.1)
+├── iris-api/              Plugin protocol shared by host and plugins (serde only, source API 0.1.3)
 ├── iris-plugin-sdk/       Guest-side SDK for Wasm plugins (API 0.1 series)
 ├── iris-plugin-webdav/    Official WebDAV source plugin (iris.webdav)
 └── iris-plugin-guides/    Official composition guides plugin (iris.guides)

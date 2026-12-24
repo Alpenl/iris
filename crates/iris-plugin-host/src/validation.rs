@@ -1,4 +1,6 @@
 //! Semantic validation before any returned command changes host state.
+pub(crate) mod collection;
+pub(crate) mod text;
 mod ui;
 use iris_api::v2::{ErrorCode, HostCommand, source::SourcePage};
 use std::collections::BTreeSet;
@@ -217,9 +219,105 @@ pub(crate) fn remote(resource: &iris_api::v2::stream::RemoteResource) -> Result<
     super::url_resolver::normalize_url(&resource.url, super::url_resolver::TransportKind::Http)?;
     super::url_resolver::validate_headers(&resource.headers)
 }
+/// Normalize the untrusted response before an actor can project or coalesce it.
+/// A returned document error rejects the entire refresh. The actor still
+/// checks command permissions and shape before deciding whether to continue.
+/// Authorization and other hard failures always propagate as Err.
+pub(crate) fn prepare_content(
+    commands: &mut [HostCommand],
+    enabled: bool,
+    uploads: bool,
+) -> Result<Option<ErrorCode>, ErrorCode> {
+    use iris_api::{Widget, content::CollectionChange};
+    fn prepare_widgets(
+        expansion: &mut text::Expansion,
+        widgets: &mut [Widget],
+        enabled: bool,
+        uploads: bool,
+        depth: usize,
+    ) -> Result<(), ErrorCode> {
+        if depth > 4 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        for widget in widgets {
+            match widget {
+                Widget::RichText { .. } | Widget::Collection { .. } | Widget::TextArea { .. }
+                    if !enabled =>
+                {
+                    return Err(ErrorCode::Denied);
+                }
+                Widget::TextArea {
+                    attachments: Some(_),
+                    ..
+                } if !uploads => return Err(ErrorCode::Denied),
+                Widget::RichText { content, .. } => expansion.admit(content)?,
+                Widget::Card { children, .. }
+                | Widget::Column { children, .. }
+                | Widget::Row { children, .. } => {
+                    prepare_widgets(expansion, children, enabled, uploads, depth + 1)?
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    let mut expansion = text::Expansion::new();
+    for command in commands {
+        match command {
+            HostCommand::SetSidebar { panel: Some(panel) } => {
+                for section in &mut panel.sections {
+                    prepare_widgets(&mut expansion, &mut section.widgets, enabled, uploads, 0)?;
+                }
+            }
+            HostCommand::OpenModal { modal } => {
+                prepare_widgets(&mut expansion, &mut modal.widgets, enabled, uploads, 0)?
+            }
+            HostCommand::CollectionBatch { .. }
+            | HostCommand::CollectionChanged { .. }
+            | HostCommand::CollectionError { .. }
+            | HostCommand::ContentResult { .. }
+                if !enabled =>
+            {
+                return Err(ErrorCode::Denied);
+            }
+            HostCommand::CollectionBatch { batch } => {
+                for change in &mut batch.changes {
+                    let rows = match change {
+                        CollectionChange::Reset { rows }
+                        | CollectionChange::Insert { rows, .. } => rows.as_mut_slice(),
+                        CollectionChange::Replace { row } => std::slice::from_mut(row),
+                        CollectionChange::Remove { .. } => continue,
+                    };
+                    for row in rows {
+                        prepare_widgets(&mut expansion, &mut row.widgets, enabled, uploads, 0)?;
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(expansion.rejected)
+}
 pub(crate) fn command(command: &HostCommand) -> Result<(), ErrorCode> {
     use HostCommand::*;
     match command {
+        CollectionBatch { batch } => collection::validate_batch(batch),
+        CollectionChanged { mount_id } if mount_id.0 > 0 => Ok(()),
+        CollectionError {
+            mount_id,
+            request_id,
+            ..
+        } if mount_id.0 > 0 && request_id.0 > 0 => Ok(()),
+        ContentResult {
+            invocation_id,
+            message,
+            ..
+        } if invocation_id.0 > 0 => message
+            .as_deref()
+            .map_or(Ok(()), |value| single_line(value, 512)),
+        CollectionChanged { .. } | CollectionError { .. } | ContentResult { .. } => {
+            Err(ErrorCode::InvalidArgument)
+        }
         ComponentResult { .. } | ComponentState { .. } => Err(ErrorCode::Denied),
         RequestOrigin { request_id, origin } => {
             if request_id.0 == 0 || request_id.0 > i64::MAX as u64 {

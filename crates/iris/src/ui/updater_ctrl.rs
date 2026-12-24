@@ -47,7 +47,9 @@ impl WindowShell {
 
     pub(super) fn apply_ready_update_and_restart(&mut self, cx: &mut Context<Self>) {
         let wid = self.window_id;
-        cx.defer(move |cx| WindowManager::apply_ready_update_and_restart(wid, cx));
+        cx.defer(move |cx| {
+            WindowManager::apply_ready_update_and_restart(wid, Default::default(), cx)
+        });
     }
 
     pub(super) fn open_update_settings(&mut self, cx: &mut Context<Self>) {

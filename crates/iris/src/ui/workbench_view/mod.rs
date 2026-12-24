@@ -183,6 +183,7 @@ pub(in crate::ui) struct ModalChipProbe<K> {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 #[derive(Clone, Default)]
 pub(in crate::ui) struct WorkbenchDevtoolsProbes {
+    pub(in crate::ui) content: std::rc::Rc<RefCell<super::plugin_ui::content::Probes>>,
     pub(in crate::ui) components:
         std::rc::Rc<RefCell<Vec<(String, iris_plugin_host::ComponentView)>>>,
     pub(in crate::ui) buttons: std::rc::Rc<std::cell::RefCell<Vec<WorkbenchButtonProbe>>>,
@@ -197,6 +198,7 @@ pub(in crate::ui) struct WorkbenchDevtoolsProbes {
 #[cfg(any(debug_assertions, feature = "devtools"))]
 impl WorkbenchDevtoolsProbes {
     pub(in crate::ui) fn reset_frame(&self) {
+        self.content.replace(Default::default());
         self.components.borrow_mut().clear();
         self.buttons.borrow_mut().clear();
         *self.modal_colors.borrow_mut() = None;
@@ -214,6 +216,7 @@ type RegionStamp = (Id, Id, u64, u64);
 #[derive(Default)]
 pub(in crate::ui) struct WorkbenchUiState {
     tools: layout::ToolChoices,
+    content_provider: Option<(Id, String, String)>,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     pub(in crate::ui) seek_dispatches: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -269,6 +272,7 @@ impl WorkbenchUiState {
             self.arc_geometry.set(None);
             self.probes.reset_frame();
         }
+        self.content_provider = None;
         self.tools.close_picker();
         self.entry_menu = None;
         self.last_pre_enter_normal_size = None;
@@ -1016,6 +1020,35 @@ where
                 }
             },
         ))
+}
+
+impl WindowShell {
+    /// The picker also depends on the current panel set. Repaint it when a
+    /// provider appears or disappears, including while playback is paused.
+    pub(in crate::ui) fn workbench_content_panel_visible(&self) -> bool {
+        self.app.active_custom_workbench().is_some_and(|wb| {
+            wb.bundle.derived_scope.has_content_panel
+                && wb.bundle.main_view.as_ref().is_some_and(|doc| {
+                    active_subtree_contains(&doc.root, "", &wb.pages, &|node| {
+                        matches!(node, ViewNode::ContentPanel { .. })
+                    })
+                })
+        })
+    }
+
+    pub(in crate::ui) fn workbench_content_provider(&self) -> Option<&str> {
+        let (instance, pid, owner) = self.workbench_ui.content_provider.as_ref()?;
+        let wb = self.app.active_custom_workbench()?;
+        (wb.workbench_instance_id == *instance
+            && self.workbench_content_panel_visible()
+            && self.plugins().content_owner(pid).as_ref() == Some(owner)
+            && self.visible_sidebar_panels().iter().any(|(p, _)| *p == pid))
+        .then_some(pid.as_str())
+    }
+
+    pub(in crate::ui) fn workbench_content_visible(&self, pid: &str) -> bool {
+        self.workbench_content_provider() == Some(pid)
+    }
 }
 
 /// Hit testing and accessible actions must use the same page as the viewport.
@@ -1849,6 +1882,7 @@ impl WindowShell {
         // The activating button disappears with its page. Keep shortcuts on
         // the live dispatch path and discard pointer state from the old page.
         self.cancel_workbench_interactions(DialCancelReason::TargetReplaced, cx);
+        self.sync_view_timer(cx);
         self.focus_surface(window, cx);
     }
 
@@ -2405,6 +2439,41 @@ mod tests {
             Some("second_detail")
         );
         assert!(PageTarget::main(Id(2)).read(&wb, |_| ()).is_none());
+    }
+
+    #[test]
+    fn content_panel_visibility_tracks_page_selection_including_history() {
+        let pages = ViewNode::Pages {
+            id: None,
+            start: "home".into(),
+            children: vec![
+                ViewNode::Canvas {
+                    id: Some("home".into()),
+                    size: [100., 100.],
+                    background: None,
+                    children: vec![],
+                },
+                ViewNode::Canvas {
+                    id: Some("detail".into()),
+                    size: [100., 100.],
+                    background: None,
+                    children: vec![ViewNode::ContentPanel {
+                        id: "discussion".into(),
+                    }],
+                },
+            ],
+        };
+        let visible = |state: &WorkbenchPages| {
+            active_subtree_contains(&pages, "", state, &|node| {
+                matches!(node, ViewNode::ContentPanel { .. })
+            })
+        };
+        let mut state = WorkbenchPages::from_view(&pages);
+        assert!(!visible(&state));
+        assert!(state.navigate_to("", "detail", None, None));
+        assert!(visible(&state));
+        assert!(state.get_mut("").unwrap().navigate_back().is_some());
+        assert!(!visible(&state));
     }
 
     #[test]

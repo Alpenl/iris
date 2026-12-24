@@ -245,6 +245,16 @@ impl Validator<'_> {
             default_locale_keys: Some(self.default_locale_keys.clone()),
         };
         self.validate_view(&workbench.view, &base);
+        if self.scope.has_content_panel && !manifest.has_content_api() {
+            self.report.push(
+                &workbench.view,
+                None,
+                "root",
+                "content_panel_api",
+                "content_panel requires API 0.1.3",
+                "set api_version to 0.1.3 or later in plugin.json",
+            );
+        }
         let aux_ctx = WorkbenchValidationContext {
             role: iris_plugin_sdk::api::WorkbenchRole::Auxiliary,
             ..base

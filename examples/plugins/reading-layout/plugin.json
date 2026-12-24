@@ -1,0 +1,16 @@
+{
+  "id": "example.reading-layout",
+  "name": "并排阅读",
+  "description": "播放媒体时，由用户在右侧选择已激活的内容插件。",
+  "version": "0.1.0",
+  "api_version": "0.1.3",
+  "protocol": 2,
+  "abi": 2,
+  "author": "Iris Examples",
+  "entry": null,
+  "permissions": [],
+  "workbench": {
+    "view": "assets/main.json",
+    "window": { "frame": "standard", "initial_size": [1180, 720] }
+  }
+}

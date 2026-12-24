@@ -655,7 +655,7 @@ impl WindowShell {
                 eprintln!("[iris/control] filter {:?}", applied);
                 self.notify_ui(cx);
             }
-            "quit" => cx.quit(),
+            "quit" => crate::ui::WindowManager::request_quit(cx),
             _ => return false,
         }
         true
@@ -1272,6 +1272,31 @@ impl WindowShell {
                 let consent = self.trusted_modals.has_workbench_consent();
                 let windows = cx.windows().len();
                 eprintln!("[iris/control] workbench {active} {consent} {windows}");
+            }
+            "content-state" if disposable_profile() => {
+                let p = self.workbench_ui.probes.content.borrow();
+                let rect = |b: Option<Bounds<Pixels>>| {
+                    to_debug_rect(b).map_or_else(
+                        || "null".to_string(),
+                        |b| format!("[{},{},{},{}]", b.x, b.y, b.w, b.h),
+                    )
+                };
+                let map = |m: &std::collections::BTreeMap<String, Bounds<Pixels>>| {
+                    m.iter()
+                        .map(|(k, v)| format!("{}:{}", debug_json_string(k), rect(Some(*v))))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                eprintln!(
+                    r#"[iris/control] content-state {{"provider":{},"change_provider":{},"choices":{{{}}},"list":{},"first_index":{},"rows":{},"buttons":{{{}}}}}"#,
+                    opt_json_string(p.provider.as_deref()),
+                    rect(p.change_provider),
+                    map(&p.choices),
+                    rect(p.list),
+                    p.first_index,
+                    p.rows,
+                    map(&p.buttons)
+                );
             }
             "plugin-start" => {
                 // Exercise the same explicit per-window activation as plugin details.

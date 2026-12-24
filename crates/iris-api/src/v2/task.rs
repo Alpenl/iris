@@ -45,6 +45,13 @@ pub enum Task {
         handle: Id,
         len: u32,
     },
+    /// Append a user-approved snapshot to this window's streaming HTTP request.
+    HttpWriteSelection {
+        handle: Id,
+        selection: Id,
+        invocation_id: Id,
+        finish: bool,
+    },
     HttpWrite {
         handle: Id,
         blob: Id,
@@ -112,6 +119,7 @@ impl Task {
                 return None;
             }
             Self::SecretRead { .. } | Self::SecretWrite { .. } => Capability::Secrets,
+            Self::HttpWriteSelection { .. } => Capability::UploadSelection,
             Self::OriginLookup { .. }
             | Self::HttpStart { .. }
             | Self::HttpRead { .. }
@@ -130,7 +138,9 @@ impl Task {
         })
     }
     pub fn authorized(&self, grants: &std::collections::BTreeSet<Capability>) -> bool {
-        if matches!(self, Self::SecretRead { .. } | Self::SecretWrite { .. }) {
+        if matches!(self, Self::HttpWriteSelection { .. }) {
+            grants.contains(&Capability::UploadSelection) && grants.contains(&Capability::NetHttp)
+        } else if matches!(self, Self::SecretRead { .. } | Self::SecretWrite { .. }) {
             grants.contains(&Capability::Secrets) || grants.contains(&Capability::MediaSource)
         } else if matches!(self, Self::OriginLookup { .. }) {
             grants.contains(&Capability::NetHttp)

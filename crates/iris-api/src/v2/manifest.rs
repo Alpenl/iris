@@ -30,6 +30,7 @@ pub enum Capability {
     UiModal,
     UiTheme,
     NetHttp,
+    UploadSelection,
     NetWs,
     NetTcp,
     ReadChapters,
@@ -162,6 +163,21 @@ impl Manifest {
             overlay: self.permissions.contains(&Capability::UiOverlay),
         }
     }
+    pub fn supports_content(&self) -> bool {
+        self.has_content_api() && self.subscribe_events.iter().any(|event| event == "content")
+    }
+    pub fn has_content_api(&self) -> bool {
+        self.api_version
+            .as_deref()
+            .and_then(crate::ApiVersion::parse)
+            .is_some_and(|v| {
+                v >= crate::ApiVersion {
+                    major: 0,
+                    minor: 1,
+                    patch: 3,
+                }
+            })
+    }
     pub fn supports_components(&self) -> bool {
         self.api_version
             .as_deref()
@@ -232,6 +248,14 @@ impl Manifest {
                 return Err("invalid subscribe event");
             }
         }
+        if subscribed.contains("content")
+            && (!self.supports_content()
+                || self.entry.is_none()
+                || !(self.permissions.contains(&Capability::UiSidebar)
+                    || self.permissions.contains(&Capability::UiModal)))
+        {
+            return Err("content requires API 0.1.3, Wasm and a panel or modal permission");
+        }
         if subscribed.contains("component_use")
             && (!self.supports_components()
                 || self.entry.is_none()
@@ -295,6 +319,11 @@ impl Manifest {
         }
         if let Some(locales) = &self.locales {
             locales.validate()?;
+        }
+        if unique.contains(&&Capability::UploadSelection)
+            && (!self.supports_content() || !unique.contains(&&Capability::NetHttp))
+        {
+            return Err("upload_selection requires content and net_http");
         }
         let has_sub_translate = unique.contains(&&Capability::SubtitleTranslate);
         let has_raw_net = unique.contains(&&Capability::NetHttp)
@@ -636,6 +665,28 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn content_requires_a_new_enough_wasm_owner_and_explicit_grants() {
+        let mut m = sample_manifest();
+        m.subscribe_events.push("content".into());
+        m.api_version = Some("0.1.2".into());
+        m.permissions = vec![super::Capability::UiSidebar];
+        assert!(m.validate().is_err());
+        m.api_version = Some("0.1.3".into());
+        assert!(m.validate().is_ok());
+        m.permissions.clear();
+        assert!(m.validate().is_err());
+        m.permissions = vec![
+            super::Capability::UiModal,
+            super::Capability::UploadSelection,
+        ];
+        assert!(m.validate().is_err());
+        m.permissions.push(super::Capability::NetHttp);
+        assert!(m.validate().is_ok());
+        m.subscribe_events.clear();
+        assert!(m.validate().is_err());
     }
 
     #[test]

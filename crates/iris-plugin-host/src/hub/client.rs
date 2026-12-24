@@ -539,7 +539,9 @@ impl Client {
     ) -> Result<(), ErrorCode> {
         if matches!(
             event,
-            HostEvent::ComponentUse { .. }
+            HostEvent::ContentAction { .. }
+                | HostEvent::CollectionRead { .. }
+                | HostEvent::ComponentUse { .. }
                 | HostEvent::ComponentCommand { .. }
                 | HostEvent::SourceBrowse { .. }
                 | HostEvent::SourceResolve { .. }

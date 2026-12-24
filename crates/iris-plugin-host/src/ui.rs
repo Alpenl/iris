@@ -1,8 +1,11 @@
 //! Explicit [`WindowSession`] presentation and stream-lifecycle facade.
 //! References keep the runtime's resource leases alive; polling is strictly
 //! batch-bounded and never performs filesystem/network I/O or joins workers.
+pub(crate) mod collections;
 mod components;
+mod content;
 pub use components::{ComponentKey, ComponentView};
+pub use content::ContentReceipt;
 mod diagnostics;
 mod effects;
 mod enhance;
@@ -90,6 +93,7 @@ pub struct WindowSession {
     catalog_synced: bool,
     ready: BTreeSet<String>,
     slots: BTreeMap<String, slots::Slots>,
+    content: content::Content,
     components: BTreeMap<String, components::Use>,
     active_workbench_regions: BTreeMap<(String, String), RegionUse>,
     pub(super) subtitle_session_id: Id,
@@ -114,6 +118,7 @@ impl WindowSession {
             catalog_synced: false,
             ready: BTreeSet::new(),
             slots: BTreeMap::new(),
+            content: Default::default(),
             components: Default::default(),
             active_workbench_regions: BTreeMap::new(),
             subtitle_session_id,
@@ -241,6 +246,10 @@ impl WindowSession {
             transfers.on_media_changed(self.subtitle_session_id, next.media);
         }
         self.client.advance(next)?;
+        self.content.revoke_selections();
+        for slots in self.slots.values() {
+            slots.cancel_collection(Some(next));
+        }
         self.enhance.reset_for_media(self.generation());
         self.sync_subtitle_window_to_hub();
         self.sync_retained_dependencies();
@@ -707,6 +716,7 @@ impl WindowSession {
                 }
             }
             for (id, revoke_stream) in removed {
+                self.content.detach(&id);
                 self.slots.remove(&id);
                 self.active_workbench_regions
                     .retain(|(plugin_id, _), _| plugin_id != &id);
@@ -754,6 +764,14 @@ impl WindowSession {
             let is_selected_theme = self.selected_theme.as_deref() == Some(id.as_str());
             for index in batch.indices {
                 let command = &batch.update.commands[index];
+                if self.content.receive(&batch.binding, command) {
+                    report.dirty.sidebar = true;
+                    report.dirty.component = true;
+                    continue;
+                }
+                if state.receive_collection(current_generation, command, &mut report.dirty) {
+                    continue;
+                }
                 if let HostCommand::OpenModal { .. } = command {
                     // OpenModal also acknowledges submission. Identical replies from the
                     // active slot count, without promoting a duplicate background modal.
@@ -781,6 +799,7 @@ impl WindowSession {
             }
         }
         self.poll_components(&mut report);
+        self.reconcile_collections(&mut report.dirty);
         // Catalogue invalidations and closing a background modal do not change
         // the active form. Receipts are consumed separately by the submitter.
         report.dirty.modal = report.dirty.modal && prior_modal != self.modal_order_in_slots();
@@ -1022,6 +1041,9 @@ impl WindowSession {
     }
 
     pub fn shutdown(&self) {
+        for slots in self.slots.values() {
+            slots.cancel_collection(None);
+        }
         if let Some(transfers) = self.client.subtitle_transfers() {
             transfers.revoke_session(self.subtitle_session_id);
             for &wb_id in &self.alive_workbenches {
