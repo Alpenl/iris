@@ -75,6 +75,7 @@ pub(in crate::ui) const fn should_repaint_playback(
         || changes.subtitle_track_changed
         || changes.volume_changed
         || stats_refreshed
+        || (changes.sub_text_changed && is_audio)
         || (timeline_ticked && (dock_visible || is_audio))
         || (popover_open && changes.affects_transport_popover())
 }
@@ -174,7 +175,7 @@ mod tests {
             false
         ));
 
-        // Audio viewport card reflects timeline even when dock chrome is hidden.
+        // Audio viewport card reflects timeline and live subtitle cues even when dock chrome is hidden.
         let idle_audio = PlaybackDomainChanges {
             media_kind: Some(Kind::Audio),
             ..Default::default()
@@ -186,6 +187,20 @@ mod tests {
             false,
             false,
             false
+        ));
+        let audio_sub = PlaybackDomainChanges {
+            sub_text_changed: true,
+            ..idle_audio
+        };
+        assert!(should_repaint_playback(
+            &audio_sub, false, false, false, false, false
+        ));
+        let video_sub = PlaybackDomainChanges {
+            sub_text_changed: true,
+            ..idle_video
+        };
+        assert!(!should_repaint_playback(
+            &video_sub, false, false, false, false, false
         ));
 
         // Audio device hotplug only repaints when Settings or a transport popover is open.

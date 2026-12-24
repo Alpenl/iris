@@ -40,6 +40,26 @@ impl WindowShell {
         self.apply_playback_action_inner(outcome, false, cx);
     }
 
+    pub(in crate::ui) fn apply_remembered_playback_action(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        wb: iris_app::WorkbenchDomainChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_playback_action(outcome, cx);
+        self.apply_workbench_changes(wb, None, cx);
+    }
+
+    pub(in crate::ui) fn apply_remembered_playback_action_silent(
+        &mut self,
+        outcome: PlaybackActionOutcome,
+        wb: iris_app::WorkbenchDomainChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_playback_action_silent(outcome, cx);
+        self.apply_workbench_changes(wb, None, cx);
+    }
+
     fn apply_playback_action_inner(
         &mut self,
         outcome: PlaybackActionOutcome,
@@ -361,61 +381,57 @@ impl WindowShell {
             && !self.settings().volume_boost
             && !self.playback_view().state().muted
             && self.playback_view().state().volume >= iris_core::settings::DEFAULT_MAX_VOLUME - 0.5;
-        if let Err(error) = self
-            .app
-            .playback_mut()
-            .adjust_volume_by(delta, Instant::now())
-        {
-            let prefix = self.ui_locale().pick("操作失败", "Action failed");
-            self.show_toast(format!("{prefix} · {error}"), cx);
-        } else if at_default_ceiling {
-            let loc = self.ui_locale();
-            self.show_osd(
-                loc.pick(
-                    "音量 · 100%（音频菜单可开启 200% 增益）",
-                    "Volume · 100% (enable 200% boost in Audio menu)",
-                ),
-                cx,
-            );
+        match self.app.adjust_volume_by(delta, Instant::now()) {
+            Err(error) => {
+                let prefix = self.ui_locale().pick("操作失败", "Action failed");
+                self.show_toast(format!("{prefix} · {error}"), cx);
+            }
+            Ok(wb) => {
+                self.apply_workbench_changes(wb, None, cx);
+                if at_default_ceiling {
+                    let loc = self.ui_locale();
+                    self.show_osd(
+                        loc.pick(
+                            "音量 · 100%（音频菜单可开启 200% 增益）",
+                            "Volume · 100% (enable 200% boost in Audio menu)",
+                        ),
+                        cx,
+                    );
+                }
+            }
         }
     }
 
     pub(in crate::ui) fn reset_volume(&mut self, cx: &mut Context<Self>) {
         self.chrome.scrub.dragging_volume = false;
-        let out = self.app.playback_mut().reset_volume();
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.reset_volume();
+        self.apply_remembered_playback_action(out, wb, cx);
         self.notify_ui(cx);
     }
 
     pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().toggle_mute();
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.toggle_mute();
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn speed_down(&mut self, _: &SpeedDown, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self
-            .app
-            .playback_mut()
-            .step_speed_shortcut(-1, Instant::now());
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.step_speed_shortcut(-1, Instant::now());
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn speed_up(&mut self, _: &SpeedUp, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self
-            .app
-            .playback_mut()
-            .step_speed_shortcut(1, Instant::now());
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.step_speed_shortcut(1, Instant::now());
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn step_speed_fine(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().step_speed_fine(direction);
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.step_speed_fine(direction);
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn reset_speed(&mut self, _: &ResetSpeed, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().reset_speed();
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.reset_speed();
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     fn finish_playback_mode_change(
@@ -491,13 +507,13 @@ impl WindowShell {
     }
 
     pub(super) fn toggle_subs(&mut self, _: &ToggleSubs, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().toggle_subtitles();
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.toggle_subtitles();
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn cycle_sub(&mut self, _: &CycleSub, _: &mut Window, cx: &mut Context<Self>) {
-        let out = self.app.playback_mut().cycle_subtitle_track();
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.cycle_subtitle_track();
+        self.apply_remembered_playback_action(out, wb, cx);
     }
 
     pub(super) fn sub_seek_prev(

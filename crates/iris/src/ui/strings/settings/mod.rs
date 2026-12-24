@@ -137,9 +137,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::General,
         sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
-        title_zh: "配置目录、日志与历史清理",
-        title_en: "Config Folder, Logs & History Cleanup",
-        keywords: "配置 日志 清除 清理 失效 最近 进度 data log recent progress history prune missing",
+        title_zh: "配置目录、便携模式、日志与历史清理",
+        title_en: "Config Folder, Portable Mode, Logs & History Cleanup",
+        keywords: "配置 便携 便携版 便携模式 u盘 日志 清除 清理 失效 最近 进度 portable usb data log recent progress history prune missing",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Appearance,
@@ -231,9 +231,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
-        title_zh: "播放模式、播完后行为与方向键跳转步长",
-        title_en: "Playback Modes, End-of-File Behavior & Arrow Seek Step",
-        keywords: "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 eof loop repeat shuffle next pause seek step",
+        title_zh: "播放模式、播完后行为、跳转步长与倍速步长",
+        title_en: "Playback Modes, End-of-File Behavior, Seek Step & Speed Step",
+        keywords: "播放模式 播完 结束 自动连播 下一项 列表循环 单曲循环 随机循环 快进 快退 步长 倍速 0.01 0.05 0.1 0.25 eof loop repeat shuffle next pause seek speed step",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -252,9 +252,9 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
         sub_view: Some(SettingsSubView::Playback(PlaybackView::Video)),
-        title_zh: "允许多窗口同时播放",
-        title_en: "Allow Simultaneous Multi-Window Playback",
-        keywords: "多窗口 同时播放 单一窗口 独占 音视频 分轨 simultaneous multi window playback exclusive",
+        title_zh: "单窗口模式与多窗口同时播放",
+        title_en: "Single-Window Mode & Simultaneous Multi-Window Playback",
+        keywords: "单窗口 锁定 复用 当前窗口 多窗口 同时播放 单一窗口 独占 音视频 single window reuse lock simultaneous multi playback exclusive",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Playback,
@@ -650,8 +650,32 @@ l10n! {
         config_paths_section_label => ("配置与日志路径", "Config & Log Paths");
         history_cleanup_section_label => ("历史清理", "History Cleanup");
         config_dir_title => ("配置与数据目录", "Config & Data Folder");
+        portable_mode_badge => ("便携模式", "Portable Mode");
         runtime_log_title => ("运行日志（自动轮转）", "Runtime Log (Rotating)");
         events_log_title => ("结构化诊断事件（JSONL）", "Structured Diagnostic Events (JSONL)");
+    }
+}
+
+pub(in crate::ui) const fn portable_mode_hint(
+    loc: UiLocale,
+    active: bool,
+    is_macos: bool,
+) -> &'static str {
+    if active {
+        loc.pick(
+            "配置、历史、插件与日志均保存在当前便携目录内",
+            "Settings, history, plugins, and logs are stored inside this portable folder",
+        )
+    } else if is_macos {
+        loc.pick(
+            "便携模式：在 Iris.app 同级目录新建 portable_data 文件夹后重启即可生效",
+            "Portable mode: create a portable_data folder next to Iris.app and relaunch",
+        )
+    } else {
+        loc.pick(
+            "便携模式：在 iris.exe 同级目录新建 portable_data 文件夹后重启即可生效",
+            "Portable mode: create a portable_data folder next to iris.exe and relaunch",
+        )
     }
 }
 

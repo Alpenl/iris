@@ -61,7 +61,8 @@ impl PlayerMachine {
             ])])),
 
             // Audio & volume
-            Command::ToggleMute => Some(Ok(vec![MpvOp::cmd_async(&["cycle", "mute"])])),
+            Command::SetMute(muted) => Some(Ok(self.reduce_set_mute(*muted))),
+            Command::ToggleMute => Some(Ok(self.reduce_set_mute(!self.state.muted))),
             Command::SetVolume(volume) => Some(Ok(if volume.is_finite() {
                 self.apply_volume(*volume)
             } else {
@@ -115,15 +116,22 @@ impl PlayerMachine {
             }
 
             // Subtitles
+            Command::SetSubVisibility(visible) => {
+                Some(Ok(self.reduce_set_sub_visibility(*visible)))
+            }
             Command::ToggleSubtitles => {
-                Some(Ok(vec![MpvOp::cmd_async(&["cycle", "sub-visibility"])]))
+                Some(Ok(self.reduce_set_sub_visibility(!self.state.subs_visible)))
             }
             Command::NextSubtitle => Some(Ok(self.reduce_next_subtitle())),
-            Command::SelectSubtitle(Some(id)) => Some(Ok(vec![
-                MpvOp::cmd_async(&["set", "sid", &id.to_string()]),
-                MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
-            ])),
+            Command::SelectSubtitle(Some(id)) => {
+                self.state.subs_visible = true;
+                Some(Ok(vec![
+                    MpvOp::cmd_async(&["set", "sid", &id.to_string()]),
+                    MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
+                ]))
+            }
             Command::SelectSubtitle(None) => {
+                self.state.subs_visible = false;
                 Some(Ok(vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]))
             }
             Command::SelectSecondarySubtitle(id) => {
@@ -353,6 +361,15 @@ impl PlayerMachine {
         ])]
     }
 
+    fn reduce_set_mute(&mut self, muted: bool) -> Vec<MpvOp> {
+        self.state.muted = muted;
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "mute",
+            if muted { "yes" } else { "no" },
+        ])]
+    }
+
     fn apply_volume(&mut self, target: f64) -> Vec<MpvOp> {
         let max_vol = self.state.max_volume.max(DEFAULT_MAX_VOLUME);
         let clamped = target.clamp(0., max_vol);
@@ -394,9 +411,19 @@ impl PlayerMachine {
         vec![MpvOp::cmd_async(&["set", "audio-device", &clean])]
     }
 
-    fn reduce_next_subtitle(&self) -> Vec<MpvOp> {
+    fn reduce_set_sub_visibility(&mut self, visible: bool) -> Vec<MpvOp> {
+        self.state.subs_visible = visible;
+        vec![MpvOp::cmd_async(&[
+            "set",
+            "sub-visibility",
+            if visible { "yes" } else { "no" },
+        ])]
+    }
+
+    fn reduce_next_subtitle(&mut self) -> Vec<MpvOp> {
         let mut ops = Vec::new();
         if !self.state.subs_visible {
+            self.state.subs_visible = true;
             ops.push(MpvOp::cmd_async(&["set", "sub-visibility", "yes"]));
         }
         ops.push(MpvOp::cmd_async(&["cycle", "sub"]));

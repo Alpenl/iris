@@ -1392,6 +1392,7 @@ fn dock_visibility_and_more_menu_overflow_cover_all_controls_without_gaps_or_dup
         DockOverflowControl::PluginStatus,
     ];
     let expected_audio = [
+        DockOverflowControl::Subtitles,
         DockOverflowControl::AudioTrack,
         DockOverflowControl::Speed,
         DockOverflowControl::StreamVariant,

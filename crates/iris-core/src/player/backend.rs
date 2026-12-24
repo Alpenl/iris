@@ -1921,4 +1921,114 @@ mod tests {
         server_done.store(true, Ordering::Release);
         let _ = server_thread.join();
     }
+
+    #[test]
+    fn audio_sidecar_and_manual_subtitles_decode_live_sub_text() {
+        let dir = crate::test_util::TestDir::new("audio-subtitles");
+        let audio_path = dir.join("song.wav");
+        let auto_srt = dir.join("song.srt");
+        let manual_srt = dir.join("manual.srt");
+
+        // 3 seconds of silent 8kHz mono 16-bit PCM WAV.
+        let sample_rate: u32 = 8_000;
+        let data_bytes: u32 = sample_rate * 2 * 3;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(&audio_path, &wav).unwrap();
+
+        let auto_cue = "你好音频自动字幕";
+        let manual_cue = "手动加载音频字幕";
+        std::fs::write(
+            &auto_srt,
+            format!("1\n00:00:00,000 --> 00:00:03,000\n{auto_cue}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &manual_srt,
+            format!("1\n00:00:00,000 --> 00:00:03,000\n{manual_cue}\n"),
+        )
+        .unwrap();
+
+        let mut session = Session::new_headless(true).unwrap();
+        let mut events = session.events().unwrap();
+        session
+            .load(&audio_path, Some(Kind::Audio), None, 0.5, true)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            if session.is_loaded()
+                && session.state().current_sub_text.as_deref() == Some(auto_cue)
+                && !session.tracks_of(crate::player::TrackKind::Sub).is_empty()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected auto-loaded audio subtitle {auto_cue:?}, got loaded={} tracks={:?} current_sub_text={:?}",
+                session.is_loaded(),
+                session.tracks_of(crate::player::TrackKind::Sub),
+                session.state().current_sub_text
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.state().subs_visible);
+
+        // Manually load a second external subtitle onto the playing audio track.
+        session.execute(Command::LoadSubtitle(manual_srt)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            if session.state().current_sub_text.as_deref() == Some(manual_cue) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected manually loaded audio subtitle {manual_cue:?}, got tracks={:?} current_sub_text={:?}",
+                session.tracks_of(crate::player::TrackKind::Sub),
+                session.state().current_sub_text
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Toggling subtitle visibility updates state immediately so the audio card can hide cues.
+        session.execute(Command::SetSubVisibility(false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            while let Ok(update) = events.try_recv() {
+                session.apply_update(&update);
+            }
+            session.flush_deferred();
+            if !session.state().subs_visible {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected subs_visible=false after SetSubVisibility(false)"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        session.shutdown();
+    }
 }

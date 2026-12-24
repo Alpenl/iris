@@ -1408,6 +1408,56 @@ mod win {
         let _ = io::stdout().flush();
         0
     }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn portable_swap_preserves_portable_data_directory_untouched() {
+            let root = std::env::temp_dir()
+                .join(format!("iris-portable-swap-keep-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            let dst = root.join("dst");
+            let bak_f = root.join("bak/f");
+            let bak_d = root.join("bak/d");
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(dst.join("portable_data/plugins-v2")).unwrap();
+            fs::create_dir_all(&bak_f).unwrap();
+            fs::create_dir_all(&bak_d).unwrap();
+
+            fs::write(dst.join("iris.exe"), b"old-exe").unwrap();
+            fs::write(dst.join("obsolete.dll"), b"old-dll").unwrap();
+            fs::write(dst.join("portable_data/settings.conf"), b"speed = 1.50\n").unwrap();
+            fs::write(
+                dst.join("portable_data/plugins-v2/user.txt"),
+                b"keep-plugin",
+            )
+            .unwrap();
+
+            fs::write(src.join("iris.exe"), b"new-exe").unwrap();
+            fs::write(src.join("fresh.dll"), b"new-dll").unwrap();
+
+            let mut swapped = Vec::new();
+            apply_portable_dll_deletions(&dst, &bak_f, true).unwrap();
+            apply_tree_fast(&src, &dst, &bak_f, true, &mut swapped, &bak_d).unwrap();
+
+            assert_eq!(fs::read(dst.join("iris.exe")).unwrap(), b"new-exe");
+            assert_eq!(fs::read(dst.join("fresh.dll")).unwrap(), b"new-dll");
+            assert!(!dst.join("obsolete.dll").exists());
+            assert_eq!(
+                fs::read(dst.join("portable_data/settings.conf")).unwrap(),
+                b"speed = 1.50\n"
+            );
+            assert_eq!(
+                fs::read(dst.join("portable_data/plugins-v2/user.txt")).unwrap(),
+                b"keep-plugin"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }
 
 #[cfg(test)]

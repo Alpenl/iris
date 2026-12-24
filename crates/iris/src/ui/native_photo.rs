@@ -502,12 +502,11 @@ impl NativePhotos {
     }
 
     /// Resets all viewer-scoped photo state (current frame, animation, comparison pin,
-    /// view-preservation toggle, peek zoom snapshot, rejection marker, navigation direction,
-    /// and cached/in-flight decodes). Leaves `background` untouched because it caches the
-    /// renderer backdrop texture derived from the user's `photo_background` preference.
+    /// peek zoom snapshot, rejection marker, navigation direction, and cached/in-flight
+    /// decodes). Leaves `background` and `keep_view` untouched because both are persisted
+    /// global user preferences.
     pub(super) fn clear_viewer(&mut self) {
         self.active = None;
-        self.keep_view = false;
         self.peek = None;
         self.direction = 0;
         self.clear_history();
@@ -1250,12 +1249,12 @@ mod viewer_state_tests {
 
         assert!(photos.active.is_none());
         assert!(!photos.comparing());
-        assert!(!photos.keep_view);
         assert!(!photos.has_peek());
         assert_eq!(photos.direction, 0);
         assert!(!photos.is_reusable());
         assert!(!photos.upgrade.in_flight);
-        // Backdrop texture is a window-level preference cache, not viewer-scoped media state.
+        // Persisted global photo preferences survive viewer reset.
+        assert!(photos.keep_view);
         assert_eq!(photos.background.is_some(), bg.is_some());
     }
 }

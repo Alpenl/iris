@@ -323,8 +323,8 @@ pub(super) fn speed_button(
                     this.overlays.popover_index = None;
                     this.touch_dock_if_visible(cx);
                 }
-                let out = this.app.playback_mut().reset_speed();
-                this.apply_playback_action(out, cx);
+                let (out, wb) = this.app.reset_speed();
+                this.apply_remembered_playback_action(out, wb, cx);
                 this.notify_ui(cx);
                 cx.stop_propagation();
             }),
@@ -335,8 +335,8 @@ pub(super) fn speed_button(
                 .scrub
                 .wheel_delta(ev, crate::ui::state::WheelTarget::SpeedButton) as isize;
         if step != 0 {
-            let out = this.app.playback_mut().step_speed(step.signum());
-            this.apply_playback_action(out, cx);
+            let (out, wb) = this.app.step_speed(step.signum());
+            this.apply_remembered_playback_action(out, wb, cx);
             this.notify_ui(cx);
         }
         cx.stop_propagation();

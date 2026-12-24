@@ -337,13 +337,6 @@ pub struct PlaybackOrchestrator<S = Session> {
 }
 
 impl PlaybackOrchestrator<Session> {
-    pub fn set_photo_background(
-        &mut self,
-        background: iris_core::photo::PhotoBackground,
-    ) -> Result<()> {
-        self.session.set_photo_background(background)
-    }
-
     /// Initializes a window-bound `PlaybackController` and extracts its single `SessionUpdate` stream.
     pub fn open_window(
         session: Session,
@@ -428,6 +421,16 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub const fn temporary_speed_boost_rate(&self) -> Option<HoldSpeedBoostRate> {
         self.temp_speed_boost.active_rate()
+    }
+
+    pub fn set_photo_background(
+        &mut self,
+        background: iris_core::photo::PhotoBackground,
+    ) -> Result<()>
+    where
+        S: SessionPort,
+    {
+        self.session.set_photo_background(background)
     }
 
     pub const fn temporary_speed_boost_trigger(&self) -> Option<SpeedBoostTrigger> {

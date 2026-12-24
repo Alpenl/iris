@@ -194,7 +194,7 @@ fn build_av_tokens(
         toks.push(DockToken::Item(var_el.into_any_element()));
     }
 
-    if vis.show_subtitles && kind == Kind::Video {
+    if vis.show_subtitles && matches!(kind, Kind::Video | Kind::Audio) {
         let subs = state.subs_visible;
         let sub_pop = m.overlays.popover == Some(PopoverKind::Subtitles);
         let slot = m.chrome.probes.anchor_sub.clone();

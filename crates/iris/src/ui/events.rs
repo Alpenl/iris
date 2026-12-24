@@ -70,6 +70,9 @@ impl WindowShell {
         if report.should_flush_subtitles {
             self.flush_pending_subtitles(cx);
         }
+        if report.workbench_synced {
+            WindowManager::defer_workbench_sync(self, cx);
+        }
 
         self.sleep_preventer.set_active(report.sleep_prevent_active);
         if report.became_actively_playing {
@@ -514,7 +517,9 @@ impl WindowShell {
 
     fn flush_pending_subtitles(&mut self, cx: &mut Context<Self>) {
         let loc = self.ui_locale();
-        match self.app.playback_mut().flush_pending_subtitles() {
+        let (outcome, wb) = self.app.flush_pending_subtitles();
+        self.apply_workbench_changes(wb, None, cx);
+        match outcome {
             SubtitleFlushOutcome::Empty => {}
             SubtitleFlushOutcome::MediaNotReady => {
                 self.show_toast(

@@ -29,6 +29,9 @@ use crate::theme::{SPACE_MD, SPACE_SM, SPACE_XS, ThemeFonts, ThemeTokens};
 use std::path::{Path, PathBuf};
 
 const AUDIO_CARD_W: f32 = 400.;
+const AUDIO_SUB_MAX_W: f32 = 760.;
+const AUDIO_SUB_BOTTOM_GAP: f32 = 24.;
+const AUDIO_SUB_EDGE_PAD: f32 = 16.;
 const MEDIA_ERROR_CARD_W: f32 = 420.;
 const CARD_PAD: f32 = 20.;
 const MEDIA_ERR_ACTIONS_PT: f32 = 2.;
@@ -95,6 +98,18 @@ pub(super) fn render_audio_card(
             }
         )
     };
+    let sub_text = st
+        .subs_visible
+        .then(|| {
+            st.current_sub_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+    let sub_scale = (m.settings().sub_scale as f32).clamp(0.75, 1.8);
+    let sub_font_size = t.text_lg * sub_scale;
     div()
         .id("audio-card")
         .absolute()
@@ -150,6 +165,33 @@ pub(super) fn render_audio_card(
                         .child(status),
                 ),
         )
+        .when_some(sub_text, |d, cue| {
+            d.child(
+                div()
+                    .id("audio-subtitle-cue")
+                    .absolute()
+                    .left(px(AUDIO_SUB_EDGE_PAD))
+                    .right(px(AUDIO_SUB_EDGE_PAD))
+                    .bottom(px(bottom_clearance + AUDIO_SUB_BOTTOM_GAP))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(AUDIO_SUB_MAX_W))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(t.radius_md)
+                            .bg(t.overlay)
+                            .border_1()
+                            .border_color(t.line)
+                            .text_center()
+                            .text_size(sub_font_size)
+                            .line_height(gpui::relative(1.4))
+                            .text_color(t.text)
+                            .child(cue),
+                    ),
+            )
+        })
 }
 
 pub(super) fn render_media_error_card(

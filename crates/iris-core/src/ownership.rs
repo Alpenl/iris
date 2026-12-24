@@ -175,8 +175,8 @@ impl SessionOwnership {
 
     /// Returns whether playback speed is currently owned by an automation rule.
     ///
-    /// Used by `persist_shutdown_baseline` so temporary automation speed overrides
-    /// never pollute the user's persisted baseline speed in `settings.conf`.
+    /// Automation speed adjustments stay session-local and never update the user's
+    /// remembered baseline speed in `settings.conf`.
     pub fn is_speed_owned_by_automation(&self) -> bool {
         self.is_owned_by_automation(ControlledStateKey::PlaybackSpeed)
     }

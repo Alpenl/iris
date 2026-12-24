@@ -356,8 +356,8 @@ impl WindowShell {
         }
         let ratio = ((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64;
         let vol = crate::ui::controls::volume_from_bar_ratio(ratio, self.settings().max_volume());
-        let out = self.app.playback_mut().set_volume(vol, Instant::now());
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.set_volume(vol, Instant::now());
+        self.apply_remembered_playback_action(out, wb, cx);
         self.notify_ui(cx);
     }
 
@@ -695,6 +695,7 @@ impl WindowShell {
                     self.set_volume_from_x(ev.position.x, cx);
                 } else {
                     self.chrome.scrub.dragging_volume = false;
+                    self.flush_deferred_memory_save(cx);
                     self.reconcile_dock_hover(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
@@ -852,6 +853,7 @@ impl WindowShell {
         }
         let volume_released = std::mem::take(&mut self.chrome.scrub.dragging_volume);
         if volume_released {
+            self.flush_deferred_memory_save(cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }
