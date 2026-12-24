@@ -914,6 +914,18 @@ class NotarizationAndArchiveTests(unittest.TestCase):
                 package.verify_vendor_archive(archive_path)
 
 
+class Avs3SourceTests(unittest.TestCase):
+    def test_version_is_bound_to_source_and_resume_is_idempotent(self):
+        original = "VER_R=remote\nVER_L=local\nVER_SHA1=checkout\n"
+        revision = "a" * 40
+        pinned = build_media.uavs3d_version_script(original, revision)
+        self.assertEqual(pinned, f"VER_R=0\nVER_L=0\nVER_SHA1={revision}\n")
+        self.assertEqual(build_media.uavs3d_version_script(pinned, revision), pinned)
+        for changed in (original.replace("VER_L", "UNKNOWN"), original + "VER_R=1\n"):
+            with self.assertRaisesRegex(RuntimeError, "version script"):
+                build_media.uavs3d_version_script(changed, revision)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')

@@ -188,6 +188,14 @@
       "sha256": "e26d41e2f496c1598f418726b871ce252ce9f18f8dbe3ad199349a42ed2cb02f",
       "license": "BSD-2-Clause"
     },
+    "uavs3d": {
+      "repository": "https://github.com/uavs3/uavs3d",
+      "revision": "0e20d2c291853f196c68922a264bcd8471d75b68",
+      "release": "1.2.0",
+      "url": "https://codeload.github.com/uavs3/uavs3d/tar.gz/0e20d2c291853f196c68922a264bcd8471d75b68",
+      "sha256": "1c1eb778b6080bc01493180ea7ae671c6444ce3aa760b5d021ba882eb0f9e3a0",
+      "license": "BSD-3-Clause"
+    },
     "zlib": {
       "repository": "https://github.com/madler/zlib",
       "revision": "51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf",
