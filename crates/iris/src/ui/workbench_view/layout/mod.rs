@@ -609,12 +609,7 @@ fn history_key(ctx: &mut WorkbenchRenderCtx, branch: &str) -> SharedString {
 // each keyed state a distinct lifetime, including same-package remounts.
 fn cancel_unmounted_range(range: &mut iris_app::WorkbenchRangeState, generation: u64) -> bool {
     let scope = format!("mount-{generation}/");
-    let owner = range
-        .dragging()
-        .map(|drag| &drag.target_id)
-        .or_else(|| range.pending_confirm().map(|pending| &pending.target_id));
-    owner.is_some_and(|id| id.starts_with(&scope))
-        && range.cancel(iris_app::DialCancelReason::TargetReplaced)
+    range.cancel_targets(|id| id.starts_with(&scope))
 }
 
 fn mount_history(
@@ -858,11 +853,21 @@ mod tests {
         let new = mounted.scoped_node_id("seek");
         assert_ne!(old, new);
         let mut range = iris_app::WorkbenchRangeState::default();
-        assert!(range.press_bar(&old, 0.25, 120., true, iris_api::v2::Id(5)));
+        assert!(range.press_bar(
+            &old,
+            0.25,
+            Some(iris_app::RangeScale::Volume(100.)),
+            iris_api::v2::Id(5)
+        ));
         assert!(!range.is_dragging_target(&new));
         assert!(cancel_unmounted_range(&mut range, 7));
         assert!(!range.is_dragging());
-        assert!(range.press_bar(&new, 0.5, 120., true, iris_api::v2::Id(5)));
+        assert!(range.press_bar(
+            &new,
+            0.5,
+            Some(iris_app::RangeScale::Seek(120.)),
+            iris_api::v2::Id(5)
+        ));
         assert!(!cancel_unmounted_range(&mut range, 7));
         assert!(range.is_dragging_target(&new));
         // Re-entering any slot from within a slot view must be rejected to prevent recursion.

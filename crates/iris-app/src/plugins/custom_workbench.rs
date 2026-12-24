@@ -81,23 +81,30 @@ pub fn build_workbench_consent_prompt(
     };
 
     let mut capabilities_lines = Vec::new();
-    let displays_playback = scope.bindings.iter().any(|b| {
-        matches!(
-            b,
-            ViewBinding::PlaybackPosition
-                | ViewBinding::MediaTitle
-                | ViewBinding::LyricsCurrentLine
-        )
-    });
-    if displays_playback {
-        capabilities_lines.push(
-            locale
-                .pick(
-                    "仅展示当前媒体标题、播放进度或实时字幕/歌词",
-                    "Display-only readout of current media title, playback position, or live subtitle/lyric line",
-                )
-                .to_owned(),
-        );
+    let readouts = scope
+        .bindings
+        .iter()
+        .filter_map(|binding| match binding {
+            ViewBinding::PlaybackPosition => Some(locale.pick("播放进度", "playback position")),
+            ViewBinding::PlaybackDuration => Some(locale.pick("媒体时长", "duration")),
+            ViewBinding::PlaybackPaused => Some(locale.pick("暂停状态", "pause state")),
+            ViewBinding::PlaybackBuffering => Some(locale.pick("缓冲状态", "buffering state")),
+            ViewBinding::PlaybackSeekable => Some(locale.pick("能否跳转", "seek availability")),
+            ViewBinding::PlaybackVolume => Some(locale.pick("音量", "volume")),
+            ViewBinding::PlaybackMuted => Some(locale.pick("静音状态", "mute state")),
+            ViewBinding::PlaybackMode => Some(locale.pick("播放模式", "playback mode")),
+            ViewBinding::MediaTitle => Some(locale.pick("媒体标题", "media title")),
+            ViewBinding::LyricsCurrentLine => {
+                Some(locale.pick("实时字幕或歌词", "live subtitles or lyrics"))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !readouts.is_empty() {
+        capabilities_lines.push(match locale {
+            UiLocale::ZhHans => format!("仅展示{}", readouts.join("、")),
+            UiLocale::En => format!("Display only {}", readouts.join(", ")),
+        });
     }
     let browses_sources = scope.bindings.iter().any(|b| {
         matches!(
@@ -119,21 +126,28 @@ pub fn build_workbench_consent_prompt(
                 .to_owned(),
         );
     }
-    let has_transport = scope.actions.iter().any(|a| {
-        matches!(
-            a,
-            ViewAction::TogglePlayback | ViewAction::SeekAbsolute | ViewAction::ToggleFullscreen
-        )
-    });
-    if has_transport {
-        capabilities_lines.push(
-            locale
-                .pick(
-                    "仅在你点击或拖动时执行播放/暂停、进度跳转或全屏切换",
-                    "Perform play/pause, seek, or fullscreen toggle strictly on direct user click/drag",
-                )
-                .to_owned(),
-        );
+    let transport = scope
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            ViewAction::TogglePlayback => Some(locale.pick("播放或暂停", "play or pause")),
+            ViewAction::SeekAbsolute => Some(locale.pick("跳转进度", "seek")),
+            ViewAction::ToggleFullscreen => Some(locale.pick("切换全屏", "toggle fullscreen")),
+            ViewAction::OpenPrevious => Some(locale.pick("打开上一项", "open the previous item")),
+            ViewAction::OpenNext => Some(locale.pick("打开下一项", "open the next item")),
+            ViewAction::ToggleMute => Some(locale.pick("切换静音", "toggle mute")),
+            ViewAction::CyclePlaybackMode => {
+                Some(locale.pick("切换播放模式", "change playback mode"))
+            }
+            ViewAction::SetVolume => Some(locale.pick("调节音量", "adjust volume")),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !transport.is_empty() {
+        capabilities_lines.push(match locale {
+            UiLocale::ZhHans => format!("仅在你操作控件时{}", transport.join("、")),
+            UiLocale::En => format!("Only when you operate a control, {}", transport.join(", ")),
+        });
     }
     if scope.actions.iter().any(|a| {
         matches!(
@@ -518,13 +532,33 @@ pub enum RangeGeometry {
     Bar,
 }
 
+/// A bar either represents elapsed seconds or the host's current volume scale.
+/// Volume is piecewise on the dock, so only the UI converts its pointer ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeScale {
+    Seek(f64),
+    Volume(f64),
+}
+
+impl RangeScale {
+    pub fn maximum(self) -> f64 {
+        match self {
+            Self::Seek(max) | Self::Volume(max) => max,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.maximum().is_finite() && self.maximum() > 0.0
+    }
+}
+
 /// Active pointer drag state on a declarative `ViewNode::Range` (`RangeShape::Arc` or `RangeShape::Bar`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeDragState {
     pub target_id: String,
     pub media_generation: Id,
     pub geometry: RangeGeometry,
-    pub duration_secs: f64,
+    pub scale: RangeScale,
     pub preview_ratio: f64,
 }
 
@@ -585,13 +619,31 @@ pub enum DialReleaseOutcome {
     Cancelled,
     /// Verified release; caller should emit AT MOST ONE `Command::SeekAbsolute(target_secs)`.
     SeekAbsolute(f64),
+    /// The host converts this position through its native volume curve.
+    SetVolumeRatio(f64),
 }
 
-/// Keyboard and AccessKit steps are relative. UI Automation sends absolute seconds.
+/// Steps are relative. Absolute input uses seconds for seeks or percentage points for volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DialAdjustment {
     By(f64),
     To(f64),
+}
+
+impl DialAdjustment {
+    /// Absolute values outside the exposed range are stale or invalid.
+    pub fn value(self, current: f64, maximum: f64) -> Option<f64> {
+        if !maximum.is_finite() || maximum <= 0.0 {
+            return None;
+        }
+        match self {
+            Self::By(delta) if delta.is_finite() && delta != 0.0 && current.is_finite() => {
+                Some((current + delta).clamp(0.0, maximum))
+            }
+            Self::To(value) if (0.0..=maximum).contains(&value) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 /// Result of a keyboard or accessibility adjustment on [`WorkbenchRangeState`].
@@ -605,16 +657,9 @@ pub enum DialStepOutcome {
     SeekAbsolute(f64),
 }
 
-/// Unified headless seek-range (`RangeShape::Arc` and `RangeShape::Bar`) interaction state
-/// machine implementing every 06§5 invariant:
-/// - Mutual exclusion: at most ONE active drag (Arc or Bar) at a time; starting either
-///   cancels any prior drag and pending confirmation cleanly.
-/// - Press validates hit/ratio + seekable -> starts preview (0 seeks).
-/// - Move samples via [`ArcSpec::sample_drag`] (Arc) or clamped ratio (Bar) (0 seeks).
-/// - Release re-verifies `(media_generation, target_id, seekable, duration)` -> emits AT MOST
-///   ONE `SeekAbsolute` and holds `PendingConfirm` anti-snapback until landing, timeout, or error.
-/// - Cancel (`Esc`, media change, focus loss, modal open, layout discontinuity, target replaced) -> 0 seeks.
-/// - Discrete adjustment (`adjust_range`) clamps `[0, duration]` and emits 0 seeks when at boundary.
+/// Arc and bar controls share a single pointer capture. Only a seek can
+/// override the displayed playback position or create a pending confirmation.
+/// A volume drag preserves any earlier seek awaiting confirmation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkbenchRangeState {
     dragging: Option<RangeDragState>,
@@ -684,34 +729,47 @@ impl WorkbenchRangeState {
                 hit_width,
                 locked_edge: sample.locked_edge,
             },
-            duration_secs,
+            scale: RangeScale::Seek(duration_secs),
             preview_ratio: sample.ratio,
         });
         true
     }
 
-    /// Starts a linear Bar preview drag if the media is seekable and inputs are finite.
-    /// Cancels any prior drag or pending confirmation. Emits ZERO seeks.
+    /// `None` disables the control. A valid press only starts a preview.
     pub fn press_bar(
         &mut self,
         target_id: &str,
         ratio: f64,
-        duration_secs: f64,
-        seekable: bool,
+        scale: Option<RangeScale>,
         media_generation: Id,
     ) -> bool {
-        if !seekable || !duration_secs.is_finite() || duration_secs <= 0.0 || !ratio.is_finite() {
+        let Some(scale) = scale.filter(RangeScale::valid) else {
+            return false;
+        };
+        if !ratio.is_finite() {
             return false;
         }
-        self.pending_confirm = None;
+        if matches!(scale, RangeScale::Seek(_)) {
+            self.pending_confirm = None;
+        }
         self.dragging = Some(RangeDragState {
             target_id: target_id.to_owned(),
             media_generation,
             geometry: RangeGeometry::Bar,
-            duration_secs,
+            scale,
             preview_ratio: ratio.clamp(0.0, 1.0),
         });
         true
+    }
+
+    pub fn volume_preview_ratio(&self, media_generation: Id, maximum: f64) -> Option<f64> {
+        self.dragging
+            .as_ref()
+            .filter(|drag| {
+                drag.media_generation == media_generation
+                    && drag.scale == RangeScale::Volume(maximum)
+            })
+            .map(|drag| drag.preview_ratio)
     }
 
     /// Updates preview position during Arc pointer movement with gap endpoint locking and
@@ -727,7 +785,7 @@ impl WorkbenchRangeState {
         let sample = arc.sample_drag(point, drag.preview_ratio, *locked_edge);
         drag.preview_ratio = sample.ratio;
         *locked_edge = sample.locked_edge;
-        Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
+        Some(drag.preview_ratio * drag.scale.maximum())
     }
 
     /// Updates preview ratio while dragging linear bar `target_id`. Emits ZERO seeks.
@@ -740,7 +798,7 @@ impl WorkbenchRangeState {
             return None;
         }
         drag.preview_ratio = ratio.clamp(0.0, 1.0);
-        Some((drag.preview_ratio * drag.duration_secs).clamp(0.0, drag.duration_secs))
+        Some(drag.preview_ratio)
     }
 
     /// Releases an active Arc drag, re-verifying `(media_generation, target_id, seekable)`
@@ -760,21 +818,18 @@ impl WorkbenchRangeState {
             current_media_generation,
             current_target_id,
             None,
-            seekable,
-            current_duration_secs,
+            seekable.then_some(RangeScale::Seek(current_duration_secs)),
             now,
         )
     }
 
-    /// Releases an active Bar drag, re-verifying `(media_generation, target_id, seekable)`
-    /// before emitting AT MOST ONE `SeekAbsolute` and entering `PendingConfirm`.
+    /// Revalidate media, control, and scale before committing once on pointer release.
     pub fn release_bar(
         &mut self,
         current_media_generation: Id,
         current_target_id: &str,
         release_ratio: Option<f64>,
-        seekable: bool,
-        current_duration_secs: f64,
+        current_scale: Option<RangeScale>,
         now: Instant,
     ) -> DialReleaseOutcome {
         if !self.is_dragging_bar() {
@@ -784,8 +839,7 @@ impl WorkbenchRangeState {
             current_media_generation,
             current_target_id,
             release_ratio,
-            seekable,
-            current_duration_secs,
+            current_scale,
             now,
         )
     }
@@ -795,25 +849,31 @@ impl WorkbenchRangeState {
         current_media_generation: Id,
         current_target_id: &str,
         release_ratio: Option<f64>,
-        seekable: bool,
-        current_duration_secs: f64,
+        current_scale: Option<RangeScale>,
         now: Instant,
     ) -> DialReleaseOutcome {
         let Some(drag) = self.dragging.take() else {
             return DialReleaseOutcome::Idle;
         };
+        let Some(scale) = current_scale.filter(RangeScale::valid) else {
+            return DialReleaseOutcome::Cancelled;
+        };
+        let ratio = release_ratio.unwrap_or(drag.preview_ratio);
         if drag.media_generation != current_media_generation
             || drag.target_id != current_target_id
-            || !seekable
-            || !current_duration_secs.is_finite()
-            || current_duration_secs <= 0.0
+            || !ratio.is_finite()
         {
             return DialReleaseOutcome::Cancelled;
         }
-        let ratio = release_ratio
-            .filter(|r| r.is_finite())
-            .unwrap_or(drag.preview_ratio)
-            .clamp(0.0, 1.0);
+        let ratio = ratio.clamp(0.0, 1.0);
+        let current_duration_secs = match (drag.scale, scale) {
+            (RangeScale::Seek(_), RangeScale::Seek(duration)) => duration,
+            // A change in boost settings would reinterpret the pointer position.
+            (RangeScale::Volume(before), RangeScale::Volume(after)) if before == after => {
+                return DialReleaseOutcome::SetVolumeRatio(ratio);
+            }
+            _ => return DialReleaseOutcome::Cancelled,
+        };
         let target_secs = (ratio * current_duration_secs).clamp(0.0, current_duration_secs);
         let target_ratio = (target_secs / current_duration_secs).clamp(0.0, 1.0);
         self.pending_confirm = Some(DialPendingConfirm {
@@ -843,6 +903,13 @@ impl WorkbenchRangeState {
             false
         };
         had_drag || had_pending
+    }
+
+    /// A volume gesture and an earlier seek may belong to different mounts.
+    pub fn cancel_targets(&mut self, removed: impl Fn(&str) -> bool) -> bool {
+        let drag = self.dragging.take_if(|d| removed(&d.target_id));
+        let pending = self.pending_confirm.take_if(|p| removed(&p.target_id));
+        drag.is_some() || pending.is_some()
     }
 
     /// Cancels an active Arc drag if layout/geometry changed discontinuously underneath the pointer.
@@ -899,12 +966,8 @@ impl WorkbenchRangeState {
                 }
             }
         };
-        let target_secs = match adjustment {
-            DialAdjustment::By(delta) if delta.is_finite() && delta != 0.0 => {
-                (base_secs + delta).clamp(0.0, duration_secs)
-            }
-            DialAdjustment::To(seconds) if (0.0..=duration_secs).contains(&seconds) => seconds,
-            _ => return DialStepOutcome::Noop,
+        let Some(target_secs) = adjustment.value(base_secs, duration_secs) else {
+            return DialStepOutcome::Noop;
         };
         if (target_secs - base_secs).abs() <= 1e-6 {
             return DialStepOutcome::AtBoundary;
@@ -929,9 +992,10 @@ impl WorkbenchRangeState {
     ) -> Option<(f64, f64)> {
         if let Some(drag) = &self.dragging
             && drag.media_generation == media_generation
+            && let RangeScale::Seek(duration) = drag.scale
         {
             let ratio = drag.preview_ratio.clamp(0.0, 1.0);
-            let secs = (ratio * drag.duration_secs).clamp(0.0, drag.duration_secs);
+            let secs = ratio * duration;
             return Some((secs, ratio));
         }
         if let Some(pending) = &self.pending_confirm
@@ -1200,7 +1264,7 @@ pub fn resolve_workbench_text(
     explicit_locale: Option<&str>,
     system_locales: &[&str],
     text_spec: &TextSpec,
-    binding_values: &BTreeMap<ViewBinding, String>,
+    binding_value: Option<String>,
 ) -> String {
     if let Some(key) = text_spec.message_key.as_deref()
         && let Some(default_tag) = bundle.default_locale.as_deref()
@@ -1211,13 +1275,10 @@ pub fn resolve_workbench_text(
             resolve_locale_tag(explicit_locale, system_locales, &available, default_tag);
         let active_catalog = bundle.locales.get(&active_tag).unwrap_or(default_catalog);
         let mut params = BTreeMap::new();
-        for (binding, val) in binding_values {
-            params.insert(binding.as_str().to_owned(), val.clone());
-        }
-        if let Some(bound_key) = text_spec.bind
-            && let Some(val) = binding_values.get(&bound_key)
-        {
-            params.insert("value".to_owned(), val.clone());
+        // Locale placeholders are not a second way to request undeclared bindings.
+        if let (Some(binding), Some(value)) = (text_spec.bind, &binding_value) {
+            params.insert(binding.as_str().to_owned(), value.clone());
+            params.insert("value".to_owned(), value.clone());
         }
         if let Some(formatted) =
             format_message_with_fallback(active_catalog, default_catalog, key, &params)
@@ -1225,11 +1286,11 @@ pub fn resolve_workbench_text(
             return formatted;
         }
     }
-    if let Some(bind) = text_spec.bind
-        && let Some(val) = binding_values.get(&bind)
-        && !val.is_empty()
+    if text_spec.bind.is_some()
+        && let Some(value) = binding_value
+        && !value.is_empty()
     {
-        return val.clone();
+        return value;
     }
     text_spec.value.clone().unwrap_or_default()
 }
@@ -1389,6 +1450,19 @@ mod tests {
         assert!(prompt_zh.summary.contains("零权限"));
         assert!(prompt_zh.summary.contains("无文件读取"));
         assert!(prompt_zh.summary.contains("无网络"));
+        assert!(!prompt_en.capabilities_lines.join(" ").contains("volume"));
+
+        let mut bundle = bundle;
+        bundle.derived_scope.bindings = BTreeSet::from([ViewBinding::PlaybackVolume]);
+        bundle.derived_scope.actions =
+            BTreeSet::from([ViewAction::SetVolume, ViewAction::OpenNext]);
+        let prompt =
+            build_workbench_consent_prompt(&info, &manifest, &bundle, UiLocale::ZhHans).unwrap();
+        let lines = prompt.capabilities_lines.join(" ");
+        assert!(lines.contains("仅展示音量"));
+        assert!(lines.contains("仅在你操作控件时"));
+        assert!(lines.contains("调节音量") && lines.contains("打开下一项"));
+        assert!(!lines.contains("打开上一项") && !lines.contains("切换静音"));
     }
 
     #[test]
@@ -1793,9 +1867,37 @@ mod tests {
     }
 
     #[test]
+    fn locale_placeholders_only_resolve_the_nodes_own_binding() {
+        let mut bundle = dummy_bundle_with_locales();
+        bundle
+            .locales
+            .get_mut("en")
+            .unwrap()
+            .messages
+            .insert("level".into(), "Volume {playback.volume} ({value})".into());
+        let mut label = TextSpec {
+            bind: None,
+            value: Some("fallback".into()),
+            message_key: Some("level".into()),
+        };
+        let render = |spec: &TextSpec| {
+            resolve_workbench_text(&bundle, Some("en"), &[], spec, Some("145%".into()))
+        };
+        assert_eq!(render(&label), "Volume {playback.volume} ({value})");
+        label.bind = Some(ViewBinding::MediaTitle);
+        assert_eq!(render(&label), "Volume {playback.volume} (145%)");
+        label.bind = Some(ViewBinding::PlaybackVolume);
+        assert_eq!(render(&label), "Volume 145% (145%)");
+        assert_eq!(
+            resolve_workbench_text(&bundle, Some("en"), &[], &label, None),
+            "Volume {playback.volume} ({value})"
+        );
+    }
+
+    #[test]
     fn resolve_workbench_text_isolates_bcp47_scripts_and_falls_back_whole_message() {
         let bundle = dummy_bundle_with_locales();
-        let values = BTreeMap::from([(ViewBinding::MediaTitle, "Iris".to_owned())]);
+        let title = Some("Iris".to_owned());
         let greeting = TextSpec {
             value: None,
             bind: Some(ViewBinding::MediaTitle),
@@ -1814,22 +1916,103 @@ mod tests {
 
         // zh-CN resolves to zh-Hans; zh-Hant MUST NOT cross scripts to zh-Hans (falls back to default "en").
         assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-CN"), &[], &greeting, &values),
+            resolve_workbench_text(&bundle, Some("zh-CN"), &[], &greeting, title.clone()),
             "你好 Iris"
         );
         assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hant"), &[], &greeting, &values),
+            resolve_workbench_text(&bundle, Some("zh-Hant"), &[], &greeting, title.clone()),
             "Hello Iris"
         );
         // Missing key and broken template both perform whole-message fallback to default catalog.
         assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &only_en, &values),
+            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &only_en, title.clone()),
             "Fallback English Iris"
         );
         assert_eq!(
-            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &broken_zh, &values),
+            resolve_workbench_text(&bundle, Some("zh-Hans"), &[], &broken_zh, title.clone()),
             "Safe English Iris"
         );
+    }
+
+    #[test]
+    fn volume_drag_is_independent_of_seek_and_preserves_pending_confirmation() {
+        let mut range = WorkbenchRangeState::default();
+        let now = Instant::now();
+        let media = Id(42);
+        let volume = Some(RangeScale::Volume(200.0));
+        assert!(range.press_bar("volume", 0.5, volume, media));
+        assert_eq!(range.effective_seek_override(media, now), None);
+        assert_eq!(range.update_bar_ratio("volume", 0.85), Some(0.85));
+        assert_eq!(range.volume_preview_ratio(media, 200.0), Some(0.85));
+        assert_eq!(range.volume_preview_ratio(Id(43), 200.0), None);
+        assert_eq!(range.volume_preview_ratio(media, 100.0), None);
+        assert_eq!(
+            range.release_bar(media, "volume", Some(0.7), volume, now),
+            DialReleaseOutcome::SetVolumeRatio(0.7)
+        );
+        assert_eq!(
+            range.release_bar(media, "volume", Some(0.7), volume, now),
+            DialReleaseOutcome::Idle
+        );
+        assert!(range.pending_confirm().is_none());
+        assert_eq!(
+            range.adjust_range(
+                "seek",
+                DialAdjustment::To(30.0),
+                0.0,
+                60.0,
+                true,
+                media,
+                now
+            ),
+            DialStepOutcome::SeekAbsolute(30.0)
+        );
+        assert!(range.press_bar("volume", 0.4, volume, media));
+        assert_eq!(range.effective_seek_override(media, now), Some((30.0, 0.5)));
+        assert_eq!(
+            range.release_bar(media, "volume", Some(1.1), volume, now),
+            DialReleaseOutcome::SetVolumeRatio(1.0)
+        );
+        assert_eq!(range.effective_seek_override(media, now), Some((30.0, 0.5)));
+        assert!(range.press_bar("volume", 0.3, volume, media));
+        assert!(range.cancel_targets(|id| id == "seek"));
+        assert!(range.pending_confirm().is_none());
+        assert!(range.is_dragging_target("volume"));
+    }
+
+    #[test]
+    fn volume_rejects_stale_targets_invalid_input_and_changed_boost() {
+        let mut range = WorkbenchRangeState::default();
+        let now = Instant::now();
+        let media = Id(42);
+        let volume = Some(RangeScale::Volume(100.0));
+        for (generation, id, ratio, scale) in [
+            (Id(43), "volume", 0.4, volume),
+            (media, "other", 0.4, volume),
+            (media, "volume", f64::NAN, volume),
+            (media, "volume", 0.4, None),
+            (media, "volume", 0.4, Some(RangeScale::Seek(100.0))),
+            (media, "volume", 0.4, Some(RangeScale::Volume(200.0))),
+        ] {
+            assert!(range.press_bar("volume", 0.5, volume, media));
+            assert_eq!(
+                range.release_bar(generation, id, Some(ratio), scale, now),
+                DialReleaseOutcome::Cancelled
+            );
+            assert!(!range.is_dragging());
+            assert!(range.pending_confirm().is_none());
+        }
+        assert!(range.press_bar("volume", 0.5, volume, media));
+        assert!(range.cancel(DialCancelReason::FocusLost));
+        assert_eq!(
+            range.release_bar(media, "volume", None, volume, now),
+            DialReleaseOutcome::Idle
+        );
+        assert_eq!(DialAdjustment::By(5.0).value(99.0, 200.0), Some(104.0));
+        assert_eq!(DialAdjustment::By(-5.0).value(2.0, 200.0), Some(0.0));
+        assert_eq!(DialAdjustment::To(150.0).value(0.0, 200.0), Some(150.0));
+        assert_eq!(DialAdjustment::To(150.0).value(0.0, 100.0), None);
+        assert_eq!(DialAdjustment::To(f64::NAN).value(0.0, 100.0), None);
     }
 
     #[test]
@@ -1839,13 +2022,18 @@ mod tests {
         let media_gen = Id(42);
 
         // Rejects non-seekable, non-positive duration, or NaN ratio (0 seeks).
-        assert!(!range.press_bar("seek-bar", 0.5, 100.0, false, media_gen));
-        assert!(!range.press_bar("seek-bar", 0.5, 0.0, true, media_gen));
-        assert!(!range.press_bar("seek-bar", f64::NAN, 100.0, true, media_gen));
+        assert!(!range.press_bar("seek-bar", 0.5, None, media_gen));
+        assert!(!range.press_bar("seek-bar", 0.5, Some(RangeScale::Seek(0.0)), media_gen));
+        assert!(!range.press_bar(
+            "seek-bar",
+            f64::NAN,
+            Some(RangeScale::Seek(100.0)),
+            media_gen
+        ));
         assert!(!range.is_dragging());
 
         // Press clamps ratio and reports preview override only for matching generation.
-        assert!(range.press_bar("seek-bar", 1.25, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 1.25, Some(RangeScale::Seek(200.0)), media_gen));
         assert!(range.is_dragging_bar());
         assert!(!range.is_dragging_arc());
         assert!(range.is_dragging_target("seek-bar"));
@@ -1859,7 +2047,7 @@ mod tests {
         // Move ignores mismatched target or NaN, clamps valid ratio.
         assert_eq!(range.update_bar_ratio("other-bar", 0.25), None);
         assert_eq!(range.update_bar_ratio("seek-bar", f64::NAN), None);
-        assert_eq!(range.update_bar_ratio("seek-bar", 0.3), Some(60.0));
+        assert_eq!(range.update_bar_ratio("seek-bar", 0.3), Some(0.3));
         assert_eq!(
             range.effective_seek_override(media_gen, now),
             Some((60.0, 0.3))
@@ -1867,11 +2055,23 @@ mod tests {
 
         // Verified release emits AT MOST ONE SeekAbsolute AND enters PendingConfirm anti-snapback.
         assert_eq!(
-            range.release_bar(media_gen, "seek-bar", Some(0.5), true, 200.0, now),
+            range.release_bar(
+                media_gen,
+                "seek-bar",
+                Some(0.5),
+                Some(RangeScale::Seek(200.0)),
+                now
+            ),
             DialReleaseOutcome::SeekAbsolute(100.0)
         );
         assert_eq!(
-            range.release_bar(media_gen, "seek-bar", Some(0.5), true, 200.0, now),
+            range.release_bar(
+                media_gen,
+                "seek-bar",
+                Some(0.5),
+                Some(RangeScale::Seek(200.0)),
+                now
+            ),
             DialReleaseOutcome::Idle
         );
         assert!(range.pending_confirm().is_some());
@@ -1885,29 +2085,41 @@ mod tests {
         assert!(range.pending_confirm().is_none());
 
         // Release rejects stale media generation, mismatched target_id, or non-seekable state.
-        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.4, Some(RangeScale::Seek(200.0)), media_gen));
         assert_eq!(
-            range.release_bar(Id(43), "seek-bar", None, true, 200.0, now),
+            range.release_bar(Id(43), "seek-bar", None, Some(RangeScale::Seek(200.0)), now),
             DialReleaseOutcome::Cancelled
         );
         assert!(range.pending_confirm().is_none());
-        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.4, Some(RangeScale::Seek(200.0)), media_gen));
         assert_eq!(
-            range.release_bar(media_gen, "wrong-bar", None, true, 200.0, now),
+            range.release_bar(
+                media_gen,
+                "wrong-bar",
+                None,
+                Some(RangeScale::Seek(200.0)),
+                now
+            ),
             DialReleaseOutcome::Cancelled
         );
-        assert!(range.press_bar("seek-bar", 0.4, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.4, Some(RangeScale::Seek(200.0)), media_gen));
         assert_eq!(
-            range.release_bar(media_gen, "seek-bar", None, false, 200.0, now),
+            range.release_bar(media_gen, "seek-bar", None, None, now),
             DialReleaseOutcome::Cancelled
         );
 
         // Explicit cancel emits 0 seeks and returns Idle on subsequent release.
-        assert!(range.press_bar("seek-bar", 0.25, 200.0, true, media_gen));
+        assert!(range.press_bar("seek-bar", 0.25, Some(RangeScale::Seek(200.0)), media_gen));
         assert!(range.cancel(DialCancelReason::EscapeKey));
         assert!(!range.cancel(DialCancelReason::EscapeKey));
         assert_eq!(
-            range.release_bar(media_gen, "seek-bar", None, true, 200.0, now),
+            range.release_bar(
+                media_gen,
+                "seek-bar",
+                None,
+                Some(RangeScale::Seek(200.0)),
+                now
+            ),
             DialReleaseOutcome::Idle
         );
     }
@@ -1963,7 +2175,10 @@ mod tests {
             .expect("dial override");
         assert!((dial_override.0 - 50.0).abs() < 1.0);
 
-        assert!(wb.range.press_bar("seek-bar", 0.8, 100.0, true, media_gen));
+        assert!(
+            wb.range
+                .press_bar("seek-bar", 0.8, Some(RangeScale::Seek(100.0)), media_gen)
+        );
         assert!(wb.has_active_drag());
         assert!(wb.range.is_dragging_bar());
         assert!(!wb.range.is_dragging_arc());
@@ -1989,7 +2204,9 @@ mod tests {
             DialCancelReason::MediaChanged,
             DialCancelReason::ModalOpened,
         ] {
-            let _ = wb.range.press_bar("seek-bar", 0.3, 100.0, true, media_gen);
+            let _ = wb
+                .range
+                .press_bar("seek-bar", 0.3, Some(RangeScale::Seek(100.0)), media_gen);
             wb.button.press(ButtonMeaning {
                 node_id: "play".into(),
                 action: ViewAction::TogglePlayback,

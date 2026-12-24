@@ -26,6 +26,12 @@
 
 升级到 Rust 包 `0.2.0` 时检查 `HostEvent::ComponentUse`、`HostEvent::ComponentCommand`、`HostCommand::ComponentResult` 和 `HostCommand::ComponentState` 的穷举匹配。使用视图校验 API 的工具改用 `WorkbenchRole` 按主视图、辅助窗和清单的 `component_role()` 校验。使用期、状态修订和宿主确认的区别见[作者指南](PLUGIN_COMPONENTS.md)。需要兼容旧宿主的独立工作台仍可保留原静态槽。新工具包必须如实声明最低版本。
 
+## 工作台播放控制开发版
+
+本分支的清单接口候选为 `0.1.3`，Rust 包候选为 `0.3.0`。这些版本尚未发布。整合 [#350](https://github.com/Alpenl/iris/issues/350) 时按实际发布顺序复核最低版本和内嵌包。
+
+使用[新播放读数或控件](PLUGINS.md#工作台播放控制)的包需声明满足门槛的 `api_version`。主视图、辅助窗和组件都由宿主与 SDK 校验。只使用原播放、定位与组件能力的包保持原有最低版本。升级 Rust 依赖时，需要补齐 `ViewBinding`、`ViewAction` 的穷举匹配。清单协议和 ABI 保持 2。
+
 ## 升级已有项目
 
 1. 保留插件 ID、仓库和数据键。更新 SDK 和锁文件，按[清单定义](../crates/iris-api/src/v2/manifest.rs)移除废弃字段，重新编译 Wasm。纯主题也要声明接口版本。

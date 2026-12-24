@@ -35,6 +35,20 @@ pub enum TextFormat {
 pub enum ViewBinding {
     #[serde(rename = "playback.position")]
     PlaybackPosition,
+    #[serde(rename = "playback.duration")]
+    PlaybackDuration,
+    #[serde(rename = "playback.paused")]
+    PlaybackPaused,
+    #[serde(rename = "playback.buffering")]
+    PlaybackBuffering,
+    #[serde(rename = "playback.seekable")]
+    PlaybackSeekable,
+    #[serde(rename = "playback.volume")]
+    PlaybackVolume,
+    #[serde(rename = "playback.muted")]
+    PlaybackMuted,
+    #[serde(rename = "playback.mode")]
+    PlaybackMode,
     #[serde(rename = "media.title")]
     MediaTitle,
     #[serde(rename = "lyrics.current_line")]
@@ -55,6 +69,13 @@ impl ViewBinding {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PlaybackPosition => "playback.position",
+            Self::PlaybackDuration => "playback.duration",
+            Self::PlaybackPaused => "playback.paused",
+            Self::PlaybackBuffering => "playback.buffering",
+            Self::PlaybackSeekable => "playback.seekable",
+            Self::PlaybackVolume => "playback.volume",
+            Self::PlaybackMuted => "playback.muted",
+            Self::PlaybackMode => "playback.mode",
             Self::MediaTitle => "media.title",
             Self::LyricsCurrentLine => "lyrics.current_line",
             Self::MediaSources => "media.sources",
@@ -85,6 +106,11 @@ pub enum ViewAction {
     InvokeComponentCommand,
     SeekAbsolute,
     TogglePlayback,
+    OpenPrevious,
+    OpenNext,
+    ToggleMute,
+    CyclePlaybackMode,
+    SetVolume,
     ToggleFullscreen,
     OpenAuxiliary,
     BrowseSource,
@@ -98,6 +124,29 @@ pub enum ViewAction {
 }
 
 impl ViewAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvokeComponentCommand => "invoke_component_command",
+            Self::SeekAbsolute => "seek_absolute",
+            Self::TogglePlayback => "toggle_playback",
+            Self::OpenPrevious => "open_previous",
+            Self::OpenNext => "open_next",
+            Self::ToggleMute => "toggle_mute",
+            Self::CyclePlaybackMode => "cycle_playback_mode",
+            Self::SetVolume => "set_volume",
+            Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::OpenAuxiliary => "open_auxiliary",
+            Self::BrowseSource => "browse_source",
+            Self::OpenEntry => "open_entry",
+            Self::PlayEntry => "play_entry",
+            Self::EntryActions => "entry_actions",
+            Self::ChooseSubtitle => "choose_subtitle",
+            Self::TranslateTrack => "translate_track",
+            Self::NavigateBack => "navigate_back",
+            Self::NavigateTo => "navigate_to",
+        }
+    }
+
     pub const fn is_page_navigation(self) -> bool {
         matches!(
             self,
@@ -386,6 +435,37 @@ impl WorkbenchViewDoc {
         ctx: &WorkbenchValidationContext,
     ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
         validate_workbench_view(file, &self.root, ctx)
+    }
+
+    /// Validate a packaged view against the minimum API declared in its own manifest.
+    /// Overall host compatibility is checked separately when loading the manifest.
+    pub fn validate_for_api(
+        &self,
+        file: &str,
+        ctx: &WorkbenchValidationContext,
+        api_version: Option<&str>,
+    ) -> Result<DerivedWorkbenchScope, Vec<WorkbenchDiagnostic>> {
+        const PLAYBACK_API: crate::ApiVersion = crate::ApiVersion {
+            major: 0,
+            minor: 1,
+            patch: 3,
+        };
+        let scope = self.validate(file, ctx)?;
+        if scope.requires_extended_playback()
+            && api_version
+                .and_then(crate::ApiVersion::parse)
+                .is_none_or(|v| v < PLAYBACK_API)
+        {
+            return Err(vec![WorkbenchDiagnostic {
+                file: file.to_owned(),
+                path: "root".into(),
+                code: "playback_api_version",
+                message: format!(
+                    "extended playback bindings and actions require api_version >= {PLAYBACK_API}"
+                ),
+            }]);
+        }
+        Ok(scope)
     }
 }
 

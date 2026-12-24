@@ -54,6 +54,7 @@ mod vfs_ctrl;
 mod viewport;
 mod viewport_cards;
 mod views;
+mod volume;
 pub(crate) mod window_manager;
 mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;

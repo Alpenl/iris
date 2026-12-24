@@ -570,6 +570,7 @@ def check_archives(iris: Path, examples: Path, official: Path, env: dict[str, st
             ("component-opt-in", "watch-stats", {"subscribe_events": []}),
             ("component-version", "watch-stats", {"api_version": "0.1.1"}),
             ("component-overlay", "watch-stats", {"permissions": ["ui_status", "ui_sidebar"]}),
+            ("playback-version", "amber-dial", {"api_version": "0.1.2"}),
             ("dangling", "amber-dial", {"settings_command_id": "missing"}),
             ("permissions", "subtitle-translator", {"permissions": ["subtitle_translate", "net_http"]}),
             ("budget", "watch-stats", {"settings_command_id": "cmd0",

@@ -559,6 +559,20 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 - 已验收哔哩哔哩 0.2.4、红果短剧 0.3.2、YouTube 0.0.8、百度网盘 0.0.7、Slate 0.1.4。五包均声明 API 0.0.3。在 macOS Apple 芯片的 API 0.0.3 与 0.1.0 宿主、Windows x64 已安装 v0.0.43 上通过归档检查。另在 macOS 候选宿主的临时 AppRig 中逐个审核、安装、激活五包，隔离目录及内存凭据库，均进入 Ready。
 - Windows x64 v0.0.43 启动自动更新哔哩哔哩 0.2.3 和红果 0.3.1，两者安装身份和凭据索引摘要均保持不变。在独立测试桌面和隔离配置中使用更新后的安装记录、插件状态和同一 Windows 用户的系统凭据库。哔哩哔哩关注页和红果收藏页可用，红果账号显示同步完成。从列表点播后均显示 D3D11 硬解，暂停退出时分别记录 15.867 秒和 27.267 秒。音量为零，未核验声音；窗口捕获不含硬件视频层，未核验画面质量。YouTube、百度网盘未进行在线登录和播放验收。
 
+### 工作台播放控制验收（#353）
+
+[Amber Dial](../examples/plugins/amber-dial/assets/player.json) 是零权限、零 Wasm 的验收样例。用可交互桌面和独立测试配置运行以下命令。
+
+```bash
+cargo build --locked -p iris --features devtools
+python3 -B scripts/build-example-plugins.py --output target/fixture-all
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --workbench-suite target/fixture-all --output-report target/suite-report.json
+```
+
+在 macOS 上用三份无音轨短片验证了按钮切项、五种播放模式、拖动音量预览与提交、方向键步进、静音和退出。一次实测中，将音量从 50% 降一档后，PageDown 从 B 到 C，PageUp 回 B，退出工作台后仍为 45%。控制音量和切项没有额外派发定位。报告的 `amber-dial.shortcut_navigation` 与 `volume_after_exit` 记录实际读数。音量断言读取 Iris 用户音量，mpv 原始属性经过非线性换算。
+
+真实 `virtual-audio` 包的随机访问读取由宿主集成测试单独覆盖。来源与工作台连用、直播、系统媒体键、读屏和 Windows 实窗仍需单独验收。
+
 ### 工作台工具组件验收（#338）
 
 使用[作者指南](PLUGIN_COMPONENTS.md)中的构建和实窗命令。`--workbench-components` 单独运行两种布局和容量测试，`--workbench-suite` 包含同一用例和其余工作台场景。两种模式均使用独立测试配置，实窗记录通过 `--output-report` 指定路径。运行前保持测试桌面可交互。实窗、受控故障注入、升级路径与未验收项分列在[实施记录](plugin-design-review/composition-acceptance.md)。自动检查不能代替人工读屏与真机触控。

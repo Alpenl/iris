@@ -48,7 +48,7 @@ pub use custom_workbench::{
     ActiveCustomWorkbench, AuxiliaryAction, ButtonMeaning, ButtonReleaseOutcome,
     DIAL_CONFIRM_TIMEOUT, DIAL_CONFIRM_TOLERANCE_SECS, DialAdjustment, DialCancelReason,
     DialPendingConfirm, DialReleaseOutcome, DialStepOutcome, MAX_AUXILIARY_WINDOWS_PER_WORKBENCH,
-    RangeDragState, RangeGeometry, WorkbenchButtonState, WorkbenchConsentPrompt,
+    RangeDragState, RangeGeometry, RangeScale, WorkbenchButtonState, WorkbenchConsentPrompt,
     WorkbenchEnterOutcome, WorkbenchExitOutcome, WorkbenchExitReason, WorkbenchPageEntry,
     WorkbenchPageState, WorkbenchPages, WorkbenchRangeState, build_workbench_consent_prompt,
     format_workbench_numeric_binding, resolve_workbench_text,

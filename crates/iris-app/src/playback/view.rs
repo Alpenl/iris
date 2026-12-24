@@ -33,6 +33,11 @@ pub struct PlaybackView<'a, S = Session> {
 }
 
 impl PlaybackView<'_> {
+    /// None until the current stream reports its seekability.
+    pub fn seekable(&self) -> Option<bool> {
+        self.session.seekable()
+    }
+
     pub fn photo_background(&self) -> iris_core::photo::PhotoBackground {
         self.session.photo_background()
     }

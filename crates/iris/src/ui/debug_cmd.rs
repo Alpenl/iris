@@ -247,6 +247,14 @@ fn format_workbench_subtitle_json(input: &WorkbenchSubtitleJsonInput<'_>) -> Str
         })
         .collect::<Vec<_>>()
         .join(",");
+    let volume_bars = input
+        .probes
+        .volume_bars
+        .borrow()
+        .iter()
+        .map(|bounds| json_bounds(Some(*bounds)))
+        .collect::<Vec<_>>()
+        .join(",");
     // Never include `external_path` or subtitle plaintext in diagnostic JSON.
     let subtitle_tracks = input
         .subtitle_tracks
@@ -363,7 +371,7 @@ fn format_workbench_subtitle_json(input: &WorkbenchSubtitleJsonInput<'_>) -> Str
             r#"{{"active_workbench":{},"workbench_instance_id":{},"page":{},"#,
             r#""window_theme_bg":{},"window_panel_bg":{},"#,
             r#""translators":[{}],"component_slots":[{}],"buttons":[{}],"#,
-            r#""subtitle_tracks":[{}],"modal_scene":{},"modal":{}}}"#
+            r#""volume_bars":[{}],"subtitle_tracks":[{}],"modal_scene":{},"modal":{}}}"#
         ),
         opt_json_string(input.active_workbench),
         wb_id,
@@ -373,6 +381,7 @@ fn format_workbench_subtitle_json(input: &WorkbenchSubtitleJsonInput<'_>) -> Str
         translators,
         component_slots,
         buttons,
+        volume_bars,
         subtitle_tracks,
         modal_scene,
         modal,
@@ -1589,6 +1598,7 @@ mod tests {
 
         let probes = WorkbenchDevtoolsProbes::default();
         let rect = Bounds::new(point(px(12.), px(34.)), size(px(88.), px(28.)));
+        probes.volume_bars.borrow_mut().push(rect);
         probes.buttons.borrow_mut().push(WorkbenchButtonProbe {
             plugin_id: "test.slot".into(),
             node_id: "slot-btn".into(),
@@ -1651,6 +1661,10 @@ mod tests {
         assert!(json.contains(r#""active_workbench":"example.deep-cinema""#));
         assert!(json.contains(r#""page":"player""#));
         assert!(json.contains(r#""in_slot":true"#));
+        assert!(json.contains(&format!(
+            r#""volume_bars":[{}]"#,
+            super::json_bounds(Some(rect))
+        )));
         assert!(json.contains(r##""theme_window_bg":"#111317""##));
         assert!(json.contains(r#""modal_scene":true"#));
         assert!(json.contains(r#""mode":"local_only""#));
@@ -1659,6 +1673,7 @@ mod tests {
 
         probes.reset_frame();
         assert!(probes.buttons.borrow().is_empty());
+        assert!(probes.volume_bars.borrow().is_empty());
         assert!(probes.modal_colors.borrow().is_none());
         assert!(probes.modal_routes.borrow().is_empty());
         assert!(probes.modal_languages.borrow().is_empty());

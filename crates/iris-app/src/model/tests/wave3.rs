@@ -1339,7 +1339,12 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     let media_gen = app.plugins().generation().media;
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.range.press_bar("seek-bar", 0.4, 120.0, true, media_gen));
+        assert!(wb.range.press_bar(
+            "seek-bar",
+            0.4,
+            Some(crate::RangeScale::Seek(120.0)),
+            media_gen
+        ));
         assert!(wb.has_active_drag());
     }
 
@@ -1355,7 +1360,12 @@ fn custom_workbench_bar_drag_auto_cancels_on_playback_stopped_and_media_open() {
     // `finish_media_open` also cancels `range` bar drag automatically.
     {
         let wb = app.active_custom_workbench_mut().expect("active workbench");
-        assert!(wb.range.press_bar("seek-bar", 0.6, 120.0, true, media_gen));
+        assert!(wb.range.press_bar(
+            "volume",
+            0.6,
+            Some(crate::RangeScale::Volume(100.0)),
+            media_gen
+        ));
         assert!(wb.range.is_dragging());
     }
     app.finish_media_open();

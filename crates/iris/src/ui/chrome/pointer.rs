@@ -355,10 +355,8 @@ impl WindowShell {
             return;
         }
         let ratio = ((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64;
-        let vol = crate::ui::controls::volume_from_bar_ratio(ratio, self.settings().max_volume());
-        let (out, wb) = self.app.set_volume(vol, Instant::now());
-        self.apply_remembered_playback_action(out, wb, cx);
-        self.notify_ui(cx);
+        let vol = crate::ui::volume::volume_from_bar_ratio(ratio, self.settings().max_volume());
+        self.set_user_volume(vol, cx);
     }
 
     pub(in crate::ui) fn cancel_edge_hover_dwell(&mut self) {

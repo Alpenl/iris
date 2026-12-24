@@ -489,7 +489,7 @@ pub(super) fn render_flow_button(
                 .app
                 .active_custom_workbench()
                 .is_some_and(|wb| rctx.page_target().read(wb, |p| p.can_go_back()) == Some(true)),
-            _ => false,
+            _ => !shell.workbench_button_enabled(spec.action),
         };
         let (thumb, need_fetch) = if spec.image.is_some()
             && let Some(uri) = item.and_then(|it| it.thumbnail_uri.as_ref())
@@ -644,7 +644,7 @@ pub(super) fn render_flow_button(
     }
 
     if !disabled {
-        btn = attach_flow_button_handlers(btn, model, rctx, spec, item);
+        btn = attach_flow_button_handlers(btn, model, cx, rctx, spec, item);
     }
 
     #[cfg(any(debug_assertions, feature = "devtools"))]
@@ -652,7 +652,7 @@ pub(super) fn render_flow_button(
         let probes = model.read(cx).workbench_ui.probes.buttons.clone();
         let plugin_id = rctx.plugin_id.clone();
         let node_id = spec.node_id.to_owned();
-        let action = view_action_wire_name(spec.action);
+        let action = spec.action.as_str();
         let in_slot = rctx.in_slot();
         btn = btn.relative().child(
             gpui::canvas(
@@ -682,28 +682,10 @@ pub(super) fn render_flow_button(
     btn.into_any_element()
 }
 
-#[cfg(any(debug_assertions, feature = "devtools"))]
-const fn view_action_wire_name(action: ViewAction) -> &'static str {
-    match action {
-        ViewAction::InvokeComponentCommand => "invoke_component_command",
-        ViewAction::SeekAbsolute => "seek_absolute",
-        ViewAction::TogglePlayback => "toggle_playback",
-        ViewAction::ToggleFullscreen => "toggle_fullscreen",
-        ViewAction::OpenAuxiliary => "open_auxiliary",
-        ViewAction::BrowseSource => "browse_source",
-        ViewAction::OpenEntry => "open_entry",
-        ViewAction::PlayEntry => "play_entry",
-        ViewAction::EntryActions => "entry_actions",
-        ViewAction::ChooseSubtitle => "choose_subtitle",
-        ViewAction::TranslateTrack => "translate_track",
-        ViewAction::NavigateBack => "navigate_back",
-        ViewAction::NavigateTo => "navigate_to",
-    }
-}
-
 fn attach_flow_button_handlers(
     btn: gpui::Stateful<gpui::Div>,
     model: &Entity<WindowShell>,
+    cx: &App,
     rctx: &WorkbenchRenderCtx,
     spec: &FlowButtonSpec<'_>,
     item: Option<&ItemBindContext>,
@@ -711,6 +693,7 @@ fn attach_flow_button_handlers(
     bind_workbench_button_interactions(
         btn,
         model,
+        cx,
         rctx,
         WorkbenchButtonSpec {
             node_id: spec.node_id,

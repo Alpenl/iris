@@ -1190,6 +1190,74 @@ def concentric_dial_fixture(session, package):
     return fixture
 
 
+def dial_volume(session):
+    # The mpv property uses a cubic gain curve. Assert the player's displayed percentage.
+    return float(re.search(r"\bvol=(\S+)", reply(session, "state"))[1])
+
+
+def check_dial_transport(session, movie):
+    """Use the main workbench's painted buttons and slider against a real player."""
+    def button(action):
+        def read():
+            rows = json.loads(reply(session, "workbench-subtitle"))["buttons"]
+            return next((b["bounds"] for b in rows if b["action"] == action
+                         and not b["in_slot"] and not b["disabled"] and b["bounds"]), None)
+        return wait(read, bool, f"active {action} button")
+
+    # Three siblings distinguish forward and backward even when navigation wraps.
+    clips = session.private_dir / "dial-media"
+    clips.mkdir()
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        shutil.copyfile(movie, clips / name)
+    session.open_and_wait(clips / "b.mp4")
+    wait(session.query_ui_line, lambda line: " rows=4 " in line, "three clips and parent directory")
+    for action, name in (("open_next", "c.mp4"), ("open_previous", "b.mp4")):
+        click(session, button(action))
+        wait(lambda: session.media_is_ready(clips / name), bool, f"{action} to {name}")
+    check(session.pause_playback(), "pause after previous")
+    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "paused on b.mp4")
+
+    for mode in ("next", "repeat_all", "loop", "shuffle", "pause"):
+        click(session, button("cycle_playback_mode"))
+        wait(lambda: reply(session, "state"), lambda s: f" on_eof={mode} " in s, f"mode {mode}")
+
+    def drag(command, ratio):
+        bar, = wait(lambda: json.loads(reply(session, "workbench-subtitle"))["volume_bars"],
+                    lambda bars: len(bars) == 1 and bars[0] and bars[0]["w"] > 0, "volume bar")
+        x, y = bar["x"] + bar["w"] * ratio, bar["y"] + bar["h"] / 2
+        check(reply(session, f"{command} {x:.3f} {y:.3f}") != "failed", command)
+
+    before = number(session, "time-pos")
+    volume = dial_volume(session)
+    for command, ratio in (("drag-start", 0.25), ("drag-move", 0.75)):
+        drag(command, ratio)
+        check(abs(dial_volume(session) - volume) < 0.1, "volume preview changed the player")
+    drag("drag-end", 0.5)
+    landed = wait(lambda: dial_volume(session), lambda v: abs(v - 50) <= 1, "volume release at 50%")
+    key(session, "left")
+    stepped = wait(lambda: dial_volume(session), lambda v: abs(v - (landed - 5)) < 0.1, "one volume step")
+    for expected in ("yes", "no"):
+        click(session, button("toggle_mute"))
+        wait(lambda: session.get_prop("mute"), lambda v: v == expected, f"mute {expected}")
+    check(abs(number(session, "time-pos") - before) < 0.3, "volume controls changed position")
+
+    # These default shortcuts reach the same step() as Next/Previous media keys.
+    # The harness exercises GPUI dispatch here. The OS media bridge needs separate testing.
+    shortcuts = []
+    for stroke, name in (("pagedown", "c.mp4"), ("pageup", "b.mp4")):
+        key(session, stroke)
+        wait(lambda: session.media_is_ready(clips / name), bool, f"{stroke} to {name}")
+        check(session.pause_playback(), f"pause {name}")
+        wait(lambda: session.get_prop("pause"), lambda p: p == "yes", f"paused on {name}")
+        position = number(session, "time-pos")
+        current = dial_volume(session)
+        check(abs(current - stepped) < 0.1, f"{stroke} changed volume to {current}")
+        check(" on_eof=pause " in reply(session, "state"), f"{stroke} changed playback mode")
+        check(position is not None and 0 <= position < 2, f"unexpected start of {name}: {position}")
+        shortcuts.append(dict(key=stroke, clip=name, time_pos=position, volume=current))
+    return stepped, shortcuts
+
+
 def check_workbench_dial(session, package, movie):
     """Exercise the installed declarative arc through GPUI, with a paused real mpv session."""
     plugin = ui["read_plugin_manifest"](package)["id"]
@@ -1239,6 +1307,9 @@ def check_workbench_dial(session, package, movie):
     wait(lambda: json.loads(reply(session, "windows")),
          lambda ws: len(ws) == 1 and ws[0]["id"] == primary, "primary survives")
     focus_window(session, primary)
+    if plugin == "example.amber-dial":
+        volume, shortcuts = check_dial_transport(session, movie)
+        check(dial()[:2] == (seeks, -1), "transport controls dispatched a seek")
     before = position()
     # Use the same ordered input path for both gestures. A Win32 click only
     # acknowledges posting, so its move/up could arrive during the next drag.
@@ -1306,6 +1377,10 @@ def check_workbench_dial(session, package, movie):
               "uia_set_value": target if sys.platform == "win32" else None,
               "cancelled": ["escape", "resize", "exit"]}
     if plugin == "example.amber-dial":
+        report["shortcut_navigation"] = shortcuts
+        report["volume_after_exit"] = dial_volume(session)
+        check(abs(report["volume_after_exit"] - volume) < 0.1, "seeking or leaving workbench changed volume")
+        check(" on_eof=pause " in reply(session, "state"), "leaving workbench changed playback mode")
         fixture = concentric_dial_fixture(session, package)
         session.install_dev_plugin(fixture, expected_plugin_id=fixture.stem)
         count, _, cx, cy, r, start, sweep = open_dial(fixture.stem)

@@ -253,6 +253,11 @@ impl Session {
         &self.machine.state
     }
 
+    /// Cached mpv seekability. No synchronous property lookup on the UI thread.
+    pub fn seekable(&self) -> Option<bool> {
+        self.machine.seekable()
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.machine.is_loaded()
     }

@@ -627,7 +627,10 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertEqual(dial["auxiliary_targets"], ["lyrics"])
         self.assertFalse(dial["has_viewport"])
         self.assertEqual(set(dial["views"]), {"assets/player.json", "assets/lyrics.json"})
-        self.assertIn("seek_absolute", dial["actions"])
+        self.assertTrue({"seek_absolute", "open_previous", "open_next", "toggle_mute",
+                         "cycle_playback_mode", "set_volume"} <= set(dial["actions"]))
+        self.assertTrue({"playback.position", "playback.duration", "playback.paused",
+                         "playback.mode", "playback.volume", "playback.muted"} <= set(dial["bindings"]))
         self.assertEqual(reports["amber-dial"]["plugin"]["permissions"], [])
         self.assertEqual(reports["amber-dial-marks"]["plugin"]["permissions"], ["read_chapters"])
         # A missing optional translation provider does not fail static validation.
@@ -684,6 +687,19 @@ class IrisPluginCliTests(unittest.TestCase):
             ("button with seek_absolute", dial, "assets/player.json",
              lambda p: _edit_node(p / "assets/player.json", "transport", lambda n: n.update(action="seek_absolute")),
              {"code": "button_seek_absolute", "object_id": "transport"}),
+            ("playback controls below minimum API", dial, "assets/player.json",
+             lambda p: _edit_json(p / "plugin.json", lambda m: m.update(api_version="0.1.2")),
+             {"code": "playback_api_version"}),
+            ("button with set_volume", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "transport", lambda n: n.update(action="set_volume")),
+             {"code": "button_set_volume", "object_id": "transport"}),
+            ("volume on a dial", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "position",
+                                  lambda n: n.update(bind="playback.volume", action="set_volume")),
+             {"code": "invalid_range_shape", "object_id": "position"}),
+            ("time formatted volume", dial, "assets/player.json",
+             lambda p: _edit_node(p / "assets/player.json", "level", lambda n: n.update(format="time")),
+             {"code": "invalid_playback_format", "object_id": "level"}),
             ("zero arc sweep", dial, "assets/player.json",
              lambda p: _edit_node(p / "assets/player.json", "position", lambda n: n["shape"].update(sweep_deg=0.0)),
              {"code": "invalid_geometry", "object_id": "position"}),

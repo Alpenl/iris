@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use futures::StreamExt;
 use gpui::{App, CursorHideMode, QuitMode};
-use iris_api::workbench_view::{DerivedWorkbenchScope, ViewAction};
+use iris_api::workbench_view::DerivedWorkbenchScope;
 use iris_app::StartupWorkbench;
 use iris_core::locale::{AppLocale, UiLocale, resolve_locale};
 use iris_core::safe_mode::{
@@ -216,31 +216,13 @@ fn push_json_str_list<'a>(out: &mut String, items: impl IntoIterator<Item = &'a 
     out.push(']');
 }
 
-const fn view_action_wire_name(action: ViewAction) -> &'static str {
-    match action {
-        ViewAction::InvokeComponentCommand => "invoke_component_command",
-        ViewAction::SeekAbsolute => "seek_absolute",
-        ViewAction::TogglePlayback => "toggle_playback",
-        ViewAction::ToggleFullscreen => "toggle_fullscreen",
-        ViewAction::OpenAuxiliary => "open_auxiliary",
-        ViewAction::BrowseSource => "browse_source",
-        ViewAction::OpenEntry => "open_entry",
-        ViewAction::PlayEntry => "play_entry",
-        ViewAction::EntryActions => "entry_actions",
-        ViewAction::ChooseSubtitle => "choose_subtitle",
-        ViewAction::TranslateTrack => "translate_track",
-        ViewAction::NavigateBack => "navigate_back",
-        ViewAction::NavigateTo => "navigate_to",
-    }
-}
-
 fn push_derived_scope_json(out: &mut String, scope: &DerivedWorkbenchScope) {
     use std::fmt::Write as _;
 
     out.push_str("{\"bindings\":");
     push_json_str_list(out, scope.bindings.iter().map(|b| b.as_str()));
     out.push_str(",\"actions\":");
-    push_json_str_list(out, scope.actions.iter().map(|a| view_action_wire_name(*a)));
+    push_json_str_list(out, scope.actions.iter().map(|a| a.as_str()));
     out.push_str(",\"auxiliary_targets\":");
     push_json_str_list(out, scope.auxiliary_targets.iter().map(String::as_str));
     out.push_str(",\"region_ids\":");
@@ -1047,6 +1029,8 @@ mod tests {
         let mut scope = DerivedWorkbenchScope::default();
         scope.bindings.insert(ViewBinding::PlaybackPosition);
         scope.actions.insert(ViewAction::SeekAbsolute);
+        scope.bindings.insert(ViewBinding::PlaybackVolume);
+        scope.actions.insert(ViewAction::SetVolume);
         scope.auxiliary_targets.insert("lyrics".into());
         scope.node_count = 4;
 
@@ -1062,8 +1046,8 @@ mod tests {
         let ok_json = format_archive_check_report_json(&ok_report);
         assert!(ok_json.starts_with("{\"ok\":true,"));
         assert!(ok_json.contains("\"plugin_id\":\"example.amber-dial\""));
-        assert!(ok_json.contains("\"bindings\":[\"playback.position\"]"));
-        assert!(ok_json.contains("\"actions\":[\"seek_absolute\"]"));
+        assert!(ok_json.contains("\"bindings\":[\"playback.position\",\"playback.volume\"]"));
+        assert!(ok_json.contains("\"actions\":[\"seek_absolute\",\"set_volume\"]"));
         assert!(ok_json.contains("\"auxiliary_targets\":[\"lyrics\"]"));
         assert!(ok_json.contains("\"node_count\":4"));
 

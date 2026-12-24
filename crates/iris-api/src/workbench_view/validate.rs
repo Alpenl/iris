@@ -8,7 +8,7 @@ use crate::{Color, is_valid_id};
 
 use super::{
     ButtonShape, DecorClock, ImageBindSpec, MAX_CANVAS_EXTENT, MAX_STROKE_WIDTH,
-    MAX_TEXT_VALUE_BYTES, RangeShape, TextSpec, ViewAction, ViewBinding, ViewNode,
+    MAX_TEXT_VALUE_BYTES, RangeShape, TextFormat, TextSpec, ViewAction, ViewBinding, ViewNode,
     WORKBENCH_MAX_DEPTH, WORKBENCH_MAX_NODES, WORKBENCH_MAX_PREFETCH_ROWS,
     WORKBENCH_MIN_GRID_COLUMN_WIDTH, valid_color, valid_non_neg_finite, valid_point,
     valid_pos_finite,
@@ -115,6 +115,37 @@ pub struct DerivedWorkbenchScope {
     pub slot_accepts: BTreeSet<String>,
     pub has_viewport: bool,
     pub node_count: usize,
+}
+
+fn is_extended_playback_binding(binding: &ViewBinding) -> bool {
+    matches!(
+        binding,
+        ViewBinding::PlaybackDuration
+            | ViewBinding::PlaybackPaused
+            | ViewBinding::PlaybackBuffering
+            | ViewBinding::PlaybackSeekable
+            | ViewBinding::PlaybackVolume
+            | ViewBinding::PlaybackMuted
+            | ViewBinding::PlaybackMode
+    )
+}
+
+fn is_extended_playback_action(action: &ViewAction) -> bool {
+    matches!(
+        action,
+        ViewAction::OpenPrevious
+            | ViewAction::OpenNext
+            | ViewAction::ToggleMute
+            | ViewAction::CyclePlaybackMode
+            | ViewAction::SetVolume
+    )
+}
+
+impl DerivedWorkbenchScope {
+    pub(super) fn requires_extended_playback(&self) -> bool {
+        self.bindings.iter().any(is_extended_playback_binding)
+            || self.actions.iter().any(is_extended_playback_action)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -658,6 +689,18 @@ impl<'a> Validator<'a> {
         vctx: VisitCtx<'_>,
         page_ids: &mut BTreeSet<String>,
     ) {
+        // Auxiliary views render readouts only. A repeated item has no unique
+        // pointer-capture target for a global transport control.
+        if let ViewNode::Button { action, .. } | ViewNode::Range { action, .. } = node
+            && is_extended_playback_action(action)
+            && (self.ctx.role == WorkbenchRole::Auxiliary || vctx.in_item)
+        {
+            self.err(
+                path,
+                "playback_control_context",
+                "put playback controls in the main layout or a component outside item templates",
+            );
+        }
         match node {
             ViewNode::Range {
                 id,
@@ -678,32 +721,43 @@ impl<'a> Validator<'a> {
                     );
                 }
                 self.check_interactive_id(path, id, page_ids);
-                if *bind != ViewBinding::PlaybackPosition {
+                if !matches!(
+                    bind,
+                    ViewBinding::PlaybackPosition | ViewBinding::PlaybackVolume
+                ) {
                     self.err(
                         path,
                         "invalid_range_binding",
-                        format!(
-                            "range `{id}` requires `playback.position` binding, got `{}`",
-                            bind.as_str()
-                        ),
+                        format!("range `{id}` cannot bind `{}`", bind.as_str()),
                     );
-                } else {
-                    self.scope.bindings.insert(*bind);
                 }
-                if *action != ViewAction::SeekAbsolute {
+                if !matches!(
+                    (bind, action),
+                    (ViewBinding::PlaybackPosition, ViewAction::SeekAbsolute)
+                        | (ViewBinding::PlaybackVolume, ViewAction::SetVolume)
+                ) {
                     self.err(
                         path,
                         "invalid_range_action",
-                        format!("range `{id}` requires `seek_absolute` action"),
+                        format!("range `{id}` requires `playback.position` with `seek_absolute` or `playback.volume` with `set_volume`"),
                     );
                 } else {
+                    self.scope.bindings.insert(*bind);
                     self.scope.actions.insert(*action);
                 }
-                if !step.is_finite() || *step <= 0.0 || *step > 3600.0 {
+                if *action == ViewAction::SetVolume && !matches!(shape, RangeShape::Bar { .. }) {
+                    self.err(path, "invalid_range_shape", "volume control requires a bar");
+                }
+                let max_step = if *action == ViewAction::SetVolume {
+                    200.0
+                } else {
+                    3600.0
+                };
+                if !step.is_finite() || *step <= 0.0 || *step > max_step {
                     self.err(
                         path,
                         "invalid_geometry",
-                        "range step must be finite and > 0 (<= 3600)",
+                        format!("range step must be finite and > 0 (<= {max_step})"),
                     );
                 }
                 self.validate_range_shape(path, shape);
@@ -747,6 +801,12 @@ impl<'a> Validator<'a> {
                         path,
                         "button_seek_absolute",
                         "button cannot use `seek_absolute`; use `range` instead",
+                    );
+                } else if *action == ViewAction::SetVolume {
+                    self.err(
+                        path,
+                        "button_set_volume",
+                        "button cannot use `set_volume`, use a bar range",
                     );
                 } else {
                     self.scope.actions.insert(*action);
@@ -1168,7 +1228,7 @@ impl<'a> Validator<'a> {
                 bind,
                 value,
                 message_key,
-                format: _,
+                format,
                 center,
                 foreground,
                 font_size,
@@ -1183,6 +1243,20 @@ impl<'a> Validator<'a> {
                 }
                 if let Some(b) = bind {
                     self.check_text_binding(path, *b, vctx.in_item);
+                    if is_extended_playback_binding(b)
+                        && !matches!(
+                            (*b, *format),
+                            (_, None | Some(TextFormat::Plain))
+                                | (ViewBinding::PlaybackDuration, Some(TextFormat::Time))
+                                | (ViewBinding::PlaybackVolume, Some(TextFormat::Percent))
+                        )
+                    {
+                        self.err(
+                            &format!("{path}.format"),
+                            "invalid_playback_format",
+                            format!("unsupported text format for `{}`", b.as_str()),
+                        );
+                    }
                 }
                 if let Some(v) = value {
                     self.check_text_literal(path, v);
