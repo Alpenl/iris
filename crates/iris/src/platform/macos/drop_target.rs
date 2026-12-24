@@ -21,7 +21,7 @@ use objc::{class, msg_send, sel, sel_impl};
 
 use crate::platform::{ExternalDropEvent, ExternalDropPayload, dropped_url_from_text};
 
-use super::{ns_string_to_string, ns_window};
+use super::{ns_window, nsstring_to_string};
 
 const NSDRAG_OPERATION_COPY: usize = 2;
 const RETAIN_NONATOMIC: usize = 1;
@@ -136,7 +136,7 @@ fn extract_url(info: id) -> Option<String> {
         }
         let url_type = ns_type("public.url");
         let text: id = msg_send![pb, stringForType: url_type];
-        if let Some(s) = ns_string_to_string(text) {
+        if let Some(s) = nsstring_to_string(text) {
             return dropped_url_from_text(&s);
         }
         let item: id = msg_send![pb, propertyListForType: url_type];
@@ -144,7 +144,7 @@ fn extract_url(info: id) -> Option<String> {
             let is_url: BOOL = msg_send![item, isKindOfClass: class!(NSURL)];
             if is_url == YES {
                 let abs: id = msg_send![item, absoluteString];
-                return dropped_url_from_text(&ns_string_to_string(abs)?);
+                return dropped_url_from_text(&nsstring_to_string(abs)?);
             }
         }
         None
