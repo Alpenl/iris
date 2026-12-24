@@ -224,13 +224,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A previous desktop build may already have cached the exact clip.
+          # Never trust a filename alone. Other encoder outputs are regenerated.
+          clip="$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
+          if [[ -f "$clip" ]] && echo "15dd3c9622a0fc8000ab030c9ed079f1cedbec94915d234414ed0576e01bd604  $clip" | sha256sum --check --status; then
+            echo "Reusing verified workbench playback fixture"
+            exit 0
+          fi
           if ! command -v ffmpeg > /dev/null; then
             sudo apt-get update -q
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -y -v error -nostdin -f lavfi -i color=c=red:duration=100:size=256x144:rate=4 \
             -an -c:v libx264 -g 4 -crf 28 -preset veryfast -pix_fmt yuv420p -movflags +faststart \
-            "$RUNNER_TEMP/wasm-fixtures/workbench.mp4"
+            "$clip"
       - if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -349,7 +356,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/mac-test-mpv
-          key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
+          key: iris-mac-test-mpv-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/release/verify-media.py', 'scripts/release/fixtures/avs3-8k.ts', 'scripts/release/media-sdk-prebuilt.lock.json', 'scripts/release/sources.lock.json', 'scripts/release/build-media.py') }}
       - name: Prepare LGPL test libmpv from prebuilt media SDK
         id: mac-prebuilt-mpv
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && !(matrix.runner == 'macos-15-intel' && github.event_name == 'pull_request') && steps.mac-test-mpv-cache.outputs.cache-hit != 'true'
@@ -583,6 +590,8 @@ jobs:
         shell: pwsh
         run: |
           tar -C $env:RUNNER_TEMP -xzf "$env:RUNNER_TEMP/media-sdk.tar.gz"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/release/verify-media.py --sdk "$env:RUNNER_TEMP\media-sdk"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "MPV_LIB_DIR=$env:RUNNER_TEMP\media-sdk\prefix\lib" >> $env:GITHUB_ENV
           "$env:RUNNER_TEMP\media-sdk\prefix\bin" >> $env:GITHUB_PATH

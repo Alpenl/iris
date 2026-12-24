@@ -56,15 +56,29 @@ SIGNING_ENV = ("IRIS_WINDOWS_PFX", "IRIS_WINDOWS_PFX_PASSWORD", "IRIS_TIMESTAMP_
 DMG_CREATE_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
-def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
-    """Create a UDZO .dmg, retrying transient macOS Spotlight/diskimages 'Resource busy' errors."""
+def _build_macos_dmg(app: Path, dmg_path: Path, work: Path, run_cmd):
+    """Copy the app into the drag-to-install template (see dmg_layout.py) and compress it."""
+    writable, mount = work / "writable.dmg", work / "mount"
+    mount.mkdir()
+    run_cmd(["hdiutil", "convert", ROOT / "Resources/dmg/template.dmg", "-format", "UDRW", "-o", writable])
+    run_cmd(["hdiutil", "attach", "-nobrowse", "-noautoopen", "-mountpoint", mount, writable])
+    try:
+        run_cmd(["ditto", app, mount / "Iris.app"])
+    finally:
+        run_cmd(["hdiutil", "detach", mount])
+    run_cmd(["hdiutil", "convert", writable, "-format", "UDZO", "-o", dmg_path])
+
+
+def create_macos_dmg(app: Path, dmg_path: Path, *, runner=None, sleeper=None):
+    """Create the installer .dmg, retrying transient macOS Spotlight/diskimages 'Resource busy' errors."""
     exec_run = run if runner is None else runner
     sleep_fn = time.sleep if sleeper is None else sleeper
-    cmd = ["hdiutil", "create", "-volname", "Iris", "-srcfolder", stage, "-ov", "-format", "UDZO", dmg_path]
     attempts = len(DMG_CREATE_RETRY_DELAYS) + 1
     for attempt in range(1, attempts + 1):
+        work = Path(tempfile.mkdtemp(prefix="iris-dmg-"))
+        mount = work / "mount"
         try:
-            exec_run(cmd)
+            _build_macos_dmg(app, dmg_path, work, exec_run)
             return
         except subprocess.CalledProcessError as err:
             output = f"{err.output or ''}\n{err.stderr or ''}".lower()
@@ -74,11 +88,17 @@ def create_macos_dmg(stage: Path, dmg_path: Path, *, runner=None, sleeper=None):
             dmg_path.unlink(missing_ok=True)
             delay = DMG_CREATE_RETRY_DELAYS[attempt - 1]
             print(
-                f"hdiutil create hit transient busy error (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
+                f"hdiutil hit transient busy error (attempt {attempt}/{attempts}); retrying in {delay:.0f}s",
                 file=sys.stderr,
                 flush=True,
             )
             sleep_fn(delay)
+        finally:
+            if mount.is_mount():
+                subprocess.run(["hdiutil", "detach", "-force", mount], check=False)
+            # Never delete through a volume that refused to detach.
+            if not mount.is_mount():
+                shutil.rmtree(work)
 
 # Crates verified to ship an SPDX declaration in Cargo.toml without a standalone
 # notice file. Match by crate name and resolve locked versions from Cargo.lock
@@ -1322,8 +1342,16 @@ def main():
         verification_env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
         if not windows:
             verification_env["DYLD_LIBRARY_PATH"] = str(prefix / "lib")
-        verification = run([sys.executable, Path(__file__).with_name("verify-media.py"), "--sdk", sdk], env=verification_env)
-        runtime_evidence.write_text(verification, encoding="utf-8", newline="\n")
+        # libuavs3d prints its build identity to stdout when a decoder is created.
+        # Keep native diagnostics out of the machine-readable release evidence.
+        with tempfile.TemporaryDirectory(prefix="iris-runtime-") as tmp:
+            report = Path(tmp) / "report.json"
+            run([sys.executable, Path(__file__).with_name("verify-media.py"), "--sdk", sdk,
+                 "--report", report], env=verification_env)
+            verification = json.loads(report.read_text(encoding="utf-8"))
+        if verification["target"] != manifest["target"] or not verification["avs3"]:
+            raise RuntimeError("Missing or mismatched media runtime evidence")
+        runtime_evidence.write_text(json.dumps(verification, indent=2) + "\n", encoding="utf-8", newline="\n")
         state["runtime_verification"] = sha(runtime_evidence)
         save_checkpoint(checkpoint, state)
     elif not state.get("runtime_verification") or not runtime_evidence.is_file() or sha(runtime_evidence) != state["runtime_verification"]:
@@ -1539,7 +1567,7 @@ def main():
         if windows:
             build_installer(payload, output, artifact, args.version, release)
         else:
-            create_macos_dmg(stage, setup)
+            create_macos_dmg(payload, setup)
             if release:
                 run(["codesign", "--sign", os.environ["IRIS_MAC_SIGN_IDENTITY"], "--timestamp", setup])
                 run(["codesign", "--verify", "--strict", setup])

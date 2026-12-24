@@ -18,9 +18,7 @@ use iris_core::locale::{AppLocale, UiLocale};
 use iris_core::preset::{
     PresetLayout, PresetManager, PresetRuntime, PresetTransition, is_plugin_preset_id,
 };
-use iris_core::settings::{
-    AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, MAX_SPEED, MIN_SPEED, Settings, SettingsLoad,
-};
+use iris_core::settings::{AlwaysOnTopMode, DEFAULT_WINDOW_SIZE, Settings, SettingsLoad};
 use iris_core::write_guard::WriteBlock;
 
 pub use backup::BackupImportOutcome;
@@ -41,6 +39,17 @@ pub use window_fit::{
     effective_video_display_size, fit_video_viewport_size,
 };
 
+/// Persistence urgency for a global workbench/memory edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistMode {
+    /// Commit to `baseline` and write `settings.conf` immediately.
+    Immediate,
+    /// Commit to `baseline` in memory immediately and arm a debounced disk flush
+    /// (`WorkbenchDomainChanges::deferred_save`) for high-frequency interactions
+    /// such as volume scrubbing, wheel adjustments, or speed key-repeat.
+    Deferred,
+}
+
 /// Domain change summary emitted by workbench settings and keymap commands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkbenchDomainChanges {
@@ -58,6 +67,9 @@ pub struct WorkbenchDomainChanges {
     pub always_on_top_changed: Option<bool>,
     /// Target logical window size `(width, height)` requested by a preset switch.
     pub window_resize: Option<(f32, f32)>,
+    /// A high-frequency remembered setting updated `baseline` in memory and needs a
+    /// debounced disk flush (`AppModel::flush_deferred_memory_save`).
+    pub deferred_save: bool,
 }
 
 impl WorkbenchDomainChanges {
@@ -70,6 +82,7 @@ impl WorkbenchDomainChanges {
             locale_changed: false,
             always_on_top_changed: None,
             window_resize: None,
+            deferred_save: false,
         }
     }
 
@@ -117,6 +130,7 @@ impl WorkbenchDomainChanges {
         if other.window_resize.is_some() {
             self.window_resize = other.window_resize;
         }
+        self.deferred_save |= other.deferred_save;
     }
 }
 
@@ -426,6 +440,46 @@ impl WorkbenchController {
             .record_user_edit_with_forced(&self.settings, Some(plugin_id));
     }
 
+    /// Applies a user-initiated edit to remembered global [`Settings`], updating
+    /// `PresetRuntime`'s clean baseline and either persisting immediately or arming
+    /// a debounced disk flush. Returns an empty change set when no field changed.
+    pub fn commit_settings_edit(
+        &mut self,
+        mode: PersistMode,
+        edit: impl FnOnce(&mut Settings),
+    ) -> WorkbenchDomainChanges {
+        let mut next = self.settings.clone();
+        edit(&mut next);
+        if next == self.settings {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings = next;
+        match mode {
+            PersistMode::Immediate => {
+                self.preset_rt.record_user_edit(&self.settings);
+                WorkbenchDomainChanges::changed()
+            }
+            PersistMode::Deferred => {
+                let deferred_save = self.preset_rt.record_user_edit_deferred(&self.settings);
+                WorkbenchDomainChanges {
+                    changed: true,
+                    deferred_save,
+                    ..WorkbenchDomainChanges::empty()
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when deferred high-frequency edits await a debounced disk flush.
+    pub fn has_deferred_save(&self) -> bool {
+        self.preset_rt.has_deferred_save()
+    }
+
+    /// Flushes pending deferred baseline edits to `settings.conf`.
+    pub fn flush_deferred_save(&mut self) -> bool {
+        self.preset_rt.flush_deferred_save()
+    }
+
     pub fn is_settings_write_blocked(&self) -> bool {
         self.preset_rt.is_settings_write_blocked()
     }
@@ -552,7 +606,9 @@ impl WorkbenchController {
     }
 
     /// Applies a sibling window's [`WorkbenchSyncSnapshot`] in memory without writing
-    /// to disk, preserving window-local layout/geometry/pin/volume/speed state.
+    /// to disk, updating shared global preferences (including remembered playback/photo
+    /// baselines for newly opened windows and relaunches) while preserving window-local
+    /// layout, geometry, and pin state.
     pub fn apply_sync_snapshot(&mut self, snap: &WorkbenchSyncSnapshot) -> WorkbenchDomainChanges {
         let mut merged = snap.active_settings.clone();
         merged.directory_open = self.settings.directory_open;
@@ -563,8 +619,6 @@ impl WorkbenchController {
         merged.window_y = self.settings.window_y;
         merged.window_maximized = self.settings.window_maximized;
         merged.window_fullscreen = self.settings.window_fullscreen;
-        merged.volume = self.settings.volume;
-        merged.speed = self.settings.speed;
 
         let pending = self.settings_save_pending();
         let blocked = self.is_settings_write_blocked();
@@ -678,26 +732,18 @@ impl WorkbenchController {
         Ok(())
     }
 
-    /// The caller supplies the user baseline, already stripped of temporary
-    /// boosts and automation. Preset-owned fields remain scoped to the preset.
+    /// Persists optional window geometry/mode and flushes any pending deferred baseline
+    /// edits into `settings.conf` during graceful window shutdown without letting
+    /// window-local toggles (`always_on_top`, `directory_open`) or live playback state
+    /// clobber peer windows' remembered settings.
     pub(crate) fn persist_shutdown_baseline(
         &mut self,
-        volume: f64,
-        speed: Option<f64>,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
-        let clamped_vol = volume.clamp(0., self.settings.max_volume());
-        let save_speed = speed
-            .filter(|_| self.settings.remember_speed && !self.preset_rt.owns_speed())
-            .map(|speed| speed.clamp(MIN_SPEED, MAX_SPEED));
         let remember_win = self.settings.remember_window_size;
         let owns_win_size = self.preset_rt.owns_window_size();
 
         let apply_fields = |s: &mut Settings| {
-            s.volume = Some(clamped_vol);
-            if let Some(sp) = save_speed {
-                s.speed = Some(sp);
-            }
             if remember_win && let Some(snap) = window_state_to_save {
                 if !owns_win_size
                     && let Some((w, h)) = snap.normal_size

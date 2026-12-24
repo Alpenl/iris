@@ -7,22 +7,72 @@ use std::time::Duration;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the application data directory:
-/// - Parent directory of `IRIS_SETTINGS` when explicitly set;
-/// - macOS: `~/Library/Application Support/Iris`;
-/// - Windows: `%APPDATA%\Iris`;
-/// - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`.
-pub fn data_dir() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("IRIS_SETTINGS") {
-        let dir = Path::new(&p).parent()?;
-        return if dir.as_os_str().is_empty() {
-            std::env::current_dir().ok()
-        } else if dir.is_relative() {
-            std::env::current_dir().ok().map(|cwd| cwd.join(dir))
-        } else {
-            Some(dir.to_path_buf())
-        };
+/// Canonical directory name placed beside the executable (Windows) or beside
+/// `Iris.app` (macOS) to opt into self-contained portable mode (#340).
+pub const PORTABLE_DATA_DIR_NAME: &str = "portable_data";
+
+/// Resolves a portable data directory beside `exe_path` when a real (non-symlink)
+/// `portable_data` directory exists:
+/// - Inside a macOS `.app` bundle (`.../Iris.app/Contents/MacOS/<bin>`), looks
+///   beside `Iris.app` (`<parent-of-.app>/portable_data`) so the signed bundle
+///   is never mutated.
+/// - Otherwise looks beside the executable (`<exe_dir>/portable_data`).
+fn resolve_portable_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    let base_dir = macos_app_bundle_parent(exe_dir).unwrap_or(exe_dir);
+    let candidate = base_dir.join(PORTABLE_DATA_DIR_NAME);
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    meta.file_type().is_dir().then_some(candidate)
+}
+
+fn macos_app_bundle_parent(exe_dir: &Path) -> Option<&Path> {
+    let macos_name = exe_dir.file_name()?.to_str()?;
+    if !macos_name.eq_ignore_ascii_case("MacOS") {
+        return None;
     }
+    let contents = exe_dir.parent()?;
+    let contents_name = contents.file_name()?.to_str()?;
+    if !contents_name.eq_ignore_ascii_case("Contents") {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let ext = bundle.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("app") {
+        return None;
+    }
+    bundle.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+fn normalize_override_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        std::env::current_dir().ok()
+    } else if dir.is_relative() {
+        std::env::current_dir().ok().map(|cwd| cwd.join(dir))
+    } else {
+        Some(dir.to_path_buf())
+    }
+}
+
+fn resolve_data_dir_with(
+    iris_settings: Option<&std::ffi::OsStr>,
+    iris_data_dir: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    platform_default: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = iris_settings.filter(|v| !v.is_empty()) {
+        let dir = Path::new(p).parent()?;
+        return normalize_override_dir(dir);
+    }
+    if let Some(d) = iris_data_dir.filter(|v| !v.is_empty()) {
+        return normalize_override_dir(Path::new(d));
+    }
+    if let Some(portable) = exe_path.and_then(resolve_portable_dir_from_exe) {
+        return Some(portable);
+    }
+    platform_default
+}
+
+fn platform_default_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Iris"))
@@ -38,6 +88,47 @@ pub fn data_dir() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .map(|d| d.join("iris"))
     }
+}
+
+/// Returns the active portable data directory when portable mode is enabled via a
+/// `portable_data` folder beside the executable (or beside `Iris.app` on macOS) and
+/// neither `IRIS_SETTINGS` nor `IRIS_DATA_DIR` overrides the profile location.
+pub fn portable_data_dir() -> Option<PathBuf> {
+    if std::env::var_os("IRIS_SETTINGS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("IRIS_DATA_DIR").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    resolve_portable_dir_from_exe(&exe)
+}
+
+/// Returns `true` when Iris is currently storing all profile data in portable mode.
+pub fn is_portable_mode() -> bool {
+    portable_data_dir().is_some()
+}
+
+/// Returns the application data directory:
+/// 1. Parent directory of `IRIS_SETTINGS` when explicitly set;
+/// 2. `IRIS_DATA_DIR` when explicitly set;
+/// 3. Portable `portable_data` directory beside the executable (or beside `Iris.app` on macOS);
+/// 4. Platform default:
+///    - macOS: `~/Library/Application Support/Iris`;
+///    - Windows: `%APPDATA%\Iris`;
+///    - Other Unix: `$XDG_CONFIG_HOME/iris` or `~/.config/iris`.
+pub fn data_dir() -> Option<PathBuf> {
+    let settings_env = std::env::var_os("IRIS_SETTINGS");
+    let data_env = std::env::var_os("IRIS_DATA_DIR");
+    let exe = (settings_env.as_deref().is_none_or(|v| v.is_empty())
+        && data_env.as_deref().is_none_or(|v| v.is_empty()))
+    .then(|| std::env::current_exe().ok())
+    .flatten();
+    resolve_data_dir_with(
+        settings_env.as_deref(),
+        data_env.as_deref(),
+        exe.as_deref(),
+        platform_default_data_dir(),
+    )
 }
 
 /// Keep the lock on a stable sibling: the data files themselves are replaced by rename.
@@ -558,6 +649,98 @@ mod tests {
                 open_regular_file(&link).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
+        }
+    }
+
+    #[test]
+    fn portable_data_dir_resolves_beside_exe_or_macos_app_bundle_with_strict_precedence() {
+        use std::ffi::OsStr;
+
+        let dir = TestDir::new("portable-dir");
+        let default_dir = dir.join("default_appdata");
+
+        // 1. Standard executable layout (`<usb>/iris.exe` + `<usb>/portable_data/`).
+        let usb = dir.join("usb_app");
+        std::fs::create_dir_all(&usb).unwrap();
+        let exe = usb.join("iris.exe");
+        assert_eq!(
+            super::resolve_data_dir_with(None, None, Some(&exe), Some(default_dir.clone())),
+            Some(default_dir.clone())
+        );
+
+        // Regular file named `portable_data` must NOT activate portable mode.
+        let portable_path = usb.join(super::PORTABLE_DATA_DIR_NAME);
+        std::fs::write(&portable_path, b"not a directory").unwrap();
+        assert_eq!(
+            super::resolve_portable_dir_from_exe(&exe),
+            None,
+            "file must not activate portable mode"
+        );
+        std::fs::remove_file(&portable_path).unwrap();
+
+        // Real directory activates portable mode.
+        std::fs::create_dir_all(&portable_path).unwrap();
+        assert_eq!(
+            super::resolve_portable_dir_from_exe(&exe),
+            Some(portable_path.clone())
+        );
+        assert_eq!(
+            super::resolve_data_dir_with(None, None, Some(&exe), Some(default_dir.clone())),
+            Some(portable_path.clone())
+        );
+
+        // Explicit env overrides take strict precedence over portable mode.
+        let env_data = dir.join("env_data");
+        assert_eq!(
+            super::resolve_data_dir_with(
+                None,
+                Some(env_data.as_os_str()),
+                Some(&exe),
+                Some(default_dir.clone()),
+            ),
+            Some(env_data.clone())
+        );
+        let env_settings = dir.join("env_settings/settings.conf");
+        assert_eq!(
+            super::resolve_data_dir_with(
+                Some(env_settings.as_os_str()),
+                Some(env_data.as_os_str()),
+                Some(&exe),
+                Some(default_dir.clone()),
+            ),
+            Some(dir.join("env_settings"))
+        );
+        // Empty env strings are ignored so portable mode still applies.
+        assert_eq!(
+            super::resolve_data_dir_with(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(&exe),
+                Some(default_dir.clone()),
+            ),
+            Some(portable_path.clone())
+        );
+
+        // 2. macOS `.app` bundle layout (`<usb>/Iris.app/Contents/MacOS/iris` -> `<usb>/portable_data/`).
+        let mac_usb = dir.join("mac_usb");
+        let mac_exe = mac_usb.join("Iris.app/Contents/MacOS/iris");
+        std::fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+        let mac_portable = mac_usb.join(super::PORTABLE_DATA_DIR_NAME);
+        std::fs::create_dir_all(&mac_portable).unwrap();
+        assert_eq!(
+            super::resolve_portable_dir_from_exe(&mac_exe),
+            Some(mac_portable)
+        );
+
+        // 3. Symlinked `portable_data` is rejected on Unix.
+        #[cfg(unix)]
+        {
+            let link_root = dir.join("symlink_app");
+            std::fs::create_dir_all(&link_root).unwrap();
+            let link_exe = link_root.join("iris");
+            let link_portable = link_root.join(super::PORTABLE_DATA_DIR_NAME);
+            std::os::unix::fs::symlink(&portable_path, &link_portable).unwrap();
+            assert_eq!(super::resolve_portable_dir_from_exe(&link_exe), None);
         }
     }
 }

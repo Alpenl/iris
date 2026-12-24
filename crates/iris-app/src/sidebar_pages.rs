@@ -309,9 +309,8 @@ pub struct PlaylistView<'a> {
     action_plugin: Option<String>,
     source: PlaylistSourceRef<'a>,
     anchor: Option<usize>,
-    playing_queue_item: bool,
     queue_items: &'a [QueueItem],
-    skip_queue_ix: Option<usize>,
+    current_queue_index: Option<usize>,
     played_queue: &'a [QueueItem],
     number_grid: bool,
 }
@@ -324,8 +323,8 @@ impl<'a> PlaylistView<'a> {
         current: Option<&MediaUri>,
     ) -> Self {
         let queue_items = catalog.queue().items();
-        let skip_queue_ix = current.and_then(|u| catalog.queue().position_of(u));
-        let playing_queue_item = skip_queue_ix.is_some();
+        let current_queue_index = current.and_then(|u| catalog.queue().position_of(u));
+        let playing_queue_item = current_queue_index.is_some();
         let anchor_uri = if playing_queue_item {
             catalog.queue_return_anchor().or(current)
         } else {
@@ -368,9 +367,8 @@ impl<'a> PlaylistView<'a> {
             action_plugin,
             source,
             anchor,
-            playing_queue_item,
             queue_items,
-            skip_queue_ix,
+            current_queue_index,
             played_queue: catalog.queue_played(),
             number_grid,
         }
@@ -388,8 +386,8 @@ impl<'a> PlaylistView<'a> {
         self.anchor
     }
 
-    pub fn playing_queue_item(&self) -> bool {
-        self.playing_queue_item
+    pub fn current_queue_index(&self) -> Option<usize> {
+        self.current_queue_index
     }
 
     pub fn number_grid(&self) -> bool {
@@ -436,72 +434,24 @@ impl<'a> PlaylistView<'a> {
         }
     }
 
-    /// Number of visible rows in 你排的队列 (excluding the currently playing queue item).
     pub fn queue_len(&self) -> usize {
-        self.queue_items
-            .len()
-            .saturating_sub(usize::from(self.skip_queue_ix.is_some()))
+        self.queue_items.len()
     }
 
     pub fn queue_is_empty(&self) -> bool {
-        self.queue_len() == 0
+        self.queue_items.is_empty()
     }
 
-    /// O(1) visible queue item at display offset `display_pos` (`0..self.queue_len()`),
-    /// returning `(real_queue_index, &QueueItem)`.
-    pub fn queue_entry(&self, display_pos: usize) -> Option<(usize, &'a QueueItem)> {
-        if display_pos >= self.queue_len() {
-            return None;
-        }
-        let qix = match self.skip_queue_ix {
-            Some(skip) if display_pos >= skip => display_pos + 1,
-            _ => display_pos,
-        };
-        Some((qix, self.queue_items.get(qix)?))
-    }
-
-    /// O(1) lookup of a visible queue item by its real `PlayQueue` index.
-    pub fn queue_item_by_index(&self, queue_index: usize) -> Option<&'a QueueItem> {
-        if self.skip_queue_ix == Some(queue_index) {
-            return None;
-        }
-        self.queue_items.get(queue_index)
-    }
-
-    /// O(1) display position (`0..self.queue_len()`) of real `PlayQueue` index `queue_index`.
-    pub fn queue_display_pos(&self, queue_index: usize) -> Option<usize> {
-        if queue_index >= self.queue_items.len() || self.skip_queue_ix == Some(queue_index) {
-            return None;
-        }
-        Some(match self.skip_queue_ix {
-            Some(skip) if queue_index > skip => queue_index - 1,
-            _ => queue_index,
-        })
+    pub fn queue_item_by_index(&self, index: usize) -> Option<&'a QueueItem> {
+        self.queue_items.get(index)
     }
 
     pub fn first_queue_index(&self) -> Option<usize> {
-        self.queue_entry(0).map(|(qix, _)| qix)
+        (!self.queue_is_empty()).then_some(0)
     }
 
     pub fn last_queue_index(&self) -> Option<usize> {
-        let len = self.queue_len();
-        len.checked_sub(1)
-            .and_then(|pos| self.queue_entry(pos))
-            .map(|(qix, _)| qix)
-    }
-
-    /// Returns the first visible `PlayQueue` index `>= min_queue_index`, or `None`.
-    pub fn next_queue_index_at_or_after(&self, min_queue_index: usize) -> Option<usize> {
-        let len = self.queue_items.len();
-        if min_queue_index >= len {
-            return None;
-        }
-        let qix = if self.skip_queue_ix == Some(min_queue_index) {
-            min_queue_index + 1
-        } else {
-            min_queue_index
-        };
-        (qix < len).then_some(qix)
+        self.queue_len().checked_sub(1)
     }
 
     pub fn played_queue(&self) -> &'a [QueueItem] {
@@ -589,7 +539,11 @@ impl<'a> PlaylistView<'a> {
     }
 
     fn section_offsets(&self, has_now_playing: bool) -> (usize, usize, usize, usize) {
-        let queue_section_start = if has_now_playing { 2 } else { 0 };
+        let queue_section_start = if has_now_playing && self.current_queue_index.is_none() {
+            2
+        } else {
+            0
+        };
         let queue_body_len = self.queue_len().max(1);
         let upcoming_section_start = queue_section_start + 1 + queue_body_len;
         let upcoming_total = if self.number_grid {
@@ -634,7 +588,7 @@ impl<'a> PlaylistView<'a> {
     ) -> Option<PlaylistVirtualRow> {
         let (queue_start, upcoming_start, played_start, upcoming_total) =
             self.section_offsets(has_now_playing);
-        if has_now_playing {
+        if flat_index < queue_start {
             if flat_index == 0 {
                 return Some(PlaylistVirtualRow::Section(PlaylistSection::NowPlaying, 0));
             }
@@ -652,7 +606,7 @@ impl<'a> PlaylistView<'a> {
             if self.queue_is_empty() {
                 return Some(PlaylistVirtualRow::EmptyQueue);
             }
-            let (queue_index, _) = self.queue_entry(flat_index - queue_start - 1)?;
+            let queue_index = flat_index - queue_start - 1;
             return Some(PlaylistVirtualRow::Queue { queue_index });
         }
         if upcoming_total > 0 && flat_index < played_start {
@@ -729,9 +683,9 @@ impl<'a> PlaylistView<'a> {
         queue_index: usize,
         has_now_playing: bool,
     ) -> Option<usize> {
-        let display_pos = self.queue_display_pos(queue_index)?;
+        self.queue_item_by_index(queue_index)?;
         let (queue_start, _, _, _) = self.section_offsets(has_now_playing);
-        Some(queue_start + 1 + display_pos)
+        Some(queue_start + 1 + queue_index)
     }
 
     /// O(1) flat row index for scrolling to a source item or number-grid cell.
@@ -1280,22 +1234,21 @@ mod tests {
         assert!(catalog.push_queue_item(QueueItem::new(q1.clone(), "Q1", Kind::Video)));
         assert!(catalog.push_queue_item(QueueItem::new(q2.clone(), "Q2", Kind::Video)));
 
-        // Playing q1 skips queue index 1 while keeping indices 0 and 2 visible.
         let view = PlaylistView::new(&catalog, &plugins, Some(&q1));
-        assert!(view.playing_queue_item());
-        assert_eq!(view.queue_len(), 2);
-        assert_eq!(view.first_queue_index(), Some(0));
-        assert_eq!(view.last_queue_index(), Some(2));
-        assert_eq!(view.queue_display_pos(0), Some(0));
-        assert_eq!(view.queue_display_pos(1), None);
-        assert_eq!(view.queue_display_pos(2), Some(1));
-        assert_eq!(view.next_queue_index_at_or_after(1), Some(2));
-        assert_eq!(view.next_queue_index_at_or_after(3), None);
-        assert!(view.queue_item_by_index(1).is_none());
-        assert_eq!(view.queue_item_by_index(2).unwrap().uri, q2);
-        assert_eq!(view.queue_entry(0).map(|(ix, _)| ix), Some(0));
-        assert_eq!(view.queue_entry(1).map(|(ix, _)| ix), Some(2));
-        assert!(view.queue_entry(2).is_none());
+        assert_eq!(view.current_queue_index(), Some(1));
+        assert_eq!(view.queue_len(), 3);
+        assert_eq!(view.queue_item_by_index(1).unwrap().uri, q1);
+        for queue_index in 0..3 {
+            assert_eq!(
+                view.flat_row_index_for_queue(queue_index, true),
+                Some(queue_index + 1)
+            );
+            assert_eq!(
+                view.virtual_row_at(queue_index + 1, true, false),
+                Some(PlaylistVirtualRow::Queue { queue_index })
+            );
+        }
+        assert_eq!(view.flat_row_index_for_queue(3, true), None);
 
         // Playing source item uris[2] (anchor = 2) verifies lazy source_row & virtual row math.
         let src_view = PlaylistView::new(&catalog, &plugins, Some(&uris[2]));

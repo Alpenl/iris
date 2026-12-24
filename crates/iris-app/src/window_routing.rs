@@ -61,10 +61,14 @@ impl WindowOccupancy {
     /// window instead of overwriting this window's active media session.
     ///
     /// Protected states: active video (playing or paused), actively playing audio,
-    /// or an in-flight media load. Idle, failed error cards, still photos, and paused
-    /// audio windows remain reusable on external/explicit opens.
+    /// a displayed still photo (photo opens cascade into a new window), or an
+    /// in-flight media load. Idle, failed error cards, and paused audio windows
+    /// remain reusable on external/explicit opens.
     pub const fn is_protected(self) -> bool {
-        matches!(self, Self::Video | Self::AudioPlaying | Self::Loading)
+        matches!(
+            self,
+            Self::Video | Self::AudioPlaying | Self::Photo | Self::Loading
+        )
     }
 
     /// Returns `true` when a non-focused background window can be reused by an external
@@ -165,17 +169,39 @@ pub enum OpenRouteDecision {
 /// - `origin`: where the open request originated
 /// - `target`: semantic batch kind (media, standalone subtitles, `.irisplugin`, empty)
 /// - `current_index`: index of the initiating/dropped-on window inside `occupancies_mru` (if in-app)
-/// - `occupancies_mru`: open windows ordered from most-recently-focused (`0`) to least-recently-focused.
+/// - `occupancies_mru`: open windows ordered from most-recently-focused (`0`) to least-recently-focused
+/// - `single_window`: when `true`, external/explicit/drop media opens reuse the current or MRU
+///   window instead of spawning a second window (while `ForceNewWindow` still opens a new window).
 pub fn route_open_request(
     origin: OpenOrigin,
     target: OpenBatchTarget,
     current_index: Option<usize>,
     occupancies_mru: &[WindowOccupancy],
+    single_window: bool,
 ) -> OpenRouteDecision {
     let valid_current = current_index.filter(|&ix| ix < occupancies_mru.len());
 
     match target {
-        OpenBatchTarget::Empty => OpenRouteDecision::ActivateOnly,
+        OpenBatchTarget::Empty => match origin {
+            OpenOrigin::ExternalOs
+                if !single_window
+                    && occupancies_mru
+                        .first()
+                        .is_some_and(|occ| occ.is_protected()) =>
+            {
+                if let Some(idle_ix) = occupancies_mru
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(ix, occ)| occ.is_background_reusable().then_some(ix))
+                {
+                    OpenRouteDecision::ReuseWindow(idle_ix)
+                } else {
+                    OpenRouteDecision::OpenNewWindow
+                }
+            }
+            _ => OpenRouteDecision::ActivateOnly,
+        },
 
         OpenBatchTarget::PluginPackageOnly => {
             if let Some(ix) = valid_current {
@@ -225,22 +251,34 @@ pub fn route_open_request(
                 }
             }
 
-            OpenOrigin::InAppExplicit | OpenOrigin::DropOnWindow => match valid_current {
-                Some(ix) if !occupancies_mru[ix].is_protected() => {
-                    OpenRouteDecision::UseCurrentWindow
+            OpenOrigin::InAppExplicit | OpenOrigin::DropOnWindow => {
+                if single_window {
+                    if valid_current.is_some() {
+                        OpenRouteDecision::UseCurrentWindow
+                    } else if !occupancies_mru.is_empty() {
+                        OpenRouteDecision::ReuseWindow(0)
+                    } else {
+                        OpenRouteDecision::OpenNewWindow
+                    }
+                } else {
+                    match valid_current {
+                        Some(ix) if !occupancies_mru[ix].is_protected() => {
+                            OpenRouteDecision::UseCurrentWindow
+                        }
+                        _ => OpenRouteDecision::OpenNewWindow,
+                    }
                 }
-                _ => OpenRouteDecision::OpenNewWindow,
-            },
+            }
 
             OpenOrigin::ExternalOs => {
                 let Some(&mru) = occupancies_mru.first() else {
                     return OpenRouteDecision::OpenNewWindow;
                 };
-                // Focused/MRU window is reusable (Idle, Failed, Photo, AudioPaused) -> reuse it.
-                if !mru.is_protected() {
+                // Single-window mode always replaces media in the focused/MRU window (#336).
+                if single_window || !mru.is_protected() {
                     return OpenRouteDecision::ReuseWindow(0);
                 }
-                // Focused window is protected (Video / AudioPlaying / Loading).
+                // Focused window is protected (Video / AudioPlaying / Photo / Loading).
                 // Reuse an already-empty/failed background window if present, without
                 // overwriting a background Photo or paused-audio window.
                 if let Some(idle_ix) = occupancies_mru
@@ -283,12 +321,12 @@ mod tests {
         );
         assert!(!WindowOccupancy::Failed.is_protected());
 
-        // Still photos and paused/ended audio are reusable.
+        // Still photos are protected (cascade into a new window); paused/ended audio stays reusable.
         assert_eq!(
             WindowOccupancy::from_state(Some(Kind::Photo), true, true, false, false, false),
             WindowOccupancy::Photo
         );
-        assert!(!WindowOccupancy::Photo.is_protected());
+        assert!(WindowOccupancy::Photo.is_protected());
         assert_eq!(
             WindowOccupancy::from_state(Some(Kind::Audio), true, true, false, false, false),
             WindowOccupancy::AudioPaused
@@ -350,6 +388,7 @@ mod tests {
                         false,
                     ),
                 ],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -397,6 +436,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 None,
                 &[WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -406,6 +446,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 None,
                 &[WindowOccupancy::AudioPlaying],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -415,6 +456,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 None,
                 &[WindowOccupancy::Loading],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -426,6 +468,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 None,
                 &[WindowOccupancy::Video, WindowOccupancy::Photo],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -437,15 +480,26 @@ mod tests {
                 OpenBatchTarget::Media,
                 None,
                 &[WindowOccupancy::Video, WindowOccupancy::Idle],
+                false,
             ),
             OpenRouteDecision::ReuseWindow(1)
         );
 
-        // Focused Photo / AudioPaused / Idle / Failed -> reuses focused window.
+        // Focused Photo -> protected: photo opens cascade into a new window (#327).
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[WindowOccupancy::Photo],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        // Focused AudioPaused / Idle / Failed -> reuses focused window.
         for reusable in [
             WindowOccupancy::Idle,
             WindowOccupancy::Failed,
-            WindowOccupancy::Photo,
             WindowOccupancy::AudioPaused,
         ] {
             assert_eq!(
@@ -454,6 +508,7 @@ mod tests {
                     OpenBatchTarget::Media,
                     None,
                     &[reusable],
+                    false,
                 ),
                 OpenRouteDecision::ReuseWindow(0)
             );
@@ -461,7 +516,13 @@ mod tests {
 
         // Zero open windows -> spawns a new window.
         assert_eq!(
-            route_open_request(OpenOrigin::ExternalOs, OpenBatchTarget::Media, None, &[]),
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[],
+                false,
+            ),
             OpenRouteDecision::OpenNewWindow
         );
     }
@@ -476,6 +537,7 @@ mod tests {
                     OpenBatchTarget::Media,
                     Some(0),
                     &[WindowOccupancy::Video, WindowOccupancy::Idle],
+                    false,
                 ),
                 OpenRouteDecision::OpenNewWindow
             );
@@ -485,6 +547,19 @@ mod tests {
                     OpenBatchTarget::Media,
                     Some(1),
                     &[WindowOccupancy::Idle, WindowOccupancy::AudioPlaying],
+                    false,
+                ),
+                OpenRouteDecision::OpenNewWindow
+            );
+
+            // Current window showing a photo -> protected: open a new window (#327).
+            assert_eq!(
+                route_open_request(
+                    origin,
+                    OpenBatchTarget::Media,
+                    Some(0),
+                    &[WindowOccupancy::Photo],
+                    false,
                 ),
                 OpenRouteDecision::OpenNewWindow
             );
@@ -493,11 +568,10 @@ mod tests {
             for occ in [
                 WindowOccupancy::Idle,
                 WindowOccupancy::Failed,
-                WindowOccupancy::Photo,
                 WindowOccupancy::AudioPaused,
             ] {
                 assert_eq!(
-                    route_open_request(origin, OpenBatchTarget::Media, Some(0), &[occ]),
+                    route_open_request(origin, OpenBatchTarget::Media, Some(0), &[occ], false),
                     OpenRouteDecision::UseCurrentWindow
                 );
             }
@@ -512,6 +586,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 Some(0),
                 &[WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::UseCurrentWindow
         );
@@ -521,6 +596,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 Some(0),
                 &[WindowOccupancy::Idle],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -530,6 +606,7 @@ mod tests {
                 OpenBatchTarget::Media,
                 Some(0),
                 &[WindowOccupancy::Photo],
+                false,
             ),
             OpenRouteDecision::OpenNewWindow
         );
@@ -544,6 +621,7 @@ mod tests {
                 OpenBatchTarget::SubtitlesOnly,
                 Some(1),
                 &[WindowOccupancy::Idle, WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::AttachSubtitles(1)
         );
@@ -554,6 +632,7 @@ mod tests {
                 OpenBatchTarget::SubtitlesOnly,
                 None,
                 &[WindowOccupancy::Photo, WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::AttachSubtitles(1)
         );
@@ -564,6 +643,7 @@ mod tests {
                 OpenBatchTarget::PluginPackageOnly,
                 Some(0),
                 &[WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::ReviewPluginPackage(0)
         );
@@ -574,18 +654,174 @@ mod tests {
                 OpenBatchTarget::PluginPackageOnly,
                 None,
                 &[WindowOccupancy::Video],
+                false,
             ),
             OpenRouteDecision::ReviewPluginPackage(0)
         );
-        // Empty batch activates only.
+        // External empty launch (e.g. Windows desktop/Start Menu shortcut double-click)
+        // opens a fresh empty window (or focuses an existing idle background window) when
+        // the focused window is protected, and otherwise activates the reusable window (#326).
         assert_eq!(
             route_open_request(
                 OpenOrigin::ExternalOs,
                 OpenBatchTarget::Empty,
                 None,
                 &[WindowOccupancy::Video],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Empty,
+                None,
+                &[WindowOccupancy::AudioPlaying],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Empty,
+                None,
+                &[WindowOccupancy::Video, WindowOccupancy::Idle],
+                false,
+            ),
+            OpenRouteDecision::ReuseWindow(1)
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Empty,
+                None,
+                &[WindowOccupancy::Photo],
+                false,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        for reusable in [
+            WindowOccupancy::Idle,
+            WindowOccupancy::Failed,
+            WindowOccupancy::AudioPaused,
+        ] {
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::ExternalOs,
+                    OpenBatchTarget::Empty,
+                    None,
+                    &[reusable],
+                    false,
+                ),
+                OpenRouteDecision::ActivateOnly
+            );
+        }
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Empty,
+                None,
+                &[],
+                false,
             ),
             OpenRouteDecision::ActivateOnly
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::InAppExplicit,
+                OpenBatchTarget::Empty,
+                Some(0),
+                &[WindowOccupancy::Video],
+                false,
+            ),
+            OpenRouteDecision::ActivateOnly
+        );
+    }
+
+    #[test]
+    fn single_window_mode_reuses_current_or_mru_window_while_honoring_force_new_window() {
+        for occ in [
+            WindowOccupancy::Video,
+            WindowOccupancy::AudioPlaying,
+            WindowOccupancy::Photo,
+            WindowOccupancy::Loading,
+        ] {
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::ExternalOs,
+                    OpenBatchTarget::Media,
+                    None,
+                    &[occ, WindowOccupancy::Idle],
+                    true,
+                ),
+                OpenRouteDecision::ReuseWindow(0)
+            );
+            for origin in [OpenOrigin::InAppExplicit, OpenOrigin::DropOnWindow] {
+                assert_eq!(
+                    route_open_request(
+                        origin,
+                        OpenBatchTarget::Media,
+                        Some(0),
+                        &[occ, WindowOccupancy::Idle],
+                        true,
+                    ),
+                    OpenRouteDecision::UseCurrentWindow
+                );
+            }
+            assert_eq!(
+                route_open_request(
+                    OpenOrigin::ExternalOs,
+                    OpenBatchTarget::Empty,
+                    None,
+                    &[occ],
+                    true,
+                ),
+                OpenRouteDecision::ActivateOnly
+            );
+        }
+
+        // Zero open windows still opens a window, and explicit ForceNewWindow is preserved.
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::Media,
+                None,
+                &[],
+                true,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ForceNewWindow,
+                OpenBatchTarget::Media,
+                Some(0),
+                &[WindowOccupancy::Video],
+                true,
+            ),
+            OpenRouteDecision::OpenNewWindow
+        );
+        // Subtitles and plugin packages retain their targeted routing.
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::DropOnWindow,
+                OpenBatchTarget::SubtitlesOnly,
+                Some(1),
+                &[WindowOccupancy::Idle, WindowOccupancy::Video],
+                true,
+            ),
+            OpenRouteDecision::AttachSubtitles(1)
+        );
+        assert_eq!(
+            route_open_request(
+                OpenOrigin::ExternalOs,
+                OpenBatchTarget::PluginPackageOnly,
+                None,
+                &[WindowOccupancy::Video],
+                true,
+            ),
+            OpenRouteDecision::ReviewPluginPackage(0)
         );
     }
 }

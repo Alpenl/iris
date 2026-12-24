@@ -471,25 +471,32 @@ impl<S> AppModel<S> {
 }
 
 impl<S: SessionPort> AppModel<S> {
-    /// Applies restored startup settings, audio output device, volume, remembered speed,
-    /// and any cold-startup preset transition (`speed` / `aspect`) onto the playback session.
+    /// Applies restored startup settings, initial photo canvas background, audio output
+    /// device, remembered volume/mute/speed/subtitle visibility, and any cold-startup
+    /// preset transition (`speed` / `aspect`) onto the playback session.
     pub fn apply_startup_session_settings(&mut self) {
         let settings = self.workbench.settings.clone();
         let startup_tr = self.workbench.startup_preset_transition.take();
         let session = self.playback.session_mut();
         session.apply_settings(&settings);
+        session.set_initial_photo_background(settings.photo_background);
         if settings.audio_device != "auto" && !settings.audio_device.is_empty() {
             let _ = session.execute(Command::SetAudioDevice(settings.audio_device.clone()));
         }
         if let Some(vol) = settings.volume {
             let _ = session.execute(Command::SetVolume(vol));
         }
+        // Apply remembered mute AFTER SetVolume because SetVolume(> 0) clears mute.
+        if settings.muted {
+            let _ = session.execute(Command::SetMute(true));
+        }
         if let Some(speed) = startup_tr.as_ref().and_then(|t| t.speed) {
             let _ = session.execute(Command::SetSpeed(speed));
-        } else if settings.remember_speed
-            && let Some(speed) = settings.speed
-        {
+        } else if let Some(speed) = settings.speed {
             let _ = session.execute(Command::SetSpeed(speed));
+        }
+        if !settings.sub_visible {
+            let _ = session.execute(Command::SetSubVisibility(false));
         }
         if let Some(aspect) = startup_tr.as_ref().and_then(|t| t.aspect) {
             let _ = session.execute(Command::SetAspect(aspect));
@@ -503,7 +510,8 @@ impl<S: SessionPort> AppModel<S> {
     }
 
     /// Phase 1b of two-phase native window shutdown: flushes `Store` playback progress
-    /// synchronously and commits `volume`, `speed`, and window geometry/mode to `settings.conf`.
+    /// synchronously, commits window geometry/mode, and flushes any pending deferred
+    /// global memory edits to `settings.conf`.
     pub fn persist_shutdown_state(&mut self, window_state_to_save: Option<WindowStateSnapshot>) {
         self.playback.clear_ready_seek_progress_flush();
         let progress = self.playback.session().progress();
@@ -513,10 +521,6 @@ impl<S: SessionPort> AppModel<S> {
             self.plugins.scoped_released(),
             self.workbench.settings.privacy_mode,
         );
-        let (volume, speed) = (
-            self.playback.session().state().volume,
-            self.playback.shutdown_speed(),
-        );
         self.playback
             .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
         let effective_window_state = sanitize_window_state_for_custom_workbench(
@@ -524,7 +528,7 @@ impl<S: SessionPort> AppModel<S> {
             self.custom_workbench.as_ref(),
         );
         self.workbench
-            .persist_shutdown_baseline(volume, speed, effective_window_state);
+            .persist_shutdown_baseline(effective_window_state);
     }
 
     /// Classifies this window's current media occupancy for multi-window open routing.
@@ -569,9 +573,14 @@ impl<S: SessionPort> AppModel<S> {
                 let _ = self.plugins.select_theme("graphite");
             }
         }
-        // Write guards and save retries also redraw the UI. Replaying unchanged
-        // settings would reset session-only choices such as a plugin's loop mode.
-        if self.workbench.settings != previous_settings {
+        // Write guards, save retries, and remembered-baseline updates (`speed`, `volume`,
+        // `muted`, `sub_visible`, photo preferences) propagate the shared baseline for
+        // future windows and relaunches without replaying live mpv config on open siblings.
+        if !self
+            .workbench
+            .settings
+            .live_session_config_eq(&previous_settings)
+        {
             self.playback
                 .session_mut()
                 .apply_settings(&self.workbench.settings);
@@ -617,7 +626,6 @@ impl<S: SessionPort> AppModel<S> {
             window_state_to_save,
             self.custom_workbench.as_ref(),
         );
-        let baseline_speed = self.playback.shutdown_speed();
         self.playback
             .cancel_temporary_speed_boost(crate::playback::SpeedBoostCancelReason::ResetToIdle);
         if let Some(wb) = self.custom_workbench.take() {
@@ -649,12 +657,9 @@ impl<S: SessionPort> AppModel<S> {
                     workbench.settings.privacy_mode,
                 );
                 if persist_settings {
-                    let st = playback.session().state();
-                    workbench.persist_shutdown_baseline(
-                        st.volume,
-                        baseline_speed,
-                        effective_window_state,
-                    );
+                    workbench.persist_shutdown_baseline(effective_window_state);
+                } else if workbench.has_deferred_save() {
+                    let _ = workbench.flush_deferred_save();
                 }
             },
             drop_video_surface_first,

@@ -755,7 +755,6 @@ fn failed_decoration_keeps_the_approved_workbench_without_retrying_the_guest() {
 }
 
 fn enable_speed_persistence(app: &mut AppModel<MockAppSession>, settings_file: &std::path::Path) {
-    app.workbench.settings.remember_speed = true;
     app.workbench.settings.speed = Some(1.0);
     app.settings().save_to(settings_file).unwrap();
     app.workbench.preset_rt = iris_core::preset::PresetRuntime::new(
@@ -770,7 +769,7 @@ fn shutdown_remembers_user_speed_after_another_media_automates_speed() {
     let dir = TempAppDir::new("user-speed-after-media-switch");
     let (mut app, file, _, _) = build_test_app_model(&dir, Rc::default());
     enable_speed_persistence(&mut app, &file);
-    assert!(app.playback_mut().set_speed(1.4).error.is_none());
+    assert!(app.set_speed(1.4).0.error.is_none());
     app.finish_media_open();
     assert!(
         app.apply_plugin_automation_command("vendor.auto-a", "rule", Command::SetSpeed(1.8))
@@ -798,7 +797,7 @@ fn failed_manual_takeover_keeps_the_hold_and_never_saves_the_boost() {
         .on_hold_speed_boost_key_down(key, HoldSpeedBoostRate::Three);
     assert_eq!(app.playback.session().state().speed, 3.);
     app.playback.session_mut().fail_speed_submit = true;
-    assert!(app.playback.set_speed(1.7).error.is_some());
+    assert!(app.set_speed(1.7).0.error.is_some());
     assert!(app.playback.is_temporary_speed_boost_active());
     assert_eq!(app.playback.effective_baseline_speed(), 1.);
     assert!(
@@ -866,12 +865,15 @@ fn ownership_manual_same_value_takeover_conflict_shutdown_and_preset_stream_guar
         .pending_automation_id(ControlledStateKey::PlaybackSpeed)
         .unwrap();
     // 4. User manually selects 1.5x (EXACT same numeric value as automation!) -> manual takeover!
-    let _ = app.playback_mut().set_speed(1.5);
+    let (out_manual, wb_manual) = app.set_speed(1.5);
+    assert!(out_manual.error.is_none());
+    assert!(wb_manual.changed);
     assert!(
         app.playback_ownership()
             .is_manual_takeover(ControlledStateKey::PlaybackSpeed)
     );
     assert!(!app.playback_ownership().is_speed_owned_by_automation());
+    assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
 
     // Subsequent automation is suppressed cleanly.
     let (out_suppressed, pb_suppressed, _) =

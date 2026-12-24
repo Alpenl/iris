@@ -7,7 +7,7 @@ use iris_core::settings::{
     DEFAULT_WINDOW_SIZE, DockStyle, FitWindowToVideoPreference, HoldSpeedBoostRate, Hwdec,
     MAX_DIRECTORY_WIDTH, MAX_FULLSCREEN_HIDE_MS, MAX_SUB_SCALE, MIN_DIRECTORY_WIDTH,
     MIN_FULLSCREEN_HIDE_MS, MIN_SUB_SCALE, MouseAction, OnEof, OsdAnchor, PhotoDefault, Settings,
-    Side, SideButtonsMode, SidebarRowDensity, SubLang, UiSize, VideoWheel, WheelAction,
+    Side, SideButtonsMode, SidebarRowDensity, SpeedStep, SubLang, UiSize, VideoWheel, WheelAction,
     WindowFrame,
 };
 
@@ -589,6 +589,21 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
+    pub fn set_speed_step(&mut self, step: SpeedStep) -> WorkbenchDomainChanges {
+        if self.settings.speed_step == step {
+            return WorkbenchDomainChanges::empty();
+        }
+        self.settings.speed_step = step;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
+    pub fn toggle_single_window(&mut self) -> WorkbenchDomainChanges {
+        self.settings.single_window = !self.settings.single_window;
+        self.save_settings();
+        WorkbenchDomainChanges::changed()
+    }
+
     pub fn toggle_single_click_pause(&mut self) -> WorkbenchDomainChanges {
         self.settings.single_click_pause = !self.settings.single_click_pause;
         self.save_settings();
@@ -607,8 +622,8 @@ impl WorkbenchController {
         WorkbenchDomainChanges::changed()
     }
 
-    pub fn toggle_remember_speed(&mut self) -> WorkbenchDomainChanges {
-        self.settings.remember_speed = !self.settings.remember_speed;
+    pub fn toggle_simultaneous_playback(&mut self) -> WorkbenchDomainChanges {
+        self.settings.simultaneous_playback = !self.settings.simultaneous_playback;
         self.save_settings();
         WorkbenchDomainChanges::changed()
     }

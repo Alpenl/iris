@@ -963,6 +963,18 @@ class NotarizationAndArchiveTests(unittest.TestCase):
                 package.verify_vendor_archive(archive_path)
 
 
+class Avs3SourceTests(unittest.TestCase):
+    def test_version_is_bound_to_source_and_resume_is_idempotent(self):
+        original = "VER_R=remote\nVER_L=local\nVER_SHA1=checkout\n"
+        revision = "a" * 40
+        pinned = build_media.uavs3d_version_script(original, revision)
+        self.assertEqual(pinned, f"VER_R=0\nVER_L=0\nVER_SHA1={revision}\n")
+        self.assertEqual(build_media.uavs3d_version_script(pinned, revision), pinned)
+        for changed in (original.replace("VER_L", "UNKNOWN"), original + "VER_R=1\n"):
+            with self.assertRaisesRegex(RuntimeError, "version script"):
+                build_media.uavs3d_version_script(changed, revision)
+
+
 class MacLibmpvSourceTests(unittest.TestCase):
     meson = """if posix and not features['cocoa']
     sources += files('osdep/language-posix.c')
@@ -1579,6 +1591,24 @@ class PluginV2CiTests(unittest.TestCase):
                 self.assertEqual(resolved, zig_exe)
                 self.assertEqual(zig_exe.read_bytes(), b"MZ-valid")
                 dl_mock.assert_called_once()
+
+    def test_zig_slow_transfer_discards_partial_and_rechecks_pinned_mirror(self):
+        ci = run_plugin_v2_ci
+        data = b"pinned archive"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "zig-x86_64-linux-0.14.1.tar.xz"
+            with (
+                patch.object(ci.urllib.request, "urlopen", side_effect=[
+                    io.BytesIO(b"partial"), io.BytesIO(data)
+                ]) as fetch,
+                patch.object(ci.time, "monotonic", side_effect=[0, 91, 100, 101]),
+                patch.object(ci.time, "sleep"),
+            ):
+                ci._download_zig(archive, hashlib.sha256(data).hexdigest())
+            self.assertEqual([c.args[0] for c in fetch.call_args_list],
+                             [f"{url}/{archive.name}" for url in ci.ZIG_SOURCES[:2]])
+            self.assertEqual(list(archive.parent.iterdir()), [archive])
+            self.assertEqual(archive.read_bytes(), data)
 
     def test_download_zig_retries_only_transient_network_errors(self):
         payload = b"pinned zig archive"
@@ -3172,72 +3202,72 @@ class DeltaUpdateScriptTests(unittest.TestCase):
         ):
             self.assertFalse(delta_mod._check_inno_script_unchanged("Alpenl/iris", "v0.0.18"))
 
+    def test_create_macos_dmg_copies_app_into_layout_template(self):
+        pkg_mod = self._load("package.py")
+        template = pkg_mod.ROOT / "Resources/dmg/template.dmg"
+        self.assertEqual(template.read_bytes()[-512:-508], b"koly", "template must be a UDIF image")
+        with tempfile.TemporaryDirectory() as directory:
+            app, dmg = Path(directory) / "Iris.app", Path(directory) / "Iris.dmg"
+            commands = []
+            pkg_mod.create_macos_dmg(app, dmg, runner=commands.append)
+            self.assertEqual([cmd[:2] for cmd in commands], [
+                ["hdiutil", "convert"], ["hdiutil", "attach"], ["ditto", app],
+                ["hdiutil", "detach"], ["hdiutil", "convert"],
+            ])
+            self.assertEqual(commands[0][2], template)
+            mount = commands[3][-1]
+            self.assertEqual(commands[2][-1], mount / "Iris.app")
+            self.assertEqual(commands[-1][-1], dmg)
+            self.assertFalse(mount.parent.exists(), "work directory must be removed")
+
     def test_create_macos_dmg_retries_resource_busy_and_fails_fast_on_other_errors(self):
         pkg_mod = self._load("package.py")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            stage = root / "stage"
-            stage.mkdir()
-            dmg = root / "Iris-0.0.19-macos-x86_64.dmg"
+            app, dmg = root / "Iris.app", root / "Iris-0.0.19-macos-x86_64.dmg"
 
-            # 1. Transient Resource busy succeeds on attempt 3 after cleaning partial DMG.
-            attempts = 0
-            sleeps = []
+            def attempt(step, message, failures):
+                """Fail `step` with `message` for the first `failures` attempts."""
+                calls, sleeps = [], []
 
-            def flaky_runner(cmd):
-                nonlocal attempts
-                attempts += 1
-                if attempts < 3:
+                def runner(cmd):
+                    # The template conversion comes first, so tell the two apart by their output.
+                    name = "publish" if cmd[-1] == dmg else cmd[1]
+                    if name != step:
+                        return
+                    calls.append(cmd)
+                    self.assertFalse(dmg.exists(), "partial DMG must be removed before retry")
                     dmg.write_bytes(b"partial")
-                    raise subprocess.CalledProcessError(
-                        1, cmd, output="hdiutil: create failed - Resource busy\n"
-                    )
-                self.assertFalse(dmg.exists(), "partial DMG must be removed before retry")
-                dmg.write_bytes(b"valid-dmg")
+                    if len(calls) <= failures:
+                        raise subprocess.CalledProcessError(1, cmd, output=message)
+                    dmg.write_bytes(b"valid-dmg")
 
-            with contextlib.redirect_stderr(io.StringIO()) as retries:
-                pkg_mod.create_macos_dmg(stage, dmg, runner=flaky_runner, sleeper=sleeps.append)
-            self.assertEqual(len(retries.getvalue().splitlines()), len(sleeps))
-            self.assertEqual(attempts, 3)
-            self.assertEqual(sleeps, [2.0, 5.0])
-            self.assertEqual(dmg.read_bytes(), b"valid-dmg")
+                error = None
+                with contextlib.redirect_stderr(io.StringIO()) as retries:
+                    try:
+                        pkg_mod.create_macos_dmg(app, dmg, runner=runner, sleeper=sleeps.append)
+                    except subprocess.CalledProcessError as raised:
+                        error = raised
+                self.assertEqual(len(retries.getvalue().splitlines()), len(sleeps))
+                result = dmg.read_bytes()
+                dmg.unlink()
+                return len(calls), sleeps, error, result
 
-            # 2. Non-busy errors fail fast on attempt 1 with zero sleep.
-            non_busy_calls = 0
-            non_busy_sleeps = []
+            busy = "hdiutil: failed - Resource busy\n"
+            for step in ("convert", "detach", "publish"):
+                with self.subTest(step):
+                    calls, sleeps, error, result = attempt(step, busy, 2)
+                    self.assertEqual((calls, sleeps, error), (3, [2.0, 5.0], None))
+                    self.assertEqual(result, b"valid-dmg")
 
-            def hard_fail_runner(cmd):
-                nonlocal non_busy_calls
-                non_busy_calls += 1
-                raise subprocess.CalledProcessError(
-                    1, cmd, output="hdiutil: create failed - No space left on device\n"
-                )
+            calls, sleeps, error, _ = attempt("publish", "hdiutil: failed - No space left on device\n", 1)
+            self.assertEqual((calls, sleeps), (1, []))
+            self.assertIsNotNone(error)
 
-            with self.assertRaises(subprocess.CalledProcessError):
-                pkg_mod.create_macos_dmg(
-                    stage, dmg, runner=hard_fail_runner, sleeper=non_busy_sleeps.append
-                )
-            self.assertEqual(non_busy_calls, 1)
-            self.assertEqual(non_busy_sleeps, [])
-
-            # 3. Exhausting all retries propagates the busy error.
-            exhaust_calls = 0
-            exhaust_sleeps = []
-
-            def always_busy_runner(cmd):
-                nonlocal exhaust_calls
-                exhaust_calls += 1
-                raise subprocess.CalledProcessError(
-                    1, cmd, output="hdiutil: create failed - Resource busy\n"
-                )
-
-            with contextlib.redirect_stderr(io.StringIO()) as retries, self.assertRaises(subprocess.CalledProcessError):
-                pkg_mod.create_macos_dmg(
-                    stage, dmg, runner=always_busy_runner, sleeper=exhaust_sleeps.append
-                )
-            self.assertEqual(len(retries.getvalue().splitlines()), len(exhaust_sleeps))
-            self.assertEqual(exhaust_calls, len(pkg_mod.DMG_CREATE_RETRY_DELAYS) + 1)
-            self.assertEqual(exhaust_sleeps, list(pkg_mod.DMG_CREATE_RETRY_DELAYS))
+            calls, sleeps, error, _ = attempt("publish", busy, 99)
+            self.assertEqual(calls, len(pkg_mod.DMG_CREATE_RETRY_DELAYS) + 1)
+            self.assertEqual(sleeps, list(pkg_mod.DMG_CREATE_RETRY_DELAYS))
+            self.assertIsNotNone(error)
 
 
 class ReleaseGateScriptTests(unittest.TestCase):
@@ -3843,6 +3873,15 @@ class PrebuiltMediaSdkTests(unittest.TestCase):
         fetch_media_sdk.validate_prebuilt_lock(lock)
 
 
+def fake_media_report(args):
+    sdk = Path(args[args.index("--sdk") + 1])
+    manifest = json.loads((sdk / "compliance/build-manifest.json").read_text(encoding="utf-8"))
+    report = Path(args[args.index("--report") + 1])
+    report.write_text(json.dumps({"target": manifest["target"], "ffmpeg": {}, "mpv-version": "0.42",
+                                  "avs3": {"video-format": "avs3"}}), encoding="utf-8")
+    return "decoder diagnostic\n"
+
+
 class ReleasePipelineSpeedupTests(unittest.TestCase):
     def _make_fake_workspace(self, root: Path, *, version: str = "0.0.14") -> tuple[Path, dict]:
         (root / "Cargo.toml").write_text(
@@ -4144,6 +4183,8 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
 
             def run(args, cwd=None, env=None):
                 self.assertFalse(set(os.environ).intersection(package.macos_identity.ENV_NAMES))
+                if len(args) >= 2 and str(args[1]).endswith("verify-media.py"):
+                    return fake_media_report(args)
                 if args[:2] == ["cargo", "build"]:
                     target = args[args.index("--target") + 1]
                     binary = Path(env["CARGO_TARGET_DIR"]) / target / "release/iris"
@@ -4153,7 +4194,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     signed.append(args)
                 elif args[:3] == ["codesign", "--display", "--entitlements"]:
                     return entitlements
-                elif args[0] in ("ditto", "hdiutil"):
+                elif args[0] == "ditto" or args[:2] == ["hdiutil", "convert"]:
                     args[-1].write_bytes(b"distribution")
                 return ""
 
@@ -4244,7 +4285,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 commands.append(str_args)
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
                     verify_envs.append(dict(env or {}))
-                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
@@ -4349,6 +4390,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 self.assertFalse(any(cmd[:2] == ["cargo", "build"] for cmd in commands))
                 evidence_path = dist_out / "media-runtime-verification.json"
                 self.assertTrue(evidence_path.is_file())
+                self.assertEqual(json.loads(evidence_path.read_text(encoding="utf-8"))["avs3"]["video-format"], "avs3")
                 cp_after = json.loads((dist_out / "package-checkpoint.json").read_text(encoding="utf-8"))
                 self.assertEqual(cp_after["runtime_verification"], package.sha(evidence_path))
 
@@ -4385,7 +4427,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 commands.append(str_args)
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
                     verify_envs.append(dict(env or {}))
-                    return '{"target": "macos-x86_64", "ffmpeg": {}, "mpv-version": "0.40"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"
@@ -5029,7 +5071,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             def fake_run(args, cwd=None, env=None):
                 str_args = list(map(str, args))
                 if len(str_args) >= 2 and str_args[1].endswith("verify-media.py"):
-                    return '{"target": "macos-arm64", "ffmpeg": {}, "mpv-version": "0.42"}\n'
+                    return fake_media_report(str_args)
                 if str_args[:2] == ["cargo", "build"]:
                     target_idx = str_args.index("--target") + 1
                     built = Path(env["CARGO_TARGET_DIR"]) / str_args[target_idx] / "release/iris"

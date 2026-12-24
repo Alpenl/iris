@@ -13,7 +13,7 @@ use iris_core::player::{
 use iris_core::settings::{
     AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME, DeinterlaceMode,
     HoldSpeedBoostRate, MAX_AUDIO_DELAY, MAX_SUB_DELAY, MAX_SUB_POS, MAX_VIDEO_EQ, MIN_SUB_POS,
-    Settings, VideoEqProfile,
+    Settings, SpeedStep, VideoEqProfile,
 };
 
 use super::ports::{
@@ -451,17 +451,18 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
         )
     }
 
-    /// Nudges playback speed by a single fine `±0.01×` step and resets any held
+    /// Nudges playback speed by one configured shortcut step (`step`) and resets any held
     /// shortcut ramp (for Command Palette, custom toolbar buttons, or mouse triggers).
-    pub fn step_speed_fine(&mut self, direction: isize) -> PlaybackActionOutcome {
+    pub fn step_speed_fine(&mut self, direction: isize, step: SpeedStep) -> PlaybackActionOutcome {
         let base = self
             .temp_speed_boost
             .pre_boost_speed()
             .unwrap_or(self.session.state().speed);
         self.speed_ramp = None;
+        let step_cents = step.cents();
         let delta = match direction.cmp(&0) {
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Greater => step_cents,
+            std::cmp::Ordering::Less => -step_cents,
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
         let next = step_speed_by_cents(base, delta);
@@ -473,19 +474,26 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     }
 
     /// Keyboard speed-shortcut handler (`SpeedUp` / `SpeedDown`):
-    /// - Single tap adjusts speed by exact `±0.01×`.
-    /// - Holding the shortcut smoothly accelerates across three time-normalized
-    ///   phases (`0.70×/s` → `1.60×/s` → `3.20×/s`), matching PotPlayer feel
-    ///   across differing macOS and Windows OS key-repeat rates.
+    /// - Single tap adjusts speed by `step` (`0.01×` / `0.05×` / `0.10×` / `0.25×`).
+    /// - Under `0.01×`, holding smoothly accelerates across three time-normalized
+    ///   phases (`0.70×/s` → `1.60×/s` → `3.20×/s`, PotPlayer feel).
+    /// - Under coarser steps (`0.05×` / `0.10×` / `0.25×`), holding paces crisp exact
+    ///   multiples of `step` (`1.00×/s` → `2.00×/s`).
     /// - Releasing the key (via [`Self::reset_speed_shortcut_ramp`]) immediately
-    ///   returns the next press to an exact `±0.01×` tap.
-    pub fn step_speed_shortcut(&mut self, direction: isize, now: Instant) -> PlaybackActionOutcome {
+    ///   returns the next press to a single-step tap.
+    pub fn step_speed_shortcut(
+        &mut self,
+        direction: isize,
+        step: SpeedStep,
+        now: Instant,
+    ) -> PlaybackActionOutcome {
         let superseded_baseline = self.temp_speed_boost.pre_boost_speed();
         let dir = match direction.cmp(&0) {
             std::cmp::Ordering::Greater => 1_i8,
             std::cmp::Ordering::Less => -1_i8,
             std::cmp::Ordering::Equal => return PlaybackActionOutcome::default(),
         };
+        let step_cents = step.cents();
 
         let continuing = if superseded_baseline.is_some() {
             None
@@ -505,7 +513,7 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
 
         let (delta_cents, next_ramp) = match continuing {
             None => {
-                let delta = i32::from(dir);
+                let delta = i32::from(dir) * step_cents;
                 let base = superseded_baseline.unwrap_or(self.session.state().speed);
                 let next = step_speed_by_cents(base, delta);
                 (
@@ -526,23 +534,32 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
                         .as_secs_f64()
                         .clamp(0.005, 0.40);
                     let held = now.saturating_duration_since(repeat_start).as_secs_f64();
-                    let rate_cents_per_sec = if held < 0.35 {
-                        70.0
-                    } else if held < 0.85 {
-                        160.0
+                    if step_cents <= 1 {
+                        let rate_cents_per_sec = if held < 0.35 {
+                            70.0
+                        } else if held < 0.85 {
+                            160.0
+                        } else {
+                            320.0
+                        };
+                        let total = ramp.carry + rate_cents_per_sec * dt;
+                        let whole = total.floor() as i32;
+                        ramp.carry = total - f64::from(whole);
+                        i32::from(dir) * whole
                     } else {
-                        320.0
-                    };
-                    let total = ramp.carry + rate_cents_per_sec * dt;
-                    let whole = total.floor() as i32;
-                    ramp.carry = total - f64::from(whole);
-                    i32::from(dir) * whole
+                        let rate_cents_per_sec = if held < 0.50 { 100.0 } else { 200.0 };
+                        let total = ramp.carry + rate_cents_per_sec * dt;
+                        let units = (total / f64::from(step_cents)).floor() as i32;
+                        let consumed = units * step_cents;
+                        ramp.carry = total - f64::from(consumed);
+                        i32::from(dir) * consumed
+                    }
                 } else {
                     // First OS repeat event: ramp in cleanly without multiplying
                     // the OS initial repeat delay (~250-1000ms).
                     ramp.repeat_started_at = Some(now);
                     ramp.carry = 0.0;
-                    i32::from(dir) * 2
+                    i32::from(dir) * if step_cents <= 1 { 2 } else { step_cents }
                 };
                 ramp.last_event_at = now;
                 ramp.target_speed = step_speed_by_cents(ramp.target_speed, delta);

@@ -1978,3 +1978,95 @@ fn screenshot_command_tracks_receipt_completion_errors_and_overflow_barriers() {
             .is_err()
     );
 }
+
+#[test]
+fn mute_and_subtitle_visibility_commands_update_state_optimistically() {
+    let mut machine = PlayerMachine::new(CommandReceipts::new());
+    assert!(!machine.state.muted);
+    assert!(machine.state.subs_visible);
+
+    let ops = machine
+        .reduce_pure_command(&Command::SetMute(true))
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.muted);
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "mute", "yes"])]);
+
+    let ops = machine
+        .reduce_pure_command(&Command::ToggleMute)
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.muted);
+    assert_eq!(ops, vec![MpvOp::cmd_async(&["set", "mute", "no"])]);
+
+    let _ = machine
+        .reduce_pure_command(&Command::SetMute(true))
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.muted);
+    let _ = machine
+        .reduce_pure_command(&Command::SetVolume(50.0))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.muted);
+
+    let ops = machine
+        .reduce_pure_command(&Command::SetSubVisibility(false))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.subs_visible);
+    assert_eq!(
+        ops,
+        vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]
+    );
+
+    let ops = machine
+        .reduce_pure_command(&Command::ToggleSubtitles)
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.subs_visible);
+    assert_eq!(
+        ops,
+        vec![MpvOp::cmd_async(&["set", "sub-visibility", "yes"])]
+    );
+
+    let ops = machine
+        .reduce_pure_command(&Command::SelectSubtitle(None))
+        .unwrap()
+        .unwrap();
+    assert!(!machine.state.subs_visible);
+    assert_eq!(
+        ops,
+        vec![MpvOp::cmd_async(&["set", "sub-visibility", "no"])]
+    );
+
+    let ops = machine
+        .reduce_pure_command(&Command::SelectSubtitle(Some(3)))
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.subs_visible);
+    assert_eq!(
+        ops,
+        vec![
+            MpvOp::cmd_async(&["set", "sid", "3"]),
+            MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
+        ]
+    );
+
+    let _ = machine
+        .reduce_pure_command(&Command::SetSubVisibility(false))
+        .unwrap()
+        .unwrap();
+    let ops = machine
+        .reduce_pure_command(&Command::NextSubtitle)
+        .unwrap()
+        .unwrap();
+    assert!(machine.state.subs_visible);
+    assert_eq!(
+        ops,
+        vec![
+            MpvOp::cmd_async(&["set", "sub-visibility", "yes"]),
+            MpvOp::cmd_async(&["cycle", "sub"]),
+        ]
+    );
+}

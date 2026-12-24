@@ -837,7 +837,8 @@ pub(crate) enum EventOrigin {
     Ordinary {
         user_initiated: bool,
     },
-    Region {
+    Bound {
+        preset: Option<crate::actor::component::PresetDispatch>,
         installation: String,
         digest: [u8; 32],
         cancel: iris_base::net::http_client::HttpCancel,

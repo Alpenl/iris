@@ -71,7 +71,7 @@ actions!(
         PrevTimeMarker,
         NextTimeMarker,
         ToggleImageSize,
-        PhotoSpaceSizeKey,
+        AdvancePhoto,
         FitImage,
         ZoomIn,
         ZoomOut,
@@ -167,7 +167,36 @@ impl RatePhoto {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum VideoScale {
+    Fit,
+    Pixels(f32),
+    Relative(f32),
+}
+
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = iris, no_json)]
+struct VideoWindowSize {
+    scale: VideoScale,
+}
+
+fn video_window_size(id: &str) -> Option<VideoWindowSize> {
+    Some(VideoWindowSize {
+        scale: match id {
+            "video_window_fit" => VideoScale::Fit,
+            "video_window_half" => VideoScale::Pixels(0.5),
+            "video_window_actual" => VideoScale::Pixels(1.0),
+            "video_window_one_half" => VideoScale::Pixels(1.5),
+            "video_window_double" => VideoScale::Pixels(2.0),
+            _ => return None,
+        },
+    })
+}
+
 fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>> {
+    if let Some(size) = video_window_size(action_id) {
+        return Some(Box::new(size));
+    }
     Some(match action_id {
         "toggle_pause" => Box::new(TogglePause),
         "seek_back" => Box::new(SeekBackwardExact),
@@ -240,7 +269,7 @@ fn action_for_id(action_id: &str, canonical_key: &str) -> Option<Box<dyn Action>
         "photo_reject" => Box::new(TogglePhotoRejection),
         "open_prev" => Box::new(OpenPreviousMedia),
         "open_next" => Box::new(OpenNextMedia),
-        "toggle_image_size" if canonical_key == "space" => Box::new(PhotoSpaceSizeKey),
+        "photo_advance" => Box::new(AdvancePhoto),
         "toggle_image_size" => Box::new(ToggleImageSize),
         "fit_image" => Box::new(FitImage),
         "zoom_in" => Box::new(ZoomIn),
@@ -477,54 +506,26 @@ pub(super) fn runtime_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
 impl WindowShell {
     /// Returns the live formatted shortcut label for `action_id` under the active `Keymap`.
     pub(in crate::ui) fn key_hint(&self, action_id: &str) -> Option<SharedString> {
-        if self.photo_animated() {
-            match action_id {
-                "toggle_image_size" if self.space_controls_animation() => {
-                    let alt = self
-                        .keymap()
-                        .effective_keys("toggle_image_size")
-                        .into_iter()
-                        .find(|key| key != "space")?;
-                    let disp = keymap::format_keystroke_display(&alt, platform::IS_MACOS);
-                    return (!disp.is_empty()).then(|| SharedString::from(disp));
-                }
-                "toggle_pause" => {
-                    if !self.space_controls_animation() {
-                        return None;
-                    }
-                    let disp = keymap::format_keystroke_display("space", platform::IS_MACOS);
-                    return (!disp.is_empty()).then(|| SharedString::from(disp));
-                }
-                _ => {}
-            }
-        }
+        let action_id = if action_id == "toggle_pause" && self.photo_animated() {
+            "photo_advance"
+        } else {
+            action_id
+        };
         self.app
             .workbench()
             .key_hint_string(action_id, platform::IS_MACOS)
             .map(SharedString::from)
     }
 
-    fn space_controls_animation(&self) -> bool {
-        self.photo_animated()
-            && self
-                .keymap()
-                .effective_keys("toggle_image_size")
-                .iter()
-                .any(|key| key == "space")
-    }
-
-    // Only the image context's Space binding changes with animated media.
-    // Explicit 1:1 controls and non-Space size shortcuts keep their meaning.
-    fn photo_space_size_key(
-        &mut self,
-        _: &PhotoSpaceSizeKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.photo_animated() {
+    fn advance_photo(&mut self, _: &AdvancePhoto, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog_ui.slideshow.is_active() {
+            self.toggle_slideshow(&ToggleSlideshow, window, cx);
+        } else if self.photo_animated() {
             self.toggle_photo_animation(cx);
-        } else {
-            self.toggle_image_size(&ToggleImageSize, window, cx);
+        } else if self.playback_view().kind() == Some(iris_core::library::Kind::Photo)
+            || self.photo_open_failed()
+        {
+            self.next_photo(&NextPhoto, window, cx);
         }
     }
 
@@ -570,6 +571,10 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(size) = video_window_size(action_id) {
+            self.resize_video_window(size.scale, window, cx);
+            return true;
+        }
         match action_id {
             "toggle_pause" => self.toggle_pause(&TogglePause, window, cx),
             "seek_back" => self.seek_back(&SeekBackwardExact, window, cx),
@@ -626,6 +631,7 @@ impl WindowShell {
             "add_time_marker" => self.add_time_marker(&AddTimeMarker, window, cx),
             "prev_time_marker" => self.prev_time_marker(&PrevTimeMarker, window, cx),
             "next_time_marker" => self.next_time_marker(&NextTimeMarker, window, cx),
+            "photo_advance" => self.advance_photo(&AdvancePhoto, window, cx),
             "toggle_image_size" => self.toggle_image_size(&ToggleImageSize, window, cx),
             "fit_image" => self.fit_image(&FitImage, window, cx),
             "zoom_in" => self.zoom_in(&ZoomIn, window, cx),
@@ -749,6 +755,10 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::toggle_fullscreen))
         .on_action(model_listener(model, WindowShell::fullscreen_display_1))
         .on_action(model_listener(model, WindowShell::fullscreen_display_2))
+        .on_action(model_listener(
+            model,
+            |this, size: &VideoWindowSize, w, cx| this.resize_video_window(size.scale, w, cx),
+        ))
         .on_action(model_listener(model, WindowShell::cycle_window_size))
         .on_action(model_listener(model, WindowShell::exit_fullscreen))
         .on_action(model_listener(model, WindowShell::toggle_subs))
@@ -770,7 +780,7 @@ pub(super) fn bind_window_actions(
         .on_action(model_listener(model, WindowShell::prev_time_marker))
         .on_action(model_listener(model, WindowShell::next_time_marker))
         .on_action(model_listener(model, WindowShell::toggle_image_size))
-        .on_action(model_listener(model, WindowShell::photo_space_size_key))
+        .on_action(model_listener(model, WindowShell::advance_photo))
         .on_action(model_listener(model, WindowShell::fit_image))
         .on_action(model_listener(model, WindowShell::zoom_in))
         .on_action(model_listener(model, WindowShell::zoom_out))
@@ -1097,8 +1107,8 @@ mod tests {
                     key: "shift-d".into()
                 }
             ));
-            // `toggle_image_size` splits `space` (`PhotoSpaceSizeKey`) from `1` (`ToggleImageSize`).
-            assert!(has_binding("space", &PhotoSpaceSizeKey));
+            // Navigation and actual size remain independently configurable.
+            assert!(has_binding("space", &AdvancePhoto));
             assert!(has_binding("1", &ToggleImageSize));
             // `photo_peek` binds both `z` and `v` with distinct triggering keys.
             assert!(has_binding("z", &PeekPhoto { key: "z".into() }));

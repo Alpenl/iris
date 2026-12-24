@@ -12,6 +12,7 @@ use iris_core::library::Kind;
 use iris_core::locale::UiLocale;
 use iris_core::media_uri::MediaUri;
 use iris_core::ownership::ControlledStateKey;
+use iris_core::photo::PhotoBackground;
 use iris_core::player::{
     Chapter, Command, ExternalTrack, MediaStats, MonitorLutFilter, PlaybackSnapshotInput,
     PlaybackState, ScopedPlayback, ScreenshotCompletion, Session, SessionEvent, SessionUpdate,
@@ -106,6 +107,10 @@ pub trait SessionPort {
     fn set_sub_lang(&mut self, _sub_lang: SubLang) {}
     fn set_sub_scale(&mut self, _scale: f64) {}
     fn set_on_eof_loop(&mut self, _on_eof: OnEof) {}
+    fn set_initial_photo_background(&mut self, _background: PhotoBackground) {}
+    fn set_photo_background(&mut self, _background: PhotoBackground) -> Result<()> {
+        Ok(())
+    }
     fn apply_settings(&mut self, _settings: &Settings) {}
     fn transform(&mut self, _zoom: f64, _pan: [f64; 2]) -> Result<()> {
         Ok(())
@@ -286,6 +291,14 @@ impl SessionPort for Session {
 
     fn set_on_eof_loop(&mut self, on_eof: OnEof) {
         Session::set_on_eof_loop(self, on_eof);
+    }
+
+    fn set_initial_photo_background(&mut self, background: PhotoBackground) {
+        Session::set_initial_photo_background(self, background);
+    }
+
+    fn set_photo_background(&mut self, background: PhotoBackground) -> Result<()> {
+        Session::set_photo_background(self, background)
     }
 
     fn apply_settings(&mut self, settings: &Settings) {
@@ -475,6 +488,12 @@ pub struct PlaybackEventReport {
     pub osd_messages: Vec<String>,
     pub completed_screenshots: Vec<CompletedScreenshot>,
     pub error_code: Option<i32>,
+    /// Resolved `(lang, title)` when a user-initiated `cycle_subtitle_track` settles on a track.
+    pub cycled_subtitle_track: Option<(String, String)>,
+    /// `true` when handling this event batch updated remembered global settings
+    /// (for example, syncing `sub_lang` from a cycled subtitle track) and sibling
+    /// windows should receive a `WorkbenchSyncSnapshot`.
+    pub workbench_synced: bool,
 }
 
 /// Result of a user-initiated playback or visual-transform command.

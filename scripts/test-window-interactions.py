@@ -159,6 +159,37 @@ def video_rect(session):
     return json.loads(match[1]) if match else None
 
 
+def check_playlist_drop(session, movie):
+    """Drop from keyboard modality into the standard 1080x680 playlist layout."""
+    focus_test_window(session)
+    if session.query_ui_json()["directory_open"]:
+        key(session, "tab")
+    key(session, "tab")
+    reply(session, "sidebar playlist")
+    session.resize(1080, 680)
+    rect = wait(lambda: video_rect(session), lambda r: r and r[0] > 0 and abs(r[0] + r[2] - 1080) < 2,
+                "left sidebar at standard width")
+    x = int(rect[0] / 2)
+    queue = session.private_dir / "queue.json"
+    expected = []
+    # Blank space appends. The first queue row follows Now Playing and the queue heading.
+    for name, y in (("first clip.mp4", 315), ("second clip.mp4", 246)):
+        path = session.private_dir / name
+        shutil.copyfile(movie, path)
+        for phase in ("start", "move", "submit"):
+            suffix = f" {path}" if phase == "start" else ""
+            check(reply(session, f"drop-file {phase} {x} {y}{suffix}") == "ok", phase)
+            if phase != "submit":
+                time.sleep(0.1)
+        expected.insert(0, name)
+        wait(session.query_ui_line, lambda line: f"queue={len(expected)} " in line, "drop into playlist")
+        check(len(json.loads(reply(session, "windows"))) == 1, "playlist drop opened another window")
+        check(session.get_prop("pause") == "yes", "playlist drop interrupted playback")
+        saved = [item["title"] for item in json.loads(queue.read_text(encoding="utf-8"))["items"]]
+        check(saved == expected, f"unexpected queue order {saved}")
+    return {"queue": expected, "windows": 1}
+
+
 def check_search_focus(session):
     """Exercise the real dispatch path, including the rendered menu hit targets."""
     pause_count = interaction(session)["pause_dispatches"]
@@ -1012,9 +1043,16 @@ Add-Type -AssemblyName UIAutomationTypes
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
 $property = 'System.Windows.Automation.PropertyCondition'
-$process = New-Object $property($element::ProcessIdProperty, [int]$env:IRIS_SLIDER_PID)
+# Target the visible window. Searching the desktop can block on unrelated
+# providers and can select a helper window owned by this same process.
+$iris = [System.Diagnostics.Process]::GetProcessById([int]$env:IRIS_SLIDER_PID)
+$handle = $iris.MainWindowHandle
+if ($handle -eq [IntPtr]::Zero) { throw 'Missing main player window' }
+Write-Output 'UIA connecting to the player window'
+$window = $element::FromHandle($handle)
+if ($window.Current.ProcessId -ne $iris.Id) { throw 'Wrong UIA window owner' }
 $slider = New-Object $property($element::ControlTypeProperty, [System.Windows.Automation.ControlType]::Slider)
-$window = $element::RootElement.FindFirst($scope::Children, $process)
+Write-Output 'UIA locating the slider'
 $target = [double]$env:IRIS_SLIDER_TARGET
 # AccessKit creates the tree on the first native query.
 for ($i = 0; $i -lt 40; $i++) {
@@ -1027,6 +1065,7 @@ $range = $control.GetCurrentPattern([System.Windows.Automation.RangeValuePattern
 if ($range.Current.IsReadOnly -or $range.Current.Minimum -ne 0 -or $range.Current.Maximum -lt $target) {
     throw 'Incorrect slider bounds or permission'
 }
+Write-Output 'UIA slider ready'
 [IO.File]::WriteAllText($env:IRIS_SLIDER_READY, 'ready')
 if ([Console]::ReadLine() -ne 'changed') { throw 'Media change failed' }
 try {
@@ -1054,7 +1093,11 @@ throw 'Slider focus or value was not updated'
                           creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
                           env=env) as provider:
         try:
-            wait(ready.exists, bool, "native slider", timeout=12)
+            # Distinguish a failed native assertion from a slow PowerShell startup.
+            wait(lambda: ready.exists() or provider.poll() is not None, bool,
+                 "UI Automation helper startup", timeout=30)
+            check(ready.exists() and provider.poll() is None,
+                  f"UI Automation helper exited before slider readiness (exit={provider.returncode})")
             session.open_and_wait(other)
             check(session.pause_playback(), "pause replacement media")
             wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "replacement pause")
@@ -1912,13 +1955,16 @@ def check_tool_capacity(session, examples, buttons, movie):
                           for axis, size in (("x", "w"), ("y", "h"))), f"overlapping tool controls: {targets}")
 
     before = plugin_counters(session)
-    session.resize(1180, 720)
     reply(session, "workbench open example.skyline")
     state = wait(lambda: reply(session, "workbench"), lambda v: v in ("- true 1", "example.skyline false 1"),
                  "reopen skyline")
     if state == "- true 1":
         key(session, "enter")
-    wide = wait(visible, lambda v: len(v) == 3, "three inline tools")
+    wait(lambda: reply(session, "workbench"), lambda v: v == "example.skyline false 1", "skyline ready")
+    # Size the actual workbench, after restoring the previous host window.
+    wide_window = session.resize(960, 640)["window"]
+    print(f"Workbench tool capacity window {wide_window}", flush=True)
+    wide = wait(visible, lambda v: len(v) == 3, f"three inline tools at {wide_window}")
     check(wide == ["addon.quick", "addon.timer0", "addon.timer1"], wide)
     check_separate_targets()
     check(session.pause_playback(), "pause capacity fixture")
@@ -1954,8 +2000,8 @@ def check_tool_capacity(session, examples, buttons, movie):
     hit("close_picker")
     find("more_components")
     check(session.get_prop("pause") == "yes", "picker restored focus to playback")
-    session.resize(564, 720)
-    narrow = wait(visible, lambda v: v == ["addon.timer3"], "one narrow tool")
+    narrow_window = session.resize(564, 640)["window"]
+    narrow = wait(visible, lambda v: v == ["addon.timer3"], f"one narrow tool at {narrow_window}")
     hit("more_components")
     find("close_picker")
     check_separate_targets()
@@ -1967,10 +2013,11 @@ def check_tool_capacity(session, examples, buttons, movie):
     check(video_rect(session) and session.media_is_ready(movie), "capacity displaced video")
     reply(session, "workbench exit")
     wait(lambda: reply(session, "workbench"), lambda v: v == "- false 1", "capacity exit")
-    return dict(wide=wide, candidates=candidates, narrow=narrow, before=before, after=after)
+    return dict(wide=wide, wide_window=wide_window, candidates=candidates,
+                narrow=narrow, narrow_window=narrow_window, before=before, after=after)
 
 
-def check_workbench_suite(binary, examples, movie):
+def check_workbench_suite(binary, examples, movie, output=None):
     """Run the desktop contracts in fresh profiles. Preserve only structured observations."""
     results = {}
     with tempfile.TemporaryDirectory(prefix="iris-workbench-") as folder:
@@ -1979,21 +2026,21 @@ def check_workbench_suite(binary, examples, movie):
             shutil.copyfile(movie, clip)
         else:
             make_movie(clip, "color=c=red:")
-        for case in ("recovery", "lifecycle", "amber-dial", "amber-dial-marks", "deep-cinema", "subtitle", "components", "windows"):
-            print(f"Checking workbench {case}", flush=True)
+
+        def exercise(case):
             if case == "recovery":
-                results[case] = check_startup_recovery(binary)
+                return check_startup_recovery(binary)
             elif case == "lifecycle":
-                results[case] = check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
+                return check_plugin_lifecycle(binary, examples / "example.watch-stats.irisplugin")
             else:
                 with IrisHarnessSession(binary) as session:
                     focus_test_window(session)
                     if case == "components":
-                        results[case] = check_workbench_components(session, examples, clip)
+                        return check_workbench_components(session, examples, clip)
                     elif case == "windows":
-                        results[case] = check_workbench_windows(session, examples, clip)
+                        return check_workbench_windows(session, examples, clip)
                     elif case == "subtitle":
-                        results[case] = check_workbench_subtitle(session, examples, clip)
+                        return check_workbench_subtitle(session, examples, clip)
                     else:
                         fixture = examples / f"example.{case}.irisplugin"
                         local = session.private_dir / clip.name
@@ -2002,9 +2049,26 @@ def check_workbench_suite(binary, examples, movie):
                         check(session.pause_playback(), "pause failed")
                         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
                         if case == "deep-cinema":
-                            results[case] = check_workbench_video(session, fixture, local)
+                            return check_workbench_video(session, fixture, local)
                         else:
-                            results[case] = check_workbench_dial(session, fixture, local)
+                            return check_workbench_dial(session, fixture, local)
+
+        failures = []
+        cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
+                 "deep-cinema", "subtitle", "windows")
+        for case in cases:
+            print(f"Checking workbench {case}", flush=True)
+            try:
+                results[case] = exercise(case)
+            except Exception as error:
+                failures.append(error)
+                # Publish only case names. Diagnostic details belong in the job log.
+                print(f"Workbench {case} failed: {error}", file=sys.stderr, flush=True)
+        if failures:
+            failed = [name for name in cases if name not in results]
+            if output:
+                write_report({**results, "failed": failed}, output)
+            raise ExceptionGroup(f"Failed workbench cases: {failed}", failures)
     return results
 
 
@@ -2021,6 +2085,7 @@ def parse_args(argv=None):
     mode.add_argument("--workbench-video", type=Path, metavar="PACKAGE", help="Check Deep Cinema native pixels on an unobstructed test desktop")
     mode.add_argument("--workbench-dial", type=Path, metavar="PACKAGE", help="Test the Amber Dial .irisplugin with real playback")
     mode.add_argument("--plugin-lifecycle", type=Path, metavar="WATCH_STATS", help="Test lazy activation and safe launch with 50 copies of the watch-stats example")
+    mode.add_argument("--playlist-drop", action="store_true", help="Drop local files into the playlist after keyboard input")
     mode.add_argument("--inline-focus", action="store_true", help="Only test inline WebDAV field focus")
     mode.add_argument("--close-first", action="store_true", help="On macOS, close the older window first")
     parser.add_argument("--output-report", type=Path)
@@ -2036,7 +2101,8 @@ def main():
     args = parse_args()
     log = args.output_report.with_suffix(".log") if args.output_report else None
     if args.workbench_suite:
-        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie)
+        report = check_workbench_suite(args.bin.resolve(), args.workbench_suite.resolve(), args.movie,
+                                       args.output_report)
         return write_report(report, args.output_report)
     if args.workbench_components:
         with tempfile.TemporaryDirectory(prefix="iris-components-") as folder:
@@ -2084,11 +2150,13 @@ def main():
         if args.covers:
             for i in range(1, COVERS):
                 os.link(movie, folder / f"clip-{i:03}.mp4")
-        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video):
+        if not (args.sweep or args.covers or args.workbench_dial or args.workbench_video or args.playlist_drop):
             pending_fit = check_frameless_during_load(session, movie)
         session.open_and_wait(movie)
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
+        if args.playlist_drop:
+            return write_report(check_playlist_drop(session, movie), args.output_report)
         if args.workbench_video:
             return write_report(check_workbench_video(session, args.workbench_video, movie), args.output_report)
         if args.workbench_dial:

@@ -63,24 +63,42 @@ pub fn register_sink(sink: Arc<dyn TelemetrySink>) {
     global_bus().register_sink(sink);
 }
 
+fn resolve_log_path_with(
+    iris_log: Option<std::ffi::OsString>,
+    iris_log_dir: Option<std::ffi::OsString>,
+    portable_dir: Option<PathBuf>,
+    platform_base: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = iris_log.filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(dir) = iris_log_dir.filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir).join("iris.log"));
+    }
+    if let Some(portable) = portable_dir {
+        return Some(portable.join("logs").join("iris.log"));
+    }
+    platform_base.map(|p| p.join("iris.log"))
+}
+
 /// Path to the active human-readable rotating log file (`iris.log`).
 pub fn log_path() -> Option<PathBuf> {
-    std::env::var_os("IRIS_LOG").map(PathBuf::from).or_else(|| {
-        if let Some(dir) = std::env::var_os("IRIS_LOG_DIR").filter(|dir| !dir.is_empty()) {
-            return Some(PathBuf::from(dir).join("iris.log"));
-        }
-        #[cfg(target_os = "windows")]
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|p| p.join("Iris"));
-        #[cfg(target_os = "macos")]
-        let base = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|p| p.join("Library/Logs/Iris"));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let base: Option<PathBuf> = None;
-        base.map(|p| p.join("iris.log"))
-    })
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("Iris"));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|p| p.join("Library/Logs/Iris"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base: Option<PathBuf> = None;
+    resolve_log_path_with(
+        std::env::var_os("IRIS_LOG"),
+        std::env::var_os("IRIS_LOG_DIR"),
+        iris_base::fs_util::portable_data_dir(),
+        base,
+    )
 }
 
 /// Path to the rotating structured JSONL diagnostic event stream (`events.jsonl`).

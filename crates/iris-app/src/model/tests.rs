@@ -83,6 +83,7 @@ struct MockAppSession {
     has_scoped: bool,
     async_pause: bool,
     fail_speed_submit: bool,
+    photo_background: iris_core::photo::PhotoBackground,
     commands: Vec<String>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     shutdown_count: Cell<usize>,
@@ -108,6 +109,7 @@ impl MockAppSession {
             has_scoped: false,
             async_pause: false,
             fail_speed_submit: false,
+            photo_background: iris_core::photo::PhotoBackground::default(),
             commands: Vec::new(),
             trace,
             shutdown_count: Cell::new(0),
@@ -219,6 +221,25 @@ impl SessionPort for MockAppSession {
                 self.state.aspect = *asp;
                 format!("SetAspect({asp:?})")
             }
+            Command::SetMute(muted) => {
+                self.state.muted = *muted;
+                format!("SetMute({muted})")
+            }
+            Command::ToggleMute => {
+                self.state.muted = !self.state.muted;
+                "ToggleMute".into()
+            }
+            Command::VolumeBy(delta) => {
+                let max = self
+                    .state
+                    .max_volume
+                    .max(iris_core::settings::DEFAULT_MAX_VOLUME);
+                self.state.volume = (self.state.volume + *delta).clamp(0., max);
+                if self.state.volume > 0. && self.state.muted {
+                    self.state.muted = false;
+                }
+                format!("VolumeBy({delta:.1})")
+            }
             Command::SetVolume(vol) => {
                 let max = self
                     .state
@@ -229,6 +250,27 @@ impl SessionPort for MockAppSession {
                     self.state.muted = false;
                 }
                 format!("SetVolume({vol:.1})")
+            }
+            Command::SetSubVisibility(visible) => {
+                self.state.subs_visible = *visible;
+                format!("SetSubVisibility({visible})")
+            }
+            Command::ToggleSubtitles => {
+                self.state.subs_visible = !self.state.subs_visible;
+                "ToggleSubtitles".into()
+            }
+            Command::SelectSubtitle(id) => {
+                self.state.subs_visible = id.is_some();
+                for tr in &mut self.state.tracks {
+                    if tr.kind == TrackKind::Sub {
+                        tr.selected = Some(tr.id) == *id;
+                    }
+                }
+                format!("SelectSubtitle({id:?})")
+            }
+            Command::NextSubtitle => {
+                self.state.subs_visible = true;
+                "NextSubtitle".into()
             }
             Command::SetVolumeBoost(en) => {
                 self.state.max_volume = if *en {
@@ -300,6 +342,23 @@ impl SessionPort for MockAppSession {
     fn set_on_eof_loop(&mut self, on_eof: OnEof) {
         self.state.loop_file = !self.state.is_live && on_eof.is_loop_file();
         self.commands.push(format!("on_eof:{on_eof:?}"));
+    }
+
+    fn set_initial_photo_background(&mut self, background: iris_core::photo::PhotoBackground) {
+        self.photo_background = background;
+        self.commands.push(format!("init_photo_bg:{background:?}"));
+    }
+
+    fn set_photo_background(
+        &mut self,
+        background: iris_core::photo::PhotoBackground,
+    ) -> Result<()> {
+        if self.kind != Some(Kind::Photo) || !self.loaded {
+            anyhow::bail!("photo is not ready");
+        }
+        self.photo_background = background;
+        self.commands.push(format!("photo_bg:{background:?}"));
+        Ok(())
     }
 
     fn apply_settings(&mut self, _settings: &Settings) {
@@ -724,7 +783,7 @@ fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
     let dir = TempAppDir::new("sync-save-status");
     let (mut peer, settings, _, _) = build_test_app_model(&dir, Rc::default());
     let mut source = peer.clone_workbench_for_secondary_window().workbench;
-    peer.workbench.settings.volume = Some(37.);
+    peer.workbench.settings.window_width = Some(937.);
     peer.playback.session_mut().commands.clear();
 
     // A changed setting still reaches the player even when saving failed.
@@ -752,7 +811,7 @@ fn sibling_settings_retry_redraws_without_resetting_session_overrides() {
             .changed
     );
     assert!(!peer.workbench().settings_save_pending());
-    assert_eq!(peer.settings().volume, Some(37.));
+    assert_eq!(peer.settings().window_width, Some(937.));
     assert!(peer.playback.session().commands.is_empty());
     assert!(peer.playback.session().state.loop_file);
 }
@@ -770,7 +829,8 @@ fn app_model_orchestrates_settings_chrome_style_appearance_reset_and_two_phase_s
     assert_eq!(app.settings().window_frame, WindowFrame::Standard);
     assert_eq!(app.settings().dock_style, DockStyle::Standard);
     assert_eq!(app.effective_osd_anchor(), OsdAnchor::TopCenter);
-    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    assert!(app.set_speed(1.25).0.error.is_none());
+    assert!(app.set_volume(72.0, now).0.error.is_none());
 
     // 2. Playback & track settings forward to `SessionPort` AND persist to `settings.conf`.
     app.set_hwdec(Hwdec::Off);
@@ -2405,16 +2465,12 @@ fn presets_enforce_capabilities_preserve_baseline_on_reset_uninstall_backup_and_
     cold.save_to(&settings_path).unwrap();
     let mut wb =
         StartupWorkbench::from_paths(settings_path.clone(), dir.join("km2.json")).workbench;
-    wb.persist_shutdown_baseline(
-        100.0,
-        Some(1.0),
-        Some(WindowStateSnapshot {
-            normal_origin: Some((100.0, 100.0)),
-            normal_size: Some((648.0, 370.0)),
-            maximized: false,
-            fullscreen: false,
-        }),
-    );
+    wb.persist_shutdown_baseline(Some(WindowStateSnapshot {
+        normal_origin: Some((100.0, 100.0)),
+        normal_size: Some((648.0, 370.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
     let reloaded = iris_core::settings::Settings::load_from(&settings_path);
     assert_eq!(reloaded.window_width, Some(1280.0));
     assert_eq!(reloaded.window_height, Some(800.0));
@@ -2741,7 +2797,7 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Photo);
     assert_eq!(win_a.window_occupancy(), crate::WindowOccupancy::Photo);
-    assert!(!win_a.window_occupancy().is_protected());
+    assert!(win_a.window_occupancy().is_protected());
     win_a.playback.session_mut().kind = Some(Kind::Audio);
     win_a.playback.session_mut().state.paused = false;
     win_a.playback.session_mut().state.ended = false;
@@ -2811,8 +2867,9 @@ fn shared_multi_window_lifecycle_keeps_plugin_host_alive_and_honors_persist_flag
     probe_win.shutdown();
 
     // 4. Focused/MRU Window B shuts down with `persist_settings = true`, persisting its own
-    //    authoritative geometry & volume cleanly.
-    win_b.playback.session_mut().state.volume = 88.0;
+    //    authoritative geometry & deferred volume cleanly.
+    assert!(win_b.set_volume(88.0, Instant::now()).0.error.is_none());
+    assert!(win_b.has_deferred_memory_save());
     let mut coord_b = WindowShutdownCoordinator::default();
     assert!(win_b.shutdown_with_coordinator_and_persist(
         &mut coord_b,
@@ -3145,6 +3202,34 @@ fn missing_source_suggests_install_without_interrupting_playback() {
 }
 
 #[test]
+fn queue_drop_uses_live_anchor_deduplicates_and_preserves_order() {
+    let dir = TempAppDir::new("queue-drop");
+    let (mut app, _, store, _) = build_test_app_model(&dir, Default::default());
+    let item = |name: &str| {
+        let file = dir.join(&format!("{name}.mp4"));
+        std::fs::write(&file, b"stub").unwrap();
+        QueueItem::new(MediaUri::Local(file), name, Kind::Video)
+    };
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(item);
+    app.insert_queue_items(vec![a.clone(), d.clone()], None, false);
+    assert_eq!(
+        app.insert_queue_items(vec![b.clone(), a.clone(), c.clone()], Some(&d.uri), false),
+        (2, None)
+    );
+    let expected = [a, b, c, d];
+    assert_eq!(app.queue_items_snapshot(), expected);
+    assert_eq!(
+        iris_core::store::QueueStore::load_from(&store.join("queue.json")).items(),
+        &expected
+    );
+    assert_eq!(
+        app.insert_queue_items(vec![item("e")], Some(&item("missing").uri), true),
+        (0, None)
+    );
+    assert_eq!(app.queue_items_snapshot(), expected);
+}
+
+#[test]
 fn privacy_round_trip_restores_queue_and_fences_late_work_and_progress() {
     let dir = TempAppDir::new("privacy-round-trip");
     let (mut app, _, store, media) = build_test_app_model(&dir, Default::default());
@@ -3280,7 +3365,7 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
         plugins,
         wb,
     );
-    peer.workbench.settings.volume = Some(37.);
+    peer.workbench.settings.window_width = Some(937.);
     for (bundle, enabled) in [(private, true), (public, false)] {
         let before = (source.privacy_epoch(), peer.privacy_epoch());
         let stale = peer.begin_local_open(Some(media.clone()));
@@ -3294,7 +3379,7 @@ fn importing_privacy_settings_fences_both_windows_once_and_preserves_the_public_
         assert_eq!(source.privacy_epoch(), before.0 + 1);
         assert_eq!(peer.privacy_epoch(), before.1 + 1);
         assert_eq!(peer.settings().privacy_mode, enabled);
-        assert_eq!(peer.settings().volume, Some(37.));
+        assert_eq!(peer.settings().window_width, Some(937.));
         assert!(!peer.playback.accept_prepared_load(stale));
         assert_eq!(std::fs::read(&settings).unwrap(), written);
         if enabled {
@@ -4351,11 +4436,12 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     );
 
     // 2. Configure remembered baseline speed `1.25x` and engage temporary `2.5x` boost.
-    assert!(app.settings().remember_speed);
     app.playback_mut().session_mut().loaded = true;
     app.playback_mut().session_mut().kind = Some(Kind::Video);
     app.playback_mut().session_mut().state.paused = false;
-    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    let (out, wb) = app.set_speed(1.25);
+    assert!(out.error.is_none());
+    assert!(wb.changed);
     assert_eq!(app.playback().session().state().speed, 1.25);
 
     let key = HeldBoostKey::from_parts("d", false, false, false, false);
@@ -4402,7 +4488,7 @@ fn temporary_speed_boost_preserves_persisted_baseline_speed_and_persists_new_set
     //    must persist exact baseline `1.25x`, never `2.5x`, and clear the active boost cleanly.
     let _ = app.playback_mut().on_speed_boost_key_up("d");
     assert!(app.switch_preset("default", None, now).is_some());
-    assert!(app.playback_mut().set_speed(1.25).error.is_none());
+    assert!(app.set_speed(1.25).0.error.is_none());
     let key2 = HeldBoostKey::from_parts("d", false, false, false, false);
     let (engaged2, err2) = app
         .playback_mut()
@@ -4466,4 +4552,289 @@ fn toggle_volume_boost_persists_setting_raises_ceiling_to_200_and_clamps_on_disa
     assert_eq!(app.settings().max_volume(), DEFAULT_MAX_VOLUME);
     assert_eq!(app.playback().session().state().volume, DEFAULT_MAX_VOLUME);
     assert!(!Settings::load_from(&settings_file).volume_boost);
+}
+
+#[test]
+fn global_memory_persists_playback_subtitles_and_photo_prefs_across_restart() {
+    use iris_core::photo::PhotoBackground;
+    use iris_core::settings::SlideshowInterval;
+
+    let dir = TempAppDir::new("global-memory-roundtrip");
+    let (mut app, settings_file, _, media_file) = build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // Seed subtitle tracks: 1 = English, 2 = Japanese, 3 = Traditional Chinese.
+    app.playback_mut().session_mut().state.tracks = vec![
+        Track {
+            id: 1,
+            kind: TrackKind::Sub,
+            title: "English".into(),
+            lang: "en".into(),
+            codec: "subrip".into(),
+            selected: false,
+            external: false,
+            external_path: None,
+            is_text_codec: true,
+        },
+        Track {
+            id: 2,
+            kind: TrackKind::Sub,
+            title: "Japanese".into(),
+            lang: "ja".into(),
+            codec: "subrip".into(),
+            selected: false,
+            external: false,
+            external_path: None,
+            is_text_codec: true,
+        },
+        Track {
+            id: 3,
+            kind: TrackKind::Sub,
+            title: "繁體中文".into(),
+            lang: "zh".into(),
+            codec: "subrip".into(),
+            selected: false,
+            external: false,
+            external_path: None,
+            is_text_codec: true,
+        },
+    ];
+
+    // 1. Speed (immediate), volume (deferred -> flushed), and mute (immediate).
+    let (sp_out, sp_wb) = app.set_speed(1.5);
+    assert!(sp_out.error.is_none());
+    assert!(sp_wb.changed && !sp_wb.deferred_save);
+    assert_eq!(Settings::load_from(&settings_file).speed, Some(1.5));
+
+    let (vol_out, vol_wb) = app.set_volume(62.0, now);
+    assert!(vol_out.error.is_none());
+    assert!(vol_wb.changed && vol_wb.deferred_save);
+    assert!(app.has_deferred_memory_save());
+    assert!(!app.workbench().settings_save_pending());
+
+    let (mute_out, mute_wb) = app.toggle_mute();
+    assert!(mute_out.error.is_none());
+    assert!(mute_wb.changed && !mute_wb.deferred_save);
+    // Immediate save also flushes pending deferred volume cleanly.
+    assert!(!app.has_deferred_memory_save());
+    let saved_audio = Settings::load_from(&settings_file);
+    assert_eq!(saved_audio.volume, Some(62.0));
+    assert!(saved_audio.muted);
+
+    // 2. Subtitle track selection auto-syncs `sub_lang`, ignores non-mapped languages,
+    //    cycling settles `sub_lang` via `process_session_updates`, and hiding saves `sub_visible = false`.
+    let (en_out, en_wb) = app.select_subtitle(1);
+    assert!(en_out.error.is_none());
+    assert!(en_wb.changed);
+    assert_eq!(app.settings().sub_lang, SubLang::En);
+    assert!(app.settings().sub_visible);
+    assert!(
+        app.playback()
+            .session()
+            .commands
+            .iter()
+            .any(|c| c == "slang:En")
+    );
+    assert_eq!(Settings::load_from(&settings_file).sub_lang, SubLang::En);
+
+    // Selecting Japanese keeps `sub_lang` at English.
+    let (ja_out, _) = app.select_subtitle(2);
+    assert!(ja_out.error.is_none());
+    assert_eq!(app.settings().sub_lang, SubLang::En);
+
+    // Cycling subtitle track and settling on track 3 (`zh` + `"繁體中文"`) syncs `SubLang::ZhHant`.
+    let (cyc_out, _) = app.cycle_subtitle_track();
+    assert!(cyc_out.error.is_none());
+    for tr in &mut app.playback_mut().session_mut().state.tracks {
+        tr.selected = tr.id == 3;
+    }
+    let report =
+        app.process_session_updates(vec![SessionEvent::SubtitleTrack("3".into())], false, now);
+    assert!(report.workbench_synced);
+    assert_eq!(app.settings().sub_lang, SubLang::ZhHant);
+    assert_eq!(
+        Settings::load_from(&settings_file).sub_lang,
+        SubLang::ZhHant
+    );
+
+    // Hiding subtitles remembers `sub_visible = false`.
+    let (hide_out, hide_wb) = app.toggle_subtitles();
+    assert!(hide_out.error.is_none());
+    assert!(hide_wb.changed);
+    assert!(!app.settings().sub_visible);
+    assert!(!Settings::load_from(&settings_file).sub_visible);
+
+    // 3. Photo & slideshow preferences persist immediately.
+    app.playback_mut().session_mut().kind = Some(Kind::Photo);
+    let bg_wb = app.set_photo_background(PhotoBackground::Checker).unwrap();
+    assert!(bg_wb.changed);
+    assert!(app.set_photo_keep_view(true).changed);
+    assert!(app.set_slideshow_interval(SlideshowInterval::Sec10).changed);
+    assert!(app.set_slideshow_shuffle(true).changed);
+
+    // 4. Cold relaunch restores EVERY remembered dimension onto a brand-new session in exact order
+    //    (`SetVolume` BEFORE `SetMute(true)` so mute is never accidentally cleared).
+    let startup = StartupWorkbench::from_paths(settings_file.clone(), dir.join("keymap.json"));
+    let (plugins, _) = PluginController::open_shared_window(
+        app.plugins().shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &startup.settings().disabled_plugins,
+        &startup.settings().theme_id,
+        now,
+    );
+    let mut fresh_session = MockAppSession::new(media_file, Rc::default());
+    fresh_session.state.volume = 100.0;
+    fresh_session.state.muted = false;
+    fresh_session.state.speed = 1.0;
+    fresh_session.state.subs_visible = true;
+    let mut relaunched = AppModel::from_parts(
+        PlaybackOrchestrator::new(fresh_session, now),
+        CatalogController::with_stores(
+            LocationStore::default(),
+            Store::load_from_dir(&dir.join("store-relaunch")),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        plugins,
+        startup.workbench,
+    );
+    relaunched.apply_startup_session_settings();
+
+    let st = relaunched.playback().session().state();
+    assert_eq!(st.volume, 62.0);
+    assert!(st.muted);
+    assert_eq!(st.speed, 1.5);
+    assert!(!st.subs_visible);
+    assert_eq!(
+        relaunched.playback().session().photo_background,
+        PhotoBackground::Checker
+    );
+    assert!(relaunched.settings().photo_keep_view);
+    assert_eq!(
+        relaunched.settings().slideshow_interval,
+        SlideshowInterval::Sec10
+    );
+    assert!(relaunched.settings().slideshow_shuffle);
+    assert_eq!(relaunched.settings().sub_lang, SubLang::ZhHant);
+
+    let cmds = &relaunched.playback().session().commands;
+    let vol_pos = cmds.iter().position(|c| c == "SetVolume(62.0)").unwrap();
+    let mute_pos = cmds.iter().position(|c| c == "SetMute(true)").unwrap();
+    assert!(vol_pos < mute_pos, "SetVolume must precede SetMute(true)");
+    assert!(cmds.iter().any(|c| c == "SetSpeed(1.50)"));
+    assert!(cmds.iter().any(|c| c == "SetSubVisibility(false)"));
+    assert!(cmds.iter().any(|c| c == "init_photo_bg:Checker"));
+
+    relaunched.shutdown_plugins();
+    app.shutdown_plugins();
+}
+
+#[test]
+fn global_memory_multi_window_a3_syncs_baseline_without_mutating_open_sibling() {
+    use iris_core::photo::PhotoBackground;
+    use iris_core::settings::SlideshowInterval;
+
+    let dir = TempAppDir::new("global-memory-a3");
+    let (mut win_a, settings_file, store_dir, media_file) =
+        build_test_app_model(&dir, Rc::default());
+    let now = Instant::now();
+
+    // Open sibling Window B playing at 1.0x, volume 100%, unmuted, with plugin loop active.
+    let wb_b = win_a.clone_workbench_for_secondary_window().workbench;
+    let (plugins_b, _) = PluginController::open_shared_window(
+        win_a.plugins().shared_host(),
+        Arc::new(iris_plugin_host::PluginUpdaterHandle::disabled()),
+        &wb_b.settings().disabled_plugins,
+        &wb_b.settings().theme_id,
+        now,
+    );
+    let mut sess_b = MockAppSession::new(media_file.clone(), Rc::default());
+    sess_b.state.speed = 1.0;
+    sess_b.state.volume = 100.0;
+    sess_b.state.muted = false;
+    sess_b.state.subs_visible = true;
+    sess_b.state.loop_file = true;
+    let mut win_b = AppModel::from_parts(
+        PlaybackOrchestrator::new(sess_b, now),
+        CatalogController::with_stores(
+            LocationStore::default(),
+            Store::load_from_dir(&store_dir),
+            SidebarMode::Browse,
+            SortBy::Name,
+            SortOrder::Asc,
+        ),
+        plugins_b,
+        wb_b,
+    );
+    win_b.playback_mut().session_mut().commands.clear();
+
+    // Window A updates remembered playback & photo preferences (including a deferred volume edit).
+    assert!(win_a.set_speed(1.75).0.error.is_none());
+    assert!(win_a.toggle_subtitles().0.error.is_none());
+    assert!(win_a.toggle_mute().0.error.is_none());
+    win_a.playback_mut().session_mut().kind = Some(Kind::Photo);
+    win_a.set_photo_background(PhotoBackground::Light).unwrap();
+    let _ = win_a.set_photo_keep_view(true);
+    let _ = win_a.set_slideshow_interval(SlideshowInterval::Sec3);
+    let _ = win_a.set_slideshow_shuffle(true);
+    // Deferred volume edit (keeps muted = false since volume > 0).
+    let (_, vol_wb) = win_a.set_volume(45.0, now);
+    assert!(vol_wb.deferred_save);
+
+    // Sync Window A -> Window B: Window B inherits all baselines WITHOUT touching its live session!
+    let snap = win_a.export_workbench_sync_snapshot();
+    let delta = win_b.apply_workbench_sync_snapshot(&snap);
+    assert!(delta.changed);
+    assert_eq!(win_b.settings().speed, Some(1.75));
+    assert_eq!(win_b.settings().volume, Some(45.0));
+    assert!(!win_b.settings().muted);
+    assert!(!win_b.settings().sub_visible);
+    assert_eq!(win_b.settings().photo_background, PhotoBackground::Light);
+    assert!(win_b.settings().photo_keep_view);
+    assert_eq!(win_b.settings().slideshow_interval, SlideshowInterval::Sec3);
+    assert!(win_b.settings().slideshow_shuffle);
+    // Live session of Window B stays completely untouched (A3)!
+    assert!(win_b.playback().session().commands.is_empty());
+    assert_eq!(win_b.playback().session().state().speed, 1.0);
+    assert_eq!(win_b.playback().session().state().volume, 100.0);
+    assert!(win_b.playback().session().state().subs_visible);
+    assert!(win_b.playback().session().state().loop_file);
+
+    // Window C spawned from Window B immediately inherits all latest global memory!
+    let startup_c = win_b.clone_workbench_for_secondary_window();
+    assert_eq!(startup_c.settings().speed, Some(1.75));
+    assert_eq!(startup_c.settings().volume, Some(45.0));
+    assert!(!startup_c.settings().sub_visible);
+    assert_eq!(
+        startup_c.settings().photo_background,
+        PhotoBackground::Light
+    );
+    assert!(startup_c.settings().photo_keep_view);
+    assert_eq!(
+        startup_c.settings().slideshow_interval,
+        SlideshowInterval::Sec3
+    );
+    assert!(startup_c.settings().slideshow_shuffle);
+
+    // Window B shutting down flushes its geometry & pending deferred baseline without
+    // clobbering Window A's remembered 1.75x / 45% with Window B's live 1.0x / 100%!
+    win_b.persist_shutdown_state(Some(WindowStateSnapshot {
+        normal_origin: Some((50.0, 60.0)),
+        normal_size: Some((1100.0, 700.0)),
+        maximized: false,
+        fullscreen: false,
+    }));
+    let on_disk = Settings::load_from(&settings_file);
+    assert_eq!(on_disk.speed, Some(1.75));
+    assert_eq!(on_disk.volume, Some(45.0));
+    assert!(!on_disk.sub_visible);
+    assert_eq!(on_disk.photo_background, PhotoBackground::Light);
+    assert!(on_disk.photo_keep_view);
+    assert_eq!(on_disk.slideshow_interval, SlideshowInterval::Sec3);
+    assert!(on_disk.slideshow_shuffle);
+    assert_eq!(on_disk.window_width, Some(1100.0));
+
+    win_b.shutdown_plugins();
+    win_a.shutdown_plugins();
 }

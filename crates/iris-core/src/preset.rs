@@ -1694,4 +1694,66 @@ mod tests {
         assert!(!rt.is_settings_write_blocked());
         assert!(!rt.has_restore_conflict());
     }
+
+    #[test]
+    fn deferred_user_edits_isolate_dirty_flag_from_error_retry_and_flush_cleanly() {
+        use crate::write_guard::WriteBlock;
+
+        let dir = crate::test_util::TestDir::new("preset-rt-deferred");
+        let settings_path = dir.join("settings.conf");
+        let mut rt = PresetRuntime::new(
+            Settings::default(),
+            Some(settings_path.clone()),
+            WriteBlock::None,
+        );
+
+        // Deferred edit updates baseline in memory without touching disk or arming error banner.
+        let edited = Settings {
+            volume: Some(42.0),
+            speed: Some(1.35),
+            ..Settings::default()
+        };
+        assert!(rt.record_user_edit_deferred(&edited));
+        assert!(rt.has_deferred_save());
+        assert!(!rt.settings_save_pending());
+        assert_eq!(rt.baseline().volume, Some(42.0));
+        assert_eq!(rt.baseline().speed, Some(1.35));
+        assert!(!settings_path.exists());
+
+        // Flushing writes cleanly and clears deferred dirty state.
+        assert!(rt.flush_deferred_save());
+        assert!(!rt.has_deferred_save());
+        assert!(!rt.settings_save_pending());
+        let saved = Settings::load_from(&settings_path);
+        assert_eq!(saved.volume, Some(42.0));
+        assert_eq!(saved.speed, Some(1.35));
+
+        // Transient flush error promotes dirty state into `settings_save_pending`.
+        let dir_blocker = dir.join("blocked-settings.conf");
+        std::fs::create_dir(&dir_blocker).unwrap();
+        let mut failing_rt = PresetRuntime::new(
+            Settings::default(),
+            Some(dir_blocker.clone()),
+            WriteBlock::None,
+        );
+        assert!(failing_rt.record_user_edit_deferred(&edited));
+        assert!(!failing_rt.settings_save_pending());
+        assert!(!failing_rt.flush_deferred_save());
+        assert!(!failing_rt.has_deferred_save());
+        assert!(failing_rt.settings_save_pending());
+
+        // Under Fail-Closed write block, deferred edits never arm a dirty flush or write.
+        let corrupt_path = dir.join("corrupt.conf");
+        let corrupt = "not_a_key_value_line\n";
+        std::fs::write(&corrupt_path, corrupt).unwrap();
+        let mut blocked_rt = PresetRuntime::new(
+            Settings::default(),
+            Some(corrupt_path.clone()),
+            WriteBlock::LoadError,
+        );
+        assert!(!blocked_rt.record_user_edit_deferred(&edited));
+        assert!(!blocked_rt.has_deferred_save());
+        assert!(!blocked_rt.flush_deferred_save());
+        assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), corrupt);
+    }
 }

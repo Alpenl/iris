@@ -456,8 +456,6 @@ pub struct PlaybackOrchestrator<S = Session> {
     // Keep the baseline until explicit takeover. mpv may report the old override
     // for several ticks after restoration, including the last tick before shutdown.
     speed_before_automation: Option<f64>,
-    // A user edit survives media changes until shutdown or a preset takeover.
-    user_edited_speed: bool,
     requests: AutomationRequests,
     pub(super) playback_claim: PlaybackClaimState,
     pub(super) seek_progress_flush: SeekProgressFlush,
@@ -467,13 +465,6 @@ pub struct PlaybackOrchestrator<S = Session> {
 impl PlaybackOrchestrator<Session> {
     pub fn frame_capture(&self) -> iris_core::player::FrameCapture {
         self.session.frame_capture()
-    }
-
-    pub fn set_photo_background(
-        &mut self,
-        background: iris_core::photo::PhotoBackground,
-    ) -> Result<()> {
-        self.session.set_photo_background(background)
     }
 
     /// Initializes a window-bound `PlaybackController` and extracts its single `SessionUpdate` stream.
@@ -524,7 +515,6 @@ impl<S> PlaybackOrchestrator<S> {
             subtitle_revision_seq: 1,
             ownership: SessionOwnership::new(),
             speed_before_automation: None,
-            user_edited_speed: false,
             requests: AutomationRequests::default(),
             playback_claim: PlaybackClaimState::Active,
             seek_progress_flush: SeekProgressFlush::Idle,
@@ -561,6 +551,16 @@ impl<S> PlaybackOrchestrator<S> {
         self.temp_speed_boost.active_rate()
     }
 
+    pub fn set_photo_background(
+        &mut self,
+        background: iris_core::photo::PhotoBackground,
+    ) -> Result<()>
+    where
+        S: SessionPort,
+    {
+        self.session.set_photo_background(background)
+    }
+
     pub const fn temporary_speed_boost_trigger(&self) -> Option<SpeedBoostTrigger> {
         self.temp_speed_boost.active_trigger()
     }
@@ -593,17 +593,11 @@ impl<S> PlaybackOrchestrator<S> {
 
     pub fn record_user_ownership(&mut self, key: ControlledStateKey) {
         self.manual_takeover(key);
-        if key == SPEED {
-            self.user_edited_speed = true;
-        }
         self.ownership.record_user_change(key);
     }
 
     pub fn record_preset_ownership(&mut self, key: ControlledStateKey) {
         self.manual_takeover(key);
-        if key == SPEED {
-            self.user_edited_speed = false;
-        }
         self.ownership.record_preset_change(key);
     }
 
@@ -957,13 +951,6 @@ impl<S: SessionPort> PlaybackOrchestrator<S> {
     /// non-live video or audio).
     pub fn can_engage_temporary_speed_boost(&self) -> bool {
         self.is_actively_playing() && !self.session.state().is_live
-    }
-
-    pub(crate) fn shutdown_speed(&self) -> Option<f64> {
-        // An unedited session under automation must not overwrite a saved
-        // preference. A manual edit on an earlier item is still a user edit.
-        (self.user_edited_speed || !self.is_speed_owned_by_automation())
-            .then(|| self.effective_baseline_speed())
     }
 
     /// User/preset speed without transient automation or hold-to-boost overrides.

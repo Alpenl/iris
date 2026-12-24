@@ -2,6 +2,19 @@
 
 All notable changes to Iris are documented in this file.
 
+## [v0.0.59] — 2026-12-23
+
+- Add a dual-screen fullscreen Presenter Control Window (`投屏控制台`): throwing fullscreen onto another display (e.g. `F12` or titlebar display `2`) opens a lightweight companion console on the original operator screen for play/pause, timeline scrubbing with live remaining time, mute/volume/speed control, silent file/list switching without flashing OSD on the audience screen, and clean fullscreen exit that returns the windowed player to the operator screen (#324).
+- Protect photo windows (`WindowOccupancy::Photo`) in multi-window routing so double-clicking or externally opening another photo cascades into a new window instead of replacing the current photo, and let external empty launches (e.g. Windows desktop/Start Menu shortcut) reuse an idle background window or open a new cascaded empty window when the focused window is busy (#326, #327).
+- Keep the pinned Media Info card border neutral (`line_strong`) instead of highlighting the entire card outline in accent orange, relying on the accented Pin button to indicate pinned state (#328).
+
+## [v0.0.58] — 2026-12-23
+
+- Add an optional `simultaneous_playback` setting (Settings → Playback → Allow Simultaneous Multi-Window Playback, off by default) synced across windows so multiple windows can play video or audio at the same time while keeping exclusive active playback as the default (#277, #321).
+- Fix macOS 1-frame solid-red flashes during live window resize by setting an opaque black backdrop on `IrisVideoLayer` and keeping the layer drawable (with `force` armed upfront) across `set_frame` and reveal Core Animation transactions (#320).
+- Keep the Media Info card on the same default side in fullscreen as windowed mode, make it draggable via its header (double-click to reset) with a Pin toggle that resists `Esc`, keep `TopCenter` OSD pills (such as `+5s`) truly centered across the viewport unless overlapped, and let fullscreen `Esc` exit fullscreen directly while keeping Media Info open (#319).
+- Upgrade bundled `iris.webdav` to `0.1.3`: filter unsupported non-media files before filename/capacity checks, raise filename limit from `256` to `1,024` UTF-8 bytes (covering full CJK filenames and clamping subtitle attachment labels to `256` bytes), and raise directory `PROPFIND` limits to `32 MiB` / `524,288` XML nodes / `8 MiB` cache / `60s` timeout so large folders load reliably (#317).
+
 ## [v0.0.57] — 2026-12-23
 
 - Sync Windows viewport sizing, DPI, and restore bounds cleanly across multi-monitor fullscreen switches.

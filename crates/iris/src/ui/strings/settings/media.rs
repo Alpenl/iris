@@ -367,12 +367,45 @@ pub(in crate::ui) const fn resume_playback_copy(loc: UiLocale) -> (&'static str,
     )
 }
 
-pub(in crate::ui) const fn remember_speed_copy(loc: UiLocale) -> (&'static str, &'static str) {
+pub(in crate::ui) const fn single_window_copy(loc: UiLocale) -> (&'static str, &'static str) {
     (
-        loc.pick("启动时恢复倍速", "Remember Playback Speed"),
+        loc.pick("单窗口模式", "Single-Window Mode"),
         loc.pick(
-            "关闭后每次启动恢复为 1.00× 常速",
-            "When off, resets to 1.00× normal speed on launch",
+            "开启后从文件管理器、打开文件或拖放打开新媒体时，始终在当前窗口替换播放，不再新建窗口",
+            "When enabled, opening media from the file manager, File → Open, or drag-and-drop reuses the current window instead of opening a new one",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn speed_step_copy(loc: UiLocale) -> (&'static str, &'static str) {
+    (
+        loc.pick("倍速快捷键步长", "Speed Shortcut Step"),
+        loc.pick(
+            "单按加速/减速快捷键时的调整幅度（长按仍持续平滑加减速）",
+            "Single-tap increment for speed up / down shortcuts (holding continues smoothly)",
+        ),
+    )
+}
+
+pub(in crate::ui) const fn speed_step_options()
+-> [(&'static str, iris_core::settings::SpeedStep); 4] {
+    use iris_core::settings::SpeedStep;
+    [
+        (SpeedStep::Cents1.label(), SpeedStep::Cents1),
+        (SpeedStep::Cents5.label(), SpeedStep::Cents5),
+        (SpeedStep::Cents10.label(), SpeedStep::Cents10),
+        (SpeedStep::Cents25.label(), SpeedStep::Cents25),
+    ]
+}
+
+pub(in crate::ui) const fn simultaneous_playback_copy(
+    loc: UiLocale,
+) -> (&'static str, &'static str) {
+    (
+        loc.pick("允许多窗口同时播放", "Allow Simultaneous Multi-Window Playback"),
+        loc.pick(
+            "开启后多个窗口可同时播放视频或音频（默认仅单一窗口活跃播放）",
+            "When enabled, multiple windows can play video or audio simultaneously (by default, starting playback pauses other windows)",
         ),
     )
 }

@@ -17,7 +17,7 @@ use iris_core::player::{
 };
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, BOOST_MAX_VOLUME, DEFAULT_MAX_VOLUME,
-    DeinterlaceMode, OnEof, PhotoDefault, Settings, VideoEqProfile,
+    DeinterlaceMode, OnEof, PhotoDefault, Settings, SpeedStep, VideoEqProfile,
 };
 
 use super::{
@@ -270,6 +270,10 @@ impl SessionPort for FakeSession {
                 self.state.volume = (self.state.volume + d).clamp(0., 100.);
                 self.commands.push(format!("VolumeBy({d})"));
             }
+            Command::SetMute(muted) => {
+                self.state.muted = *muted;
+                self.commands.push(format!("SetMute({muted})"));
+            }
             Command::ToggleMute => {
                 self.state.muted = !self.state.muted;
                 self.commands.push("ToggleMute".into());
@@ -282,11 +286,18 @@ impl SessionPort for FakeSession {
                 self.state.loop_file = *on;
                 self.commands.push(format!("SetLoop({on})"));
             }
+            Command::SetSubVisibility(visible) => {
+                self.state.subs_visible = *visible;
+                self.commands.push(format!("SetSubVisibility({visible})"));
+            }
             Command::ToggleSubtitles => {
                 self.state.subs_visible = !self.state.subs_visible;
                 self.commands.push("ToggleSubtitles".into());
             }
-            Command::NextSubtitle => self.commands.push("NextSubtitle".into()),
+            Command::NextSubtitle => {
+                self.state.subs_visible = true;
+                self.commands.push("NextSubtitle".into());
+            }
             Command::SubSeekNext => self.commands.push("SubSeekNext".into()),
             Command::SubSeekPrev => self.commands.push("SubSeekPrev".into()),
             Command::SetSubDelay(d) => {
@@ -364,7 +375,10 @@ impl SessionPort for FakeSession {
             }
             Command::ResetVideoEq => self.commands.push("ResetVideoEq".into()),
             Command::SelectChapter(i) => self.commands.push(format!("SelectChapter({i})")),
-            Command::SelectSubtitle(id) => self.commands.push(format!("SelectSubtitle({id:?})")),
+            Command::SelectSubtitle(id) => {
+                self.state.subs_visible = id.is_some();
+                self.commands.push(format!("SelectSubtitle({id:?})"));
+            }
             Command::SelectSecondarySubtitle(id) => {
                 self.state.secondary_sub = id.map(|v| v.to_string()).unwrap_or_default();
                 self.commands
@@ -1658,23 +1672,23 @@ fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
     let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
 
     // 1. Repeated single taps with key-up reset always advance by exact 0.01x.
-    let tap1 = ctrl.step_speed_shortcut(1, t0);
+    let tap1 = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0);
     assert_eq!(tap1.osd.as_deref(), Some("倍速 · 1.01×"));
     assert_eq!(ctrl.session().state().speed, 1.01);
     ctrl.reset_speed_shortcut_ramp();
 
-    let tap2 = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(80));
+    let tap2 = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0 + Duration::from_millis(80));
     assert_eq!(tap2.osd.as_deref(), Some("倍速 · 1.02×"));
     assert_eq!(ctrl.session().state().speed, 1.02);
     ctrl.reset_speed_shortcut_ramp();
 
-    let down_tap = ctrl.step_speed_shortcut(-1, t0 + Duration::from_millis(160));
+    let down_tap = ctrl.step_speed_shortcut(-1, SpeedStep::Cents1, t0 + Duration::from_millis(160));
     assert_eq!(down_tap.osd.as_deref(), Some("倍速 · 1.01×"));
     assert_eq!(ctrl.session().state().speed, 1.01);
     ctrl.reset_speed_shortcut_ramp();
 
     // Non-keyboard fine step also moves by exact 0.01x without arming a hold ramp.
-    let fine = ctrl.step_speed_fine(-1);
+    let fine = ctrl.step_speed_fine(-1, SpeedStep::Cents1);
     assert_eq!(fine.osd.as_deref(), Some("倍速 · 1.00×"));
     assert_eq!(ctrl.session().state().speed, 1.0);
 
@@ -1682,18 +1696,22 @@ fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
     // smoothly across all three phases to 4.00x even if a stale mpv Speed event lags.
     let hold_start = t0 + Duration::from_secs(2);
     assert_eq!(
-        ctrl.step_speed_shortcut(1, hold_start).osd.as_deref(),
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents1, hold_start)
+            .osd
+            .as_deref(),
         Some("倍速 · 1.01×")
     );
     let repeat0 = hold_start + Duration::from_millis(450);
     assert_eq!(
-        ctrl.step_speed_shortcut(1, repeat0).osd.as_deref(),
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents1, repeat0)
+            .osd
+            .as_deref(),
         Some("倍速 · 1.03×")
     );
 
     // Simulate a lagged mpv Speed(1.01) echo mid-hold; the ramp must not regress backwards.
     ctrl.session_mut().state.speed = 1.01;
-    let tick1 = ctrl.step_speed_shortcut(1, repeat0 + Duration::from_millis(30));
+    let tick1 = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, repeat0 + Duration::from_millis(30));
     assert_eq!(tick1.osd.as_deref(), Some("倍速 · 1.05×"));
     assert_eq!(ctrl.session().state().speed, 1.05);
 
@@ -1702,7 +1720,7 @@ fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
     let mut max_step = 0.0_f64;
     for _ in 0..60 {
         now += Duration::from_millis(30);
-        let _ = ctrl.step_speed_shortcut(1, now);
+        let _ = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, now);
         let cur = ctrl.session().state().speed;
         assert!(cur >= prev, "held speed must be monotonic");
         max_step = max_step.max(cur - prev);
@@ -1716,24 +1734,87 @@ fn speed_shortcut_taps_step_by_0_01_and_holding_accelerates_smoothly() {
 
     // 3. Reversing direction without a key-up resets back to an exact -0.01x tap.
     let rev_t = now + Duration::from_millis(30);
-    let rev = ctrl.step_speed_shortcut(-1, rev_t);
+    let rev = ctrl.step_speed_shortcut(-1, SpeedStep::Cents1, rev_t);
     assert_eq!(rev.osd.as_deref(), Some("倍速 · 3.99×"));
     assert_eq!(ctrl.session().state().speed, 3.99);
 
     // 4. A stale gap (>1200ms after initial press) resets to a fresh 0.01x tap.
     let stale_t = rev_t + Duration::from_millis(1300);
-    let stale = ctrl.step_speed_shortcut(-1, stale_t);
+    let stale = ctrl.step_speed_shortcut(-1, SpeedStep::Cents1, stale_t);
     assert_eq!(stale.osd.as_deref(), Some("倍速 · 3.98×"));
     assert_eq!(ctrl.session().state().speed, 3.98);
 
     // 5. Holding SpeedDown clamps cleanly at 0.25x.
     let mut down_t = stale_t + Duration::from_millis(450);
-    let _ = ctrl.step_speed_shortcut(-1, down_t);
+    let _ = ctrl.step_speed_shortcut(-1, SpeedStep::Cents1, down_t);
     for _ in 0..80 {
         down_t += Duration::from_millis(30);
-        let _ = ctrl.step_speed_shortcut(-1, down_t);
+        let _ = ctrl.step_speed_shortcut(-1, SpeedStep::Cents1, down_t);
     }
     assert_eq!(ctrl.session().state().speed, 0.25);
+}
+
+#[test]
+fn speed_shortcut_honors_coarse_steps_and_holds_exact_multiples() {
+    let t0 = Instant::now();
+    let mut ctrl = PlaybackOrchestrator::new(FakeSession::default(), t0);
+
+    // 0.05x single taps.
+    let up = ctrl.step_speed_shortcut(1, SpeedStep::Cents5, t0);
+    assert_eq!(up.osd.as_deref(), Some("倍速 · 1.05×"));
+    assert_eq!(ctrl.session().state().speed, 1.05);
+    ctrl.reset_speed_shortcut_ramp();
+
+    let fine_down = ctrl.step_speed_fine(-1, SpeedStep::Cents5);
+    assert_eq!(fine_down.osd.as_deref(), Some("倍速 · 1.00×"));
+    assert_eq!(ctrl.session().state().speed, 1.0);
+
+    // 0.10x taps and held repeats stay exact 0.10x multiples even when mpv lags behind.
+    let h0 = t0 + Duration::from_secs(1);
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents10, h0)
+            .osd
+            .as_deref(),
+        Some("倍速 · 1.10×")
+    );
+    let r0 = h0 + Duration::from_millis(450);
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents10, r0)
+            .osd
+            .as_deref(),
+        Some("倍速 · 1.20×")
+    );
+    // Simulate a lagged mpv Speed(1.10) echo mid-hold; paced 30ms repeats must not overshoot
+    // or regress, and advance to an exact 1.30x multiple once 100ms of hold time accumulates.
+    ctrl.session_mut().state.speed = 1.10;
+    let mut r_tick = r0;
+    let mut reached_130 = None;
+    for _ in 0..4 {
+        r_tick += Duration::from_millis(30);
+        let out = ctrl.step_speed_shortcut(1, SpeedStep::Cents10, r_tick);
+        if out.osd.is_some() {
+            reached_130 = out.osd;
+        }
+    }
+    assert_eq!(reached_130.as_deref(), Some("倍速 · 1.30×"));
+    assert_eq!(ctrl.session().state().speed, 1.30);
+    ctrl.reset_speed_shortcut_ramp();
+
+    // 0.25x steps advance cleanly by 0.25x and clamp at bounds.
+    let _ = ctrl.reset_speed();
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents25, r_tick + Duration::from_millis(100))
+            .osd
+            .as_deref(),
+        Some("倍速 · 1.25×")
+    );
+    ctrl.reset_speed_shortcut_ramp();
+    assert_eq!(
+        ctrl.step_speed_shortcut(1, SpeedStep::Cents25, r_tick + Duration::from_millis(200))
+            .osd
+            .as_deref(),
+        Some("倍速 · 1.50×")
+    );
 }
 
 #[test]
@@ -1788,8 +1869,8 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     // Arm track cycle OSD flags and an active held speed ramp on file A.
     let _ = ctrl.cycle_audio_track();
     let _ = ctrl.cycle_subtitle_track();
-    let _ = ctrl.step_speed_shortcut(1, t0);
-    let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(450));
+    let _ = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0);
+    let _ = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0 + Duration::from_millis(450));
     assert!(ctrl.deferred_osd.audio && ctrl.deferred_osd.sub && ctrl.speed_ramp.is_some());
 
     // Switching to file B clears all transient per-file OSD/ramp flags.
@@ -1813,7 +1894,7 @@ fn media_open_clears_stale_track_announcements_and_speed_ramp() {
     // Failed media open also clears stale flags.
     let _ = ctrl.cycle_audio_track();
     let _ = ctrl.cycle_subtitle_track();
-    let _ = ctrl.step_speed_shortcut(1, t0 + Duration::from_millis(600));
+    let _ = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0 + Duration::from_millis(600));
     let _ = ctrl.on_media_open_failed(t0 + Duration::from_millis(650));
     assert!(!ctrl.deferred_osd.audio && !ctrl.deferred_osd.sub && ctrl.speed_ramp.is_none());
 }
@@ -3174,7 +3255,7 @@ fn sticky_osd_flags_error_stop_resets_and_cancelled_load_folder_skip() {
     let _ = err_ctrl.cycle_audio_track();
     let _ = err_ctrl.cycle_subtitle_track();
     let _ = err_ctrl.set_volume(50.0, t0);
-    let _ = err_ctrl.step_speed_shortcut(1, t0);
+    let _ = err_ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0);
     assert!(err_ctrl.current_folder_skip().is_some());
     assert!(err_ctrl.deferred_osd.audio && err_ctrl.deferred_osd.sub);
     assert!(err_ctrl.deferred_osd.volume.is_some() && err_ctrl.speed_ramp.is_some());
@@ -3799,7 +3880,7 @@ fn direct_hold_speed_boost_shortcut_engages_immediately_and_cooperates_with_spee
     //    1.50x pre-boost speed (`1.51x`), never from `3.00x`, and releasing `d` preserves `1.51x`!
     let _ = ctrl.on_hold_speed_boost_key_down(key_d.clone(), HoldSpeedBoostRate::Three);
     assert_eq!(ctrl.session().state().speed, 3.0);
-    let stepped = ctrl.step_speed_shortcut(1, t0);
+    let stepped = ctrl.step_speed_shortcut(1, SpeedStep::Cents1, t0);
     assert!(stepped.error.is_none());
     assert!(!ctrl.is_temporary_speed_boost_active());
     assert!((ctrl.session().state().speed - 1.51).abs() < 1e-6);
@@ -4163,7 +4244,7 @@ fn rejected_explicit_speed_and_revoked_deferred_rule_restore_pre_hold_speed() {
     let key = HeldBoostKey::from_parts("d", true, false, false, false);
     ctrl.on_hold_speed_boost_key_down(key.clone(), HoldSpeedBoostRate::Three);
     ctrl.session_mut().fail_next = Some(PlayerActionError::NotSeekable);
-    assert!(ctrl.step_speed_fine(1).error.is_some());
+    assert!(ctrl.step_speed_fine(1, SpeedStep::Cents1).error.is_some());
     assert!(ctrl.is_temporary_speed_boost_active());
     assert_eq!(ctrl.session().state().speed, 3.);
     assert_eq!(ctrl.effective_baseline_speed(), 1.1);

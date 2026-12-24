@@ -50,7 +50,7 @@ Rust 包 `iris-api` 和 `iris-plugin-sdk` 使用 Cargo 版本 `0.4.0`。清单�
 
 ## 2. 选择与宿主接口对应的 SDK
 
-Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。当前源码 API `0.1.4` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.4` 的插件。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
+Iris v0.0.43 使用已发布的 [iris-api](https://crates.io/crates/iris-api/0.0.3) 与 [iris-plugin-sdk](https://crates.io/crates/iris-plugin-sdk/0.0.3)。[社区模板](https://github.com/iris-plugins/iris-plugin-template)以这版为最低目标。v0.0.44–v0.0.53 的宿主 API 是 `0.1.0`，v0.0.54–v0.0.59 是 `0.1.1`。当前源码 API `0.1.4` 延续 `0.1.x` 冻结契约，可加载声明 `0.0.3` 或 `0.1.0` 至 `0.1.4` 的插件。Rust 包版本为 `0.4.0`，详见[接口升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。脚手架默认将检出版本的源码与许可证放入 `vendor/`，请和工作流一起提交。
 
 API 与 SDK 通过 `.github/workflows/plugin-sdk-publish.yml` 同步发布。变更发布包内容必须升版本。兼容变更递增补丁位，破坏既有插件的变更才切换系列。完整规则、协商示例与发布步骤见[升级指南](PLUGIN_API_0_0_1_MIGRATION.md)。
 

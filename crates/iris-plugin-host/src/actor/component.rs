@@ -93,6 +93,12 @@ pub(crate) struct Delivery {
     // One pending replacement per native surface, including explicit clears.
     pub slots: BTreeMap<Surface, (Arc<Update>, usize)>,
     pub refresh: bool,
+    // The Hub and Actor have independent capacity limits. Only a successful
+    // hand-off to the actor changes the last admitted preset state.
+    pub preset_sent: bool,
+    pub preset_changed: bool,
+    pub preset_in_flight: usize,
+    pub preset_retry: Option<Instant>,
     pub overlay_requested: bool,
 }
 
@@ -136,6 +142,42 @@ impl Session {
             id,
             purpose,
         })
+    }
+}
+
+pub(crate) struct PresetDispatch {
+    session: Arc<Session>,
+    active: bool,
+    pub admitted: bool,
+}
+
+impl PresetDispatch {
+    pub(crate) fn new(session: &Arc<Session>, active: bool) -> Self {
+        let mut state = session.lock();
+        state.preset_in_flight += 1;
+        state.preset_retry = None;
+        Self {
+            session: session.clone(),
+            active,
+            admitted: false,
+        }
+    }
+}
+
+impl Drop for PresetDispatch {
+    fn drop(&mut self) {
+        let mut state = self.session.lock();
+        state.preset_in_flight -= 1;
+        if self.admitted {
+            state.preset_changed |= state.preset_sent != self.active;
+            state.preset_sent = self.active;
+        } else if !self.active {
+            state.preset_retry = Some(Instant::now() + std::time::Duration::from_millis(100));
+        }
+        if !state.closed && state.preset_in_flight == 0 {
+            drop(state);
+            (self.session.wake)();
+        }
     }
 }
 

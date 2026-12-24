@@ -31,6 +31,7 @@ const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(40);
 pub(in crate::ui) fn render_top_pill(
     model: &Entity<WindowShell>,
     fullscreen: bool,
+    window: &Window,
     t: ThemeTokens,
     cx: &App,
 ) -> Vec<AnyElement> {
@@ -72,15 +73,11 @@ pub(in crate::ui) fn render_top_pill(
     } else {
         12.
     };
-    let inspecting = m.overlays.info_open && m.playback_view().current_media_uri().is_some();
-    let insets = inspecting
-        .then(|| crate::ui::info::feedback_insets(m, fullscreen))
-        .flatten();
-    let anchor = if inspecting && insets.is_none() {
-        OsdAnchor::BottomCenter
-    } else {
-        m.app.effective_osd_anchor()
-    };
+    let placement = crate::ui::info::feedback_placement(m, fullscreen, window, top_margin, t);
+    let insets = placement.insets;
+    let anchor = placement.anchor;
+    let moved_to_bottom = anchor == OsdAnchor::BottomCenter
+        && m.app.effective_osd_anchor() != OsdAnchor::BottomCenter;
 
     if let Some((msg, is_toast, is_error)) = banner {
         let bottom_margin = if anchor == OsdAnchor::BottomCenter {
@@ -199,7 +196,7 @@ pub(in crate::ui) fn render_top_pill(
     }
 
     if let Some(msg) = status_msg {
-        let status_top = if inspecting && insets.is_none() {
+        let status_top = if moved_to_bottom {
             top_margin + f32::from(t.titlebar_h) + 12.
         } else if out.is_empty() || anchor != OsdAnchor::TopCenter {
             top_margin
@@ -258,9 +255,10 @@ impl WindowShell {
     /// text inputs, plugin sliders, and viewport gestures.
     pub(in crate::ui) fn active_pointer_drag(&self) -> Option<ActivePointerDrag> {
         if self.panels.drag.is_some() {
-            return Some(ActivePointerDrag::Panel);
-        }
-        if self.text_inputs.is_dragging() {
+            Some(ActivePointerDrag::Panel)
+        } else if self.overlays.info_drag.is_some() {
+            Some(ActivePointerDrag::InfoCard)
+        } else if self.text_inputs.is_dragging() {
             Some(ActivePointerDrag::TextField)
         } else if let Some(drag) = self.chrome.scrub.scrollbar_drag {
             Some(ActivePointerDrag::Scrollbar(drag))
@@ -283,6 +281,7 @@ impl WindowShell {
     pub(in crate::ui) fn cancel_all_pointer_drags(&mut self, cx: &mut Context<Self>) -> bool {
         self.cancel_edge_hover_dwell();
         let mut cancelled = self.cancel_panel_drag();
+        cancelled |= self.overlays.info_drag.take().is_some();
         cancelled |= self.chrome.scrub.cancel_active_drags();
         cancelled |= self.active_mut().clear_viewport_gestures();
         cancelled |= self.text_inputs.clear_drag();
@@ -357,8 +356,8 @@ impl WindowShell {
         }
         let ratio = ((x - b.origin.x) / b.size.width).clamp(0., 1.) as f64;
         let vol = crate::ui::controls::volume_from_bar_ratio(ratio, self.settings().max_volume());
-        let out = self.app.playback_mut().set_volume(vol, Instant::now());
-        self.apply_playback_action(out, cx);
+        let (out, wb) = self.app.set_volume(vol, Instant::now());
+        self.apply_remembered_playback_action(out, wb, cx);
         self.notify_ui(cx);
     }
 
@@ -574,6 +573,18 @@ impl WindowShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // GPUI 0.3 classifies input before translating FileDrop::Entered/Pending to
+        // MouseMove. After a key press all drop hitboxes therefore stay suppressed.
+        // Dispatch the first drag move as mouse input after releasing the model borrow.
+        if window.last_input_was_keyboard() && cx.has_active_drag() {
+            let event = ev.clone();
+            window.defer(cx, move |window, cx| {
+                if window.last_input_was_keyboard() && cx.has_active_drag() {
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+                }
+            });
+            return;
+        }
         let previous = self.chrome.mouse_pos.replace(ev.position);
         let wake_chrome = should_wake_chrome(
             self.chrome.last_pointer_pos,
@@ -634,6 +645,25 @@ impl WindowShell {
                 self.move_panel_drag(ev.position, window, false, cx);
                 cx.stop_propagation();
             }
+            Some(ActivePointerDrag::InfoCard) => {
+                if let Some((start_mx, start_my, start_left, start_top)) = self.overlays.info_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let raw = (
+                            start_left + (f32::from(ev.position.x) - start_mx),
+                            start_top + (f32::from(ev.position.y) - start_my),
+                        );
+                        self.overlays.info_pos = Some(crate::ui::info::clamp_dragged_info_pos(
+                            self, raw, window, t,
+                        ));
+                        self.notify_ui(cx);
+                    } else {
+                        self.overlays.info_drag = None;
+                        self.wake_cursor(cx);
+                        self.notify_ui(cx);
+                    }
+                }
+                return;
+            }
             Some(ActivePointerDrag::TextField) => {
                 if self.handle_text_field_drag_move(ev, window, cx) {
                     cx.stop_propagation();
@@ -660,6 +690,7 @@ impl WindowShell {
                     self.set_volume_from_x(ev.position.x, cx);
                 } else {
                     self.chrome.scrub.dragging_volume = false;
+                    self.flush_deferred_memory_save(cx);
                     self.reconcile_dock_hover(window, cx);
                     self.wake_cursor(cx);
                     self.notify_ui(cx);
@@ -811,8 +842,13 @@ impl WindowShell {
             })
             .detach();
         }
+        if self.overlays.info_drag.take().is_some() {
+            self.wake_cursor(cx);
+            self.notify_ui(cx);
+        }
         let volume_released = std::mem::take(&mut self.chrome.scrub.dragging_volume);
         if volume_released {
+            self.flush_deferred_memory_save(cx);
             self.wake_cursor(cx);
             self.notify_ui(cx);
         }

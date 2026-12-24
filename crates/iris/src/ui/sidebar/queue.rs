@@ -1,7 +1,86 @@
 //! Play-queue file prompts used by the 播放列表 page: append files, import and
 //! export `.m3u8` playlists.
 
-use gpui::{Context, PathPromptOptions, Window};
+use super::super::views::model_listener;
+use crate::theme::ThemeTokens;
+use gpui::{
+    AppContext, Context, InteractiveElement, ParentElement, PathPromptOptions,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use iris_core::media_uri::MediaUri;
+
+pub(in crate::ui::sidebar) struct QueueDrag {
+    item: QueueItem,
+    window: u64,
+    epoch: u64,
+}
+
+impl gpui::Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let t = ThemeTokens::of(cx);
+        div()
+            .bg(t.window_bg)
+            .text_color(t.text)
+            .text_size(t.text_sm)
+            .p(px(6.))
+            .max_w(px(240.))
+            .overflow_hidden()
+            .child(self.item.title.clone())
+    }
+}
+
+pub(in crate::ui::sidebar) fn draggable(
+    row: gpui::Stateful<gpui::Div>,
+    item: QueueItem,
+    m: &WindowShell,
+) -> gpui::Stateful<gpui::Div> {
+    let drag = QueueDrag {
+        item,
+        window: m.window_id,
+        epoch: m.app.privacy_epoch(),
+    };
+    row.on_drag(drag, |data, _, _, cx| {
+        cx.new(|_| QueueDrag {
+            item: data.item.clone(),
+            window: data.window,
+            epoch: data.epoch,
+        })
+    })
+}
+
+pub(in crate::ui) fn drop_zone(
+    row: gpui::Stateful<gpui::Div>,
+    model: &gpui::Entity<WindowShell>,
+    before: Option<MediaUri>,
+    t: ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let anchor = before.clone();
+
+    row.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.border_t_2().border_color(t.accent))
+        .drag_over::<QueueDrag>(move |s, _, _, _| s.border_t_2().border_color(t.accent))
+        .on_drop(model_listener(
+            model,
+            move |this, ev: &gpui::ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                if !this.has_active_modal() {
+                    this.queue_paths(ev.paths().to_vec(), anchor.clone(), cx);
+                }
+            },
+        ))
+        .on_drop(model_listener(
+            model,
+            move |this, drag: &QueueDrag, _, cx| {
+                cx.stop_propagation();
+                if !this.has_active_modal()
+                    && this.window_id == drag.window
+                    && this.app.privacy_epoch() == drag.epoch
+                {
+                    this.add_queue_items(vec![drag.item.clone()], before.as_ref(), cx);
+                }
+            },
+        ))
+}
+
 use iris_app::{
     PlaylistExportOutcome, UiLocale, ensure_m3u8_extension, export_queue_to_m3u8_file,
     load_playlist_from_path, resolve_queue_paths,
@@ -86,34 +165,56 @@ impl WindowShell {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
+            let _ = this.update(cx, |this, cx| {
+                if this.app.privacy_epoch() == epoch {
+                    this.queue_paths(paths, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn queue_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        before: Option<MediaUri>,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.app.privacy_epoch();
+        cx.spawn(async move |this, cx| {
             let items = cx
                 .background_executor()
                 .spawn(async move { resolve_queue_paths(paths) })
                 .await;
-            if items.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                if this.app.privacy_epoch() != epoch {
-                    return;
+                if this.app.privacy_epoch() == epoch {
+                    this.add_queue_items(items, before.as_ref(), cx);
                 }
-                let loc = this.ui_locale();
-                let idle = this.playback_view().current_media_uri().is_none()
-                    && !this.media_load_pending();
-                let (added, auto_open) = this.app.extend_queue_with_idle_check(items, idle);
-                this.broadcast_queue_changed_now(None, cx);
-                if let Some(q) = auto_open {
-                    this.open_media_uri(&q.uri, Some(q.title), cx);
-                }
-                this.notify_ui(cx);
-                let msg = match loc {
-                    UiLocale::ZhHans => format!("已追加 {added} 个项目到播放队列"),
-                    UiLocale::En => format!("Appended {added} item(s) to queue"),
-                };
-                this.show_queue_update(msg, cx);
             });
         })
         .detach();
+    }
+
+    fn add_queue_items(
+        &mut self,
+        items: Vec<QueueItem>,
+        before: Option<&MediaUri>,
+        cx: &mut Context<Self>,
+    ) {
+        let idle = self.playback_view().current_media_uri().is_none() && !self.media_load_pending();
+        let (added, auto_open) = self.app.insert_queue_items(items, before, idle);
+        if added > 0 {
+            self.broadcast_queue_changed_now(None, cx);
+        }
+        if let Some(q) = auto_open {
+            self.open_media_uri(&q.uri, Some(q.title), cx);
+        }
+        self.notify_ui(cx);
+        let msg = match self.ui_locale() {
+            UiLocale::ZhHans => format!("已加入 {added} 个项目到播放队列"),
+            UiLocale::En => format!("Added {added} item(s) to queue"),
+        };
+        self.show_queue_update(msg, cx);
     }
 
     fn apply_imported_playlist(

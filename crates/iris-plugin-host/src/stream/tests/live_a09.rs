@@ -171,6 +171,14 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
                 let key_bytes = [ver.wrapping_mul(0x11); 16];
                 write_media(&mut sock, &key_bytes);
             } else if let Some(rest) = target.strip_prefix("/seg/") {
+                // The live edge can serve GET while a separate HEAD still returns 404.
+                if method == "HEAD" {
+                    sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                    continue;
+                }
                 let (num_part, query) = rest.split_once(".ts?sig=").unwrap();
                 let seg_no: usize = num_part.parse().unwrap();
                 let sig: usize = query.parse().unwrap();
@@ -309,7 +317,12 @@ fn a09_remote_live_hls_multi_round_rolling_key_rotation_transient_error_and_revo
         for (offset_idx, seg_url) in seg_urls.iter().enumerate() {
             let seg_no = seq + offset_idx;
             let expected_sig = if offset_idx == 2 { round } else { 0 };
-            let raw_seg = request(seg_url, "GET", "");
+            let range = if offset_idx == 0 {
+                "Range: bytes=0-\r\n"
+            } else {
+                ""
+            };
+            let raw_seg = request(seg_url, "GET", range);
             let (seg_head, seg_body) = split_http(&raw_seg);
             assert!(seg_head.starts_with("HTTP/1.1 200 OK\r\n"), "{seg_head}");
             assert_eq!(

@@ -119,6 +119,10 @@ impl WindowState {
     }
 
     fn apply_snapshot(&mut self, snapshot: PlaybackSnapshot, now_ms: u64, reset_clock: bool) {
+        if self.usage.is_none() {
+            self.snapshot = Some(snapshot);
+            return;
+        }
         if reset_clock {
             self.last_tick_ms = None;
         }
@@ -206,7 +210,12 @@ impl Stats {
                     .route(
                         window,
                         generation,
-                        |state, _, _| state.last_tick_ms = None,
+                        |state, old, new| {
+                            // Seeking changes media position, not the wall clock.
+                            if old.context != new.context || old.media != new.media {
+                                state.last_tick_ms = None;
+                            }
+                        },
                         |state| handle_window_event(state, *body, init, host),
                     )
                     .unwrap_or_else(|| Ok(Vec::new()))
@@ -307,7 +316,9 @@ fn handle_window_event(
             if let Some(snap) = state.snapshot.as_mut() {
                 snap.paused = true;
             }
-            state.record_pace_sample(0.0, true);
+            if state.usage.is_some() {
+                state.record_pace_sample(0.0, true);
+            }
             Ok(state.render_ui(init, state.hud()))
         }
         HostEvent::Seeked { position, .. } => {
@@ -352,15 +363,16 @@ fn handle_window_event(
             paused,
             ..
         } => {
-            let now = host.clock(true)?.0;
+            if let Some(snap) = state.snapshot.as_mut() {
+                snap.position = position;
+                snap.duration = duration;
+                snap.paused = paused;
+            }
             if state.usage.is_none() {
                 return Ok(Vec::new());
             }
-            let playing = !paused
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.media.is_some() || s.uri.is_some());
+            let now = host.clock(true)?.0;
+            let playing = state.playing();
             let changed = playing != state.last_tick_ms.is_some();
             let prior = state.watched_ms / 1000;
             if playing {
@@ -368,11 +380,6 @@ fn handle_window_event(
             }
             state.last_tick_ms = playing.then_some(now);
             let speed = state.snapshot.as_ref().map_or(1.0, |s| s.speed);
-            if let Some(snap) = state.snapshot.as_mut() {
-                snap.position = position;
-                snap.duration = duration;
-                snap.paused = paused;
-            }
             if !changed && prior == state.watched_ms / 1000 {
                 return Ok(Vec::new());
             }
@@ -1172,6 +1179,81 @@ mod tests {
             *capabilities = manifest_grants();
         }
         ev
+    }
+
+    #[test]
+    fn seeking_keeps_wall_time_and_inactive_windows_only_cache_playback() {
+        let mut stats = Stats::default();
+        let mut host = MockHost::default();
+        let mut g = Generation::default();
+        stats.event(init_with_grants(), &mut host).unwrap();
+        begin(&mut stats, &mut host, 1, g);
+        stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        // A succession of seeks must neither add the target position nor
+        // discard real playing time between ticks.
+        for step in 1..=4 {
+            host.clock_ms = 300 * step;
+            g.seek = Id(step);
+            stats
+                .event(
+                    scoped(
+                        1,
+                        g,
+                        HostEvent::Seeked {
+                            generation: g,
+                            position: 10.0 * step as f64,
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+            stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        }
+        assert_eq!(stats.windows.get(&Id(1)).unwrap().watched_ms, 1200);
+        let usage = |id, change| {
+            scoped(
+                1,
+                g,
+                HostEvent::ComponentUse {
+                    use_id: Id(id),
+                    change,
+                },
+            )
+        };
+        stats
+            .event(usage(1, super::ComponentChange::End), &mut host)
+            .unwrap();
+        for n in 1..=2 {
+            host.clock_ms += 1000;
+            stats
+                .event(
+                    scoped(
+                        1,
+                        g,
+                        HostEvent::StateChanged {
+                            generation: g,
+                            snapshot: PlaybackSnapshot {
+                                media: Some(Id(1)),
+                                paused: n == 2,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+        }
+        let idle = stats.windows.get(&Id(1)).unwrap();
+        assert_eq!(idle.watched_ms, 1200);
+        assert!(idle.last_tick_ms.is_none());
+        assert!(idle.snapshot.as_ref().unwrap().paused);
+        stats.event(scoped(1, g, tick(false)), &mut host).unwrap();
+        stats
+            .event(usage(2, super::ComponentChange::Begin), &mut host)
+            .unwrap();
+        let active = stats.windows.get(&Id(1)).unwrap();
+        assert_eq!(active.watched_ms, 0);
+        assert_eq!(active.last_tick_ms, Some(host.clock_ms));
     }
 
     #[test]

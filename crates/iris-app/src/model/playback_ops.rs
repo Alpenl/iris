@@ -10,22 +10,23 @@ use iris_core::catalog::QueueOrder;
 use iris_core::ownership::{
     AutomationOutcome, AutomationOwner, ControlledStateKey, SessionOwnership,
 };
-use iris_core::player::Command;
+use iris_core::photo::PhotoBackground;
+use iris_core::player::{Command, PlaybackState, TrackKind};
 use iris_core::settings::{
     AssOverride, AudioChannelsMode, AudioEqPreset, DEFAULT_SUB_BACK_OPACITY,
     DEFAULT_SUB_BORDER_SIZE, DEFAULT_SUB_POS, DEFAULT_SUB_SHADOW_OFFSET, DeinterlaceMode,
     MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET,
     MIN_SUB_BACK_OPACITY, MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, OnEof,
-    ScreenshotFormat, sanitize_sub_font,
+    ScreenshotFormat, Settings, SlideshowInterval, SubLang, sanitize_sub_font,
 };
 use iris_core::store::FolderSkip;
 
 use super::AppModel;
 use crate::playback::{
-    EofOutcome, EqChannel, PlaybackActionOutcome, PlaybackEventReport, SessionPort,
-    SubtitleFlushOutcome,
+    EofOutcome, EqChannel, PlaybackActionOutcome, PlaybackEventReport, PlaybackOrchestrator,
+    SessionPort, SubtitleFlushOutcome,
 };
-use crate::workbench::WorkbenchDomainChanges;
+use crate::workbench::{PersistMode, WorkbenchDomainChanges};
 
 impl<S> AppModel<S> {
     pub fn set_screenshot_format(&mut self, format: ScreenshotFormat) -> WorkbenchDomainChanges {
@@ -46,9 +47,247 @@ impl<S> AppModel<S> {
         self.workbench.save_settings();
         WorkbenchDomainChanges::changed()
     }
+
+    /// Returns `true` when deferred high-frequency global memory edits await a disk flush.
+    pub fn has_deferred_memory_save(&self) -> bool {
+        self.workbench.has_deferred_save()
+    }
+
+    /// Flushes any pending deferred global memory edits to `settings.conf`.
+    pub fn flush_deferred_memory_save(&mut self) -> bool {
+        self.workbench.flush_deferred_save()
+    }
+
+    /// Remembers the global "keep zoom and pan on photo page turns" preference.
+    pub fn set_photo_keep_view(&mut self, keep_view: bool) -> WorkbenchDomainChanges {
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.photo_keep_view = keep_view)
+    }
+
+    /// Remembers the global photo slideshow interval (`3s` / `5s` / `10s`).
+    pub fn set_slideshow_interval(
+        &mut self,
+        interval: SlideshowInterval,
+    ) -> WorkbenchDomainChanges {
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.slideshow_interval = interval)
+    }
+
+    /// Remembers the global photo slideshow shuffle preference.
+    pub fn set_slideshow_shuffle(&mut self, shuffle: bool) -> WorkbenchDomainChanges {
+        self.workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.slideshow_shuffle = shuffle)
+    }
 }
 
 impl<S: SessionPort> AppModel<S> {
+    /// Executes a user-initiated playback action and, on success, commits the resulting
+    /// remembered fields into global [`Settings`] (respecting `PresetRuntime` ownership and
+    /// immediate vs. debounced persistence).
+    fn run_remembered_playback(
+        &mut self,
+        mode: PersistMode,
+        action: impl FnOnce(&mut PlaybackOrchestrator<S>) -> PlaybackActionOutcome,
+        remember: impl FnOnce(&PlaybackState, &mut Settings),
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let out = action(&mut self.playback);
+        if out.error.is_some() {
+            return (out, WorkbenchDomainChanges::empty());
+        }
+        let state = self.playback.session().state();
+        let wb = self
+            .workbench
+            .commit_settings_edit(mode, |s| remember(state, s));
+        (out, wb)
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            |pb| pb.set_speed(speed),
+            |st, s| s.speed = Some(st.speed),
+        )
+    }
+
+    pub fn step_speed(
+        &mut self,
+        direction: isize,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            |pb| pb.step_speed(direction),
+            |st, s| s.speed = Some(st.speed),
+        )
+    }
+
+    pub fn step_speed_fine(
+        &mut self,
+        direction: isize,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let step = self.workbench.settings.speed_step;
+        self.run_remembered_playback(
+            PersistMode::Deferred,
+            |pb| pb.step_speed_fine(direction, step),
+            |st, s| s.speed = Some(st.speed),
+        )
+    }
+
+    pub fn step_speed_shortcut(
+        &mut self,
+        direction: isize,
+        now: Instant,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let step = self.workbench.settings.speed_step;
+        self.run_remembered_playback(
+            PersistMode::Deferred,
+            |pb| pb.step_speed_shortcut(direction, step, now),
+            |st, s| s.speed = Some(st.speed),
+        )
+    }
+
+    pub fn reset_speed(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::reset_speed,
+            |st, s| s.speed = Some(st.speed),
+        )
+    }
+
+    pub fn set_volume(
+        &mut self,
+        volume: f64,
+        now: Instant,
+    ) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Deferred,
+            |pb| pb.set_volume(volume, now),
+            |st, s| {
+                s.volume = Some(st.volume);
+                s.muted = st.muted;
+            },
+        )
+    }
+
+    pub fn adjust_volume_by(
+        &mut self,
+        delta: f64,
+        now: Instant,
+    ) -> Result<WorkbenchDomainChanges, anyhow::Error> {
+        self.playback.adjust_volume_by(delta, now)?;
+        let st = self.playback.session().state();
+        let (volume, muted) = (st.volume, st.muted);
+        Ok(self
+            .workbench
+            .commit_settings_edit(PersistMode::Deferred, |s| {
+                s.volume = Some(volume);
+                s.muted = muted;
+            }))
+    }
+
+    pub fn reset_volume(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::reset_volume,
+            |st, s| {
+                s.volume = Some(st.volume);
+                s.muted = st.muted;
+            },
+        )
+    }
+
+    pub fn toggle_mute(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::toggle_mute,
+            |st, s| {
+                s.volume = Some(st.volume);
+                s.muted = st.muted;
+            },
+        )
+    }
+
+    pub fn toggle_subtitles(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::toggle_subtitles,
+            |st, s| s.sub_visible = st.subs_visible,
+        )
+    }
+
+    fn sync_remembered_sub_lang_from_track(
+        &mut self,
+        lang: &str,
+        title: &str,
+    ) -> WorkbenchDomainChanges {
+        let current = self.workbench.settings.sub_lang;
+        let Some(inferred) = SubLang::from_track(lang, title, current) else {
+            return WorkbenchDomainChanges::empty();
+        };
+        if inferred == current {
+            return WorkbenchDomainChanges::empty();
+        }
+        let wb = self
+            .workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| s.sub_lang = inferred);
+        if wb.changed {
+            self.playback.session_mut().set_sub_lang(inferred);
+        }
+        wb
+    }
+
+    pub fn select_subtitle(&mut self, id: i64) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        let track_meta = self
+            .playback
+            .session()
+            .tracks_of(TrackKind::Sub)
+            .into_iter()
+            .find(|tr| tr.id == id)
+            .map(|tr| (tr.lang.clone(), tr.title.clone()));
+        let out = self.playback.select_subtitle(id);
+        if out.error.is_some() {
+            return (out, WorkbenchDomainChanges::empty());
+        }
+        let subs_visible = self.playback.session().state().subs_visible;
+        let prev_lang = self.workbench.settings.sub_lang;
+        let inferred_lang = track_meta
+            .as_ref()
+            .and_then(|(lang, title)| SubLang::from_track(lang, title, prev_lang));
+        let wb = self
+            .workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.sub_visible = subs_visible;
+                if let Some(lang) = inferred_lang {
+                    s.sub_lang = lang;
+                }
+            });
+        if let Some(lang) = inferred_lang
+            && lang != prev_lang
+        {
+            self.playback.session_mut().set_sub_lang(lang);
+        }
+        (out, wb)
+    }
+
+    pub fn cycle_subtitle_track(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
+        self.run_remembered_playback(
+            PersistMode::Immediate,
+            PlaybackOrchestrator::cycle_subtitle_track,
+            |st, s| s.sub_visible = st.subs_visible,
+        )
+    }
+
+    pub fn set_photo_background(
+        &mut self,
+        background: PhotoBackground,
+    ) -> anyhow::Result<WorkbenchDomainChanges> {
+        self.playback.set_photo_background(background)?;
+        Ok(self
+            .workbench
+            .commit_settings_edit(PersistMode::Immediate, |s| {
+                s.photo_background = background;
+            }))
+    }
+
     /// Current video parent and its preferences. An absent inner value means the
     /// profile could not be read and must not be overwritten.
     pub fn current_folder_skip(&self) -> Option<(&Path, Option<FolderSkip>)> {
@@ -111,9 +350,14 @@ impl<S: SessionPort> AppModel<S> {
 
     pub fn toggle_volume_boost(&mut self) -> (PlaybackActionOutcome, WorkbenchDomainChanges) {
         let enabled = !self.workbench.settings.volume_boost;
-        self.workbench.settings.volume_boost = enabled;
-        self.workbench.save_settings();
         let out = self.playback.set_volume_boost(enabled);
+        let max_vol = self.playback.session().state().max_volume;
+        let clamped_vol = self.playback.session().state().volume;
+        self.workbench.settings.volume_boost = enabled;
+        if !enabled && self.workbench.settings.volume.is_some_and(|v| v > max_vol) {
+            self.workbench.settings.volume = Some(clamped_vol);
+        }
+        self.workbench.save_settings();
         (out, WorkbenchDomainChanges::changed())
     }
 
@@ -379,12 +623,24 @@ impl<S: SessionPort> AppModel<S> {
         rev
     }
 
-    /// Flushes deferred external subtitles onto playback and propagates bumped track revisions
-    /// to `WindowSession`.
-    pub fn flush_pending_subtitles(&mut self) -> SubtitleFlushOutcome {
+    /// Flushes deferred external subtitles onto playback, propagates bumped track revisions
+    /// to `WindowSession`, and remembers `sub_visible = true` when at least one track loaded.
+    pub fn flush_pending_subtitles(&mut self) -> (SubtitleFlushOutcome, WorkbenchDomainChanges) {
         let out = self.playback.flush_pending_subtitles();
         self.sync_subtitle_track_revisions_to_plugins();
-        out
+        let loaded_any = matches!(
+            &out,
+            SubtitleFlushOutcome::Loaded { count }
+                | SubtitleFlushOutcome::PartialFailure { count, .. }
+                if *count > 0
+        );
+        let wb = if loaded_any {
+            self.workbench
+                .commit_settings_edit(PersistMode::Immediate, |s| s.sub_visible = true)
+        } else {
+            WorkbenchDomainChanges::empty()
+        };
+        (out, wb)
     }
 
     pub(super) fn sync_subtitle_track_revisions_to_plugins(&mut self) {
@@ -567,7 +823,7 @@ impl<S: SessionPort> AppModel<S> {
     ) -> PlaybackEventReport {
         let media_load_pending = self.has_media_load_pending();
         let effective_on_eof = self.effective_playback_mode();
-        let report = self.playback.process_session_updates(
+        let mut report = self.playback.process_session_updates(
             batch,
             media_load_pending,
             self.plugins.scoped_released(),
@@ -580,6 +836,10 @@ impl<S: SessionPort> AppModel<S> {
         }
         if report.changes.loaded_or_reconfigured || report.changes.subtitle_track_changed {
             self.sync_subtitle_track_revisions_to_plugins();
+        }
+        if let Some((lang, title)) = report.cycled_subtitle_track.clone() {
+            let wb = self.sync_remembered_sub_lang_from_track(&lang, &title);
+            report.workbench_synced |= wb.changed;
         }
         if let Some(wb) = self.custom_workbench.as_mut() {
             let st = self.playback.session().state();

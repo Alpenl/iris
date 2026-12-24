@@ -44,6 +44,7 @@ mod plugin_runtime;
 use plugin_ui::panels;
 mod plugin_ui;
 mod popover;
+pub(in crate::ui) mod presenter_control;
 mod settings;
 mod sidebar;
 mod state;
@@ -195,6 +196,7 @@ pub(in crate::ui) struct WindowShell {
     cursor_hidden: bool,
     last_macos_traffic_lights: Cell<Option<(bool, bool, f32)>>,
     media_keys: Option<MediaKeyBridge>,
+    memory_flush_task: Option<Task<()>>,
     pending_launch_action: Option<WindowLaunchAction>,
     _pending_launch_timeout: Option<Task<()>>,
     root_view: Option<WeakEntity<IrisWindow>>,
@@ -468,6 +470,7 @@ impl WindowShell {
         self.end_photo_peek(Some(&event.keystroke.key), cx);
         self.handle_speed_boost_key_up(&event.keystroke.key, cx);
         self.app.playback_mut().reset_speed_shortcut_ramp();
+        self.flush_deferred_memory_save(cx);
     }
 
     fn handle_root_modifiers_changed(
@@ -653,6 +656,7 @@ impl WindowShell {
             });
             cx.defer(move |cx| {
                 WindowManager::close_auxiliary_windows_for_parent(wid_for_close, cx);
+                WindowManager::close_presenter_control(wid_for_close, cx);
             });
             true
         });
@@ -692,6 +696,7 @@ impl WindowShell {
                         cx,
                     );
                     this.app.playback_mut().reset_speed_shortcut_ramp();
+                    this.flush_deferred_memory_save(cx);
                     this.flush_progress_async(cx);
                 }
                 this.sync_window_and_viewport(window, cx);
@@ -835,6 +840,20 @@ impl WindowShell {
         });
 
         let initial_scale = window.scale_factor() as f64;
+        let initial_photo_bg =
+            crate::video::photo_background_pixels(app.settings().photo_background)
+                .ok()
+                .flatten();
+        let mut photos = native_photo::NativePhotos::default();
+        photos.background = initial_photo_bg;
+        photos.keep_view = app.settings().photo_keep_view;
+        let catalog_ui = CatalogUiState {
+            slideshow: iris_app::SlideshowState::with_preferences(
+                app.settings().slideshow_interval,
+                app.settings().slideshow_shuffle,
+            ),
+            ..CatalogUiState::default()
+        };
 
         Self {
             window_id,
@@ -850,9 +869,9 @@ impl WindowShell {
             window_handle,
             focus,
             viewport: Viewport::new(video),
-            photos: native_photo::NativePhotos::default(),
+            photos,
             photo_transfer: photo_transfer::PhotoTransfer::default(),
-            catalog_ui: CatalogUiState::default(),
+            catalog_ui,
             overlays: OverlayState::default(),
             text_inputs,
             chrome: WindowChromeState::new(
@@ -875,6 +894,7 @@ impl WindowShell {
             cursor_hidden: false,
             last_macos_traffic_lights: Cell::new(initial_macos_traffic_lights),
             media_keys,
+            memory_flush_task: None,
             pending_launch_action: None,
             _pending_launch_timeout: None,
             root_view: None,
@@ -1419,6 +1439,7 @@ impl WindowShell {
         let wid = self.window_id;
         cx.defer(move |cx| {
             WindowManager::close_auxiliary_windows_for_parent(wid, cx);
+            WindowManager::close_presenter_control(wid, cx);
         });
         window.remove_window();
     }
@@ -1835,7 +1856,12 @@ impl Render for IrisWindow {
         let show_overlay_tb = m.show_overlay_titlebar();
         let show_app_menu = m.app_menu_visible();
         let show_drop_overlay = has_active_drag && !m.has_active_modal();
-        let drop_label = if m.app.window_occupancy().is_protected() {
+        let drop_label = if m.docked_sidebar_open() || m.floating_sidebar_open() {
+            m.ui_locale().pick(
+                "拖到播放列表加入队列，拖到画面打开文件",
+                "Drop on Playlist to queue or on the picture to open",
+            )
+        } else if m.app.window_occupancy().is_protected() {
             m.ui_locale().pick(
                 "松开以在新窗口打开媒体，或加载字幕",
                 "Drop to Open Media in New Window or Load Subtitles",
@@ -2048,9 +2074,23 @@ impl Render for IrisWindow {
             // The same titlebar overlays media without resizing its surface.
             // (always below anchored overlays & modals)
             .when(show_overlay_tb, |d| {
-                d.child(div().absolute().top_0().left_0().right_0().occlude().child(
-                    titlebar::render_titlebar(&self.model, true, pin_opacity, window, cx),
-                ))
+                // This titlebar occludes the root drop target.
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .occlude()
+                        .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
+                        .child(titlebar::render_titlebar(
+                            &self.model,
+                            true,
+                            pin_opacity,
+                            window,
+                            cx,
+                        )),
+                )
             })
             // Layer 2: anchored overlays mounted in strict `ActiveOverlayLayer` order
             // (`Popover < AppMenu < ContextMenu`, matching keyboard & `Esc` priority).
@@ -2100,9 +2140,15 @@ impl Render for IrisWindow {
                 _ => Vec::new(),
             })
             // Layer 4: feedback (Toast / OSD / loading pill) always on top
-            .children(chrome::render_top_pill(&self.model, fullscreen, t, cx))
-            // Drop-target affordance & handler mounted above Layer 1.5 `.occlude()` overlay
-            // titlebar, suppressed whenever a modal/consent blocks drops.
+            .children(chrome::render_top_pill(
+                &self.model,
+                fullscreen,
+                window,
+                t,
+                cx,
+            ))
+            // Visual feedback only. GPUI consumes a drag at the first matching drop listener
+            // in bubble order. A full-window overlay listener would steal playlist drops.
             .when(show_drop_overlay, |d| {
                 let mut tint = t.accent;
                 tint.a = 0.12;
@@ -2120,7 +2166,6 @@ impl Render for IrisWindow {
                         .bg(tint)
                         .opacity(0.)
                         .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(1.))
-                        .on_drop(model_listener(&self.model, WindowShell::open_dropped_paths))
                         .child(
                             div()
                                 .px(px(14.))

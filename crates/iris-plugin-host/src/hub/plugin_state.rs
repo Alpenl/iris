@@ -330,6 +330,19 @@ impl Plugin {
         }
     }
 
+    pub(super) fn reap_quiescent_control(&mut self, has_window: bool) -> bool {
+        // The actor publishes Stopping during cleanup, then its final status,
+        // then done (Release). Read done (Acquire) before deciding whether the
+        // status permits reaping. Otherwise a trap can look like a normal stop
+        // and disappear before the hub records the fault or suspends retries.
+        if self.control().is_some_and(Control::is_quiescent) && self.wants_control_reap(has_window)
+        {
+            self.runtime = RuntimeSlot::Idle;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn wants_control_reap(&self, has_window: bool) -> bool {
         let Some(running) = self.running() else {
             return false;

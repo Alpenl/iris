@@ -448,17 +448,21 @@ fn media_item_row(
             .size_full(),
         )
     });
-    row.when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
-        .on_mouse_down(MouseButton::Right, on_menu)
-        .on_click(model_listener(model, move |this, _, _, cx| {
-            if !directory_row_present(this.catalog().rows(), &item.uri) {
-                return;
-            }
-            this.catalog_ui.sidebar_kb_active = false;
-            this.open_catalog_item(item.clone(), cx);
-            this.dismiss_floating_sidebar_if_open(cx);
-        }))
-        .into_any_element()
+    row.when_some(
+        iris_core::catalog::QueueItem::from_catalog_item(&item),
+        |row, q| super::super::queue::draggable(row, q, m),
+    )
+    .when_some(entry_desc, |d, desc| d.tooltip(tip(desc, None)))
+    .on_mouse_down(MouseButton::Right, on_menu)
+    .on_click(model_listener(model, move |this, _, _, cx| {
+        if !directory_row_present(this.catalog().rows(), &item.uri) {
+            return;
+        }
+        this.catalog_ui.sidebar_kb_active = false;
+        this.open_catalog_item(item.clone(), cx);
+        this.dismiss_floating_sidebar_if_open(cx);
+    }))
+    .into_any_element()
 }
 
 pub(super) fn render_dir_row(

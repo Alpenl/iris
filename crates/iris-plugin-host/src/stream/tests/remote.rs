@@ -956,16 +956,16 @@ fn probe_and_stash_falls_back_to_bounded_range_and_remembers_strict_origin() {
     let cancel = HttpCancel::default();
 
     let r1 = factory.reader(&res, None).unwrap();
-    let (p1, eof1) = r1.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
-    assert_eq!(p1, body);
-    assert!(eof1);
+    let p1 = r1.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
+    assert_eq!(p1.prefix, body);
+    assert!(p1.eof);
     assert!(rx.recv().unwrap().contains("Range: bytes=0-\r\n"));
     assert!(rx.recv().unwrap().contains("Range: bytes=0-4095\r\n"));
 
     let r2 = factory.reader(&res, None).unwrap();
-    let (p2, eof2) = r2.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
-    assert_eq!(p2, body);
-    assert!(eof2);
+    let p2 = r2.probe_and_stash(ADAPTIVE_PROBE_LIMIT, &cancel).unwrap();
+    assert_eq!(p2.prefix, body);
+    assert!(p2.eof);
     // Origin was remembered: zero 403 probe on the second stream.
     assert!(rx.recv().unwrap().contains("Range: bytes=0-4095\r\n"));
 
@@ -1374,4 +1374,77 @@ fn chunked_200_eof_inside_bounded_range_probe_reports_actual_content_length() {
     drop((relay, sess, grant));
     assert_eq!(ledger.used(None, Resource::HostBytes), 0);
     assert_eq!(ledger.used(None, Resource::Http), 0);
+}
+
+#[test]
+fn hls_preparation_reuses_only_complete_probes_and_resolves_after_redirects() {
+    use crate::stream::prepare::Preparation;
+    use iris_api::{
+        SourceEntryKind,
+        v2::stream::{StreamSource, StreamSpec},
+    };
+    let body = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\npart.ts\n#EXT-X-ENDLIST\n";
+    let redirect = b"HTTP/1.1 302 Found\r\nLocation: /video/live.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for complete in [true, false] {
+        let (_, grant, ledger) = factory();
+        let mut responses = vec![redirect.to_vec()];
+        let bytes = if complete {
+            body.as_bytes()
+        } else {
+            &body.as_bytes()[..32]
+        };
+        responses.push(partial(0, body.len(), bytes, "playlist"));
+        if !complete {
+            responses.push(redirect.to_vec());
+            responses.push(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes(),
+            );
+        }
+        responses.push(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsegment".to_vec(),
+        );
+        let (url, rx, worker) = server(responses);
+        let spec = StreamSpec {
+            source_id: None,
+            entry_id: None,
+            title: None,
+            kind: Some(SourceEntryKind::Video),
+            is_live: false,
+            source: StreamSource::DirectHttp {
+                primary: resource(&grant, &url),
+                fallback_urls: vec![],
+                identity: None,
+            },
+            variants: vec![],
+            active_variant: None,
+            audio_tracks: vec![],
+            subtitles: vec![],
+        };
+        let playback = Preparation {
+            network: grant,
+            ledger,
+            generation: Generation::default(),
+            guest: None,
+            io: None,
+        }
+        .prepare(
+            &spec,
+            &std::collections::BTreeMap::new(),
+            &HttpCancel::default(),
+        )
+        .unwrap();
+        let playlist = String::from_utf8(request(&playback.url, "GET", "")).unwrap();
+        let part = playlist.lines().find(|l| l.starts_with("http://")).unwrap();
+        assert!(request(part, "GET", "").ends_with(b"segment"));
+        worker.join().unwrap();
+        let requests: Vec<_> = rx.into_iter().collect();
+        assert_eq!(requests.len(), if complete { 3 } else { 5 });
+        assert!(requests[1].contains("Range: bytes=0-\r\n"));
+        assert!(requests.last().unwrap().starts_with("GET /video/part.ts "));
+        playback.relay.stop();
+    }
 }

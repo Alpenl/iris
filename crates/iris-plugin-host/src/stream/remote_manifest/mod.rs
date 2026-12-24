@@ -25,10 +25,21 @@ pub(crate) fn convert(
     resource: &RemoteResource,
     cancel: &HttpCancel,
 ) -> Result<Converted, ErrorCode> {
+    let fetched = factory.fetch(resource, cancel, manifest::INPUT_LIMIT)?;
+    convert_fetched(factory, fetched, cancel)
+}
+
+pub(crate) fn convert_fetched(
+    factory: &RemoteFactory,
+    fetched: Fetched,
+    cancel: &HttpCancel,
+) -> Result<Converted, ErrorCode> {
+    if cancel.is_cancelled() {
+        return Err(ErrorCode::Cancelled);
+    }
     let _scratch = factory
         .ledger()
         .reserve(factory.owner(), &[(Resource::HostBytes, 32 << 20)])?;
-    let fetched = factory.fetch(resource, cancel, manifest::INPUT_LIMIT)?;
     let mut build = Build {
         factory,
         cancel,

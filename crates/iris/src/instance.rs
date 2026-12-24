@@ -261,7 +261,7 @@ mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::null;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -422,6 +422,37 @@ mod imp {
         Ok(session)
     }
 
+    fn portable_scope_tag(portable_dir: &Path) -> u64 {
+        let canonical = std::fs::canonicalize(portable_dir).unwrap_or_else(|_| portable_dir.into());
+        let normalized = canonical.to_string_lossy().to_ascii_lowercase();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in normalized.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    pub(super) fn single_instance_names(
+        session: u32,
+        sid: &str,
+        portable_dir: Option<&Path>,
+    ) -> (String, String) {
+        match portable_dir {
+            Some(dir) => {
+                let tag = portable_scope_tag(dir);
+                (
+                    format!(r"Local\Iris.Player.Batch.{sid}.p{tag:016x}"),
+                    format!(r"\\.\pipe\iris-open-batch-v2-{session}-{sid}-p{tag:016x}"),
+                )
+            }
+            None => (
+                format!(r"Local\Iris.Player.Batch.{sid}"),
+                format!(r"\\.\pipe\iris-open-batch-v2-{session}-{sid}"),
+            ),
+        }
+    }
+
     /// Mode-aware single-instance claim.
     ///
     /// When `safe_mode == true` and another instance already owns the single-instance mutex,
@@ -432,7 +463,9 @@ mod imp {
         opened: Sender<OpenRequest>,
         safe_mode: bool,
     ) -> InstanceOutcome {
-        if std::env::var_os("IRIS_SETTINGS").is_some() {
+        if std::env::var_os("IRIS_SETTINGS").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("IRIS_DATA_DIR").is_some_and(|v| !v.is_empty())
+        {
             return InstanceOutcome::Primary(Guard::none());
         }
         let (session, sid) = match (session_id(), crate::platform::pipe::current_user_sid()) {
@@ -442,8 +475,8 @@ mod imp {
                 return InstanceOutcome::Rejected;
             }
         };
-        let endpoint = format!(r"\\.\pipe\iris-open-batch-v2-{session}-{sid}");
-        let mutex_name = format!(r"Local\Iris.Player.Batch.{sid}");
+        let portable_dir = iris_base::fs_util::portable_data_dir();
+        let (mutex_name, endpoint) = single_instance_names(session, &sid, portable_dir.as_deref());
         claim_named_with_mode(&mutex_name, &endpoint, session, initial, opened, safe_mode)
     }
 
@@ -1135,5 +1168,33 @@ mod tests {
         drop(guard2);
         assert!(!super::is_running_instance_locked_at(&lock_path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_windows_single_instance_names_isolate_from_installed_and_other_portable_copies() {
+        let (std_mutex, std_pipe) = super::imp::single_instance_names(1, "S-1-5-21-1", None);
+        let (usb_a_mutex, usb_a_pipe) = super::imp::single_instance_names(
+            1,
+            "S-1-5-21-1",
+            Some(std::path::Path::new(r"E:\Iris\portable_data")),
+        );
+        let (usb_a_case_mutex, usb_a_case_pipe) = super::imp::single_instance_names(
+            1,
+            "S-1-5-21-1",
+            Some(std::path::Path::new(r"e:\iris\PORTABLE_DATA")),
+        );
+        let (usb_b_mutex, usb_b_pipe) = super::imp::single_instance_names(
+            1,
+            "S-1-5-21-1",
+            Some(std::path::Path::new(r"F:\Iris\portable_data")),
+        );
+
+        assert_ne!(std_mutex, usb_a_mutex);
+        assert_ne!(std_pipe, usb_a_pipe);
+        assert_eq!(usb_a_mutex, usb_a_case_mutex);
+        assert_eq!(usb_a_pipe, usb_a_case_pipe);
+        assert_ne!(usb_a_mutex, usb_b_mutex);
+        assert_ne!(usb_a_pipe, usb_b_pipe);
     }
 }

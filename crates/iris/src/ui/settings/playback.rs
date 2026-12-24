@@ -225,10 +225,12 @@ fn render_video_page(
     let has_custom_shot_dir = !s.screenshot_dir.is_empty();
     let (eof_t, eof_h) = s_media::on_eof_copy(loc);
     let (step_t, step_h) = s_media::seek_step_copy(loc);
+    let (speed_step_t, speed_step_h) = s_media::speed_step_copy(loc);
     let (hw_t, hw_h) = s_media::hwdec_copy(loc);
     let (deint_t, deint_h) = s_media::deinterlace_copy(loc);
     let (res_t, res_h) = s_media::resume_playback_copy(loc);
-    let (spd_t, spd_h) = s_media::remember_speed_copy(loc);
+    let (single_win_t, single_win_h) = s_media::single_window_copy(loc);
+    let (simul_t, simul_h) = s_media::simultaneous_playback_copy(loc);
     let (hold_spd_t, hold_spd_h) = s_media::hold_right_speed_boost_copy(loc);
     let (hold_rate_t, hold_rate_h) = s_media::hold_speed_boost_rate_copy(loc);
     let (subs_t, subs_h) = s_media::screenshot_subs_copy(loc);
@@ -275,6 +277,22 @@ fn render_video_page(
             t,
         ))
         .child(setting_row(
+            speed_step_t,
+            speed_step_h,
+            segmented(
+                "set-speed-step",
+                &s_media::speed_step_options(),
+                s.speed_step,
+                t,
+                model,
+                |this, val, _, cx| {
+                    let wb = this.app.workbench_mut().set_speed_step(val);
+                    this.apply_workbench_changes(wb, None, cx);
+                },
+            ),
+            t,
+        ))
+        .child(setting_row(
             res_t,
             res_h,
             toggle(
@@ -289,15 +307,29 @@ fn render_video_page(
             t,
         ))
         .child(setting_row(
-            spd_t,
-            spd_h,
+            single_win_t,
+            single_win_h,
             toggle(
-                "set-speed",
-                s.remember_speed,
+                "set-single-window",
+                s.single_window,
                 t,
                 None,
                 wb_listener(model, |this| {
-                    this.app.workbench_mut().toggle_remember_speed()
+                    this.app.workbench_mut().toggle_single_window()
+                }),
+            ),
+            t,
+        ))
+        .child(setting_row(
+            simul_t,
+            simul_h,
+            toggle(
+                "set-simultaneous-playback",
+                s.simultaneous_playback,
+                t,
+                None,
+                wb_listener(model, |this| {
+                    this.app.workbench_mut().toggle_simultaneous_playback()
                 }),
             ),
             t,

@@ -67,7 +67,7 @@ impl WindowShell {
         self.fullscreen_on_display(1, window, cx);
     }
 
-    fn fullscreen_on_display(
+    pub(in crate::ui) fn fullscreen_on_display(
         &mut self,
         display_index: usize,
         window: &mut Window,
@@ -106,6 +106,12 @@ impl WindowShell {
             );
             return;
         };
+        let origin_display = window.display(cx).map(|display| display.id());
+        let presenter_plan = super::presenter_control::plan_presenter_throw(
+            origin_display,
+            display_id,
+            self.chrome.presenter_origin_display,
+        );
         self.overlays.close_menus();
         let Some(apply_move) = platform::prepare_move_window_to_display(
             window,
@@ -141,22 +147,136 @@ impl WindowShell {
                         );
                         return;
                     }
-                    if !window.is_fullscreen() {
-                        this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
-                        this.record_windowed_display(window, cx);
-                        platform::sync_window_aspect_lock(window, None);
-                        platform::toggle_fullscreen(window, this.always_on_top_target());
-                    } else {
-                        // Moving a fullscreen window across displays leaves the pointer on the
-                        // previous monitor; reconcile hover chrome and viewport/display state now.
-                        this.reconcile_pointer_inside_window(window, cx);
-                        this.sync_window_and_viewport(window, cx);
+                    let wid = this.window_id;
+                    let target_num = display_index + 1;
+                    match presenter_plan {
+                        super::presenter_control::PresenterThrowPlan::OpenControl {
+                            control_display,
+                            return_display,
+                        } => {
+                            this.chrome.presenter_origin_display = return_display;
+                            this.chrome.presenter_target_display_num = Some(target_num);
+                            if !window.is_fullscreen() {
+                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+                                this.record_windowed_display(window, cx);
+                                platform::sync_window_aspect_lock(window, None);
+                                platform::toggle_fullscreen(window, this.always_on_top_target());
+                                // `on_presenter_fullscreen_changed` opens the Presenter Control
+                                // Window once fullscreen finishes settling on the audience screen.
+                            } else {
+                                // Moving a fullscreen window across displays leaves the pointer on
+                                // the previous monitor; reconcile hover chrome and open/refocus
+                                // the Presenter Control Window on the operator monitor.
+                                this.reconcile_pointer_inside_window(window, cx);
+                                this.sync_window_and_viewport(window, cx);
+                                cx.defer(move |cx| {
+                                    WindowManager::open_presenter_control(
+                                        wid,
+                                        control_display,
+                                        target_num,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                        super::presenter_control::PresenterThrowPlan::CloseControl => {
+                            this.chrome.presenter_origin_display = None;
+                            this.chrome.presenter_target_display_num = None;
+                            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+                            if !window.is_fullscreen() {
+                                this.chrome.geometry.prepare_manual_fullscreen_toggle(false);
+                                this.record_windowed_display(window, cx);
+                                platform::sync_window_aspect_lock(window, None);
+                                platform::toggle_fullscreen(window, this.always_on_top_target());
+                            } else {
+                                // The console that sent this may be closing; keep the keyboard here.
+                                window.activate_window();
+                                this.reconcile_pointer_inside_window(window, cx);
+                                this.sync_window_and_viewport(window, cx);
+                            }
+                        }
                     }
                     this.notify_ui(cx);
                 });
             });
         });
         self.chrome.display_move_task = Some(task);
+    }
+
+    /// Synchronizes the dual-screen Presenter Control Window with fullscreen transitions (#324).
+    /// Returns `true` when fullscreen exit initiates moving the restored windowed player back
+    /// onto its original operator display.
+    pub(in crate::ui) fn on_presenter_fullscreen_changed(
+        &mut self,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let wid = self.window_id;
+        if fullscreen {
+            if let Some(control_display) = self.chrome.presenter_origin_display {
+                let target_num = self.chrome.presenter_target_display_num.unwrap_or(2);
+                cx.defer(move |cx| {
+                    WindowManager::open_presenter_control(wid, control_display, target_num, cx);
+                });
+            }
+            return false;
+        }
+        let return_display = self.chrome.presenter_origin_display.take();
+        self.chrome.presenter_target_display_num = None;
+        cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+        let Some(return_display) = return_display else {
+            return false;
+        };
+        if window.display(cx).map(|d| d.id()) == Some(return_display) {
+            return false;
+        }
+        let Some(apply_move) = platform::prepare_move_window_to_display(
+            window,
+            return_display,
+            self.always_on_top_target(),
+        ) else {
+            return false;
+        };
+        let window_handle = self.window_handle;
+        let task = cx.spawn(async move |this, cx| {
+            let moved = apply_move();
+            let _ = window_handle.update(cx, |_, window, app| {
+                if moved {
+                    window.activate_window();
+                    app.activate(true);
+                }
+                let _ = this.update(app, |this, cx| {
+                    this.chrome.display_move_task = None;
+                    if moved {
+                        this.record_windowed_display(window, cx);
+                        this.sync_window_and_viewport(window, cx);
+                        this.notify_ui(cx);
+                    }
+                });
+            });
+        });
+        self.chrome.display_move_task = Some(task);
+        true
+    }
+
+    /// Exits cross-screen fullscreen presentation from the Presenter Control Window (#324).
+    pub(in crate::ui) fn exit_presenter_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.is_fullscreen() {
+            self.overlays.close_menus();
+            self.chrome.geometry.prepare_manual_fullscreen_toggle(true);
+            platform::toggle_fullscreen(window, self.always_on_top_target());
+        } else {
+            self.chrome.presenter_origin_display = None;
+            self.chrome.presenter_target_display_num = None;
+            let wid = self.window_id;
+            cx.defer(move |cx| WindowManager::close_presenter_control(wid, cx));
+            self.notify_ui(cx);
+        }
     }
 
     pub(super) fn toggle_favorite(
@@ -903,12 +1023,12 @@ impl WindowShell {
         self.apply_workbench_changes(wb, None, cx);
     }
 
-    pub(super) fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at(0.25, None, cx);
+    pub(super) fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by_key(0.25, window, cx);
     }
 
-    pub(super) fn zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_at(-0.25, None, cx);
+    pub(super) fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by_key(-0.25, window, cx);
     }
 
     pub(super) fn new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {

@@ -116,6 +116,7 @@ python3 -B scripts/release/verify_upgrade.py replay --repo Alpenl/iris \
 - `replay` 在临时目录里编译前一标签中的更新器，验证两个签名清单、四种安装类型的选包和所有已声明的增量。对照完整包核对重建后的路径、内容、删除清单和 Mac 可执行位。Windows 安装版另测安装目录不可用时选择完整安装程序。此项不替换本机应用。
 - Windows Checks 复用插件测试生成的 `target/debug/iris.exe`，用打包脚本递归检查普通和延迟加载的 DLL。仅调试主程序允许动态导入 `VCRUNTIME140.dll`，此例外不适用于媒体 DLL 和静态链接 CRT 的发行包。新增系统库时对照实际导入的 Windows API 核实来源，媒体 DLL 必须匹配锁定的 SDK 摘要。正式打包会对 release 可执行文件再检查一次。
 - 打包作业分别挂载只读 DMG、在干净的 Windows runner 静默安装并卸载。要求实际安装目录与对应 ZIP 相符，Windows 只排除安装器生成的 `unins000.exe` 和 `unins000.dat`。核对源码附件摘要、媒体锁及 Iris 源码内容。
+- macOS DMG 的拖拽安装窗口固化在已提交的 `Resources/dmg/template.dmg`，打包时只向其中放入 `Iris.app`，不依赖 Finder 自动化。修改 `background.svg`、应用图标或布局后，在 macOS 运行 `scripts/release/dmg_layout.py` 重新生成，再打包并在 Finder 中打开核对。
 - 选择 `mode=local`、`publish_release=false` 时，工作流回放最近两个签名发行版。候选包只执行本机打包检查，不签署新的更新清单。正式发布会把旧客户端校验放在签署候选清单之后、发布之前。旧版本或基础包不可用时停止。
 - macOS 的 `local` 试跑不接收固定签名凭据。发布时若配置[钥匙串连续性签名](MACOS-SIGNING.md)，`verify_payload.py` 只接收公开的证书指纹，在只读 DMG 中复核应用签名、叶证书和指定要求。发布前还要核对两种架构的 DMG 和 ZIP 构建清单，签名方式或指纹不一致即停止。
 - 重试发布时已存在的附件必须与本次暂存结果一致。草稿绑定整套附件摘要，公开版本必须已有可验证的清单和签名，才能补传有证据的缺项。内容冲突时保留原件，禁止以同一版本替换不同内容。
@@ -176,6 +177,12 @@ python3 -B scripts/test-photo-transfer.py --bin target/debug/iris --allow-deskto
 macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立接收器分别以 `NSImage` 和文件 `NSURL` 接收，退出时释放命名板。Windows 会替换桌面剪贴板内容，所以只允许在专用的 GitHub 托管 Windows 运行器上启用。另一进程使用 Win32 API 核对剪贴板所有者、PNG、`CF_DIBV5` 和 `CF_HDROP`。运行 release 开发版时指定对应二进制并加 `--release`，脚本会核对应用报告的调试断言状态。
 
 测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
+
+### #325 AVS3 软件解码
+
+在与 SDK 架构一致的 Mac 或 Windows 主机解压对应的媒体包，执行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。验证程序直接加载包内 libmpv，关闭硬解和用户配置，通过空视频输出解码 [8K 彩条](../scripts/release/fixtures/avs3-8k.ts)。测试片由 uavs3e 单线程编码一帧 7680×4320、10 位 SMPTE 彩条，再用 FFmpeg 无损重封装为 MPEG-TS。预期像素格式为 `yuv420p10`，`signalstats` 的亮度最小值和最大值分别为 19 和 964。
+
+去除行填充的 YUV420P10LE 重建帧 SHA-256 为 `6343ab270d7245630e5f590919ac38e12ac5a0fcc7f4af570eed73702a6eecd7`。可用它独立复核像素。单帧测试不覆盖长视频实时性能、音画同步或 AVS2。
 
 ### #291 嵌入式 libmpv 启动检查（2026-12-21）
 
@@ -351,10 +358,12 @@ python3 -B scripts/plugin-ui-harness.py --bin target/release/iris
 ```bash
 python3 -B scripts/test-controls.py --bin target/debug/iris --output-report target/controls.json
 python3 -B scripts/test-window-interactions.py --bin target/debug/iris --inline-focus
+python3 -B scripts/test-window-interactions.py --bin target/debug/iris --playlist-drop
 ```
 
 - [控件脚本](../scripts/test-controls.py)驱动[四页样例](UI-CONTROLS.md#隔离预览)，按实际控件边界点击，用 GPUI 按下和松开事件检验 Enter 与空格。核对监听次数、焦点、禁用与忙碌、表单冒泡、菜单切换、复制反馈续期和重置。等待渲染就绪后再读取几何与状态。`--output-report` 可省略。
 - 表单页组合深浅两种主题、四档尺寸、中英文和 960 × 660、480 × 660 两种窗口，共 32 组。检查长标签换行、两端点击和样例值保留。其余三页另查两个窗口下的英文 XL 布局。照片的真实缩放边界见[混合媒体与幻灯片](#混合媒体与幻灯片)。
+- 播放列表拖放专项 `--playlist-drop` 使用隔离配置，在键盘操作后向 GPUI 发送外部文件拖放事件。检查空白处追加、指定行前插入、队列落盘顺序、暂停状态和窗口数。仍需分别用 Finder 与资源管理器复核系统拖入。
 - [输入焦点专项](../scripts/test-window-interactions.py)的 `--inline-focus` 需要附带官方 WebDAV 插件。用临时配置打开添加来源表单，在右键菜单打开时单击另一个可见字段。刷新和继续输入后，按控件几何验证焦点仍在新字段。另查 Esc、菜单外点击和下层按钮隔离。该项不读取字段正文，不提交表单，也不连接远端服务。macOS 上先连续发送 ⌘N、⌘W，不等待新窗口创建完成。在唯一剩余的窗口中执行上述检查，再用 ⌘W 关闭末窗，要求进程在 8 秒内正常退出。报告记录剩余窗口 ID 和退出结果。
 
 这两项是按需运行的实窗回归，不依赖桌面截图。预览中的复制只模拟结果。记录各平台的实际运行情况，编译或无头单测不能证明窗口命中、焦点和输入法行为。

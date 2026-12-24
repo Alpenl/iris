@@ -185,6 +185,10 @@ def exercise(binary, album, replacement, output):
             s.resize(960, 680)
             opened(s, a)
             first = mark(a, "first")["window_id"]
+            key(s, "space")
+            at(s, b, native=True)
+            key(s, "left")
+            at(s, a, native=True)
             if sys.platform == "darwin":
                 observed["occlusion"] = restore_after_turn(s, b)
                 opened(s, a)
@@ -209,7 +213,7 @@ def exercise(binary, album, replacement, output):
             key(s, "escape")
             check(not at(s, c, native=True)["photo_comparing"], "escape did not restore single view")
             key(s, "k")
-            key(s, "space")
+            key(s, "alt-i")
             held = at(s, c, native=True)
             key(s, "left")
             kept = mark(b)

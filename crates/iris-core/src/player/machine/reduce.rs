@@ -58,6 +58,7 @@ impl PlayerMachine {
         let restore_policy =
             matches!(transport, LoadedTransport::PluginScoped { .. }) || has_any_plugin_tracks;
         dirty.tracks = true;
+        self.state.subs_visible = true;
         Ok(local_subtitle_ops(&utf8, restore_policy))
     }
 
@@ -93,6 +94,7 @@ impl PlayerMachine {
             ops.extend(local_subtitle_ops(&sub, restore_policy));
         }
         dirty.tracks = true;
+        self.state.subs_visible = true;
         ops
     }
 

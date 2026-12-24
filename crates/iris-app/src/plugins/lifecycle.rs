@@ -664,7 +664,7 @@ impl PluginController {
         if self.safe_mode {
             return PluginBatchOutcome::default();
         }
-        if !self.safe_mode && self.window.has_dynamic_components(plugin_id) {
+        if self.window.has_dynamic_components(plugin_id) {
             let mut out = PluginBatchOutcome::default();
             if let Err(code) = self.window.set_component_preset(plugin_id, true) {
                 out.push_toast(

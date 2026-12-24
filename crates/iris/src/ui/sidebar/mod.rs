@@ -3,6 +3,7 @@ mod catalog_sync;
 mod files;
 mod playlist;
 mod queue;
+pub(in crate::ui) use queue::drop_zone as queue_drop_zone;
 mod sources;
 pub(in crate::ui) use sources::format_add_provider_label;
 

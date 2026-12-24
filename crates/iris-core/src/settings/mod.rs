@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::fs_util;
 use crate::library::{SortBy, SortOrder};
 pub use crate::locale::AppLocale;
+pub use crate::photo::PhotoBackground;
 use crate::write_guard::{WriteBlock, WriteGuard};
 
 use parse::{
@@ -30,9 +31,9 @@ pub use types::{
     MAX_SUB_FONT_LEN, MAX_SUB_POS, MAX_SUB_SCALE, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ,
     MIN_DIRECTORY_WIDTH, MIN_FULLSCREEN_HIDE_MS, MIN_SPEED, MIN_SUB_BACK_OPACITY,
     MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SCALE, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof,
-    OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity, SubLang,
-    TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
-    sub_back_color_hex,
+    OsdAnchor, PhotoDefault, ScreenshotFormat, Side, SideButtonsMode, SidebarRowDensity,
+    SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel,
+    WheelAction, WindowFrame, sub_back_color_hex,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,15 +59,25 @@ pub struct Settings {
     pub window_maximized: bool,
     pub window_fullscreen: bool,
     pub volume: Option<f64>,
+    /// Whether audio output is muted.
+    pub muted: bool,
     pub speed: Option<f64>,
-    /// Restore the last playback speed on launch (otherwise start at 1.0x).
-    pub remember_speed: bool,
+    /// Single-tap increment for `speed_up` / `speed_down` shortcuts (`0.01×`..`0.25×`).
+    pub speed_step: SpeedStep,
     pub on_eof: OnEof,
     /// Seek step in seconds for Left / Right keys.
     pub seek_step: f64,
     pub hwdec: Hwdec,
     /// Resume videos from their last recorded position.
     pub resume_playback: bool,
+    /// Always reuse the current window when opening new media from the file manager,
+    /// File → Open, or drag-and-drop instead of spawning a new window.
+    pub single_window: bool,
+    /// Allow several windows to play video/audio at the same time. Off by default:
+    /// starting or resuming timed playback in one window pauses siblings.
+    pub simultaneous_playback: bool,
+    /// Whether primary subtitles are visible (`mpv sub-visibility`).
+    pub sub_visible: bool,
     pub sub_lang: SubLang,
     /// Subtitle font scale multiplier (mpv `sub-scale`).
     pub sub_scale: f64,
@@ -130,6 +141,14 @@ pub struct Settings {
     pub always_on_top_mode: AlwaysOnTopMode,
     /// Show bottom thumbnail filmstrip when browsing photos.
     pub photo_filmstrip: bool,
+    /// Photo canvas background (`dark` / `light` / `checker`).
+    pub photo_background: PhotoBackground,
+    /// Preserve zoom and pan transform when switching between photos.
+    pub photo_keep_view: bool,
+    /// Auto-advance interval for photo slideshows (`3s` / `5s` / `10s`).
+    pub slideshow_interval: SlideshowInterval,
+    /// Shuffle photo slideshow order.
+    pub slideshow_shuffle: bool,
     /// Plugin IDs explicitly disabled by the user.
     pub disabled_plugins: Vec<String>,
     /// Release-build developer mode: shows local plugin dev-folder sideload and hot
@@ -193,12 +212,16 @@ impl Default for Settings {
             window_maximized: false,
             window_fullscreen: false,
             volume: None,
+            muted: false,
             speed: None,
-            remember_speed: true,
+            speed_step: SpeedStep::Cents1,
             on_eof: OnEof::Pause,
             seek_step: 5.,
             hwdec: Hwdec::AutoSafe,
             resume_playback: true,
+            single_window: false,
+            simultaneous_playback: false,
+            sub_visible: true,
             sub_lang: SubLang::ZhHans,
             sub_scale: DEFAULT_SUB_SCALE,
             sub_pos: DEFAULT_SUB_POS,
@@ -232,6 +255,10 @@ impl Default for Settings {
             screenshot_copy_clipboard: true,
             always_on_top_mode: AlwaysOnTopMode::Never,
             photo_filmstrip: true,
+            photo_background: PhotoBackground::Dark,
+            photo_keep_view: false,
+            slideshow_interval: SlideshowInterval::Sec5,
+            slideshow_shuffle: false,
             disabled_plugins: Vec::new(),
             plugin_developer_mode: false,
             active_preset: "default".into(),
@@ -294,6 +321,33 @@ impl Settings {
         } else {
             DEFAULT_MAX_VOLUME
         }
+    }
+
+    /// Returns `true` when every field applied by `Session::apply_settings` matches `other`.
+    /// Used by cross-window sync so updating global memory baselines (`speed`, `volume`,
+    /// `muted`, `sub_visible`, photo preferences, etc.) propagates to sibling windows for
+    /// future windows and relaunches without replaying live mpv session configuration.
+    pub fn live_session_config_eq(&self, other: &Self) -> bool {
+        self.hwdec == other.hwdec
+            && self.sub_lang == other.sub_lang
+            && self.sub_scale == other.sub_scale
+            && self.on_eof == other.on_eof
+            && self.sub_pos == other.sub_pos
+            && self.sub_font == other.sub_font
+            && self.sub_border_size == other.sub_border_size
+            && self.sub_shadow_offset == other.sub_shadow_offset
+            && self.sub_back_opacity == other.sub_back_opacity
+            && self.sub_ass_override == other.sub_ass_override
+            && self.deinterlace == other.deinterlace
+            && self.audio_channels == other.audio_channels
+            && self.audio_eq_preset == other.audio_eq_preset
+            && self.video_eq_brightness == other.video_eq_brightness
+            && self.video_eq_contrast == other.video_eq_contrast
+            && self.video_eq_saturation == other.video_eq_saturation
+            && self.video_eq_gamma == other.video_eq_gamma
+            && self.volume_boost == other.volume_boost
+            && self.audio_pitch_correction == other.audio_pitch_correction
+            && self.audio_device == other.audio_device
     }
 
     pub fn load() -> Self {
@@ -601,10 +655,11 @@ const FIELDS: &[Field] = &[
     field!(volume:
         load = |s, v| s.volume = parse_finite(v).filter(|v| (0. ..=BOOST_MAX_VOLUME).contains(v)),
         save = |s| s.volume.filter(|v| v.is_finite()).map(|v| format!("{:.0}", v.clamp(0., BOOST_MAX_VOLUME)))),
+    field!(muted: bool),
     field!(speed:
         load = |s, v| s.speed = parse_finite(v).filter(|v| (MIN_SPEED..=MAX_SPEED).contains(v)),
         save = |s| s.speed.filter(|v| v.is_finite()).map(|v| format!("{:.2}", v.clamp(MIN_SPEED, MAX_SPEED)))),
-    field!(remember_speed: bool),
+    field!(speed_step: enum),
     field!(on_eof: enum),
     field!(seek_step:
     load = |s, v| {
@@ -622,6 +677,9 @@ const FIELDS: &[Field] = &[
     }),
     field!(hwdec: enum),
     field!(resume_playback: bool),
+    field!(single_window: bool),
+    field!(simultaneous_playback: bool),
+    field!(sub_visible: bool),
     field!(sub_lang: enum),
     field!(sub_scale: clamped_float f64, MIN_SUB_SCALE, MAX_SUB_SCALE, fmt = "{:.2}"),
     field!(sub_pos: clamped_int i64, MIN_SUB_POS, MAX_SUB_POS),
@@ -669,6 +727,10 @@ const FIELDS: &[Field] = &[
     field!(screenshot_copy_clipboard: bool),
     field!(always_on_top_mode: enum),
     field!(photo_filmstrip: bool),
+    field!(photo_background: enum),
+    field!(photo_keep_view: bool),
+    field!(slideshow_interval: enum),
+    field!(slideshow_shuffle: bool),
     field!(disabled_plugins: ids),
     field!(plugin_developer_mode: bool),
     field!(active_preset: text or "default"),
@@ -724,9 +786,10 @@ mod tests {
         MAX_DIRECTORY_WIDTH, MAX_SUB_BACK_OPACITY, MAX_SUB_BORDER_SIZE, MAX_SUB_FONT_LEN,
         MAX_SUB_POS, MAX_SUB_SHADOW_OFFSET, MAX_VIDEO_EQ, MIN_SUB_BACK_OPACITY,
         MIN_SUB_BORDER_SIZE, MIN_SUB_POS, MIN_SUB_SHADOW_OFFSET, MouseAction, OnEof, OsdAnchor,
-        PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode, SidebarRowDensity,
-        SubLang, TimelineVisibility, UiSize, VideoEqProfile, VideoWheel, WheelAction, WindowFrame,
-        sanitize_sub_font, sub_back_color_hex,
+        PhotoBackground, PhotoDefault, ScreenshotFormat, Settings, Side, SideButtonsMode,
+        SidebarRowDensity, SlideshowInterval, SpeedStep, SubLang, TimelineVisibility, UiSize,
+        VideoEqProfile, VideoWheel, WheelAction, WindowFrame, sanitize_sub_font,
+        sub_back_color_hex,
     };
     use crate::library::{SortBy, SortOrder};
 
@@ -817,12 +880,16 @@ mod tests {
             window_maximized: true,
             window_fullscreen: false,
             volume: Some(180.),
+            muted: true,
             speed: Some(1.5),
-            remember_speed: false,
+            speed_step: SpeedStep::Cents10,
             on_eof: OnEof::Next,
             seek_step: 10.,
             hwdec: Hwdec::Off,
             resume_playback: false,
+            single_window: true,
+            simultaneous_playback: true,
+            sub_visible: false,
             sub_lang: SubLang::En,
             sub_scale: 1.25,
             sub_pos: 85,
@@ -856,6 +923,10 @@ mod tests {
             screenshot_copy_clipboard: false,
             always_on_top_mode: AlwaysOnTopMode::Always,
             photo_filmstrip: false,
+            photo_background: PhotoBackground::Checker,
+            photo_keep_view: true,
+            slideshow_interval: SlideshowInterval::Sec10,
+            slideshow_shuffle: true,
             disabled_plugins: vec!["foo".into(), "bar".into()],
             plugin_developer_mode: true,
             active_preset: "cinema".into(),
@@ -1017,9 +1088,9 @@ mod tests {
              directory_open = false\nsidebar_row_density = comfortable\n\
              windowed_edge_hover_sidebar = false\n\
              remember_window_size = true\nwindow_width = 1280\nwindow_height = 800\n\
-             window_maximized = false\nwindow_fullscreen = false\nvolume = 55\n\
-             speed = 1.25\nremember_speed = true\non_eof = pause\nseek_step = 2.5\n\
-             hwdec = auto-safe\nresume_playback = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
+             window_maximized = false\nwindow_fullscreen = false\nvolume = 55\nmuted = false\n\
+             speed = 1.25\nspeed_step = 0.01\non_eof = pause\nseek_step = 2.5\n\
+             hwdec = auto-safe\nresume_playback = true\nsingle_window = false\nsimultaneous_playback = false\nsub_visible = true\nsub_lang = zh-hans\nsub_scale = 1.00\n\
              sub_pos = 100\nsub_border_size = 3.00\nsub_shadow_offset = 0.00\nsub_back_opacity = 0\n\
              sub_ass_override = no\ndeinterlace = auto\naudio_channels = auto-safe\naudio_eq_preset = flat\n\
              video_eq_brightness = 0\nvideo_eq_contrast = 0\nvideo_eq_saturation = 0\nvideo_eq_gamma = 0\n\
@@ -1028,6 +1099,7 @@ mod tests {
              side_buttons = media_prev_next\nsingle_click_pause = true\nphoto_double_click_actual = true\n\
              fullscreen_hide_ms = 2000\nphoto_default = fit\nsort_by = name\nsort_order = asc\n\
              screenshot_subs = true\nscreenshot_format = png\nscreenshot_copy_clipboard = true\nalways_on_top_mode = never\nphoto_filmstrip = true\n\
+             photo_background = dark\nphoto_keep_view = false\nslideshow_interval = 5s\nslideshow_shuffle = false\n\
              disabled_plugins = a,b\nplugin_developer_mode = false\nactive_preset = default\ntheme_id = graphite\nwindow_frame = standard\ndock_style = standard\ntimeline_visibility = auto\ndock_precision_controls = false\nfit_window_to_video = off\nosd_anchor = top_center\n\
              audio_device = auto\nvolume_boost = false\naudio_pitch_correction = true\n\
              ui_size = standard\nauto_update = auto\nlocale = system\nprivacy_mode = false\n\
@@ -1112,6 +1184,10 @@ mod tests {
             MouseAction::OpenFile,
         ]);
         written(&[PhotoDefault::Fit, PhotoDefault::Actual]);
+        written(&PhotoBackground::ALL);
+        written(SlideshowInterval::ALL);
+        assert_eq!(PhotoBackground::from_conf("sepia"), None);
+        assert_eq!(SlideshowInterval::from_conf("15s"), None);
         written(&[
             ScreenshotFormat::Png,
             ScreenshotFormat::Jpg,
@@ -1154,6 +1230,10 @@ mod tests {
         ]);
         written(&[AppLocale::System, AppLocale::ZhHans, AppLocale::En]);
         written(&HoldSpeedBoostRate::ALL);
+        written(&SpeedStep::ALL);
+        assert_eq!(SpeedStep::default(), SpeedStep::Cents1);
+        assert_eq!(SpeedStep::Cents10.cents(), 10);
+        assert_eq!(SpeedStep::from_conf("0.5"), None);
         assert_eq!(HoldSpeedBoostRate::default(), HoldSpeedBoostRate::Three);
         assert_eq!(HoldSpeedBoostRate::Two.multiplier(), 2.0);
         assert_eq!(HoldSpeedBoostRate::TwoPointFive.multiplier(), 2.5);
@@ -1605,6 +1685,32 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_playback_roundtrips_with_false_default_and_rejects_invalid_values() {
+        let dir = crate::test_util::TestDir::new("settings-simultaneous-playback");
+        let file = dir.join("settings.conf");
+
+        assert!(!Settings::default().simultaneous_playback);
+
+        for enabled in [false, true] {
+            let s = Settings {
+                simultaneous_playback: enabled,
+                ..Settings::default()
+            };
+            s.save_to(&file).unwrap();
+            let raw = std::fs::read_to_string(&file).unwrap();
+            assert!(raw.contains(&format!("simultaneous_playback = {enabled}\n")));
+            let loaded = Settings::load_from_checked(&file);
+            assert!(!loaded.is_write_blocked());
+            assert_eq!(loaded.settings.simultaneous_playback, enabled);
+        }
+
+        std::fs::write(&file, "simultaneous_playback = maybe\n").unwrap();
+        let invalid = Settings::load_from_checked(&file);
+        assert!(!invalid.is_write_blocked());
+        assert!(!invalid.settings.simultaneous_playback);
+    }
+
+    #[test]
     fn screenshot_copy_clipboard_roundtrips_with_true_default_and_rejects_invalid_values() {
         let dir = crate::test_util::TestDir::new("settings-screenshot-copy-clipboard");
         let file = dir.join("settings.conf");
@@ -1629,5 +1735,91 @@ mod tests {
         let invalid = Settings::load_from_checked(&file);
         assert!(!invalid.is_write_blocked());
         assert!(invalid.settings.screenshot_copy_clipboard);
+    }
+
+    #[test]
+    fn sub_lang_from_track_maps_zh_en_and_preserves_other_or_ambiguous_tracks() {
+        for (lang, title, current, expected) in [
+            ("zh-Hant", "", SubLang::ZhHans, Some(SubLang::ZhHant)),
+            ("zh-TW", "", SubLang::ZhHans, Some(SubLang::ZhHant)),
+            ("zh_HK", "", SubLang::Auto, Some(SubLang::ZhHant)),
+            ("cht", "", SubLang::ZhHans, Some(SubLang::ZhHant)),
+            ("cmn-Hant-TW", "", SubLang::En, Some(SubLang::ZhHant)),
+            ("zh-Hans", "", SubLang::ZhHant, Some(SubLang::ZhHans)),
+            ("zh-CN", "", SubLang::ZhHant, Some(SubLang::ZhHans)),
+            ("chs", "", SubLang::En, Some(SubLang::ZhHans)),
+            ("en", "", SubLang::ZhHans, Some(SubLang::En)),
+            ("eng", "", SubLang::Auto, Some(SubLang::En)),
+            ("en-US", "", SubLang::ZhHant, Some(SubLang::En)),
+            ("zh", "繁體中文", SubLang::ZhHans, Some(SubLang::ZhHant)),
+            ("chi", "CHT & ENG", SubLang::ZhHans, Some(SubLang::ZhHant)),
+            ("zho", "简体中文", SubLang::ZhHant, Some(SubLang::ZhHans)),
+            ("zh", "简英双语", SubLang::ZhHant, Some(SubLang::ZhHans)),
+            ("zh", "", SubLang::ZhHant, Some(SubLang::ZhHant)),
+            ("chi", "Chinese", SubLang::ZhHans, Some(SubLang::ZhHans)),
+            ("und", "English [SDH]", SubLang::ZhHans, Some(SubLang::En)),
+            ("", "中英双语", SubLang::ZhHant, Some(SubLang::ZhHant)),
+            ("", "简体字幕", SubLang::En, Some(SubLang::ZhHans)),
+            ("", "繁體字幕", SubLang::En, Some(SubLang::ZhHant)),
+            ("", "French", SubLang::ZhHans, None),
+            ("", "Open Captions", SubLang::ZhHans, None),
+            ("ja", "Japanese", SubLang::ZhHans, None),
+            ("jpn", "Japanese (English signs)", SubLang::ZhHans, None),
+            ("ko", "Korean", SubLang::En, None),
+        ] {
+            assert_eq!(
+                SubLang::from_track(lang, title, current),
+                expected,
+                "lang={lang:?} title={title:?} current={current:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_session_config_eq_distinguishes_live_mpv_config_from_remembered_baselines() {
+        let base = Settings::default();
+        let baseline_only = Settings {
+            volume: Some(42.0),
+            muted: true,
+            speed: Some(1.75),
+            sub_visible: false,
+            photo_background: PhotoBackground::Checker,
+            photo_keep_view: true,
+            slideshow_interval: SlideshowInterval::Sec10,
+            slideshow_shuffle: true,
+            window_width: Some(1400.0),
+            ..base.clone()
+        };
+        assert!(base.live_session_config_eq(&baseline_only));
+
+        let mut live_changed = base.clone();
+        live_changed.sub_lang = SubLang::En;
+        assert!(!base.live_session_config_eq(&live_changed));
+
+        let mut live_eof = base.clone();
+        live_eof.on_eof = OnEof::Loop;
+        assert!(!base.live_session_config_eq(&live_eof));
+
+        let mut live_boost = base.clone();
+        live_boost.volume_boost = true;
+        assert!(!base.live_session_config_eq(&live_boost));
+    }
+
+    #[test]
+    fn removed_remember_speed_key_is_preserved_as_unknown_entry_without_blocking_writes() {
+        let dir = crate::test_util::TestDir::new("settings-removed-remember-speed");
+        let file = dir.join("settings.conf");
+        std::fs::write(&file, "speed = 1.50\nremember_speed = false\n").unwrap();
+
+        let loaded = Settings::load_from_checked(&file);
+        assert!(!loaded.is_write_blocked());
+        assert_eq!(loaded.settings.speed, Some(1.5));
+
+        let mut updated = loaded.settings;
+        updated.muted = true;
+        updated.save_to(&file).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("muted = true\n"));
+        assert!(saved.contains("remember_speed = false\n"));
     }
 }

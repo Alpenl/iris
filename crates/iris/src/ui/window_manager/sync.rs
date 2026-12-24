@@ -636,32 +636,45 @@ impl WindowManager {
     }
 
     /// Enforces process-wide exclusive active timed playback (`Kind::Video | Kind::Audio`):
-    /// when `active_window_id` still holds an active playback claim, silently pauses every
-    /// sibling window (and marks in-flight non-photo sibling loads to open paused) without
-    /// showing a background pause OSD, then refreshes macOS Now Playing focus.
+    /// when `active_window_id` still holds an active playback claim and
+    /// `simultaneous_playback` is off, silently pauses every sibling window (and marks
+    /// in-flight non-photo sibling loads to open paused) without showing a background pause
+    /// OSD, then refreshes macOS Now Playing focus.
+    ///
+    /// When `simultaneous_playback` is enabled, sibling windows are left playing while macOS
+    /// Now Playing owner arbitration still follows the latest claimant.
     pub(in crate::ui) fn claim_active_playback(active_window_id: u64, cx: &mut App) {
         if !cx.has_global::<Self>() || cx.global::<Self>().shutting_down_app {
             return;
         }
         let windows = Self::live_windows(cx);
-        let still_claiming = windows
+        let (still_claiming, simultaneous_playback) = windows
             .iter()
             .find(|w| w.id == active_window_id)
             .and_then(|w| w.shell.upgrade())
-            .is_some_and(|shell| shell.read(cx).app.holds_active_playback_claim());
+            .map(|shell| {
+                let app = &shell.read(cx).app;
+                (
+                    app.holds_active_playback_claim(),
+                    app.settings().simultaneous_playback,
+                )
+            })
+            .unwrap_or((false, false));
         if !still_claiming {
             return;
         }
-        for win in &windows {
-            if win.id == active_window_id {
-                continue;
-            }
-            if let Some(shell) = win.shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    if shell.app.yield_playback_to_sibling() {
-                        shell.notify_ui(cx);
-                    }
-                });
+        if should_yield_siblings_on_playback_claim(still_claiming, simultaneous_playback) {
+            for win in &windows {
+                if win.id == active_window_id {
+                    continue;
+                }
+                if let Some(shell) = win.shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        if shell.app.yield_playback_to_sibling() {
+                            shell.notify_ui(cx);
+                        }
+                    });
+                }
             }
         }
         if platform::IS_MACOS && cx.has_global::<Self>() {
@@ -740,9 +753,27 @@ impl WindowManager {
     }
 }
 
+const fn should_yield_siblings_on_playback_claim(
+    still_claiming: bool,
+    simultaneous_playback: bool,
+) -> bool {
+    still_claiming && !simultaneous_playback
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PeriodicCheckOutcome, STARTUP_UPDATE_CHECK_DELAY, periodic_check_when_empty};
+    use super::{
+        PeriodicCheckOutcome, STARTUP_UPDATE_CHECK_DELAY, periodic_check_when_empty,
+        should_yield_siblings_on_playback_claim,
+    };
+
+    #[test]
+    fn simultaneous_playback_skips_sibling_yield_without_breaking_exclusive_default() {
+        assert!(should_yield_siblings_on_playback_claim(true, false));
+        assert!(!should_yield_siblings_on_playback_claim(true, true));
+        assert!(!should_yield_siblings_on_playback_claim(false, false));
+        assert!(!should_yield_siblings_on_playback_claim(false, true));
+    }
 
     #[test]
     fn periodic_auto_check_retries_during_transient_pending_open_gap() {

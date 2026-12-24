@@ -53,6 +53,7 @@ struct WinWindowState {
     exiting_fullscreen_restore: Option<FullscreenRestoreRect>,
     aspect_lock: Option<WindowAspectLock>,
     touch_zoom: Option<TouchZoom>,
+    move_grab: Option<MoveGrab>,
 }
 
 static WIN_WINDOW_STATES: LazyLock<Mutex<HashMap<isize, WinWindowState>>> =
@@ -672,6 +673,44 @@ impl FrameInsets {
     }
 }
 
+/// Where the pointer holds the window during one interactive move.
+///
+/// Win32 derives each `WM_MOVING` rect from the previous one, including our snap
+/// correction. Snapping that rect directly would cancel every pointer step smaller
+/// than the threshold and pin the window to the edge, so the unsnapped position is
+/// always rebuilt from the pointer instead (#329).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MoveGrab {
+    offset_x: i32,
+    offset_y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Returns where the window would be without snapping. The grab is taken from the first
+/// rect of a move and retaken when the size changes (DPI switch, restore from maximized).
+fn unsnapped_move_rect(grab: &mut Option<MoveGrab>, cursor: POINT, proposed: RECT) -> RECT {
+    let width = proposed.right - proposed.left;
+    let height = proposed.bottom - proposed.top;
+    let held = match *grab {
+        Some(held) if held.width == width && held.height == height => held,
+        _ => *grab.insert(MoveGrab {
+            offset_x: proposed.left - cursor.x,
+            offset_y: proposed.top - cursor.y,
+            width,
+            height,
+        }),
+    };
+    let left = cursor.x + held.offset_x;
+    let top = cursor.y + held.offset_y;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 /// Magnetic edge-snap distance in logical pixels (scaled by window DPI).
 const WINDOW_SNAP_THRESHOLD_LOGICAL_PX: f64 = 12.0;
 
@@ -782,17 +821,24 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
         if lparam.0 == 0 || IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
-        // Holding Shift temporarily disables snapping for pixel-precise placement.
-        if (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+        let rect_ptr = lparam.0 as *mut RECT;
+        let proposed = *rect_ptr;
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
             return false;
         }
-        let (is_fullscreen, sibling_keys) = {
-            let guard = WIN_WINDOW_STATES
+
+        let (unsnapped, sibling_keys) = {
+            let mut guard = WIN_WINDOW_STATES
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let Some(st) = guard.get(&key) else {
+            let Some(st) = guard.get_mut(&key) else {
                 return false;
             };
+            if st.is_fullscreen {
+                return false;
+            }
+            let unsnapped = unsnapped_move_rect(&mut st.move_grab, cursor, proposed);
             let siblings: Vec<isize> = guard
                 .iter()
                 .filter_map(|(&other_key, other)| {
@@ -800,14 +846,13 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
                         .then_some(other_key)
                 })
                 .collect();
-            (st.is_fullscreen, siblings)
+            (unsnapped, siblings)
         };
-        if is_fullscreen {
-            return false;
+        *rect_ptr = unsnapped;
+        // Holding Shift temporarily disables snapping for pixel-precise placement.
+        if (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+            return true;
         }
-
-        let rect_ptr = lparam.0 as *mut RECT;
-        let proposed = *rect_ptr;
 
         let mut outer = RECT::default();
         let insets = if GetWindowRect(hwnd, &mut outer).is_ok()
@@ -818,21 +863,16 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
             FrameInsets::default()
         };
 
-        let mut cursor = POINT::default();
-        let monitor = if GetCursorPos(&mut cursor).is_ok() {
-            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
-        } else {
-            MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)
-        };
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         if monitor.is_invalid() {
-            return false;
+            return true;
         }
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return false;
+            return true;
         }
 
         let mut siblings = Vec::with_capacity(sibling_keys.len());
@@ -851,13 +891,8 @@ unsafe fn handle_wm_moving(hwnd: HWND, key: isize, lparam: LPARAM) -> bool {
         let threshold = (WINDOW_SNAP_THRESHOLD_LOGICAL_PX * f64::from(dpi) / 96.0)
             .round()
             .max(8.0) as i32;
-        let snapped = snap_window_rect(proposed, insets, mi.rcWork, &siblings, threshold);
-        if snapped != proposed {
-            *rect_ptr = snapped;
-            true
-        } else {
-            false
-        }
+        *rect_ptr = snap_window_rect(unsnapped, insets, mi.rcWork, &siblings, threshold);
+        true
     }
 }
 
@@ -1129,6 +1164,7 @@ unsafe extern "system" fn window_subclass_wndproc(
                 .get_mut(&key)
             {
                 state.exiting_fullscreen_restore = None;
+                state.move_grab = None;
             }
             // SAFETY: Forwards the Win32 message to the previous `WNDPROC` recorded during subclassing.
             unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
@@ -1265,6 +1301,7 @@ fn install_window_subclass(
                 exiting_fullscreen_restore: None,
                 aspect_lock: None,
                 touch_zoom: None,
+                move_grab: None,
             },
         );
     // SAFETY: `top_hwnd` is a valid live window handle owned by this UI thread.
@@ -2020,6 +2057,80 @@ mod tests {
         assert_eq!(
             snapped_sib.right - snapped_sib.left,
             near_sib.right - near_sib.left
+        );
+    }
+
+    #[test]
+    fn slow_drag_leaves_a_snapped_edge_once_the_pointer_passes_the_threshold() {
+        use super::{FrameInsets, snap_window_rect, unsnapped_move_rect};
+
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let offset = |rect: RECT, dx: i32| RECT {
+            left: rect.left + dx,
+            right: rect.right + dx,
+            ..rect
+        };
+        // Win32 builds each proposal from the rect the previous message returned.
+        let mut grab = None;
+        let mut window = RECT {
+            left: 30,
+            top: 300,
+            right: 830,
+            bottom: 800,
+        };
+        let mut cursor = POINT { x: 130, y: 310 };
+        let mut step = |window: &mut RECT, dx: i32| {
+            cursor.x += dx;
+            let proposed = offset(*window, dx);
+            let free = unsnapped_move_rect(&mut grab, cursor, proposed);
+            *window = snap_window_rect(free, FrameInsets::default(), work, &[], 12);
+        };
+
+        for _ in 0..25 {
+            step(&mut window, -1);
+        }
+        assert_eq!(window.left, 0, "snaps at pointer position 5");
+        for _ in 0..7 {
+            step(&mut window, 1);
+        }
+        assert_eq!(window.left, 0, "still within the threshold");
+        step(&mut window, 1);
+        assert_eq!(
+            window.left, 13,
+            "back under the pointer, however slow the drag"
+        );
+        step(&mut window, 1);
+        assert_eq!(window.left, 14);
+        assert_eq!(window.right - window.left, 800);
+    }
+
+    #[test]
+    fn move_grab_is_retaken_when_the_window_size_changes() {
+        use super::unsnapped_move_rect;
+
+        let mut grab = None;
+        let before = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 600,
+        };
+        unsnapped_move_rect(&mut grab, POINT { x: 500, y: 110 }, before);
+        let after_dpi_change = RECT {
+            left: 200,
+            top: 95,
+            right: 1400,
+            bottom: 845,
+        };
+        let cursor = POINT { x: 800, y: 110 };
+        assert_eq!(
+            unsnapped_move_rect(&mut grab, cursor, after_dpi_change),
+            after_dpi_change
         );
     }
 }

@@ -618,8 +618,8 @@ impl WindowShell {
                 self.apply_playback_action(out, cx);
             }
             PointerCommand::SpeedStep(dir) => {
-                let out = self.app.playback_mut().step_speed(dir as isize);
-                self.apply_playback_action(out, cx);
+                let (out, wb) = self.app.step_speed(dir as isize);
+                self.apply_remembered_playback_action(out, wb, cx);
             }
             PointerCommand::VolumeBy(delta) => self.adjust_volume_by(delta, cx),
             PointerCommand::Zoom(delta) => self.zoom_at(delta, Some(pos), cx),

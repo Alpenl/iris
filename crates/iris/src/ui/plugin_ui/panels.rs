@@ -660,9 +660,20 @@ fn panel_body(
             let Some(name) = shell.panel_title(k) else {
                 continue;
             };
-            tabs = tabs.child(chip_button(k.element("select"), name, k == id, t).on_click(
-                model_listener(model, move |s, _, _, cx| s.activate_panel(k, cx)),
-            ));
+            let tab = chip_button(k.element("select"), name, k == id, t)
+                .on_click(model_listener(model, move |s, _, _, cx| {
+                    s.activate_panel(k, cx)
+                }));
+            tabs = if k == Native(SidebarMode::Playlist) {
+                tabs.child(sidebar::queue_drop_zone(
+                    div().id(k.element("drop")).flex_none().child(tab),
+                    model,
+                    None,
+                    t,
+                ))
+            } else {
+                tabs.child(tab)
+            };
         }
         controls = controls.child(tabs);
     }

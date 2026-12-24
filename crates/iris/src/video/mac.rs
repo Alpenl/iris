@@ -563,6 +563,12 @@ impl VideoSurfaceBackend for MacVideoSurface {
             let _: () = msg_send![layer, setAsynchronous: NO];
             let _: () = msg_send![layer, setOpaque: YES];
             let _: () = msg_send![layer, setNeedsDisplayOnBoundsChange: YES];
+            // Provide a black opaque backdrop so Core Animation never composites
+            // uninitialized VRAM if a reallocated live-resize buffer races the first GL
+            // draw (#320).
+            let black: id = msg_send![class!(NSColor), blackColor];
+            let bg: id = msg_send![black, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: bg];
             let p3 = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
             if !p3.is_null() {
                 let _: () = msg_send![layer, setColorspace: p3];
@@ -831,8 +837,12 @@ impl VideoSurfaceBackend for MacVideoSurface {
             if unchanged {
                 return;
             }
-            // Publish visibility without reading mutable layer geometry on CA threads.
-            self.state.drawable.store(false, Ordering::Release);
+            // Keep `drawable` published across visible frame changes and arm `force` up
+            // front so Core Animation's synchronous live-resize redraw paints mpv's current
+            // frame directly into the reallocated FBO instead of skipping `can_draw` and
+            // flashing an uninitialized buffer (#320). `draw` only touches GL/render state
+            // and never reads the view geometry mutated here.
+            self.state.force.store(true, Ordering::Release);
             let frame = NSRect::new(
                 cocoa::foundation::NSPoint::new(x, ay),
                 cocoa::foundation::NSSize::new(w, h),
@@ -841,12 +851,15 @@ impl VideoSurfaceBackend for MacVideoSurface {
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
             let _: () = msg_send![self.view, setFrame: frame];
+            // When revealing a previously hidden view, publish `drawable` right after the
+            // valid frame is installed and before `setHidden: NO` / `commit` so reveal draws
+            // cleanly in the same transaction too.
+            self.state.drawable.store(true, Ordering::Release);
             if is_hidden == YES {
                 let _: () = msg_send![self.view, setHidden: NO];
             }
             let _: () = msg_send![class!(CATransaction), commit];
         }
-        self.state.drawable.store(true, Ordering::Release);
         self.request_redraw();
     }
 
