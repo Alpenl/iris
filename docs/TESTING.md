@@ -164,6 +164,12 @@ macOS 仅使用本轮独享的 UUID 命名板，由系统 clang 编译的独立�
 
 测试用合成素材检查方向、透明度、隐私标签、原生截图、Unicode 文件名、筛选、同名改名、源替换及部分失败。先导出两张未评分照片，再淘汰当前照片并隐藏，确认第二次只导出另一张。撤销淘汰后两张都应再次导出。每次均核对目标文件名和字节内容。命令由真实右键菜单触发。测试配置把文件夹选择结果固定到临时目录，仍需手动确认系统文件夹选择器及取消交互。测试只输出摘要，验收文件位于 `target/v2-contracts/photo-transfer.json`。本地调试加 `--standalone` 可仅执行验证，不发布验收记录。
 
+### #325 AVS3 软件解码
+
+在与 SDK 架构一致的 Mac 或 Windows 主机解压对应的媒体包，执行 `python3 -B scripts/release/verify-media.py --sdk media-sdk`。验证程序直接加载包内 libmpv，关闭硬解和用户配置，通过空视频输出解码 [8K 彩条](../scripts/release/fixtures/avs3-8k.ts)。测试片由 uavs3e 单线程编码一帧 7680×4320、10 位 SMPTE 彩条，再用 FFmpeg 无损重封装为 MPEG-TS。预期像素格式为 `yuv420p10`，`signalstats` 的亮度最小值和最大值分别为 19 和 964。
+
+去除行填充的 YUV420P10LE 重建帧 SHA-256 为 `6343ab270d7245630e5f590919ac38e12ac5a0fcc7f4af570eed73702a6eecd7`。可用它独立复核像素。单帧测试不覆盖长视频实时性能、音画同步或 AVS2。
+
 ### #291 嵌入式 libmpv 启动检查（2026-12-21）
 
 对 [v0.0.52](https://github.com/Alpenl/iris/releases/tag/v0.0.52) 的两份 Mac 发布包执行 `nm -u Iris.app/Contents/Frameworks/libmpv.2.dylib`，均有 `_$ss20__StaticArrayStorageCN`。缺少该符号的系统在进入应用代码前就会失败。新配方关闭独立播放器的 Cocoa、Swift 和窗口创建路径，保留 Iris 自建的 CGL 上下文。打包时检查动态依赖，拒绝重新引入 Swift 运行库。

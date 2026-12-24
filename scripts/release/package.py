@@ -1342,8 +1342,16 @@ def main():
         verification_env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
         if not windows:
             verification_env["DYLD_LIBRARY_PATH"] = str(prefix / "lib")
-        verification = run([sys.executable, Path(__file__).with_name("verify-media.py"), "--sdk", sdk], env=verification_env)
-        runtime_evidence.write_text(verification, encoding="utf-8", newline="\n")
+        # libuavs3d prints its build identity to stdout when a decoder is created.
+        # Keep native diagnostics out of the machine-readable release evidence.
+        with tempfile.TemporaryDirectory(prefix="iris-runtime-") as tmp:
+            report = Path(tmp) / "report.json"
+            run([sys.executable, Path(__file__).with_name("verify-media.py"), "--sdk", sdk,
+                 "--report", report], env=verification_env)
+            verification = json.loads(report.read_text(encoding="utf-8"))
+        if verification["target"] != manifest["target"] or not verification["avs3"]:
+            raise RuntimeError("Missing or mismatched media runtime evidence")
+        runtime_evidence.write_text(json.dumps(verification, indent=2) + "\n", encoding="utf-8", newline="\n")
         state["runtime_verification"] = sha(runtime_evidence)
         save_checkpoint(checkpoint, state)
     elif not state.get("runtime_verification") or not runtime_evidence.is_file() or sha(runtime_evidence) != state["runtime_verification"]:
