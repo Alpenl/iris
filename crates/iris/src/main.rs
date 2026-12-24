@@ -696,6 +696,12 @@ fn run(initial: Vec<PathBuf>, cli_safe_mode: bool, cli_locale: UiLocale) -> Exit
                 return;
             }
             cx.update(|cx| {
+                #[cfg(target_os = "windows")]
+                if !launch_mode.is_safe_mode() {
+                    cx.background_executor()
+                        .spawn(async { platform::thumbnails::sync_after_update() })
+                        .detach();
+                }
                 spawn_external_open_listeners(
                     open_rx,
                     #[cfg(target_os = "windows")]

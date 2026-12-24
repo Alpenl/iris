@@ -29,6 +29,9 @@ class VerifyPayload(unittest.TestCase):
             z.writestr("Iris/iris.exe", b"app")
             z.writestr("Iris/iris-updater.exe", b"helper")
             z.writestr("Iris/mpv.dll", b"media")
+            for name in ("iris-thumbnails.exe", "IrisThumbnail.dll"):
+                z.writestr("Iris/" + name, b"shell")
+                (folder / name).write_bytes(b"shell")
         for f, body in (("iris.exe", b"app"), ("iris-updater.exe", b"helper"), ("mpv.dll", b"media"),
                         ("unins000.exe", b"u"), ("unins000.dat", b"u")):
             (folder / f).write_bytes(body)
@@ -51,6 +54,11 @@ class VerifyPayload(unittest.TestCase):
             z.writestr("Iris/iris.exe", b"app")
         (folder / "iris.exe").write_bytes(b"app")
         with self.assertRaisesRegex(ValueError, "iris-updater\\.exe"):
+            payload.verify_installed(self.zip, folder, windows=True)
+
+        with zipfile.ZipFile(self.zip, "a") as z:
+            z.writestr("Iris/iris-updater.exe", b"helper")
+        with self.assertRaisesRegex(ValueError, "Explorer thumbnail"):
             payload.verify_installed(self.zip, folder, windows=True)
 
     def test_no_alias_or_traversal_or_links(self):
@@ -77,6 +85,17 @@ class VerifyPayload(unittest.TestCase):
         with zipfile.ZipFile(self.zip, "w") as z:
             z.write(binary, "Iris.app/Contents/MacOS/iris")
             z.writestr("__MACOSX/._metadata", b"fork")
+        with self.assertRaisesRegex(ValueError, "Quick Look extension"):
+            payload.verify_installed(self.zip, folder, windows=False)
+        ext = folder / "Contents/Helpers/IrisThumbnails.appex/Contents"
+        (ext / "MacOS").mkdir(parents=True)
+        with zipfile.ZipFile(self.zip, "a") as z:
+            for name in ("Info.plist", "MacOS/IrisThumbnails"):
+                file = ext / name
+                file.write_bytes(b"ql")
+                if name.startswith("MacOS"):
+                    file.chmod(0o755)
+                z.write(file, file.relative_to(self.root).as_posix())
         payload.verify_installed(self.zip, folder, windows=False)
         binary.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "changed=.*MacOS/iris"):

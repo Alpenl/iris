@@ -5,6 +5,7 @@ mod file_associations;
 mod photo;
 pub(crate) mod photo_transfer;
 mod preview;
+pub(crate) mod thumbnails;
 pub(crate) use photo::{
     Charge as PhotoCharge, PhotoAllocError, PhotoPixels, decode_photo,
     forecast_bytes as photo_forecast_bytes, photo_from_rgba, try_photo_from_rgba,

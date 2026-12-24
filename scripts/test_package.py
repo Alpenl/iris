@@ -834,6 +834,7 @@ class WindowsSigningTests(unittest.TestCase):
                 waited.append(seconds)
 
             with patch.object(check_windows_installer, "residue", return_value=[]), \
+                 patch.object(check_windows_installer, "value", return_value=None), \
                  patch.object(check_windows_installer, "key_exists", return_value=False), \
                  patch.object(check_windows_installer, "run_setup", side_effect=fake_run_setup), \
                  patch.object(check_windows_installer.time, "sleep", side_effect=fake_sleep):
@@ -2402,6 +2403,8 @@ class GuestPolicyDriftTests(unittest.TestCase):
             self.assertEqual(utis, ["public.movie", "public.audio", "public.image"])
             self.assertEqual(exts, list(package.MEDIA_EXTENSIONS))
             self.assertIn("mkv", exts)
+            for entry in plist["UTImportedTypeDeclarations"]:
+                self.assertIn(entry["UTTypeIdentifier"], package.thumbnails.CONTENT_TYPES)
             self.assertIn("heic", exts)
             self.assertIn("flac", exts)
 
@@ -3863,6 +3866,12 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
 
     @staticmethod
     def _fake_cargo_subprocess(cmd, **_kwargs):
+        if cmd[:2] == ["xcrun", "clang++"] and "-fapplication-extension" in cmd:
+            binary = Path(cmd[cmd.index("-o") + 1])
+            binary.write_bytes(b"quick-look")
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[:2] == ["otool", "-L"] and Path(cmd[2]).name == "IrisThumbnails":
+            return subprocess.CompletedProcess(cmd, 0, stdout="IrisThumbnails:\n\t@rpath/a.dylib\n")
         if cmd[:2] == ["cargo", "vendor"]:
             vendor_dir = Path(cmd[-1])
             crate_dir = vendor_dir / "demo-0.1.0"
@@ -4137,7 +4146,7 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 shutil.copytree(dist, fallback)
                 invoke(fallback, *phase)
                 self.assertEqual(events, ["smoke"])
-                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 3)
+                self.assertEqual([cmd[2:4] for cmd in signed], [["--sign", "-"]] * 4)
                 with self.assertRaisesRegex(RuntimeError, "signing identity changed"):
                     invoke(fallback, *phase, material=credentials)
 
@@ -4151,7 +4160,9 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 invoke(dist, *phase, material=credentials)
                 self.assertEqual(events, ["open", "closed", "verify", "smoke"])
                 verify.assert_called_once_with(app, pin)
-                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "Iris.app"])
+                self.assertEqual([cmd[-1].name for cmd in signed], ["a.dylib", "b.dylib", "IrisThumbnails.appex", "Iris.app"])
+                self.assertEqual(signed[-2][-2].name, "IrisThumbnails.entitlements")
+                self.assertEqual(signed[-2][-1].parent, app / "Contents/Helpers")
                 for cmd in signed:
                     self.assertEqual(cmd[2:7], ["--keychain", keychain, "--timestamp=none", "-s", sha1])
                 checkpoint = dist / "package-checkpoint.json"

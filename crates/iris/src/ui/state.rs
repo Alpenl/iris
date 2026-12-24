@@ -703,6 +703,7 @@ pub(super) struct OverlayState {
     pub(super) shortcut_conflict: Option<ShortcutConflictInfo>,
     pub(super) pending_confirm: Option<(String, Instant)>,
     pub(super) pending_confirm_task: Option<Task<()>>,
+    pub(super) thumbnail_status: Option<crate::platform::thumbnails::Status>,
     pub(super) file_association_status: Option<FileAssociationStatus>,
     pub(super) backup_selection: iris_core::backup::BackupSelection,
 }
@@ -745,6 +746,7 @@ impl Default for OverlayState {
             shortcut_conflict: None,
             pending_confirm: None,
             pending_confirm_task: None,
+            thumbnail_status: None,
             file_association_status: None,
             backup_selection: Default::default(),
         }

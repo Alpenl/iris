@@ -55,6 +55,7 @@ macOS 版的签名方式见发行说明。首次升级到使用固定自签证�
 - **[字幕与音频](https://iris-plugins.github.io/iris-website/guide/subtitles-audio/)**：双字幕、字幕样式、按句跳转、延迟调整、音效预设和输出设备切换。
 - **[照片](https://iris-plugins.github.io/iris-website/guide/photos/)**：从图库总览到并排比较，按标记筛选并复制原图，也能循环看动图。远程照片只读取需要的部分。
 - **[播放列表与浏览](https://iris-plugins.github.io/iris-website/guide/sidebar/)**：跨文件夹和远程来源的队列、M3U 导入导出、收藏、书签，内置 WebDAV 可以直接连 NAS。
+- **[系统视频缩略图](docs/SYSTEM-THUMBNAILS.md)** 默认关闭。在「设置 → 常规 → 基础设置」中为访达或 Windows 资源管理器开启，无需更改默认播放器。Windows 需使用安装版。
 - **[外观与预设](https://iris-plugins.github.io/iris-website/guide/appearance/)**：六套内置主题、四档界面大小、工作区预设，以及 [Iris、mpv、PotPlayer、IINA](https://iris-plugins.github.io/iris-website/guide/shortcuts/) 四套快捷键。
 - **[插件](https://iris-plugins.github.io/iris-website/guide/plugins/)**：从内置目录或任意 GitHub 仓库安装，安装前先由你确认权限。
 - **[隐私](https://iris-plugins.github.io/iris-website/guide/privacy/)**：不改动你的媒体文件。隐私模式不记录历史，密码存在系统凭据库，设置可以备份成文件。

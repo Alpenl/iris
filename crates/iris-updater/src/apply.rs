@@ -91,11 +91,22 @@ if ! [ -x "$STAGE_LOCAL/Contents/MacOS/iris" ]; then
   exit 1
 fi
 
+# A bundle swap invalidates PlugInKit's registration. Re-add only our own
+# previously active path. Do not change elections (including a later opt-out).
+THUMBNAILS="$TARGET_APP/Contents/Helpers/IrisThumbnails.appex"
+RESTORE_THUMBNAILS=0
+restore_thumbnails() {
+  if [ "$RESTORE_THUMBNAILS" = 1 ] && [ -d "$THUMBNAILS" ]; then
+    /usr/bin/pluginkit -a "$THUMBNAILS" || echo "Could not refresh Quick Look extension" >&2
+  fi
+}
+
 rollback() {
   if [ -e "$BACKUP_APP" ]; then
     if [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ] || ! mv "$BACKUP_APP" "$TARGET_APP"; then
       echo "Rollback incomplete; original backup preserved at: $BACKUP_APP" >&2
     else
+      restore_thumbnails
       echo "Rollback restored original application at: $TARGET_APP" >&2
     fi
   fi
@@ -136,6 +147,15 @@ clear_update_cache() {
 if [ -L "$STAGE_LOCAL" ] || ! /usr/bin/codesign --verify --deep --strict "$STAGE_LOCAL"; then
   echo "Update aborted: staged bundle signature invalid, original application unchanged" >&2
   rollback
+fi
+
+if [ -d "$THUMBNAILS" ] && [ -x /usr/bin/pluginkit ] &&
+   /usr/bin/pluginkit -m -v -A -D -i io.github.alpenl.iris.thumbnails |
+     IRIS_APPEX="$THUMBNAILS" /usr/bin/awk -F '\t' '
+        NF >= 4 { total++ }
+        NF == 4 && /^\+/ && $4 == ENVIRON["IRIS_APPEX"] { active++ }
+        END { exit !(total == 1 && active == 1) }'; then
+  RESTORE_THUMBNAILS=1
 fi
 
 if [ -e "$TARGET_APP" ]; then
@@ -179,6 +199,7 @@ if mv "$STAGE_LOCAL" "$TARGET_APP"; then
   if [ -x "$LSREGISTER" ]; then
     "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
   fi
+  restore_thumbnails
 else
   echo "Update replacement failed at: $TARGET_APP" >&2
   rollback

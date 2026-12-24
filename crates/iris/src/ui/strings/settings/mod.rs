@@ -129,6 +129,13 @@ pub(in crate::ui) const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         tab: SettingsTab::General,
+        sub_view: Some(SettingsSubView::General(GeneralView::Basic)),
+        title_zh: "系统视频缩略图",
+        title_en: "System Video Thumbnails",
+        keywords: "缩略图 视频 资源管理器 访达 explorer finder quick look thumbnails",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
         sub_view: Some(SettingsSubView::General(GeneralView::DataBackup)),
         title_zh: "配置备份与还原（导入 / 导出）",
         title_en: "Config Backup & Restore (Import / Export)",
