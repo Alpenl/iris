@@ -155,6 +155,14 @@ where
             "#EXT-X-VERSION" => {
                 parse_version(value).map_err(map_hls_error)?;
             }
+            // Discard validated cache and start hints. The player selects the
+            // live edge from the locally rewritten window.
+            "#EXT-X-ALLOW-CACHE" => {
+                if !matches!(value, "YES" | "NO") {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            "#EXT-X-START" => validate_start(value)?,
             "#EXT-X-TARGETDURATION" => {
                 let n = decimal(value)?;
                 if n == 0 || n > 86400 {
@@ -242,6 +250,24 @@ where
                 self.handle_header_tag("#EXT-X-DISCONTINUITY-SEQUENCE", value)
             }
             "#EXT-X-PLAYLIST-TYPE" => self.handle_header_tag("#EXT-X-PLAYLIST-TYPE", value),
+            "#EXT-X-ALLOW-CACHE" => self.handle_header_tag("#EXT-X-ALLOW-CACHE", value),
+            "#EXT-X-START" => self.handle_header_tag("#EXT-X-START", value),
+            // Bilibili diagnostic metadata has no URI or playback semantics.
+            "#EXT-BILI-AUX" => {
+                let mut fields = value.ok_or(ErrorCode::InvalidArgument)?.split('|');
+                let hex = |s: &str| {
+                    (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                };
+                if !fields.next().is_some_and(hex)
+                    || !matches!(fields.next(), Some("K" | "N"))
+                    || !fields.next().is_some_and(hex)
+                    || !fields.next().is_some_and(hex)
+                    || fields.next().is_some()
+                {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                Ok(())
+            }
             "#EXTINF" => {
                 if self.duration.is_some() {
                     return Err(ErrorCode::InvalidArgument);
@@ -335,6 +361,26 @@ pub(crate) fn parse_media(
         }
     }
     parser.finish()
+}
+
+fn validate_start(value: &str) -> Result<(), ErrorCode> {
+    let mut attrs = attributes(value)?;
+    let offset = take(&mut attrs, "TIME-OFFSET", false)?;
+    let unsigned = offset.strip_prefix('-').unwrap_or(&offset);
+    if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !unsigned.parse::<f64>().is_ok_and(f64::is_finite)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if let Some((precise, quoted)) = attrs.remove("PRECISE")
+        && (quoted || !matches!(precise.as_str(), "YES" | "NO"))
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if !attrs.is_empty() {
+        return Err(ErrorCode::Unsupported);
+    }
+    Ok(())
 }
 
 fn range_end(range: &ByteRange) -> Result<u64, ErrorCode> {

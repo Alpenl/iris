@@ -242,6 +242,7 @@ impl EnhancementState {
     pub(super) fn on_seek(&mut self, next_generation: Generation) {
         self.disconnected_generation = next_generation;
         self.overlay_seek_pending = true;
+        self.clock.seek();
         self.reset_overlays();
         let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
         ready.generation = next_generation;
@@ -259,6 +260,7 @@ impl EnhancementState {
         self.media_announced = None;
         self.disconnected_generation = next_generation;
         self.overlay_seek_pending = false;
+        self.clock = OverlayClock::default();
         self.reset_overlays();
         self.lut_owner = None;
         self.timeline = None;

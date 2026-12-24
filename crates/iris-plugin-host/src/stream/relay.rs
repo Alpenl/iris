@@ -323,7 +323,17 @@ fn serve(
     enter_nonblocking_body(socket).map_err(io)?;
     let mut watch = service.hub.watch(socket, cancel.clone()).map_err(io)?;
     let access = service.session.open(parsed.path, cancel)?;
-    let size = access.reader.size(&access.cancel)?;
+    // A live CDN can answer HEAD with 404 while serving the same fragment via GET.
+    // For whole segments the stream response itself provides the authoritative length.
+    let head = parsed.method == HttpMethod::Head;
+    let size = if !head
+        && access.is_unsized_remote_segment()
+        && Range::parse(range, None).is_ok_and(|r| !r.partial)
+    {
+        None
+    } else {
+        access.reader.size(&access.cancel)?
+    };
     let mut range = match Range::parse(range, size) {
         Ok(range) => range,
         Err(error) => {
@@ -347,7 +357,6 @@ fn serve(
             return Err(error);
         }
     };
-    let head = parsed.method == HttpMethod::Head;
     if !access.is_probed() && (head || range.offset > 0) {
         super::prepare::ensure_non_adaptive_prefix(&access.reader, &access.cancel)?;
         access.mark_probed();
@@ -371,7 +380,7 @@ fn serve(
         }
         if size.is_none() {
             if let Some(total) = stream.total {
-                // HEAD was inconclusive. Clamp the client range to the resource,
+                // The stream supplied the total. Clamp the client range to the resource,
                 // not to the length of a single upstream 206 response.
                 let available = total
                     .checked_sub(range.offset)

@@ -20,6 +20,8 @@ use std::{
 const MAX_DURATION: u64 = 30_000;
 struct Cue {
     value: TimedCue,
+    // Assigned on first display, shared across overlapping window submissions.
+    row: Option<usize>,
     bytes: u64,
 }
 struct Track {
@@ -199,7 +201,11 @@ impl OverlayBank {
             bytes += size;
             added.insert(
                 (value.start_ms.0, value.id.clone()),
-                Cue { value, bytes: size },
+                Cue {
+                    value,
+                    bytes: size,
+                    row: None,
+                },
             );
         }
         let key = (owner.to_string(), name.to_string());
@@ -218,6 +224,13 @@ impl OverlayBank {
         if let Some(old) = self.tracks.get_mut(&key) {
             old.lease.replace(&charges(count, total))?;
             if !append {
+                for (key, cue) in &mut added {
+                    if let Some(previous) = old.cues.get(key)
+                        && previous.value.layout == cue.value.layout
+                    {
+                        cue.row = previous.row;
+                    }
+                }
                 old.cues.clear();
                 old.ids.clear();
             }
@@ -321,7 +334,7 @@ impl OverlayBank {
         false
     }
     pub(crate) fn frame(
-        &self,
+        &mut self,
         position_ms: u64,
         paused: bool,
         speed: f64,
@@ -341,12 +354,14 @@ impl OverlayBank {
         let mut omitted = 0usize;
         let mut animate = false;
         let mut next = None::<u64>;
-        let mut rows = [0usize; 4];
+        // For each layout, prefer the least occupied row, then the oldest
+        // entrant. Reserve existing rows before placing newly visible cues.
+        let mut rows = [[(0usize, 0u64); 12]; 3];
         let mut last_owner: Option<&str> = None;
         let mut owner_count = 0usize;
-        let mut selected: Vec<(&str, &str, &TimedCue, f32, f32, f32)> = Vec::new();
+        let mut selected = Vec::new();
 
-        for ((owner, name), track) in &self.tracks {
+        for ((owner, name), track) in &mut self.tracks {
             if last_owner != Some(owner.as_str()) {
                 last_owner = Some(owner.as_str());
                 owner_count = 0;
@@ -355,9 +370,21 @@ impl OverlayBank {
                 Some(upper_key) => std::ops::Bound::Excluded(upper_key),
                 None => std::ops::Bound::Unbounded,
             };
+            if let Some(upper_key) = &upper
+                && let Some((_, future)) = track
+                    .cues
+                    .range::<(u64, String), _>((
+                        std::ops::Bound::Included(upper_key),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+            {
+                let start = future.value.start_ms.0;
+                next = Some(next.map_or(start, |n| n.min(start)));
+            }
             for (_, cue) in track
                 .cues
-                .range::<(u64, String), _>((std::ops::Bound::Included(&lower), end_bound))
+                .range_mut::<(u64, String), _>((std::ops::Bound::Included(&lower), end_bound))
             {
                 let start = cue.value.start_ms.0;
                 let end = start.saturating_add(cue.value.duration_ms.0);
@@ -373,37 +400,18 @@ impl OverlayBank {
                     continue;
                 }
                 owner_count += 1;
-                let progress = (position_ms - start) as f32 / cue.value.duration_ms.0 as f32;
                 let group = match cue.value.layout {
-                    CueLayout::Scroll => 0,
-                    CueLayout::Top => 1,
-                    CueLayout::Bottom => 2,
-                    CueLayout::Positioned { .. } => 3,
+                    CueLayout::Scroll => Some(0),
+                    CueLayout::Top => Some(1),
+                    CueLayout::Bottom => Some(2),
+                    CueLayout::Positioned { .. } => None,
                 };
-                let y = 0.05 + (rows[group] % 12) as f32 * 0.07;
-                rows[group] += 1;
-                let (x, y) = match cue.value.layout {
-                    CueLayout::Scroll => {
-                        animate |= !paused;
-                        (1.05 - progress * 2.1, y)
-                    }
-                    CueLayout::Top => (0.5, y),
-                    CueLayout::Bottom => (0.5, 1. - y),
-                    CueLayout::Positioned { x, y } => (x, y),
-                };
-                selected.push((owner.as_str(), name.as_str(), &cue.value, x, y, progress));
-            }
-            if let Some(upper_key) = &upper
-                && let Some((_, future)) = track
-                    .cues
-                    .range::<(u64, String), _>((
-                        std::ops::Bound::Included(upper_key),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-            {
-                let start = future.value.start_ms.0;
-                next = Some(next.map_or(start, |n| n.min(start)));
+                if let (Some(group), Some(row)) = (group, cue.row) {
+                    let (count, newest) = &mut rows[group][row];
+                    *count += 1;
+                    *newest = (*newest).max(start);
+                }
+                selected.push((owner.as_str(), name.as_str(), cue, group));
             }
         }
         let memory = self.ledger.reserve(
@@ -411,7 +419,31 @@ impl OverlayBank {
             &[(Resource::HostBytes, visible as u64 * 32768)],
         )?;
         let mut cues = Vec::with_capacity(selected.len());
-        for (owner, name, cue, x, y, progress) in selected {
+        for (owner, name, cue, group) in selected {
+            let y = group.map_or(0., |group| {
+                let row = cue.row.get_or_insert_with(|| {
+                    let (index, (count, newest)) = rows[group]
+                        .iter_mut()
+                        .enumerate()
+                        .min_by_key(|(_, usage)| **usage)
+                        .expect("nonempty rows");
+                    *count += 1;
+                    *newest = (*newest).max(cue.value.start_ms.0);
+                    index
+                });
+                0.05 + *row as f32 * 0.07
+            });
+            let cue = &cue.value;
+            let progress = (position_ms - cue.start_ms.0) as f32 / cue.duration_ms.0 as f32;
+            let (x, y) = match cue.layout {
+                CueLayout::Scroll => {
+                    animate |= !paused;
+                    (1.05 - progress * 2.1, y)
+                }
+                CueLayout::Top => (0.5, y),
+                CueLayout::Bottom => (0.5, 1. - y),
+                CueLayout::Positioned { x, y } => (x, y),
+            };
             cues.push(PaintCue {
                 owner: owner.to_owned(),
                 track: name.to_owned(),

@@ -251,6 +251,8 @@ accepted op 最终产生一个终态事件：完成、失败或取消；成功�
 - 轨道：稳定 ID、种类、编解码信息、时间基准、语言、分组/可选变体及初始化资源。
 - 时间线：起点、时长、时间戳偏移、discontinuity、sequence、有限直播滑动窗口；支持 byte range。
 - 支持的 `VirtualHls` 与远端 HLS 转换子集：HLS 点播/主清单/独立音轨/fMP4 初始化/byte range/普通直播更新（支持 EXTM3U、VERSION 1..7、TARGETDURATION、MEDIA-SEQUENCE、DISCONTINUITY-SEQUENCE、PLAYLIST-TYPE、EXTINF、BYTERANGE、MAP、KEY NONE/AES-128 identity、DISCONTINUITY、ENDLIST、INDEPENDENT-SEGMENTS）。
+- 初次探测在单个 HTTP 响应中取得完整 HLS 清单时，宿主直接按授权重定向后的最终地址解析相对引用。探测结果不完整或缺少最终地址时，重新获取完整清单。
+- 远端媒体清单校验后丢弃缓存提示 `EXT-X-ALLOW-CACHE`、起播建议 `EXT-X-START` 和分片辅助信息 `EXT-BILI-AUX`，播放端按重写后的直播窗口选择起点。这些字段不产生资源绑定。部分直播 CDN 对新分片的 HEAD 返回 404，即使 GET 已可用。整段读取未知长度的远端媒体和初始化分片时，直接使用 GET 响应确定长度。
 - 低延迟 HLS、内容 steering 与其他未列出的扩展按能力发现处理，未实现或缺少必要语义时明确返回 UNSUPPORTED。逻辑 ID 为至多 128 字节 ASCII 字母数字及 `_-.`，拒绝 `..` 和宿主保留前缀。宿主稳定的直播清单 URL 指向新快照，未变化资源保持原令牌；重新绑定和移出窗口的资源令牌撤销。整个更新先准备、再比较版本提交，失败保留旧快照。
 - 远端 DirectHttp 若返回 HLS，必须经过宿主受控解析与重写；默认保持引用访问关闭，只有已重写且受支持的清单才按格式打开。未知容器引用、扩展或异常输入失败关闭，禁止回退原文绕过检查。
 
@@ -297,6 +299,7 @@ StreamStore 的上下文刷新在同一原始传输能力和 Origin 授权集合
 - AttachSubtitle、AttachAudioTrack、SetMonitorLut、SetTimelineMeta 都绑定会话与媒体代次；只接受授权资源、格式和预算内数据，不注入任意 mpv 命令。字幕/LUT/缩略图的所有远端请求经过网络策略。
 - TimedOverlayTrack 包含稳定 cue_id、开始/时长、Scroll/Top/Bottom/Positioned、有限文本/矢量样式。SetTimedOverlay/AppendTimedCues 绑定 window_revision，不以追加无限保留全部历史。
 - 宿主通过 `OverlayWindowChanged` 请求驻留窗口，默认当前时间前 30s、后 120s；窗口外提交返回 OUT_OF_WINDOW 并报告允许范围。点播按窗口分页，直播回收过期项，拖动更新窗口并重载；整片可超过驻留条数，不能静默截断成只播前 10,000 条。
+- 自动排布的弹幕首次显示时分配行。相邻窗口内同一轨道的 cue_id、起点和布局保持一致时沿用原行。播放中按单调时钟插值，逐步校正小幅时间戳抖动，拖动、变速、暂停和缓冲时立即对齐播放状态。
 - 暂停/空轨道在提交最终画面后停止叠层自身动画重绘；曝光、布局、用户操作或背景任务仍可唤醒。60/120Hz 在指定设备与负载测量，不承诺任意负载满帧。
 - Store 持久化 rating(0..5)、color_label、TimeMarker；annotations 授权明确当前媒体/选择集合范围，不能借此枚举整个本地库。
 - 原生媒体详情提供评分、颜色和分页时间标记编辑，时间轴显示已保存标记。用户触发插件命令/控件时，宿主通过 `SelectionGranted { selection, media, count }` 仅授权当前可持久化媒体；句柄绑定安装、控制实例、媒体代次及 5 分钟有效期，撤销时在途作业继续持有配额直到退出。

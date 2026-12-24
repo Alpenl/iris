@@ -140,6 +140,18 @@ impl RemoteFactory {
             _memory: memory,
         })
     }
+    pub(crate) fn probed_document(
+        &self,
+        resource: &RemoteResource,
+        final_url: &Url,
+        bytes: Vec<u8>,
+    ) -> Result<Fetched, ErrorCode> {
+        let memory = self.ledger.reserve(
+            self.owner(),
+            &[(Resource::HostBytes, bytes.capacity() as u64)],
+        )?;
+        self.document(resource, final_url, bytes, memory)
+    }
     pub(crate) fn fetch(
         &self,
         resource: &RemoteResource,
@@ -147,7 +159,16 @@ impl RemoteFactory {
         limit: usize,
     ) -> Result<Fetched, ErrorCode> {
         let (final_url, bytes, memory) = self.fetch_raw(resource, cancel, limit)?;
-        let final_resource = self.reference(resource, &final_url, final_url.as_str())?;
+        self.document(resource, &final_url, bytes, memory)
+    }
+    fn document(
+        &self,
+        resource: &RemoteResource,
+        final_url: &Url,
+        bytes: Vec<u8>,
+        memory: Reservation,
+    ) -> Result<Fetched, ErrorCode> {
+        let final_resource = self.reference(resource, final_url, final_url.as_str())?;
         Ok(Fetched {
             resource: final_resource,
             bytes,

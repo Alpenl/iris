@@ -58,6 +58,17 @@ pub(crate) struct Access {
     _activity: ActivityLease,
 }
 impl Access {
+    pub(super) fn is_unsized_remote_segment(&self) -> bool {
+        matches!(
+            self.entry.definition,
+            Definition::Bound(ResourceBinding {
+                kind: ResourceKind::Media | ResourceKind::Init,
+                source: ResourceSource::Remote { .. },
+                size: None,
+                ..
+            })
+        )
+    }
     pub(super) fn is_probed(&self) -> bool {
         self.entry.probed.load(Ordering::Acquire)
     }

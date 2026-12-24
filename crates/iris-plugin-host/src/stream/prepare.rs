@@ -329,15 +329,15 @@ fn prepare_primary_source(ctx: PrimarySourceCtx<'_>) -> Result<PrimaryOutcome, E
                 .as_ref()
                 .map(|i| Ok::<_, ErrorCode>((i, owned_blob(blobs, owner, i.hashes)?)))
                 .transpose()?;
-            let (reader, prefix, eof): (Arc<dyn Reader>, Vec<u8>, bool) =
+            let (reader, probe): (Arc<dyn Reader>, Probe) =
                 if kind != Kind::Photo && proof.is_none() && fallback_urls.is_empty() {
                     let remote = factory.reader(primary, None)?;
-                    let (prefix, eof) = remote
+                    let probe = remote
                         .probe_and_stash(ADAPTIVE_PROBE_LIMIT, session.cancellation())
                         .inspect_err(|err| {
                             log::warn!("plugin primary stream probe failed: {err:?}");
                         })?;
-                    (remote, prefix, eof)
+                    (remote, probe)
                 } else {
                     let reader = factory.direct(primary, fallback_urls, proof)?;
                     let probe_limit = if kind == Kind::Photo {
@@ -345,19 +345,32 @@ fn prepare_primary_source(ctx: PrimarySourceCtx<'_>) -> Result<PrimaryOutcome, E
                     } else {
                         ADAPTIVE_PROBE_LIMIT
                     };
-                    let (prefix, eof) = probe_prefix_eof(&reader, probe_limit, cancel)
-                        .inspect_err(|err| {
+                    let probe =
+                        probe_prefix_eof(&reader, probe_limit, cancel).inspect_err(|err| {
                             log::warn!("plugin primary stream probe failed: {err:?}");
                         })?;
-                    (reader, prefix, eof)
+                    (reader, probe)
                 };
+            let Probe {
+                prefix,
+                eof,
+                final_url,
+            } = probe;
             let sniff = &prefix[..prefix.len().min(ADAPTIVE_PROBE_LIMIT)];
             let sniff_eof = eof && prefix.len() <= ADAPTIVE_PROBE_LIMIT;
             if adaptive(sniff) {
                 if identity.is_some() || !fallback_urls.is_empty() {
                     return Err(ErrorCode::Unsupported);
                 }
-                let document = remote_manifest::convert(factory, primary, cancel)?;
+                // A complete initial GET already contains the playlist. Relative
+                // references must use the response URL after authorized redirects.
+                let document = match final_url {
+                    Some(url) if sniff_eof => {
+                        let fetched = factory.probed_document(primary, &url, prefix)?;
+                        remote_manifest::convert_fetched(factory, fetched, cancel)?
+                    }
+                    _ => remote_manifest::convert(factory, primary, cancel)?,
+                };
                 session.commit(session.prepare_manifest(
                     Id(0),
                     document.format,
@@ -390,7 +403,7 @@ fn prepare_primary_source(ctx: PrimarySourceCtx<'_>) -> Result<PrimaryOutcome, E
             ensure_non_adaptive_prefix(&reader, cancel)?;
             if kind == Kind::Photo {
                 match probe_prefix_eof(&reader, PHOTO_PROBE_LIMIT, cancel) {
-                    Ok((bytes, _)) => {
+                    Ok(Probe { prefix: bytes, .. }) => {
                         photo = Some(Box::new(iris_core::photo::probe_bytes(
                             &bytes,
                             spec.title.as_deref().filter(|t| !t.is_empty()),
@@ -566,7 +579,8 @@ fn prepare_attachment(
     if audio {
         let reader = factory.reader(&attachment.resource, None)?;
         if stash_stream {
-            let (prefix, eof) = reader.probe_and_stash(ADAPTIVE_PROBE_LIMIT, session_cancel)?;
+            let Probe { prefix, eof, .. } =
+                reader.probe_and_stash(ADAPTIVE_PROBE_LIMIT, session_cancel)?;
             if adaptive(&prefix) || (!eof && adaptive_undecided(&prefix)) {
                 return Err(ErrorCode::Unsupported);
             }
@@ -587,13 +601,21 @@ pub(crate) fn probe_prefix<R: Reader + ?Sized>(
     limit: usize,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>, ErrorCode> {
-    probe_prefix_eof(reader, limit, cancel).map(|(bytes, _)| bytes)
+    probe_prefix_eof(reader, limit, cancel).map(|probe| probe.prefix)
 }
+#[derive(Default)]
+pub(crate) struct Probe {
+    pub prefix: Vec<u8>,
+    pub eof: bool,
+    // Only a single HTTP response has an unambiguous effective base URL.
+    pub final_url: Option<url::Url>,
+}
+
 pub(crate) fn probe_prefix_eof<R: Reader + ?Sized>(
     reader: &Arc<R>,
     limit: usize,
     cancel: &HttpCancel,
-) -> Result<(Vec<u8>, bool), ErrorCode> {
+) -> Result<Probe, ErrorCode> {
     let mut out = Vec::with_capacity(limit.min(ADAPTIVE_PROBE_LIMIT));
     let mut eof = false;
     while out.len() < limit {
@@ -609,7 +631,11 @@ pub(crate) fn probe_prefix_eof<R: Reader + ?Sized>(
             break;
         }
     }
-    Ok((out, eof))
+    Ok(Probe {
+        prefix: out,
+        eof,
+        final_url: None,
+    })
 }
 pub(crate) fn ensure_non_adaptive_prefix<R: Reader + ?Sized>(
     reader: &Arc<R>,
