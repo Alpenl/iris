@@ -374,7 +374,8 @@ impl WindowSession {
                 duration: duration_secs,
                 paused: false,
             },
-            crate::hub::EventOrigin::Region {
+            crate::hub::EventOrigin::Bound {
+                preset: None,
                 installation: installed.installation_id.clone(),
                 digest: installed.digest,
                 cancel: usage.cancel.clone(),

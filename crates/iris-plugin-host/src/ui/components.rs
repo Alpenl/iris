@@ -2,7 +2,7 @@
 use super::{Binding, Capability, ErrorCode, HostEvent, Id, PollReport, WindowSession};
 use crate::{
     ComponentStatus,
-    actor::component::{Phase, Purpose, Session},
+    actor::component::{Phase, PresetDispatch, Purpose, Session},
     hub::EventOrigin,
     ledger::Resource,
 };
@@ -36,14 +36,16 @@ struct Mount {
     instance: Id,
     contribution: String,
 }
+
 pub(super) struct Use {
     pub(super) session: Arc<Session>,
     binding: Option<Weak<Binding>>,
     mounts: BTreeMap<u64, Mount>,
     native: bool,
+    // Desired by this window. Actor admission is recorded separately in Delivery.
     preset: bool,
+    preset_cancel: iris_base::net::http_client::HttpCancel,
     overlay: bool,
-    refreshed: bool,
     revision: u64,
     values: Arc<BTreeMap<String, ComponentValue>>,
     status: ComponentStatus,
@@ -51,6 +53,7 @@ pub(super) struct Use {
 }
 impl Drop for Use {
     fn drop(&mut self) {
+        self.preset_cancel.cancel();
         let mut state = self.session.lock();
         if state.closed {
             return;
@@ -69,8 +72,15 @@ impl Use {
         self.mounts.remove(&generation);
         if self.observer == Some(generation) {
             self.observer = None;
-            if let Some(r) = &mut self.session.lock().receipt {
+            let mut state = self.session.lock();
+            if let Some(r) = &mut state.receipt
+                && r.phase == Phase::Queued
+            {
                 r.cancel();
+                // A queued cancellation no longer has a deadline. Wake the
+                // other mounts even when the actor has stopped draining.
+                drop(state);
+                (self.session.wake)();
             }
         }
     }
@@ -91,10 +101,16 @@ impl WindowSession {
             .values()
             .filter_map(|u| {
                 let s = u.session.lock();
+                let retry = s
+                    .preset_retry
+                    .filter(|_| !u.preset && s.preset_sent && s.preset_in_flight == 0);
                 s.receipt
                     .as_ref()
                     .filter(|r| !matches!(r.phase, Phase::Done(_)))
                     .map(|r| r.deadline)
+                    .into_iter()
+                    .chain(retry)
+                    .min()
             })
             .min()
     }
@@ -177,6 +193,18 @@ impl WindowSession {
             if usage.idle() {
                 return Err(ErrorCode::Backpressure);
             }
+            // A sibling mount or native consumer may still own the session.
+            // An explicit retry must refresh that same object without replaying a command.
+            if usage.status == ComponentStatus::Unavailable {
+                self.send_use(plugin, &usage.session, ComponentChange::Refresh)?;
+                (usage.session.wake)();
+                let usage = self
+                    .components
+                    .get_mut(plugin)
+                    .ok_or(ErrorCode::StaleHandle)?;
+                usage.status = ComponentStatus::Loading;
+                usage.observer = None;
+            }
             return Ok(());
         }
         let owner = installed.installation_id.clone();
@@ -206,8 +234,8 @@ impl WindowSession {
                 mounts: BTreeMap::new(),
                 native: false,
                 preset: false,
+                preset_cancel: Default::default(),
                 overlay: false,
-                refreshed: false,
                 revision: 0,
                 values: Default::default(),
                 status: ComponentStatus::Loading,
@@ -234,24 +262,39 @@ impl WindowSession {
         let Some(usage) = self.components.get_mut(plugin) else {
             return Ok(());
         };
-        if usage.preset == active {
-            return Ok(());
+        {
+            let state = usage.session.lock();
+            if (state.preset_in_flight == 0 && state.preset_sent == active)
+                || (state.preset_in_flight != 0 && usage.preset == active)
+            {
+                usage.preset = active;
+                drop(state);
+                self.end_idle_components();
+                return Ok(());
+            }
         }
-        let event = if active {
-            HostEvent::PresetActivated
-        } else {
-            HostEvent::PresetDeactivated
-        };
-        self.client.send_workbench(
+        let result = self.client.send_workbench(
             plugin,
-            event,
-            EventOrigin::Ordinary {
-                user_initiated: false,
+            if active {
+                HostEvent::PresetActivated
+            } else {
+                HostEvent::PresetDeactivated
             },
-        )?;
-        usage.preset = active;
+            EventOrigin::Bound {
+                preset: Some(PresetDispatch::new(&usage.session, active)),
+                installation: usage.session.owner.clone(),
+                digest: usage.session.digest,
+                cancel: usage.preset_cancel.clone(),
+            },
+        );
+        usage.preset = active && result.is_ok();
+        // Begin may have used the final queue slot. A rejected activation must
+        // close that temporary use immediately, even before the next poll.
         self.end_idle_components();
-        Ok(())
+        match result {
+            Err(ErrorCode::Backpressure) if !active => Ok(()),
+            other => other,
+        }
     }
 
     pub fn mount_component(
@@ -281,16 +324,17 @@ impl WindowSession {
         {
             return Err(ErrorCode::Denied);
         }
-        if let Some(m) = self
-            .components
-            .get(&key.plugin)
-            .and_then(|u| u.mounts.get(&generation))
-        {
-            return if m.instance == instance && m.contribution == key.contribution {
-                Ok(())
-            } else {
-                Err(ErrorCode::StaleHandle)
-            };
+        // Unmount only carries the window-local generation. It must identify
+        // exactly one live owner, including across different providers.
+        for (plugin, usage) in &self.components {
+            if let Some(m) = usage.mounts.get(&generation)
+                && (plugin != &key.plugin
+                    || !usage.matches(key)
+                    || m.instance != instance
+                    || m.contribution != key.contribution)
+            {
+                return Err(ErrorCode::StaleHandle);
+            }
         }
         self.begin_use(&key.plugin)?;
         let usage = self
@@ -307,8 +351,14 @@ impl WindowSession {
         Ok(())
     }
     pub fn unmount_component(&mut self, generation: u64) {
-        for usage in self.components.values_mut() {
+        if let Some(usage) = self
+            .components
+            .values_mut()
+            .find(|u| u.mounts.contains_key(&generation))
+        {
             usage.detach(generation);
+        } else {
+            return;
         }
         self.end_idle_components();
     }
@@ -353,7 +403,7 @@ impl WindowSession {
                 .slots
                 .get(&key.plugin)
                 .is_some_and(|s| !s.overlay().is_empty()),
-            preset: usage.preset,
+            preset: usage.preset || usage.session.lock().preset_sent,
             persistent: usage.native,
         })
     }
@@ -468,6 +518,7 @@ impl WindowSession {
         let now = Instant::now();
         let mut retry = Vec::new();
         let mut revoke = Vec::new();
+        let mut exits = Vec::new();
         for (id, usage) in &mut self.components {
             let info = self.catalog.plugins.iter().find(|i| {
                 i.id == *id
@@ -500,6 +551,16 @@ impl WindowSession {
                 continue;
             }
             let mut state = usage.session.lock();
+            report.dirty.component |= std::mem::take(&mut state.preset_changed);
+            if state.preset_in_flight == 0 && usage.preset != state.preset_sent {
+                if usage.preset {
+                    // An activation rejected by either queue is never replayed.
+                    usage.preset = false;
+                    report.dirty.component = true;
+                } else if state.preset_retry.is_none_or(|at| now >= at) {
+                    exits.push(id.clone());
+                }
+            }
             if let Some(r) = &mut state.receipt {
                 r.expire(now);
             }
@@ -535,11 +596,17 @@ impl WindowSession {
             if let Some((purpose, status)) = done {
                 state.receipt = None;
                 usage.status = match (purpose, status) {
-                    (Purpose::Use(ComponentChange::Refresh), ComponentStatus::Ready)
-                        if usage.status == ComponentStatus::Unknown =>
-                    {
-                        // A resync confirms state only. It cannot acknowledge the original write.
-                        ComponentStatus::Unknown
+                    (Purpose::Use(ComponentChange::Refresh), result) => {
+                        // A recovery read is itself the last attempt for this incident.
+                        // Future, independent gaps each get their own single refresh.
+                        if result != ComponentStatus::Ready || state.refresh {
+                            state.refresh = false;
+                            ComponentStatus::Unavailable
+                        } else if usage.status == ComponentStatus::Unknown {
+                            ComponentStatus::Unknown
+                        } else {
+                            ComponentStatus::Ready
+                        }
                     }
                     (Purpose::Use(_), ComponentStatus::Unknown) if state.refresh => {
                         ComponentStatus::Loading
@@ -553,10 +620,7 @@ impl WindowSession {
             }
             if state.refresh && state.receipt.is_none() {
                 state.refresh = false;
-                if usage.refreshed {
-                    usage.status = ComponentStatus::Unavailable;
-                } else {
-                    usage.refreshed = true;
+                if usage.status != ComponentStatus::Unavailable {
                     retry.push((id.clone(), usage.session.clone()));
                 }
                 report.dirty.component = true;
@@ -568,6 +632,11 @@ impl WindowSession {
                 slots.clear_component();
             }
             report.dirty.merge(super::DirtySlots::all());
+        }
+        for id in exits {
+            let result = self.set_component_preset(&id, false);
+            report.notices.extend(Self::sent(Some(&id), result).notices);
+            report.dirty.component = true;
         }
         for (id, session) in retry {
             if self

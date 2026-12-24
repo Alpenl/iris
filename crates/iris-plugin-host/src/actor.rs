@@ -605,16 +605,18 @@ fn run(
             };
             #[cfg(test)]
             t.checkpoint(component::Checkpoint::Claim, w);
+            let begin = t.purpose == component::Purpose::Use(iris_api::v2::ComponentChange::Begin);
+            let session = Arc::downgrade(&t.session);
+            // A stale subscription has not entered the guest. Do not claim
+            // execution and then report a possibly applied write.
+            if !begin && !subscriptions.get(&w).is_some_and(|s| s.ptr_eq(&session)) {
+                continue;
+            }
             if !t.claim(&shared.cancel) {
                 continue;
             }
-            if t.purpose == component::Purpose::Use(iris_api::v2::ComponentChange::Begin) {
-                subscriptions.insert(w, Arc::downgrade(&t.session));
-            } else if !subscriptions
-                .get(&w)
-                .is_some_and(|s| s.ptr_eq(&Arc::downgrade(&t.session)))
-            {
-                continue;
+            if begin {
+                subscriptions.insert(w, session);
             }
         }
         instance.component_call(turn.is_some());

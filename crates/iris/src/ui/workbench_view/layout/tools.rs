@@ -5,12 +5,29 @@ use iris_api::v2::{ComponentOutcome, ComponentRejection, ComponentValue};
 use iris_plugin_host::{ComponentKey, ComponentStatus, ComponentView, ValidatedWorkbenchBundle};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Placement follows an installation across reviewed updates. Execution
+// consent below deliberately binds both packages' actual bytes instead.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct LayoutId {
+    installation: String,
+    node: String,
+}
+
+impl From<&ComponentKey> for LayoutId {
+    fn from(key: &ComponentKey) -> Self {
+        Self {
+            installation: key.installation.clone(),
+            node: key.contribution.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::ui::workbench_view) struct ToolChoices {
     selected: BTreeSet<(String, [u8; 32], ComponentKey)>,
-    hidden: BTreeSet<(String, ComponentKey)>,
-    first: BTreeMap<String, ComponentKey>,
-    picker: Option<(String, gpui::WeakFocusHandle)>,
+    hidden: BTreeSet<(LayoutId, LayoutId)>,
+    first: BTreeMap<LayoutId, LayoutId>,
+    picker: Option<(LayoutId, gpui::WeakFocusHandle)>,
 }
 impl ToolChoices {
     pub(in crate::ui::workbench_view) fn close_picker(&mut self) {
@@ -56,12 +73,26 @@ impl WindowShell {
                             .is_some_and(|i| i.installation_id == *owner && i.digest == *digest)
                 })
         });
-        choices.hidden.retain(|(_, key)| available(key));
-        choices.first.retain(|_, key| available(key));
+        let installed = |id: &LayoutId| {
+            plugins.window().list().iter().find(|p| {
+                p.installed
+                    .as_ref()
+                    .is_some_and(|i| i.installation_id == id.installation)
+            })
+        };
+        let keep = |slot: &LayoutId, tool: &LayoutId| {
+            installed(slot).is_some()
+                && installed(tool)
+                    .and_then(|p| p.manifest.as_ref())
+                    .is_some_and(|m| m.component_slots.iter().any(|s| s.id == tool.node))
+        };
+        choices.hidden.retain(|(slot, tool)| keep(slot, tool));
+        choices.first.retain(|slot, tool| keep(slot, tool));
     }
 }
 
 struct Candidate {
+    layout: LayoutId,
     key: ComponentKey,
     title: String,
     bundle: Arc<ValidatedWorkbenchBundle>,
@@ -230,7 +261,7 @@ fn tool_button(
             .into_any_element()
     }
 }
-fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> AnyElement {
+fn picker(ctx: &LayoutNodeCtx<'_>, slot: &LayoutId, all: &[Candidate], cx: &App) -> AnyElement {
     let shell = ctx.model.read(cx);
     let loc = shell.ui_locale();
     // Use the space below the tools before scrolling the header. Each cell
@@ -242,7 +273,7 @@ fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> A
         ctx.allocated_w
     };
     let mut list = div()
-        .id(ctx.rctx.element_id("picker", slot))
+        .id(ctx.rctx.element_id("picker", &slot.node))
         .w(px(ctx.allocated_w))
         .max_w_full()
         .max_h(px(ctx.allocated_h.clamp(64., 216.)))
@@ -252,21 +283,21 @@ fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> A
         .gap(px(gap));
     for item in all {
         let key = item.key.clone();
-        let identity = (slot.to_owned(), key.clone());
+        let identity = (slot.clone(), item.layout.clone());
         let hidden = shell.workbench_ui.tools.hidden.contains(&identity);
         let label = if hidden {
             loc.pick("恢复", "Restore")
         } else {
             loc.pick("隐藏", "Hide")
         };
-        let pin = slot.to_owned();
+        let pin = identity.clone();
         let action = ctx.rctx.element_id(
             "first",
-            &format!("{slot}:{}:{}", key.plugin, key.contribution),
+            &format!("{}:{}:{}", slot.node, key.plugin, key.contribution),
         );
         let toggle = ctx.rctx.element_id(
             "hide",
-            &format!("{slot}:{}:{}", key.plugin, key.contribution),
+            &format!("{}:{}:{}", slot.node, key.plugin, key.contribution),
         );
         let row = div()
             .w(px(cell_w))
@@ -290,8 +321,8 @@ fn picker(ctx: &LayoutNodeCtx<'_>, slot: &str, all: &[Candidate], cx: &App) -> A
                 cx,
                 move |shell, window, cx| {
                     let choices = &mut shell.workbench_ui.tools;
-                    choices.hidden.remove(&(pin.clone(), key.clone()));
-                    choices.first.insert(pin.clone(), key.clone());
+                    choices.hidden.remove(&pin);
+                    choices.first.insert(pin.0.clone(), pin.1.clone());
                     shell.dismiss_tool_picker(window, cx);
                 },
             ))
@@ -341,7 +372,10 @@ pub(super) fn render_slot(
     };
     let workbench = (wb.installation_id.clone(), wb.content_digest);
     let loc = shell.ui_locale();
-    let slot = format!("{}/{}/{id}", workbench.0, ctx.path);
+    let slot = LayoutId {
+        installation: workbench.0.clone(),
+        node: format!("{}/{id}", ctx.path),
+    };
     let t = ctx.rctx.tokens;
     let mut all = Vec::new();
     for (pid, spec, bundle) in shell.app.component_slots(Some(accept)) {
@@ -366,6 +400,7 @@ pub(super) fn render_slot(
             .clone()
             .unwrap_or_else(|| shell.plugins().display_name(pid));
         all.push(Candidate {
+            layout: LayoutId::from(&key),
             key,
             title,
             bundle,
@@ -382,7 +417,8 @@ pub(super) fn render_slot(
         .read(cx)
         .clone();
     let choices = &ctx.model.read(cx).workbench_ui.tools;
-    all.sort_by_key(|c| (choices.first.get(&slot) != Some(&c.key), c.key.clone()));
+    let first = choices.first.get(&slot);
+    all.sort_by(|a, b| (first != Some(&a.layout), &a.key).cmp(&(first != Some(&b.layout), &b.key)));
     let open = choices
         .picker
         .as_ref()
@@ -431,7 +467,7 @@ pub(super) fn render_slot(
     );
     let visible = all
         .iter()
-        .filter(|c| !choices.hidden.contains(&(slot.clone(), c.key.clone())))
+        .filter(|c| !choices.hidden.contains(&(slot.clone(), c.layout.clone())))
         .collect::<Vec<_>>();
     let count = inline_count(ctx.allocated_w, visible.len());
     let width = ((ctx.allocated_w - PICKER_WIDTH) / count.max(1) as f32 - TOOL_GAP)
@@ -640,6 +676,40 @@ pub(super) fn render_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_survives_an_update_but_consent_does_not() {
+        let slot = LayoutId {
+            installation: "cinema".into(),
+            node: "top/tools".into(),
+        };
+        let mut key = ComponentKey {
+            plugin: "clock".into(),
+            installation: "first".into(),
+            digest: [1; 32],
+            contribution: "timer".into(),
+        };
+        let mut choices = ToolChoices::default();
+        let consent = |key: &ComponentKey| (slot.installation.clone(), [2; 32], key.clone());
+        choices.selected.insert(consent(&key));
+        choices.hidden.insert((slot.clone(), LayoutId::from(&key)));
+        choices.first.insert(slot.clone(), LayoutId::from(&key));
+        key.digest = [3; 32];
+        assert!(!choices.selected.contains(&consent(&key)));
+        assert!(
+            choices
+                .hidden
+                .contains(&(slot.clone(), LayoutId::from(&key)))
+        );
+        assert!(choices.first.get(&slot) == Some(&LayoutId::from(&key)));
+        key.installation = "reinstalled".into();
+        assert!(
+            !choices
+                .hidden
+                .contains(&(slot.clone(), LayoutId::from(&key)))
+        );
+        assert!(choices.first.get(&slot) != Some(&LayoutId::from(&key)));
+    }
+
     #[test]
     fn time_does_not_wrap_and_only_full_tools_are_mounted() {
         assert_eq!(duration(25 * 3600 * 1000 + 1234), "25:00:01");

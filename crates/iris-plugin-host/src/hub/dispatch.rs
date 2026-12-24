@@ -527,7 +527,7 @@ impl Worker {
             t.checkpoint(crate::actor::component::Checkpoint::Dispatch, window);
         }
         if matches!(&origin,crate::hub::EventOrigin::Component(t) if !t.eligible())
-            || matches!(&origin,crate::hub::EventOrigin::Region{cancel,..} if cancel.is_cancelled())
+            || matches!(&origin,crate::hub::EventOrigin::Bound{cancel,..} if cancel.is_cancelled())
         {
             return Err((ErrorCode::Cancelled, request));
         }
@@ -691,7 +691,7 @@ impl Worker {
         let current_generation = state.generation;
         let plugin_entry = self.plugins.get(plugin).ok_or(ErrorCode::StaleHandle)?;
         let control = plugin_entry.control().ok_or(ErrorCode::Backpressure)?;
-        let (user_initiated, cancel) = match origin {
+        let (user_initiated, cancel, mut preset) = match origin {
             crate::hub::EventOrigin::Component(turn) => {
                 let installed = control.installed();
                 if turn.session.owner != installed.installation_id
@@ -702,8 +702,9 @@ impl Worker {
                 }
                 return control.send_component(window, event, turn);
             }
-            crate::hub::EventOrigin::Ordinary { user_initiated } => (user_initiated, None),
-            crate::hub::EventOrigin::Region {
+            crate::hub::EventOrigin::Ordinary { user_initiated } => (user_initiated, None, None),
+            crate::hub::EventOrigin::Bound {
+                preset,
                 installation,
                 digest,
                 cancel,
@@ -714,7 +715,7 @@ impl Worker {
                 {
                     return Err(ErrorCode::StaleHandle);
                 }
-                (false, Some(cancel))
+                (false, Some(cancel), preset)
             }
         };
         if let HostEvent::WorkbenchRegionRequest { duration, .. } = &event
@@ -748,7 +749,11 @@ impl Worker {
                 attachment,
             )
         } else {
-            control.send_with_blob(window, event, cancel, user_initiated, attachment)
+            control.send_with_blob(window, event, cancel, user_initiated, attachment)?;
+            if let Some(delivery) = &mut preset {
+                delivery.admitted = true;
+            }
+            Ok(())
         }
     }
 
